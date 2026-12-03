@@ -34,8 +34,9 @@
 <summary>偏好手动安装？点击展开</summary>
 
 ```bash
-# 1. 一键安装 CLI（需 git 与 bun >= 1.2.0；使用 Pi 可追加 --with-pi）
-curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash
+# 1. 通过 npm / Bun 一键全局安装 CLI（需 Node >= 20 或 Bun >= 1.2；使用 Pi 可用下方 install.sh --with-pi）
+npm install -g ntn-skills && ntn-skills skill --install
+# 备选（含 Pi 扩展挂载）：curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash -s -- --with-pi
 
 # 2. 写入 Notion Integration Token（强制 0600 权限，原生遵循 XDG_CONFIG_HOME）
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ntn-skills"
@@ -64,7 +65,7 @@ ntn-skills skill                # 直接打印随当前二进制内置的权威 
 ## 运行前提与支持平台
 
 - **操作系统**：macOS（原生 `launchd` 定时同步与系统废纸篓）与 Linux（`systemd --user` 定时同步与 XDG 回收站）；Windows 建议通过 WSL2 运行。
-- **运行依赖**：`git` 与 [Bun](https://bun.sh) `>= 1.2.0`。
+- **运行依赖**：`git`，以及 **Node.js `>= 20`**（支持 `npm install -g ntn-skills` 直接运行）或 **[Bun](https://bun.sh) `>= 1.2.0`**。
 - **Notion 准备**：一个 [Notion 内部集成令牌](https://www.notion.so/profile/integrations)，并将该集成授权给你准备的一个空白 Notion 页面（或已有 `ntn-skills` 根页面）。
 - **宿主兼容**：开箱兼容 Claude Code、Codex、Cursor、Pi、Antigravity、Grok Bot（`${HOME}/agent-data/workflows:copy`）及所有支持从本地目录读取 `SKILL.md` 的 Agent 环境。
 
@@ -247,7 +248,7 @@ ntn-skills schedule export --target dagu|github-actions|crontab
 
 ```bash
 # 无损升级至最新版（保留已有配置、凭据与本地快照）
-curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash
+npm install -g ntn-skills@latest   # 若通过源码脚本安装则重跑 scripts/install.sh
 
 # 干净卸载本机运行时（绝不会删除你的 Notion 云端数据）
 ntn-skills schedule uninstall

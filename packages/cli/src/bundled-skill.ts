@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
+import { createRequire } from "node:module";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,7 +13,9 @@ import {
 } from "@ntn-skills/core";
 
 export const BUNDLED_SKILL_NAME = "ntn-skills";
-export const BUNDLED_SKILL_VERSION = "2.0.0";
+const cliRequire = createRequire(import.meta.url);
+const cliPkg = cliRequire("../package.json") as { readonly version?: string };
+export const BUNDLED_SKILL_VERSION = cliPkg.version ?? "2.0.0";
 
 export interface BundledSkillPayload {
   readonly name: string;

@@ -34,8 +34,9 @@ Your agent will inspect your machine, install the CLI (linking the built-in `ntn
 <summary>Prefer manual installation?</summary>
 
 ```bash
-# 1. Install CLI (requires git + bun >= 1.2.0; add --with-pi for Pi extension)
-curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash
+# 1. Install CLI via npm / Bun (Node >= 20 or Bun >= 1.2), or use install.sh --with-pi for Pi extension
+npm install -g ntn-skills && ntn-skills skill --install
+# Alternative (with Pi extension): curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash -s -- --with-pi
 
 # 2. Save your Notion Integration token (0600 permissions; respects XDG_CONFIG_HOME)
 mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ntn-skills"
@@ -63,7 +64,7 @@ ntn-skills skill                # Print built-in agent guide shipped with this b
 ## Prerequisites & Supported Platforms
 
 - **OS**: macOS (launchd background timer, Finder Trash) and Linux (systemd user timer, XDG Trash). Windows is supported via WSL2.
-- **Runtime**: `git` and [Bun](https://bun.sh) `>= 1.2.0`.
+- **Runtime**: `git` plus **Node.js `>= 20`** (via `npm install -g ntn-skills`) or **[Bun](https://bun.sh) `>= 1.2.0`**.
 - **Notion**: A [Notion Internal Integration](https://www.notion.so/profile/integrations) token granted access to one blank Notion page (or an existing `ntn-skills` root page).
 - **Host Compatibility**: Works out of the box with Claude Code, Codex, Cursor, Pi, Antigravity, Grok Bot (`${HOME}/agent-data/workflows:copy`), and any agent reading Markdown skills from disk.
 
@@ -246,7 +247,7 @@ Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/exte
 
 ```bash
 # Upgrade to the latest release (preserves config, credentials, and local store)
-curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash
+npm install -g ntn-skills@latest   # or re-run scripts/install.sh if installed from source
 
 # Uninstall cleanly (never deletes your Notion database)
 ntn-skills schedule uninstall
