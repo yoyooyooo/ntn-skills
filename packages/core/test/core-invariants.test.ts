@@ -1150,24 +1150,51 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     const exported = (await fsp.readdir(exportDir)).sort();
     expect(exported).toEqual(["core-always", "skill-catalog"]);
 
+    const byNameDir = nodePath.join(homeDir, "by-name");
     const catalogMain = await fsp.readFile(
       nodePath.join(exportDir, "skill-catalog", "SKILL.md"),
       "utf8",
     );
-    expect(catalogMain).toContain("2 Discoverable Skills");
-    expect(catalogMain).toContain("Domain Strategy Routers");
-    expect(catalogMain).toContain("lark-domain-router");
+    expect(catalogMain).toContain(
+      "On-demand index of 2 specialized skills by scene (collab). Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.",
+    );
+    expect(catalogMain).toContain(
+      `Open the matching scene file below, then read \`${byNameDir}/<name>/SKILL.md\`.`,
+    );
+    expect(catalogMain).toContain(
+      "## Strategy Routers\n- **lark-domain-router**: Strategy router for Lark",
+    );
+    // Strategy router excluded from scene sample preview to avoid duplicate printing
+    expect(catalogMain).toContain("- `references/collab.md` (2): lark-sheet-helper");
     expect(catalogMain).not.toContain("obscure-game-shader"); // manual stays out of router noise!
 
     const collabRef = await fsp.readFile(
       nodePath.join(exportDir, "skill-catalog", "references", "collab.md"),
       "utf8",
     );
-    // Strategy router sorted first, and Requires rendered clearly
+    expect(collabRef).toContain(
+      `# collab (2)\nLoad a skill by reading \`${byNameDir}/<name>/SKILL.md\`.`,
+    );
+    // Strategy router sorted first, compact single-line format, zero UUID/SHA256/CLI noise
     expect(collabRef.indexOf("lark-domain-router")).toBeLessThan(
       collabRef.indexOf("lark-sheet-helper"),
     );
-    expect(collabRef).toContain("Requires: `core-always`");
+    expect(collabRef).toContain(
+      "- **lark-sheet-helper**: Spreadsheet specialist *(requires: core-always)*",
+    );
+    expect(collabRef).not.toContain("Entry:");
+    expect(collabRef).not.toContain("ntn-skills load");
+    expect(collabRef).not.toMatch(/[0-9a-f]{64}/);
+
+    // Verify by-name symlinks for materialized enabled skills
+    expect((await fsp.readdir(byNameDir)).sort()).toEqual([
+      "core-always",
+      "lark-domain-router",
+      "lark-sheet-helper",
+    ]);
+    expect(
+      await fsp.readFile(nodePath.join(byNameDir, "lark-sheet-helper", "SKILL.md"), "utf8"),
+    ).toContain("# lark-sheet-helper");
 
     // 3) Static manifest.json written cleanly with exact visibility & router metadata
     const manifestPath = nodePath.join(homeDir, "manifest.json");
@@ -1182,9 +1209,28 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     });
     expect(manifest.exports[0]?.routerSkill).toBe("skill-catalog");
 
-    // 4) On-demand load records usage telemetry and `statusCommand` surfaces drafts + hot loads
+    // 4) On-demand load records usage telemetry, populates by-name link, and `statusCommand` surfaces drafts + hot loads
     await runWithFake(loadSkillCommand({ name: "obscure-game-shader" }));
     await runWithFake(loadSkillCommand({ name: "obscure-game-shader" }));
+    expect((await fsp.readdir(byNameDir)).sort()).toEqual([
+      "core-always",
+      "lark-domain-router",
+      "lark-sheet-helper",
+      "obscure-game-shader",
+    ]);
+
+    // Stale/broken symlinks and disabled skills in by-name are directly unlinked on sync
+    await fsp.symlink(
+      nodePath.join(tmpRoot, "missing-store-target"),
+      nodePath.join(byNameDir, "dangling-stale-skill"),
+    );
+    await runWithFake(setSkillMetaCommand({ name: "lark-sheet-helper", enable: false }));
+    expect((await fsp.readdir(byNameDir)).sort()).toEqual([
+      "core-always",
+      "lark-domain-router",
+      "obscure-game-shader",
+    ]);
+    await runWithFake(setSkillMetaCommand({ name: "lark-sheet-helper", enable: true }));
     const st = await runWithFake(statusCommand({ days: 7 }));
     expect(st.counts).toEqual({
       sources: 0,
@@ -1247,7 +1293,16 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       nodePath.join(expDir, "skill-catalog/references/ops.md"),
       "utf8",
     );
-    expect(opsRef).toContain("Entry: Read `");
+    expect(opsRef).toContain(
+      `Load a skill by reading \`${nodePath.join(homeDir, "by-name")}/<name>/SKILL.md\`.`,
+    );
+    expect(opsRef).not.toContain("Entry:");
+    expect(opsRef).not.toContain("ntn-skills load");
+    expect((await fsp.readdir(nodePath.join(homeDir, "by-name"))).sort()).toEqual([
+      "r1",
+      "s1",
+      "s2",
+    ]);
 
     // Batch promote s1 & r1 to always, mark r1 as router, and batch add scene 'automation' to entire source
     const batch1 = await runWithFake(

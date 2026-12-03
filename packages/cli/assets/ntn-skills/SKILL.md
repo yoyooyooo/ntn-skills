@@ -1,6 +1,6 @@
 ---
 name: "ntn-skills"
-description: "Manage, maintain, synchronize, and schedule Notion 3-table Skills (v2). Use ONLY when the user asks to create, edit, diff, push, configure metadata, detach, reset overlays, or retire Skills in Notion, onboard/update upstream Git Sources, or inspect/install/export background sync timers, Dagu DAGs, GitHub Actions, and request telemetry. Do NOT load for ordinary Skill consumption."
+description: "Maintain Notion 3-table Skills library, upstream Git sources, and sync schedules via ntn-skills CLI. Use ONLY to manage skills/sources/timers; NEVER load for consuming skills."
 ---
 
 # ntn-skills (v2) — 控制面维护与调度运维手册

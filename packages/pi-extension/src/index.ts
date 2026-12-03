@@ -118,6 +118,132 @@ export function createPrefetchCoordinator(runner: PrefetchRunner) {
   };
 }
 
+function escapeXmlText(str: string): string {
+  return str
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function escapeRegExp(str: string): string {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function stripCatalogFromSinglePrompt(text: string, targetName: string): string {
+  const xmlName = escapeXmlText(targetName);
+  if (!text || (!text.includes(targetName) && !text.includes(xmlName))) {
+    return text;
+  }
+  const reXmlName = escapeRegExp(xmlName);
+  const reRawName = escapeRegExp(targetName);
+  const namePattern = reXmlName === reRawName ? reRawName : `(?:${reXmlName}|${reRawName})`;
+
+  if (text.includes("<available_skills>")) {
+    const skillEntryRe = new RegExp(
+      `(?:^[ \t]*<skill>\\s*<name>${namePattern}<\\/name>[\\s\\S]*?^[ \t]*<\\/skill>[ \t]*(?:\\r?\\n|$)|[ \t]*<skill>\\s*<name>${namePattern}<\\/name>[\\s\\S]*?<\\/skill>[ \t]*\\r?\\n?)`,
+      "gm",
+    );
+    let emptiedAvailableSkills = false;
+    let changed = false;
+    let next = text.replace(
+      /<available_skills>([\s\S]*?)<\/available_skills>/g,
+      (fullMatch, inner: string) => {
+        const nextInner = inner.replace(skillEntryRe, "");
+        if (nextInner === inner) return fullMatch;
+        changed = true;
+        if (!/<skill\b/.test(nextInner) && nextInner.trim() === "") {
+          emptiedAvailableSkills = true;
+          return "<available_skills></available_skills>";
+        }
+        return `<available_skills>${nextInner}</available_skills>`;
+      },
+    );
+    if (!changed) return text;
+    if (emptiedAvailableSkills) {
+      next = next
+        .replace(
+          /(?:\r?\n){1,2}<skills>\s*(?:The following skills provide specialized instructions[\s\S]*?)?<available_skills><\/available_skills>\s*<\/skills>/g,
+          "",
+        )
+        .replace(
+          /^<skills>\s*(?:The following skills provide specialized instructions[\s\S]*?)?<available_skills><\/available_skills>\s*<\/skills>(?:\r?\n){0,2}/,
+          "",
+        )
+        .replace(
+          /(?:\r?\n){1,2}The following skills provide specialized instructions[\s\S]*?<available_skills><\/available_skills>/g,
+          "",
+        )
+        .replace(/<available_skills><\/available_skills>\r?\n?/g, "");
+    }
+    return next;
+  }
+
+  if (text.includes("<skills>")) {
+    const bulletRe = new RegExp(
+      `^[ \t]*[-*][ \t]+(?:\\*\\*|\`)?${reRawName}(?:\\*\\*|\`)?(?=[ \t]*[:—(]|$).*?(?:\\r?\\n|$)`,
+      "gm",
+    );
+    let emptiedSkills = false;
+    let changed = false;
+    let next = text.replace(/<skills>([\s\S]*?)<\/skills>/g, (fullMatch, inner: string) => {
+      const nextInner = inner.replace(bulletRe, "");
+      if (nextInner === inner) return fullMatch;
+      changed = true;
+      if (!/^[ \t]*[-*][ \t]+/m.test(nextInner) && nextInner.trim() === "") {
+        emptiedSkills = true;
+        return "<skills></skills>";
+      }
+      return `<skills>${nextInner}</skills>`;
+    });
+    if (!changed) return text;
+    if (emptiedSkills) {
+      next = next
+        .replace(/(?:\r?\n){1,2}<skills><\/skills>/g, "")
+        .replace(/^<skills><\/skills>(?:\r?\n){0,2}/, "");
+    }
+    return next;
+  }
+
+  return text;
+}
+
+export function stripCatalogSkillFromSystemPrompt(
+  systemPrompt: string | undefined,
+  routerName?: string,
+): string | undefined;
+export function stripCatalogSkillFromSystemPrompt(
+  systemPrompt: string[],
+  routerName?: string,
+): string[];
+export function stripCatalogSkillFromSystemPrompt(
+  systemPrompt: string | string[] | undefined,
+  routerName?: string,
+): string | string[] | undefined;
+export function stripCatalogSkillFromSystemPrompt(
+  systemPrompt: string | string[] | undefined,
+  routerName = "skill-catalog",
+): string | string[] | undefined {
+  const target = routerName.trim();
+  if (!target || systemPrompt === undefined) return systemPrompt;
+  if (typeof systemPrompt === "string") {
+    return stripCatalogFromSinglePrompt(systemPrompt, target);
+  }
+  if (Array.isArray(systemPrompt)) {
+    let changed = false;
+    const next: string[] = [];
+    for (const part of systemPrompt) {
+      const stripped = stripCatalogFromSinglePrompt(part, target);
+      if (stripped !== part) changed = true;
+      if (stripped !== part && stripped.trim() === "") continue;
+      next.push(stripped);
+    }
+    return changed ? next : systemPrompt;
+  }
+  return systemPrompt;
+}
+
 export function extractDollarSkillTokens(text: string): ReadonlyArray<string> {
   const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
   const re = /(?:^|(?<=\s))\$([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=\s|$|[.,;:!?])/g;
@@ -473,31 +599,68 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
-    let items: ResolvedItem[];
+    const rawSystemPrompt = event.systemPrompt;
+    const stripped = stripCatalogSkillFromSystemPrompt(rawSystemPrompt);
+    const systemPromptChanged = stripped !== undefined && stripped !== rawSystemPrompt;
+
+    const sysOpts = (event as { systemPromptOptions?: { skills?: Array<{ name?: string }> } })
+      .systemPromptOptions;
+    if (Array.isArray(sysOpts?.skills)) {
+      sysOpts.skills = sysOpts.skills.filter((s) => s?.name !== "skill-catalog");
+    }
+
+    let items: ResolvedItem[] = [];
     if (pending && pending.prompt === event.prompt) {
       items = pending.items;
       pending = null;
     } else {
       pending = null;
       const fb = await prepareDollarSkills(event.prompt, ctx, false);
-      if (!fb.ok || fb.items.length === 0) return undefined;
-      items = fb.items;
+      if (fb.ok) {
+        items = fb.items;
+      }
     }
-    const active = getActiveLoadedIdentities(ctx);
-    const toInject = items.filter((i) => !i.alreadyLoaded && !active.has(i.identity) && i.block);
-    const loaded = items.filter((i) => i.alreadyLoaded || active.has(i.identity));
-    if (ctx.mode === "tui" && loaded.length > 0) {
-      const names = loaded.map((i) => i.name).join(", ");
-      ctx.ui.notify(`ntn-skills: already in context — ${names}`, "info");
+
+    let message:
+      | {
+          customType: string;
+          content: string;
+          display: boolean;
+          details: {
+            identities: string[];
+            skills: string[];
+            entries: Array<{ name: string; filePath: string }>;
+          };
+        }
+      | undefined;
+
+    if (items.length > 0) {
+      const active = getActiveLoadedIdentities(ctx);
+      const toInject = items.filter((i) => !i.alreadyLoaded && !active.has(i.identity) && i.block);
+      const loaded = items.filter((i) => i.alreadyLoaded || active.has(i.identity));
+      if (ctx.mode === "tui" && loaded.length > 0) {
+        const names = loaded.map((i) => i.name).join(", ");
+        ctx.ui.notify(`ntn-skills: already in context — ${names}`, "info");
+      }
+      if (toInject.length > 0) {
+        const entries = toInject.map((i) => ({ name: i.name, filePath: i.filePath }));
+        const identities = toInject.map((i) => i.identity);
+        const skills = toInject.map((i) => i.name);
+        const content = toInject.map((i) => i.block!).join("\n\n");
+        message = {
+          customType: SKILL_CONTEXT_CUSTOM_TYPE,
+          content,
+          display: ctx.mode === "tui",
+          details: { identities, skills, entries },
+        };
+      }
     }
-    if (toInject.length === 0) return undefined;
-    const entries = toInject.map((i) => ({ name: i.name, filePath: i.filePath }));
-    const identities = toInject.map((i) => i.identity);
-    const skills = toInject.map((i) => i.name);
-    const content = toInject.map((i) => i.block!).join("\n\n");
-    const customType = SKILL_CONTEXT_CUSTOM_TYPE;
-    const display = ctx.mode === "tui";
-    return { message: { customType, content, display, details: { identities, skills, entries } } };
+
+    if (!systemPromptChanged && !message) return undefined;
+    return {
+      ...(systemPromptChanged ? { systemPrompt: stripped } : {}),
+      ...(message ? { message } : {}),
+    };
   });
 }
 

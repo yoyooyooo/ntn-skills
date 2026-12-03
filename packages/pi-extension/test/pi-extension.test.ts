@@ -7,6 +7,7 @@ import {
   extractDollarSkillTokens,
   makeInFlightKey,
   registerNtnSkillsExtension,
+  stripCatalogSkillFromSystemPrompt,
 } from "../src/index.ts";
 import { visibleCellWidth } from "../src/tui-view.ts";
 
@@ -448,5 +449,150 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     );
     expect(missRes).toEqual({ action: "handled" });
     expect(lastWidget).toBeUndefined();
+  });
+
+  test("6. before_agent_start strips redundant skill-catalog from event.systemPrompt while preserving all other skills byte-for-byte", async () => {
+    const entry = makeSampleEntry();
+    const runner: PrefetchRunner = {
+      load: async (name) => ({
+        entry: { ...entry, name },
+        storeDir: "/store/dagu-cli",
+        skillMarkdownPath: "/store/dagu-cli/SKILL.md",
+        skillMarkdown: "# Dagu CLI",
+        requiresPaths: {},
+      }),
+      syncIncremental: async () => undefined,
+      readCatalogEntries: async () => ({
+        updatedAt: new Date().toISOString(),
+        catalogEntries: [entry],
+        localSkillDirs: new Map(),
+      }),
+    };
+
+    const harness = makeMockPiHarness();
+    registerNtnSkillsExtension(harness.pi, runner);
+    const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+
+    const ctx: any = {
+      mode: "json",
+      hasUI: false,
+      cwd: "/tmp/nonexistent-project",
+      ui: {
+        addAutocompleteProvider: () => undefined,
+        onTerminalInput: () => () => undefined,
+        setStatus: () => undefined,
+        notify: () => undefined,
+      },
+    };
+
+    const promptWithCatalog = [
+      "You are a coding assistant running inside pi.",
+      "",
+      "<skills>",
+      "The following skills provide specialized instructions for specific tasks.",
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+      "",
+      "<available_skills>",
+      "  <skill>",
+      "    <name>alpha-helper</name>",
+      "    <description>Alpha helper description</description>",
+      "    <location>/Users/test/.agents/skills/alpha-helper/SKILL.md</location>",
+      "  </skill>",
+      "  <skill>",
+      "    <name>skill-catalog</name>",
+      "    <description>On-demand index of 42 specialized skills &amp; routers.</description>",
+      "    <location>/Users/test/.agents/skills/skill-catalog/SKILL.md</location>",
+      "  </skill>",
+      "  <skill>",
+      "    <name>ntn-skills</name>",
+      "    <description>Maintain Notion 3-table Skills library.</description>",
+      "    <location>/Users/test/.agents/skills/ntn-skills/SKILL.md</location>",
+      "  </skill>",
+      "</available_skills>",
+      "</skills>",
+      "",
+      "<cwd>",
+      "/tmp/nonexistent-project",
+      "</cwd>",
+    ].join("\n");
+
+    const expectedWithoutCatalog = [
+      "You are a coding assistant running inside pi.",
+      "",
+      "<skills>",
+      "The following skills provide specialized instructions for specific tasks.",
+      "Use the read tool to load a skill's file when the task matches its description.",
+      "Resolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.",
+      "",
+      "<available_skills>",
+      "  <skill>",
+      "    <name>alpha-helper</name>",
+      "    <description>Alpha helper description</description>",
+      "    <location>/Users/test/.agents/skills/alpha-helper/SKILL.md</location>",
+      "  </skill>",
+      "  <skill>",
+      "    <name>ntn-skills</name>",
+      "    <description>Maintain Notion 3-table Skills library.</description>",
+      "    <location>/Users/test/.agents/skills/ntn-skills/SKILL.md</location>",
+      "  </skill>",
+      "</available_skills>",
+      "</skills>",
+      "",
+      "<cwd>",
+      "/tmp/nonexistent-project",
+      "</cwd>",
+    ].join("\n");
+
+    // 1) Plain prompt with NO $skill token still strips skill-catalog cleanly
+    const resPlain = await beforeStartFn(
+      { prompt: "hello world", systemPrompt: promptWithCatalog },
+      ctx,
+    );
+    expect(resPlain).toEqual({ systemPrompt: expectedWithoutCatalog });
+
+    // 2) Already clean systemPrompt (even mentioning skill-catalog in prose) returns undefined when no $skill token
+    const proseMention = `${expectedWithoutCatalog}\nNote: skill-catalog is replaced by skill_find.`;
+    const resClean = await beforeStartFn(
+      { prompt: "hello world", systemPrompt: proseMention },
+      ctx,
+    );
+    expect(resClean).toBeUndefined();
+
+    // 3) Prompt WITH $dagu-cli AND skill-catalog returns both stripped systemPrompt and injected skill message
+    const resBoth = await beforeStartFn(
+      { prompt: "please run $dagu-cli", systemPrompt: promptWithCatalog },
+      ctx,
+    );
+    expect(resBoth?.systemPrompt).toBe(expectedWithoutCatalog);
+    expect(resBoth?.message?.content).toContain("# Dagu CLI");
+
+    // 4) Sole skill-catalog entry removes empty <skills>...<available_skills> wrapper cleanly
+    const soleCatalogPrompt = [
+      "You are a coding assistant.",
+      "",
+      "<skills>",
+      "The following skills provide specialized instructions for specific tasks.",
+      "",
+      "<available_skills>",
+      "  <skill>",
+      "    <name>skill-catalog</name>",
+      "    <description>Index</description>",
+      "    <location>/Users/test/.agents/skills/skill-catalog/SKILL.md</location>",
+      "  </skill>",
+      "</available_skills>",
+      "</skills>",
+      "",
+      "<cwd>",
+      "/tmp",
+      "</cwd>",
+    ].join("\n");
+    expect(stripCatalogSkillFromSystemPrompt(soleCatalogPrompt)).toBe(
+      "You are a coding assistant.\n\n<cwd>\n/tmp\n</cwd>",
+    );
+
+    // 5) Array systemPrompt variant preserves untouched chunks and strips catalog chunk
+    const arrRes = stripCatalogSkillFromSystemPrompt(["Header chunk", promptWithCatalog]);
+    expect(arrRes).toEqual(["Header chunk", expectedWithoutCatalog]);
   });
 });
