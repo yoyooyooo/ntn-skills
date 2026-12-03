@@ -29,7 +29,9 @@ import {
   markdownToBlocks,
   moveToSystemTrash,
   pushWorkdirCommand,
+  removeInternalCachePath,
   removeSkillCommand,
+  repoGitCacheKey,
   resetOverlayCommand,
   resolveStorePaths,
   setSkillMetaCommand,
@@ -66,7 +68,7 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
 
   afterEach(async () => {
     if (tmpRoot) {
-      await moveToSystemTrash(tmpRoot).catch(() => undefined);
+      await removeInternalCachePath(tmpRoot).catch(() => undefined);
     }
   });
 
@@ -659,8 +661,12 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     const staleSubKey = `${sha256Hex(repoUrl).slice(0, 12)}-${staleCommit.slice(0, 16)}-aaaaaaaaaaaa`;
     const activeSubKey = `${sha256Hex(repoUrl).slice(0, 12)}-${activeCommit.slice(0, 16)}-bbbbbbbbbbbb`;
 
+    const activeGitKey = repoGitCacheKey(repoUrl);
+    const staleGitKey = repoGitCacheKey("https://github.com/acme/retired-repo");
+
     const treesRoot = nodePath.join(store.paths.reposRoot, "trees");
     const subtreesRoot = nodePath.join(store.paths.reposRoot, "subtrees");
+    const gitRoot = nodePath.join(store.paths.reposRoot, "git");
     const tmpRepoRoot = nodePath.join(store.paths.reposRoot, ".tmp");
 
     for (const p of [
@@ -669,15 +675,20 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       nodePath.join(treesRoot, freshTreeKey),
       nodePath.join(subtreesRoot, activeSubKey),
       nodePath.join(subtreesRoot, staleSubKey),
+      nodePath.join(gitRoot, activeGitKey),
+      nodePath.join(gitRoot, staleGitKey),
       nodePath.join(tmpRepoRoot, "extract-stale"),
+      nodePath.join(tmpRepoRoot, "gsub-99999999-dead-proc"),
     ]) {
       await fsp.mkdir(p, { recursive: true });
     }
 
     const nowMs = Date.now();
-    const oldTime = new Date(nowMs - 10 * 86_400_000);
+    const oldTime = new Date(nowMs - 16 * 86_400_000);
     await fsp.utimes(nodePath.join(treesRoot, staleTreeKey), oldTime, oldTime);
     await fsp.utimes(nodePath.join(subtreesRoot, staleSubKey), oldTime, oldTime);
+    await fsp.utimes(nodePath.join(gitRoot, activeGitKey), oldTime, oldTime);
+    await fsp.utimes(nodePath.join(gitRoot, staleGitKey), oldTime, oldTime);
     await fsp.utimes(nodePath.join(tmpRepoRoot, "extract-stale"), oldTime, oldTime);
 
     const pruned = await Effect.runPromise(
@@ -688,7 +699,7 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       }),
     );
 
-    expect(pruned.length).toBe(3);
+    expect(pruned.length).toBe(5);
     const exists = (p: string) =>
       fsp
         .stat(p)
@@ -699,7 +710,10 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(await exists(nodePath.join(treesRoot, staleTreeKey))).toBe(false);
     expect(await exists(nodePath.join(subtreesRoot, activeSubKey))).toBe(true);
     expect(await exists(nodePath.join(subtreesRoot, staleSubKey))).toBe(false);
+    expect(await exists(nodePath.join(gitRoot, activeGitKey))).toBe(true);
+    expect(await exists(nodePath.join(gitRoot, staleGitKey))).toBe(false);
     expect(await exists(nodePath.join(tmpRepoRoot, "extract-stale"))).toBe(false);
+    expect(await exists(nodePath.join(tmpRepoRoot, "gsub-99999999-dead-proc"))).toBe(false);
   });
 
   test("7. source add --root filters dist/snapshots, source set/sync discovers missing skills & repairs sourcePath, and workdir ignores runtime secrets", async () => {

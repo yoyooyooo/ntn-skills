@@ -30,9 +30,13 @@ export {
   StorePort,
   type StorePaths,
   type StoreService,
+  DEAD_PROC_TMP_RE,
   atomicWriteJson,
+  isProcessAlive,
   makeStoreService,
   moveToSystemTrash,
+  removeInternalCachePath,
+  repoGitCacheKey,
   resolveHomePath,
   resolveStorePaths,
 } from "./store/store.ts";

@@ -96,6 +96,18 @@ export function resolveStorePaths(overrides?: {
   };
 }
 
+export const DEAD_PROC_TMP_RE = /^(?:extract|sub|gsub|asset)-(\d+)-/;
+
+export function repoGitCacheKey(repoUrl: string): string {
+  return sha256Hex(repoUrl.trim()).slice(0, 16);
+}
+
+export async function removeInternalCachePath(absTargetPath: string): Promise<void> {
+  const resolved = nodePath.resolve(absTargetPath);
+  await makeTreeWritableBestEffort(resolved);
+  await fsp.rm(resolved, { recursive: true, force: true });
+}
+
 export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
   await makeTreeWritableBestEffort(resolved);
@@ -145,7 +157,7 @@ async function makeTreeWritableBestEffort(targetPath: string): Promise<void> {
   }
 }
 
-function isProcessAlive(pid: number): boolean {
+export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
@@ -315,7 +327,7 @@ export function makeStoreService(overrides?: {
                   if (owner.pid && !isProcessAlive(owner.pid)) {
                     const staleTmp = `${lockDir}.stale.${process.pid}.${randomUUID().slice(0, 6)}`;
                     await fsp.rename(lockDir, staleTmp).catch(() => undefined);
-                    await moveToSystemTrash(staleTmp).catch(() => undefined);
+                    await removeInternalCachePath(staleTmp).catch(() => undefined);
                     continue;
                   }
                 } catch {
@@ -404,17 +416,17 @@ export function makeStoreService(overrides?: {
                 code === "EPERM"
               ) {
                 if (await verifyStorePackageDir(targetDir, effectiveRev)) {
-                  await moveToSystemTrash(stagingDir);
+                  await removeInternalCachePath(stagingDir);
                   return await fsp.realpath(targetDir);
                 }
-                // Partial/corrupted pre-existing targetDir: move to trash and retry atomic rename
+                // Partial/corrupted pre-existing internal store package: remove directly and retry atomic rename
                 if (
                   await fsp
                     .stat(targetDir)
                     .then(() => true)
                     .catch(() => false)
                 ) {
-                  await moveToSystemTrash(targetDir);
+                  await removeInternalCachePath(targetDir);
                   await fsp.rename(stagingDir, targetDir);
                 } else {
                   throw err;
@@ -428,7 +440,7 @@ export function makeStoreService(overrides?: {
             await sealDirectoriesReadOnly(targetDir);
             return await fsp.realpath(targetDir);
           } catch (err) {
-            await moveToSystemTrash(stagingDir).catch(() => undefined);
+            await removeInternalCachePath(stagingDir).catch(() => undefined);
             throw err;
           }
         },
@@ -443,7 +455,7 @@ export function makeStoreService(overrides?: {
           try {
             const bytes = await fsp.readFile(p);
             if (sha256Hex(bytes) === sha256.toLowerCase()) return new Uint8Array(bytes);
-            await moveToSystemTrash(p).catch(() => undefined);
+            await removeInternalCachePath(p).catch(() => undefined);
             return null;
           } catch {
             return null;
@@ -539,7 +551,7 @@ export function makeStoreService(overrides?: {
                 if (nowMs - v.publishedMs <= retentionMs) continue;
                 if (normalizedProtected.has(v.dir) || normalizedProtected.has(v.realDir)) continue;
 
-                await moveToSystemTrash(v.realDir);
+                await removeInternalCachePath(v.realDir);
                 pruned.push(v.realDir);
               }
             }
@@ -554,6 +566,7 @@ export function makeStoreService(overrides?: {
               const repoUrl = rc.repoUrl.trim();
               const commitSha = rc.commitSha.trim();
               if (!repoUrl) continue;
+              protectedGitKeys.add(repoGitCacheKey(repoUrl));
               protectedGitKeys.add(sha256Hex(repoUrl).slice(0, 20));
               if (commitSha) {
                 protectedTreeKeys.add(sha256Hex(`${repoUrl}@${commitSha}`).slice(0, 24));
@@ -571,7 +584,7 @@ export function makeStoreService(overrides?: {
               if (!st?.isDirectory()) continue;
               if (nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await moveToSystemTrash(real);
+              await removeInternalCachePath(real);
               pruned.push(real);
             }
 
@@ -592,7 +605,7 @@ export function makeStoreService(overrides?: {
               if (!st?.isDirectory()) continue;
               if (nowMs - st.mtimeMs <= subRetMs) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await moveToSystemTrash(real);
+              await removeInternalCachePath(real);
               pruned.push(real);
             }
 
@@ -605,7 +618,7 @@ export function makeStoreService(overrides?: {
               if (!st?.isDirectory()) continue;
               if (nowMs - st.mtimeMs <= gitRetMs) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await moveToSystemTrash(real);
+              await removeInternalCachePath(real);
               pruned.push(real);
             }
 
@@ -613,9 +626,11 @@ export function makeStoreService(overrides?: {
             for (const name of await fsp.readdir(tmpRoot).catch(() => [] as string[])) {
               const full = nodePath.join(tmpRoot, name);
               const st = await fsp.stat(full).catch(() => null);
-              if (!st || nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
+              const pidMatch = name.match(DEAD_PROC_TMP_RE);
+              const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
+              if (!st || (!holderDead && nowMs - st.mtimeMs <= repoTreeGraceMs)) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await moveToSystemTrash(real);
+              await removeInternalCachePath(real);
               pruned.push(real);
             }
           }

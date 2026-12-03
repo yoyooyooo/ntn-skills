@@ -7,7 +7,13 @@ import { AuthError, type StoreError, UpstreamError } from "../domain/errors.ts";
 import type { MaterializedFile } from "../domain/models.ts";
 import { computeSubtreeDigest, parseSkillFrontmatter, sha256Hex } from "../domain/policy.ts";
 import { readStoredCredentials } from "../store/credentials.ts";
-import { StorePort, moveToSystemTrash } from "../store/store.ts";
+import {
+  DEAD_PROC_TMP_RE,
+  StorePort,
+  isProcessAlive,
+  removeInternalCachePath,
+  repoGitCacheKey,
+} from "../store/store.ts";
 
 export interface DiscoveredRepoSkill {
   readonly name: string;
@@ -149,6 +155,35 @@ function buildSubprocessEnv(bypassProxy: boolean): NodeJS.ProcessEnv {
   return env;
 }
 
+const STALE_GIT_LOCK_FILES = [
+  "shallow.lock",
+  "config.lock",
+  "HEAD.lock",
+  "index.lock",
+  "packed-refs.lock",
+] as const;
+
+async function cleanStaleGitRepoLocks(gitCacheDir: string): Promise<void> {
+  await Promise.all(
+    STALE_GIT_LOCK_FILES.map((name) =>
+      fsp.rm(nodePath.join(gitCacheDir, name), { force: true }).catch(() => undefined),
+    ),
+  );
+}
+
+async function sweepDeadProcessRepoTmpDirs(reposRoot: string): Promise<void> {
+  const tmpRoot = nodePath.join(reposRoot, ".tmp");
+  const names = await fsp.readdir(tmpRoot).catch(() => [] as string[]);
+  await Promise.all(
+    names.map(async (name) => {
+      const m = name.match(DEAD_PROC_TMP_RE);
+      if (m && !isProcessAlive(Number(m[1]))) {
+        await removeInternalCachePath(nodePath.join(tmpRoot, name)).catch(() => undefined);
+      }
+    }),
+  );
+}
+
 const repoGitLocks = new Map<string, Promise<unknown>>();
 async function withRepoGitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const prev = repoGitLocks.get(key) ?? Promise.resolve();
@@ -248,6 +283,42 @@ export const UpstreamLiveLayer = Layer.effect(
   Effect.gen(function* () {
     const store = yield* StorePort;
 
+    let sweptDeadTmpOnce = false;
+    const ensureDeadTmpSwept = async (): Promise<void> => {
+      if (sweptDeadTmpOnce) return;
+      sweptDeadTmpOnce = true;
+      await sweepDeadProcessRepoTmpDirs(store.paths.reposRoot);
+    };
+
+    const withCrossProcessRepoGitLock = <T>(
+      repoLockKey: string,
+      gitCacheDir: string,
+      fn: () => Promise<T>,
+    ): Promise<T> =>
+      withRepoGitLock(repoLockKey, async () => {
+        await ensureDeadTmpSwept();
+        await fsp.mkdir(gitCacheDir, { recursive: true });
+        type Outcome =
+          | { readonly ok: true; readonly value: T }
+          | { readonly ok: false; readonly error: unknown };
+        const outcome = await Effect.runPromise(
+          store.withExclusiveLock(
+            `repo-git-${repoLockKey}`,
+            Effect.promise(async (): Promise<Outcome> => {
+              await cleanStaleGitRepoLocks(gitCacheDir);
+              try {
+                return { ok: true, value: await fn() };
+              } catch (error) {
+                return { ok: false, error };
+              }
+            }),
+            180_000,
+          ),
+        );
+        if (!outcome.ok) throw outcome.error;
+        return outcome.value;
+      });
+
     const fullTreeInFlight = new Map<string, Promise<string>>();
     const ensureFullCommitTree = (repoUrl: string, commitSha: string): Promise<string> => {
       const treeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
@@ -265,6 +336,7 @@ export const UpstreamLiveLayer = Layer.effect(
       commitSha: string,
       treeKey: string,
     ): Promise<string> => {
+      await ensureDeadTmpSwept();
       const cachedTreeDir = nodePath.join(store.paths.reposRoot, "trees", treeKey);
       const marker = nodePath.join(cachedTreeDir, ".ntn-tree-ready");
       if (
@@ -331,10 +403,9 @@ export const UpstreamLiveLayer = Layer.effect(
         // 2) Fallback to shallow git fetch + archive (supports AGS, private Forgejo/GitLab, SSH)
         if (!extractedRoot) {
           const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-          const repoLockKey = sha256Hex(repoUrl.trim()).slice(0, 16);
+          const repoLockKey = repoGitCacheKey(repoUrl);
           const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
-          extractedRoot = await withRepoGitLock(repoLockKey, async () => {
-            await fsp.mkdir(gitCacheDir, { recursive: true });
+          extractedRoot = await withCrossProcessRepoGitLock(repoLockKey, gitCacheDir, async () => {
             const hasHead = await fsp
               .stat(nodePath.join(gitCacheDir, "HEAD"))
               .then(() => true)
@@ -398,7 +469,7 @@ export const UpstreamLiveLayer = Layer.effect(
         }
         return cachedTreeDir;
       } finally {
-        await moveToSystemTrash(tmpBase).catch(() => undefined);
+        await removeInternalCachePath(tmpBase).catch(() => undefined);
       }
     };
 
@@ -559,7 +630,7 @@ export const UpstreamLiveLayer = Layer.effect(
                           (f) => f.path !== ".ntn-tree-ready",
                         );
                       } finally {
-                        await moveToSystemTrash(tmpSub).catch(() => undefined);
+                        await removeInternalCachePath(tmpSub).catch(() => undefined);
                       }
                     }
                   }
@@ -570,44 +641,49 @@ export const UpstreamLiveLayer = Layer.effect(
 
               // Sparse subpath git fetch + archive (`-- <cleanSub>` fetches ONLY blobs in that single skill subdir!)
               const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-              const repoLockKey = sha256Hex(repoUrl.trim()).slice(0, 16);
+              const repoLockKey = repoGitCacheKey(repoUrl);
               const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
-              const sparseArchive = await withRepoGitLock(repoLockKey, async () => {
-                await fsp.mkdir(gitCacheDir, { recursive: true });
-                const hasHead = await fsp
-                  .stat(nodePath.join(gitCacheDir, "HEAD"))
-                  .then(() => true)
-                  .catch(() => false);
-                if (!hasHead) {
-                  await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
-                }
-                await runCmd("git", ["config", "remote.origin.url", repoUrl], { cwd: gitCacheDir });
-                await runCmd("git", ["config", "remote.origin.promisor", "true"], {
-                  cwd: gitCacheDir,
-                });
-                await runCmd("git", ["config", "remote.origin.partialclonefilter", "blob:none"], {
-                  cwd: gitCacheDir,
-                });
-                const fetchRes = await runCmd(
-                  "git",
-                  ["fetch", "--depth", "1", "--filter=blob:none", "origin", commitSha],
-                  { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
-                );
-                if (fetchRes.code !== 0) return null;
-                const tmpSub = nodePath.join(
-                  store.paths.reposRoot,
-                  ".tmp",
-                  `gsub-${process.pid}-${randomUUID()}`,
-                );
-                await fsp.mkdir(tmpSub, { recursive: true });
-                const tarPath = nodePath.join(tmpSub, "sub.tar");
-                const archRes = await runCmd(
-                  "git",
-                  ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD", "--", cleanSub],
-                  { cwd: gitCacheDir, timeoutMs: 45_000 },
-                );
-                return { tmpSub, tarPath, archCode: archRes.code };
-              });
+              const sparseArchive = await withCrossProcessRepoGitLock(
+                repoLockKey,
+                gitCacheDir,
+                async () => {
+                  const hasHead = await fsp
+                    .stat(nodePath.join(gitCacheDir, "HEAD"))
+                    .then(() => true)
+                    .catch(() => false);
+                  if (!hasHead) {
+                    await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
+                  }
+                  await runCmd("git", ["config", "remote.origin.url", repoUrl], {
+                    cwd: gitCacheDir,
+                  });
+                  await runCmd("git", ["config", "remote.origin.promisor", "true"], {
+                    cwd: gitCacheDir,
+                  });
+                  await runCmd("git", ["config", "remote.origin.partialclonefilter", "blob:none"], {
+                    cwd: gitCacheDir,
+                  });
+                  const fetchRes = await runCmd(
+                    "git",
+                    ["fetch", "--depth", "1", "--filter=blob:none", "origin", commitSha],
+                    { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
+                  );
+                  if (fetchRes.code !== 0) return null;
+                  const tmpSub = nodePath.join(
+                    store.paths.reposRoot,
+                    ".tmp",
+                    `gsub-${process.pid}-${randomUUID()}`,
+                  );
+                  await fsp.mkdir(tmpSub, { recursive: true });
+                  const tarPath = nodePath.join(tmpSub, "sub.tar");
+                  const archRes = await runCmd(
+                    "git",
+                    ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD", "--", cleanSub],
+                    { cwd: gitCacheDir, timeoutMs: 45_000 },
+                  );
+                  return { tmpSub, tarPath, archCode: archRes.code };
+                },
+              );
               if (sparseArchive) {
                 const { tmpSub, tarPath, archCode } = sparseArchive;
                 try {
@@ -631,7 +707,7 @@ export const UpstreamLiveLayer = Layer.effect(
                     }
                   }
                 } finally {
-                  await moveToSystemTrash(tmpSub).catch(() => undefined);
+                  await removeInternalCachePath(tmpSub).catch(() => undefined);
                 }
               }
             }
@@ -893,7 +969,7 @@ export const UpstreamLiveLayer = Layer.effect(
                     return new Uint8Array(buf);
                   }
                 } finally {
-                  await moveToSystemTrash(tmpAsset).catch(() => undefined);
+                  await removeInternalCachePath(tmpAsset).catch(() => undefined);
                 }
               }
 

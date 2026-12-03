@@ -8,7 +8,7 @@ import {
   createNewSkillCommand,
   doctorCommand,
   initLibraryCommand,
-  moveToSystemTrash,
+  removeInternalCachePath,
   syncCommand,
 } from "@ntn-skills/core";
 import { Effect } from "effect";
@@ -117,7 +117,7 @@ describe("bundled ntn-skills guide & CLI skill subcommand contracts", () => {
       const uninst = await uninstallBundledSkill({ destDir: exportsDir, storeRoot });
       expect(uninst.status).toBe("removed");
     } finally {
-      await moveToSystemTrash(tmpHome).catch(() => undefined);
+      await removeInternalCachePath(tmpHome).catch(() => undefined);
     }
   });
 });
