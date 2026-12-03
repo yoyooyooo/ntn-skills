@@ -44,8 +44,13 @@ import {
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
-import { atomicWriteJson } from "../store/store.ts";
-import { StorePort, moveToSystemTrash, resolveHomePath } from "../store/store.ts";
+import {
+  StorePort,
+  atomicWriteJson,
+  moveToSystemTrash,
+  removeInternalCachePath,
+  resolveHomePath,
+} from "../store/store.ts";
 import {
   type SkillUsageBucket,
   appendSkillUsageEvent,
@@ -970,6 +975,115 @@ async function copyDirectoryContentsWritable(srcDir: string, dstDir: string): Pr
   }
 }
 
+async function upsertByNameSymlink(
+  byNameRoot: string,
+  skillName: string,
+  targetDir: string,
+): Promise<void> {
+  const trimmed = skillName.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.startsWith(".") ||
+    nodePath.basename(trimmed) !== trimmed
+  ) {
+    return;
+  }
+  const targetStat = await fsp.stat(targetDir).catch(() => null);
+  if (!targetStat?.isDirectory()) return;
+
+  await fsp.mkdir(byNameRoot, { recursive: true });
+  const resolvedTarget = nodePath.resolve(targetDir);
+  const linkPath = nodePath.join(byNameRoot, trimmed);
+  const lst = await fsp.lstat(linkPath).catch(() => null);
+  if (lst?.isSymbolicLink()) {
+    const rawLink = await fsp.readlink(linkPath).catch(() => "");
+    const curTarget = rawLink ? nodePath.resolve(nodePath.dirname(linkPath), rawLink) : "";
+    if (curTarget === resolvedTarget) {
+      return;
+    }
+  } else if (lst) {
+    await removeInternalCachePath(linkPath);
+  }
+
+  const tmpLink = nodePath.join(
+    byNameRoot,
+    `.ntn-byname-${trimmed}-${process.pid}-${randomUUID().slice(0, 8)}`,
+  );
+  try {
+    await fsp.symlink(resolvedTarget, tmpLink);
+    await fsp.rename(tmpLink, linkPath);
+  } catch (err) {
+    await fsp.unlink(tmpLink).catch(() => undefined);
+    throw err;
+  }
+}
+
+async function reconcileByNameDirectory(args: {
+  readonly byNameRoot: string;
+  readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly defaultLibraryId: string;
+}): Promise<void> {
+  await fsp.mkdir(args.byNameRoot, { recursive: true });
+  const ordered = [...args.entries].sort((a, b) => {
+    const aDef = a.libraryId === args.defaultLibraryId ? 0 : 1;
+    const bDef = b.libraryId === args.defaultLibraryId ? 0 : 1;
+    if (aDef !== bDef) return aDef - bDef;
+    const libCmp = a.libraryId.localeCompare(b.libraryId);
+    if (libCmp !== 0) return libCmp;
+    return a.name.localeCompare(b.name);
+  });
+
+  const desired = new Map<string, string>();
+  for (const e of ordered) {
+    if (!e.enabled || !e.materializedPath) continue;
+    const trimmed = e.name.trim();
+    if (
+      !trimmed ||
+      trimmed === "." ||
+      trimmed === ".." ||
+      trimmed.startsWith(".") ||
+      nodePath.basename(trimmed) !== trimmed ||
+      desired.has(trimmed)
+    ) {
+      continue;
+    }
+    const st = await fsp.stat(e.materializedPath).catch(() => null);
+    if (!st?.isDirectory()) continue;
+    desired.set(trimmed, nodePath.resolve(e.materializedPath));
+  }
+
+  for (const [name, targetDir] of desired) {
+    await upsertByNameSymlink(args.byNameRoot, name, targetDir);
+  }
+
+  const existing = await fsp.readdir(args.byNameRoot).catch(() => [] as string[]);
+  for (const name of existing) {
+    const full = nodePath.join(args.byNameRoot, name);
+    const lst = await fsp.lstat(full).catch(() => null);
+    if (!lst) continue;
+    if (name.startsWith(".ntn-byname-")) {
+      if (lst.isSymbolicLink()) await fsp.unlink(full).catch(() => undefined);
+      else await removeInternalCachePath(full);
+      continue;
+    }
+    const wantTarget = desired.get(name);
+    if (wantTarget && lst.isSymbolicLink()) {
+      const raw = await fsp.readlink(full).catch(() => "");
+      const resolved = raw ? nodePath.resolve(nodePath.dirname(full), raw) : "";
+      const targetOk =
+        resolved === wantTarget && Boolean((await fsp.stat(full).catch(() => null))?.isDirectory());
+      if (targetOk) continue;
+    }
+    if (lst.isSymbolicLink()) {
+      await fsp.unlink(full);
+    } else {
+      await removeInternalCachePath(full);
+    }
+  }
+}
+
 export function syncCommand(
   options: SyncOptions = {},
 ): Effect.Effect<
@@ -1640,6 +1754,7 @@ export function syncCommand(
               routerName,
               discoverableEntries,
               allEntriesById: entryMapById,
+              byNameRoot: store.paths.byNameRoot,
             });
             const routerSkillId = `_router-${routerName}`;
             const routerStoreDir = yield* store.publishImmutablePackage({
@@ -1734,6 +1849,9 @@ export function syncCommand(
         });
 
         const otherLibEntries = currentCatalog.entries.filter((e) => e.libraryId !== libraryId);
+        for (const e of otherLibEntries) {
+          if (e.materializedPath) protectedDirs.add(e.materializedPath);
+        }
         const nextCatalog: CatalogDocument = {
           version: 2,
           updatedAt: syncStartIso,
@@ -1766,6 +1884,20 @@ export function syncCommand(
         }
 
         const pruned = yield* store.pruneStore({ protectedDirs, activeRepoCommits });
+
+        yield* Effect.tryPromise({
+          try: () =>
+            reconcileByNameDirectory({
+              byNameRoot: store.paths.byNameRoot,
+              entries: nextCatalog.entries,
+              defaultLibraryId: normalizeUuid(config.default_library),
+            }),
+          catch: (err) =>
+            new StoreError({
+              path: store.paths.byNameRoot,
+              message: `Failed reconciling by-name links: ${String(err)}`,
+            }),
+        });
 
         // Compute pulled diff against previous local catalog snapshot for this library
         const nextEntryById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
@@ -1979,6 +2111,22 @@ export function loadSkillCommand(args: {
           catch: (e) => new StoreError({ message: String(e) }),
         });
       }
+      yield* Effect.tryPromise(async () => {
+        if (entry!.enabled) {
+          await upsertByNameSymlink(store.paths.byNameRoot, entry!.name, storeDir);
+        }
+        for (const [reqName, reqDir] of Object.entries(reqPaths)) {
+          await upsertByNameSymlink(store.paths.byNameRoot, reqName, reqDir);
+        }
+      }).pipe(
+        Effect.mapError(
+          (err) =>
+            new StoreError({
+              path: store.paths.byNameRoot,
+              message: `Failed updating by-name link on load: ${String(err)}`,
+            }),
+        ),
+      );
       yield* Effect.tryPromise(() =>
         appendSkillUsageEvent(
           { action: "load", skillName: entry!.name, libraryId },
@@ -2076,6 +2224,24 @@ export function loadSkillCommand(args: {
           libraries: { ...freshCat.libraries, [libraryId]: workingLib },
           entries: updatedEntries,
         });
+
+        yield* Effect.tryPromise(async () => {
+          for (const cid of closureIds) {
+            const sk = effectiveById.get(cid);
+            const matDir = matDirs.get(cid);
+            if (sk?.enabled && matDir) {
+              await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
+            }
+          }
+        }).pipe(
+          Effect.mapError(
+            (err) =>
+              new StoreError({
+                path: store.paths.byNameRoot,
+                message: `Failed updating by-name link on load: ${String(err)}`,
+              }),
+          ),
+        );
 
         const finalStoreDir = matDirs.get(entry!.skillId)!;
         const mdPath = nodePath.join(finalStoreDir, "SKILL.md");

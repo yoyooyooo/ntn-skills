@@ -434,20 +434,15 @@ export function synthesizeSkillCatalogPackage(args: {
   readonly routerName: string;
   readonly discoverableEntries: ReadonlyArray<CatalogEntry>;
   readonly allEntriesById: ReadonlyMap<string, CatalogEntry>;
+  readonly byNameRoot?: string;
 }): { readonly effectiveRev: string; readonly files: ReadonlyArray<MaterializedFile> } {
   const enc = new TextEncoder();
+  const normalizedByNameRoot = args.byNameRoot?.trim().replace(/\/+$/, "");
   const sorted = [...args.discoverableEntries].sort((a, b) => {
     if (a.kind === "router" && b.kind !== "router") return -1;
     if (a.kind !== "router" && b.kind === "router") return 1;
     return a.name.localeCompare(b.name);
   });
-
-  const formatHowToLoad = (e: CatalogEntry): string => {
-    if (e.materializedPath) {
-      return `Read \`${e.materializedPath}/SKILL.md\``;
-    }
-    return `Run \`ntn-skills load "${e.name}" --path-only </dev/null\` then read \`<dir>/SKILL.md\``;
-  };
 
   const formatEntryBullet = (e: CatalogEntry): string => {
     const reqNames = e.requiresIds
@@ -455,11 +450,11 @@ export function synthesizeSkillCatalogPackage(args: {
       .filter((n): n is string => Boolean(n));
     const kindBadge = e.kind === "router" ? " `[strategy-router]`" : "";
     const desc = e.description.replace(/\s+/g, " ").trim() || "(no description)";
-    const lines = [`- **${e.name}**${kindBadge}: ${desc}`, `  - Entry: ${formatHowToLoad(e)}`];
-    if (reqNames.length > 0) {
-      lines.push(`  - Requires: ${reqNames.map((n) => `\`${n}\``).join(", ")}`);
-    }
-    return lines.join("\n");
+    const reqSuffix = reqNames.length > 0 ? ` *(requires: ${reqNames.join(", ")})*` : "";
+    const unmaterializedSuffix = !e.materializedPath
+      ? ` *(load via \`ntn-skills load "${e.name}" --path-only </dev/null\`)*`
+      : "";
+    return `- **${e.name}**${kindBadge}: ${desc}${reqSuffix}${unmaterializedSuffix}`;
   };
 
   const groups = new Map<string, CatalogEntry[]>();
@@ -480,22 +475,24 @@ export function synthesizeSkillCatalogPackage(args: {
 
   const files: MaterializedFile[] = [];
   const groupSummaryLines: string[] = [];
+  const sceneLoadLine = normalizedByNameRoot
+    ? `Load a skill by reading \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
+    : 'Load a skill via `ntn-skills load "<name>" --path-only </dev/null` then read `<dir>/SKILL.md`.';
 
   for (const gk of orderedGroupKeys) {
     const items = groups.get(gk)!;
     const relPath = `references/${gk}.md`;
-    const sampleNames = items
-      .slice(0, 5)
-      .map((i) => `\`${i.name}\``)
-      .join(", ");
-    groupSummaryLines.push(
-      `| \`${gk}\` | ${items.length} | [references/${gk}.md](${relPath}) | ${sampleNames}${items.length > 5 ? ", ..." : ""} |`,
-    );
+    const previewCandidates = items.filter((i) => i.kind !== "router");
+    const sampleNames = previewCandidates.slice(0, 4).map((i) => i.name);
+    const sampleSuffix =
+      sampleNames.length > 0
+        ? `: ${sampleNames.join(", ")}${previewCandidates.length > 4 ? "..." : ""}`
+        : "";
+    groupSummaryLines.push(`- \`${relPath}\` (${items.length})${sampleSuffix}`);
 
     const refMd = [
-      `# ${args.routerName} — ${gk} (${items.length})`,
-      "",
-      "Read the target skill's `SKILL.md` directly when a local `store/` path is listed, or materialize it on demand via `ntn-skills load`.",
+      `# ${gk} (${items.length})`,
+      sceneLoadLine,
       "",
       ...items.map(formatEntryBullet),
       "",
@@ -511,32 +508,35 @@ export function synthesizeSkillCatalogPackage(args: {
   const routerSection =
     strategyRouters.length > 0
       ? [
-          "## 1. Domain Strategy Routers (Check First)",
-          "",
-          ...strategyRouters.map(formatEntryBullet),
+          "## Strategy Routers",
+          ...strategyRouters.map((e) => {
+            const desc = e.description.replace(/\s+/g, " ").trim() || "(no description)";
+            const unmat = !e.materializedPath
+              ? ` (run: ntn-skills load "${e.name}" --path-only </dev/null)`
+              : "";
+            return `- **${e.name}**: ${desc}${unmat}`;
+          }),
           "",
         ]
       : [];
 
+  const topLoadInstruction = normalizedByNameRoot
+    ? `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
+    : 'Open the matching scene file below, then run `ntn-skills load "<name>" --path-only </dev/null` and read `<dir>/SKILL.md`.';
+
+  const topDescription = `On-demand index of ${sorted.length} specialized skills by scene (${orderedGroupKeys.join(", ")}). Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.`;
+
   const mainMd = [
     "---",
     `name: ${JSON.stringify(args.routerName)}`,
-    `description: ${JSON.stringify(
-      `Local directory of ${sorted.length} discoverable on-demand skills grouped by domain/scene. Read this catalog whenever a task touches a specialized workflow, tool, or domain not covered by top-level always-visible skills.`,
-    )}`,
+    `description: ${JSON.stringify(topDescription)}`,
     "---",
     "",
-    `# ${args.routerName} (${sorted.length} Discoverable Skills)`,
-    "",
-    "Use this local index to discover and load specialized skills without cluttering default context:",
-    "1. Check **Strategy Routers** below (if any match your domain) or open the matching domain file under `references/`.",
-    '2. Follow the **Entry** instruction for the chosen skill (`Read` its immutable `SKILL.md` path directly, or run `ntn-skills load "<name>" --path-only </dev/null` if not yet materialized).',
+    `# ${args.routerName} (${sorted.length})`,
+    topLoadInstruction,
     "",
     ...routerSection,
-    "## Domain Index",
-    "",
-    "| Domain / Scene | Count | Index File | Highlights |",
-    "| :--- | :---: | :--- | :--- |",
+    "## Scenes",
     ...groupSummaryLines,
     "",
   ].join("\n");
