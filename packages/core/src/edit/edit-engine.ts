@@ -203,6 +203,43 @@ function loadSyncedLibrary(explicitLibraryId?: string) {
   });
 }
 
+function loadTableMetadataLibrary(explicitLibraryId?: string) {
+  return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const notion = yield* NotionPort;
+    const { config, libraryId, binding } = yield* loadResolvedLibrary(explicitLibraryId);
+    const catalog = yield* store.readCatalog();
+    const prevLib: LibrarySnapshotState = catalog.libraries[libraryId] ?? {
+      watermark: null,
+      lastSyncedAt: null,
+      sources: {},
+      skills: {},
+      files: {},
+      mainHashCache: {},
+      fileBodyCache: {},
+    };
+    const isFull = !prevLib.watermark;
+    const delta = yield* notion.queryDelta({
+      libraryId,
+      binding,
+      watermarkIso: isFull ? null : prevLib.watermark,
+    });
+    const sources: Record<string, SourceRecord> = isFull ? {} : { ...prevLib.sources };
+    for (const s of delta.sources) sources[s.id] = s;
+    const skills: Record<string, SkillRecord> = isFull ? {} : { ...prevLib.skills };
+    for (const sk of delta.skills) skills[sk.id] = sk;
+    const files: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
+    for (const f of delta.files) files[f.id] = f;
+    const libState: LibrarySnapshotState = {
+      ...prevLib,
+      sources,
+      skills,
+      files,
+    };
+    return { config, libraryId, binding, catalog, libState };
+  });
+}
+
 function findSkillOrFail(
   libState: LibrarySnapshotState,
   name: string,
@@ -1573,7 +1610,7 @@ export function listSourcesCommand(args?: {
   | StoreError,
   NotionPort | StorePort | UpstreamPort
 > {
-  return loadSyncedLibrary(args?.libraryId).pipe(
+  return loadTableMetadataLibrary(args?.libraryId).pipe(
     Effect.map(({ libState }) =>
       Object.values(libState.sources).sort((a, b) => a.name.localeCompare(b.name)),
     ),
@@ -1756,7 +1793,7 @@ export function setSourceMetaCommand(args: {
 > {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
-    const { libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const { libraryId, libState } = yield* loadTableMetadataLibrary(args.libraryId);
     const src = yield* findSourceOrFail(libState, args.sourceQuery);
     yield* notion.updateSourceProps({
       libraryId,
@@ -1800,7 +1837,7 @@ export function syncSourceSkillsCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
-    const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
     const src = yield* findSourceOrFail(libState, args.sourceQuery);
     if (!src.enabled) {
       return yield* Effect.fail(
@@ -2001,7 +2038,7 @@ export function upstreamCheckOrApplyCommand(
       args.timeoutSec !== undefined ? startedMs + Math.round(args.timeoutSec * 1000) : undefined;
 
     const runCore = Effect.gen(function* () {
-      const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+      const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
       const filesBySkillId = new Map<string, FileRecord[]>();
       for (const f of Object.values(libState.files)) {
         const arr = filesBySkillId.get(f.skillId) ?? [];

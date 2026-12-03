@@ -1191,7 +1191,41 @@ export function syncCommand(
           skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), w]);
         }
 
+        const emitSyncProgress = (msg: string): void => {
+          if (process.env.NTN_SKILLS_TEST_ONLY === "1" || process.env.NTN_SKILLS_QUIET === "1") {
+            return;
+          }
+          process.stderr.write(`[ntn-skills] ${msg}\n`);
+        };
+
+        // Persist intermediate caches while keeping the previous watermark intact so an interrupted cold sync
+        // resumes instantly with 0 duplicate Notion body fetches on the next run.
+        const saveIntermediateCheckpoint = (
+          mainCacheSnapshot: LibrarySnapshotState["mainHashCache"],
+          fileCacheSnapshot: LibrarySnapshotState["fileBodyCache"],
+        ) =>
+          store
+            .writeCatalog({
+              version: 2,
+              updatedAt: currentCatalog.updatedAt || syncStartIso,
+              libraries: {
+                ...currentCatalog.libraries,
+                [libraryId]: {
+                  ...workingLibState,
+                  watermark: prevLib.watermark,
+                  lastSyncedAt: prevLib.lastSyncedAt,
+                  mainHashCache: { ...mainCacheSnapshot },
+                  fileBodyCache: { ...fileCacheSnapshot },
+                },
+              },
+              entries: currentCatalog.entries,
+            })
+            .pipe(Effect.catch(() => Effect.void));
+
         const currentNowMs = options.nowMs ?? Date.now();
+        const hasPriorWatermark = Boolean(prevLib.watermark);
+        const bodyCheckTasks: Array<{ readonly sk: SkillRecord; readonly settled: boolean }> = [];
+
         for (const sk of effectiveSkills) {
           const cached = workingLibState.mainHashCache[sk.id];
           const inCurrentDelta = deltaSkillIds.has(sk.id);
@@ -1229,39 +1263,72 @@ export function syncCommand(
           );
           const needsBodyCheck =
             !sk.originSourceId || sk.customMain
-              ? staleOrUnsettled && (isHotOrDefault || (!isFull && inCurrentDelta))
+              ? staleOrUnsettled &&
+                (isHotOrDefault || (!isFull && hasPriorWatermark && inCurrentDelta))
               : Boolean(
                   sk.previewHash &&
                     !isFull &&
+                    hasPriorWatermark &&
                     inCurrentDelta &&
                     staleOrUnsettled &&
                     suspectedWebEdit,
                 );
 
           if (needsBodyCheck) {
-            const body = yield* notion.readSkillBody(sk.id);
-            const rawHash = sha256Hex(body.rawMarkdown);
-            workingLibState = {
-              ...workingLibState,
-              mainHashCache: {
-                ...workingLibState.mainHashCache,
-                [sk.id]: {
+            bodyCheckTasks.push({ sk, settled: isMinuteSettled });
+          }
+        }
+
+        const mutableMainCache: Record<string, LibrarySnapshotState["mainHashCache"][string]> = {
+          ...workingLibState.mainHashCache,
+        };
+        const mutableFileBodyCache: Record<string, LibrarySnapshotState["fileBodyCache"][string]> =
+          { ...workingLibState.fileBodyCache };
+
+        if (bodyCheckTasks.length > 0) {
+          if (bodyCheckTasks.length >= 20) {
+            emitSyncProgress(`Fetching ${bodyCheckTasks.length} Notion skill page(s)...`);
+          }
+          let fetchedBodies = 0;
+          yield* Effect.forEach(
+            bodyCheckTasks,
+            ({ sk, settled }) =>
+              Effect.gen(function* () {
+                const body = yield* notion.readSkillBody(sk.id);
+                const rawHash = sha256Hex(body.rawMarkdown);
+                mutableMainCache[sk.id] = {
                   lastEditedTime: sk.lastEditedTime,
-                  settled: isMinuteSettled,
+                  settled,
                   rawBody: body.rawMarkdown,
                   rawBodySha256: rawHash,
                   upstreamFilesPageId: body.upstreamFilesPageId,
-                },
-              },
-            };
-          }
+                };
+                fetchedBodies++;
+                if (fetchedBodies % 30 === 0) {
+                  if (bodyCheckTasks.length >= 20) {
+                    emitSyncProgress(
+                      `Fetched ${fetchedBodies}/${bodyCheckTasks.length} Notion skill page(s)...`,
+                    );
+                  }
+                  yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
+                }
+              }),
+            { concurrency: 4 },
+          );
+          workingLibState = {
+            ...workingLibState,
+            mainHashCache: { ...mutableMainCache },
+          };
+          yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
+        }
 
+        for (const sk of effectiveSkills) {
           if (sk.originSourceId && !sk.customMain && sk.previewHash) {
             const latestBodyHash = workingLibState.mainHashCache[sk.id]?.rawBodySha256;
             if (latestBodyHash && latestBodyHash !== sk.previewHash) {
               const msg = `Skill '${sk.name}': 网页预览存在未进入消费的修改（Custom Main=false），请勾选 Custom Main 或执行 'ntn-skills detach ${sk.name}'。`;
               warnings.push(msg);
-              skillWarnings.set(sk.id, [msg]);
+              skillWarnings.set(sk.id, [...(skillWarnings.get(sk.id) ?? []), msg]);
             }
           }
         }
@@ -1287,6 +1354,7 @@ export function syncCommand(
         }
 
         const resolvedCommits = new Map<string, string>();
+        const failedSourceHeadErrors = new Map<string, string>();
         for (const sk of effectiveSkills) {
           if (!sk.originSourceId) continue;
           const src = sourcesById.get(sk.originSourceId);
@@ -1295,15 +1363,21 @@ export function syncCommand(
             resolvedCommits.set(src.id, src.pinnedCommit);
           } else if (cachedSourceCommits.has(src.id)) {
             resolvedCommits.set(src.id, cachedSourceCommits.get(src.id)!);
-          } else if (!resolvedCommits.has(src.id)) {
-            // Only resolve live HEAD if needed for default/prefetch skills to avoid 50x ls-remote on cold catalog sync!
+          } else if (!resolvedCommits.has(src.id) && !failedSourceHeadErrors.has(src.id)) {
             if (
               sk.visibility === "always" ||
               (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
               config.prefetch === "all-profiles"
             ) {
-              const sha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
-              resolvedCommits.set(src.id, sha);
+              const shaOrErr = yield* upstream
+                .resolveHeadCommit(src.repoUrl, src.ref)
+                .pipe(Effect.result);
+              if (shaOrErr._tag === "Success") {
+                resolvedCommits.set(src.id, shaOrErr.success);
+              } else {
+                failedSourceHeadErrors.set(src.id, shaOrErr.failure.message);
+                resolvedCommits.set(src.id, `ref:${src.ref}`);
+              }
             } else {
               resolvedCommits.set(src.id, `ref:${src.ref}`);
             }
@@ -1356,40 +1430,127 @@ export function syncCommand(
           return rev;
         };
 
-        const materializedPaths = new Map<string, string>();
-        let materializedCount = 0;
-
-        for (const sid of closureIds) {
-          const sk = effectiveById.get(sid)!;
-          const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
-          // Ensure real commit SHA is resolved before materializing an upstream skill
-          if (src && !src.pinnedCommit && (resolvedCommits.get(src.id) ?? "").startsWith("ref:")) {
-            const realSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
-            resolvedCommits.set(src.id, realSha);
-            revMemo.delete(sid);
-          }
-          const rev = getEffectiveRevFor(sid);
-          const mat = yield* materializeOneSkill({
-            libraryId,
-            libState: workingLibState,
-            skill: sk,
-            source: src
-              ? { ...src, pinnedCommit: src.pinnedCommit || (resolvedCommits.get(src.id) ?? "") }
-              : null,
-            overlayFiles: filesBySkillId.get(sid) ?? [],
-            effectiveRev: rev,
-          });
-          workingLibState = mat.updatedLibState;
-          materializedPaths.set(sid, mat.storeDir);
-          materializedCount++;
-        }
-
-        // Preserve previously materialized paths for non-default skills if their effectiveRev is still valid on disk
         const prevEntryById = new Map(
           currentCatalog.entries
             .filter((e) => e.libraryId === libraryId)
             .map((e) => [e.skillId, e]),
         );
+
+        const materializedPaths = new Map<string, string>();
+        let materializedCount = 0;
+        const closureList = [...closureIds];
+        if (closureList.length >= 20) {
+          emitSyncProgress(`Materializing ${closureList.length} skill snapshot(s)...`);
+        }
+        let finishedMat = 0;
+
+        yield* Effect.forEach(
+          closureList,
+          (sid) =>
+            Effect.gen(function* () {
+              const sk = effectiveById.get(sid)!;
+              const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+
+              if (src && failedSourceHeadErrors.has(src.id)) {
+                const errText = failedSourceHeadErrors.get(src.id)!;
+                const warnMsg = `Skill '${sk.name}' skipped materialization due to unreachable upstream '${src.name}': ${errText}`;
+                warnings.push(warnMsg);
+                skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
+                const fallbackPath = prevEntryById.get(sid)?.materializedPath;
+                if (fallbackPath) {
+                  const exists = yield* Effect.tryPromise(() =>
+                    fsp
+                      .stat(fallbackPath)
+                      .then((s) => s.isDirectory())
+                      .catch(() => false),
+                  ).pipe(Effect.catch(() => Effect.succeed(false)));
+                  if (exists) materializedPaths.set(sid, fallbackPath);
+                }
+                return;
+              }
+
+              if (
+                src &&
+                !src.pinnedCommit &&
+                (resolvedCommits.get(src.id) ?? "").startsWith("ref:")
+              ) {
+                const headRes = yield* upstream
+                  .resolveHeadCommit(src.repoUrl, src.ref)
+                  .pipe(Effect.result);
+                if (headRes._tag === "Failure") {
+                  const warnMsg = `Skill '${sk.name}' skipped materialization due to unreachable upstream '${src.name}': ${headRes.failure.message}`;
+                  warnings.push(warnMsg);
+                  skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
+                  return;
+                }
+                resolvedCommits.set(src.id, headRes.success);
+                revMemo.delete(sid);
+              }
+
+              const rev = getEffectiveRevFor(sid);
+              const matRes = yield* materializeOneSkill({
+                libraryId,
+                libState: workingLibState,
+                skill: sk,
+                source: src
+                  ? {
+                      ...src,
+                      pinnedCommit: src.pinnedCommit || (resolvedCommits.get(src.id) ?? ""),
+                    }
+                  : null,
+                overlayFiles: filesBySkillId.get(sid) ?? [],
+                effectiveRev: rev,
+              }).pipe(
+                Effect.map((ok) => ({ ok: true as const, value: ok })),
+                Effect.catchTag("UpstreamError", (err) =>
+                  Effect.succeed({ ok: false as const, err }),
+                ),
+              );
+
+              if (!matRes.ok) {
+                const warnMsg = `Skill '${sk.name}' skipped materialization due to upstream fetch error: ${matRes.err.message}`;
+                warnings.push(warnMsg);
+                skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
+                const fallbackPath = prevEntryById.get(sid)?.materializedPath;
+                if (fallbackPath) {
+                  const exists = yield* Effect.tryPromise(() =>
+                    fsp
+                      .stat(fallbackPath)
+                      .then((s) => s.isDirectory())
+                      .catch(() => false),
+                  ).pipe(Effect.catch(() => Effect.succeed(false)));
+                  if (exists) materializedPaths.set(sid, fallbackPath);
+                }
+                return;
+              }
+
+              const mat = matRes.value;
+              const mEntry = mat.updatedLibState.mainHashCache[sid];
+              if (mEntry) mutableMainCache[sid] = mEntry;
+              for (const ov of filesBySkillId.get(sid) ?? []) {
+                const fEntry = mat.updatedLibState.fileBodyCache[ov.id];
+                if (fEntry) mutableFileBodyCache[ov.id] = fEntry;
+              }
+              materializedPaths.set(sid, mat.storeDir);
+              materializedCount++;
+              finishedMat++;
+              if (finishedMat % 25 === 0) {
+                if (closureList.length >= 20) {
+                  emitSyncProgress(
+                    `Materialized ${finishedMat}/${closureList.length} skill snapshot(s)...`,
+                  );
+                }
+                yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
+              }
+            }),
+          { concurrency: 4 },
+        );
+
+        workingLibState = {
+          ...workingLibState,
+          mainHashCache: { ...mutableMainCache },
+          fileBodyCache: { ...mutableFileBodyCache },
+        };
 
         const nextLibEntries: CatalogEntry[] = [];
         for (const sk of catalogSkills) {
@@ -1459,7 +1620,7 @@ export function syncCommand(
           const selectedSkills = selectExportSkills(catalogSkills, exp);
           const selectedEntries = selectedSkills
             .map((s) => entryMapById.get(s.id))
-            .filter((e): e is CatalogEntry => Boolean(e));
+            .filter((e): e is CatalogEntry => Boolean(e?.materializedPath));
 
           const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
           const discoverableEntries = selectDiscoverableSkills(catalogSkills, exp)

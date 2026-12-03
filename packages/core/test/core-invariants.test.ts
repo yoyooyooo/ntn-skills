@@ -23,6 +23,7 @@ import {
   extractSupportingFileContent,
   findSkillsCommand,
   initLibraryCommand,
+  listSourcesCommand,
   loadSkillCommand,
   makeStoreService,
   markdownToBlocks,
@@ -34,6 +35,7 @@ import {
   setSkillMetaCommand,
   setSourceMetaCommand,
   sha256Hex,
+  shouldBypassProxyForUrl,
   statusCommand,
   syncCommand,
   syncSourceSkillsCommand,
@@ -1567,5 +1569,94 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     await expect(runWithFake(pushWorkdirCommand({ workdir: editRes2.workdir }))).rejects.toThrow(
       /drifted since edit baseline/,
     );
+  });
+
+  test("17. Cold-sync fault isolation skips broken upstream source without blocking healthy skills, listSources works on cold catalog, and Tailscale/LAN URLs bypass proxy", async () => {
+    // 17a. Proxy bypass classifier for Tailscale / LAN vs public GitHub
+    expect(shouldBypassProxyForUrl("https://ags-mini.tail9146e0.ts.net/jackie/workos.git")).toBe(
+      true,
+    );
+    expect(shouldBypassProxyForUrl("http://100.88.12.34:8080/repo.git")).toBe(true);
+    expect(shouldBypassProxyForUrl("http://192.168.1.50/git/skills.git")).toBe(true);
+    expect(shouldBypassProxyForUrl("git@mini:jackie/skills.git")).toBe(true);
+    expect(shouldBypassProxyForUrl("https://github.com/yoyooyooo/ntn-skills.git")).toBe(false);
+
+    // 17b. Bind library without initial sync (`noSync: true`), seed one healthy native skill + one broken upstream source
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+        noSync: true,
+      }),
+    );
+
+    const healthyDir = nodePath.join(tmpRoot, "healthy-native");
+    await fsp.mkdir(healthyDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(healthyDir, "SKILL.md"),
+      "---\nname: healthy-native-skill\ndescription: Healthy skill\n---\n\n# Healthy\n",
+    );
+    await runWithFake(
+      createNewSkillCommand({
+        dir: healthyDir,
+        visibility: "always",
+        adopt: false,
+      }),
+    );
+
+    // Seed a broken Source pointing to a nonexistent commit SHA + an `always` skill bound to it
+    const binding = fakeNotion.bindings.get(TEST_LIBRARY_ID)!;
+    const brokenSrc = await Effect.runPromise(
+      fakeNotion.toService().createSourcePage({
+        libraryId: TEST_LIBRARY_ID,
+        sourcesDs: binding.sources_ds,
+        name: "broken-upstream",
+        repoUrl: "https://github.com/acme/missing-repo.git",
+        ref: "main",
+        pinnedCommit: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+        policy: "track",
+        enabled: true,
+      }),
+    );
+    await Effect.runPromise(
+      fakeNotion.toService().createSkillPage({
+        libraryId: TEST_LIBRARY_ID,
+        skillsDs: binding.skills_ds,
+        name: "broken-up-skill",
+        description: "Skill on broken commit",
+        enabled: true,
+        visibility: "always",
+        profiles: ["default"],
+        scenes: ["ops"],
+        requiresIds: [],
+        originSourceId: brokenSrc.id,
+        sourcePath: "skills/broken-up-skill",
+        customMain: false,
+        revision: "rev-1",
+        previewHash: "",
+        markdownBody: "# Mirror",
+      }),
+    );
+
+    // Wipe local catalog.json to simulate a brand-new cold machine encountering a broken upstream source!
+    const paths = resolveStorePaths({ homeDir, configPath });
+    await moveToSystemTrash(paths.catalogPath).catch(() => undefined);
+
+    // listSourcesCommand succeeds immediately on a cold catalog WITHOUT materializing the broken upstream skill!
+    const listedSources = await runWithFake(listSourcesCommand());
+    expect(listedSources.map((s) => s.name)).toContain("broken-upstream");
+
+    // Full cold sync isolates the broken upstream skill into `warnings` while materializing & exporting `healthy-native-skill`!
+    const syncRep = await runWithFake(syncCommand({ full: true }));
+    expect(syncRep.warnings.some((w) => w.includes("broken-up-skill"))).toBe(true);
+    expect(
+      (await fsp.lstat(nodePath.join(exportDir, "healthy-native-skill"))).isSymbolicLink(),
+    ).toBe(true);
+    expect(
+      await fsp
+        .lstat(nodePath.join(exportDir, "broken-up-skill"))
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(false);
   });
 });

@@ -41,6 +41,7 @@ export {
   UpstreamPort,
   type UpstreamService,
   parseGitHubRepo,
+  shouldBypassProxyForUrl,
 } from "./upstream/upstream.ts";
 export {
   type LoadedSkillResult,
