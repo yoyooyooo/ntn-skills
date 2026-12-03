@@ -2,6 +2,7 @@ import { Effect, Layer } from "effect";
 import {
   AuthError,
   ConflictError,
+  type DiscoveredRepoSkill,
   type FileRecord,
   type LibraryBinding,
   type MaterializedFile,
@@ -445,7 +446,7 @@ export class FakeUpstreamBackend {
               const cleanRoot = (rootPrefix ?? "").replace(/^\.\/+|^\/+|\/+$/g, "");
               const all = self.trees.get(`${repoUrl}@${commitSha}`) ?? [];
               const seen = new Set<string>();
-              const out: any[] = [];
+              const out: DiscoveredRepoSkill[] = [];
               for (const smd of all) {
                 if (smd.path !== "SKILL.md" && !smd.path.endsWith("/SKILL.md")) continue;
                 if (cleanRoot && cleanRoot !== ".") {
@@ -475,6 +476,7 @@ export class FakeUpstreamBackend {
                 out.push({
                   name,
                   description: parsed.description || "",
+                  disableModelInvocation: parsed.disableModelInvocation,
                   sourcePath: dir,
                   rawSkillMarkdown: raw,
                   relativeFiles: all

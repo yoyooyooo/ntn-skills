@@ -18,6 +18,7 @@ import {
 export interface DiscoveredRepoSkill {
   readonly name: string;
   readonly description: string;
+  readonly disableModelInvocation: boolean;
   readonly sourcePath: string;
   readonly rawSkillMarkdown: string;
   readonly relativeFiles: ReadonlyArray<string>;
@@ -831,6 +832,7 @@ export const UpstreamLiveLayer = Layer.effect(
                       discoveredGh.push({
                         name: finalName,
                         description: parsed.description || "",
+                        disableModelInvocation: parsed.disableModelInvocation,
                         sourcePath: dir,
                         rawSkillMarkdown: rawText,
                         relativeFiles: relFiles,
@@ -884,6 +886,7 @@ export const UpstreamLiveLayer = Layer.effect(
               discovered.push({
                 name: finalName,
                 description: parsed.description || "",
+                disableModelInvocation: parsed.disableModelInvocation,
                 sourcePath: dir,
                 rawSkillMarkdown: rawText,
                 relativeFiles: relFiles,

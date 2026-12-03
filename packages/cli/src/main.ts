@@ -786,7 +786,9 @@ const newCmd = Command.make(
     profiles: Flag.String("profiles").pipe(Flag.atLeast(0)),
     scenes: Flag.String("scenes").pipe(Flag.atLeast(0)),
     visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
-      Flag.withDescription("Visibility tier (default: discoverable)"),
+      Flag.withDescription(
+        "Visibility tier (default: discoverable, or manual when SKILL.md sets disable-model-invocation: true)",
+      ),
       Flag.optional,
     ),
     kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
@@ -816,14 +818,14 @@ const newCmd = Command.make(
       const visOpt = Option.getOrUndefined(cfg.visibility);
       const kindOpt = Option.getOrUndefined(cfg.kind);
       const lib = Option.getOrUndefined(cfg.library);
-      const visibility: SkillVisibility =
-        visOpt ?? (cfg.always || cfg.default ? "always" : "discoverable");
+      const visibility: SkillVisibility | undefined =
+        visOpt ?? (cfg.always || cfg.default ? "always" : undefined);
       const res = yield* createNewSkillCommand({
         dir: cfg.dir,
         ...(nm ? { name: nm } : {}),
         profiles: splitMulti(cfg.profiles),
         scenes: splitMulti(cfg.scenes),
-        visibility,
+        ...(visibility ? { visibility } : {}),
         ...(kindOpt ? { kind: kindOpt } : {}),
         adopt: cfg.adopt,
         ...(lib ? { libraryId: lib } : {}),
@@ -832,7 +834,7 @@ const newCmd = Command.make(
       yield* printOut(
         cfg.json,
         res,
-        `Created native skill '${res.name}' (${res.skillId}, visibility=${visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
+        `Created native skill '${res.name}' (${res.skillId}, visibility=${res.visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
       );
     }),
 ).pipe(Command.withDescription("Create a brand-new native skill in Notion from a local directory"));
