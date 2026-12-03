@@ -256,7 +256,7 @@ const doctorCmd = Command.make(
       const report = yield* doctorCommand({ ...(libOpt ? { libraryId: libOpt } : {}) });
       const sched = yield* statusScheduleCommand().pipe(Effect.catch(() => Effect.succeed(null)));
       const syncActive = Boolean(sched?.units.some((u) => u.job === "sync" && u.active));
-      const allChecks = [
+      const checks = [
         ...report.checks,
         {
           name: "background_sync",
@@ -267,13 +267,14 @@ const doctorCmd = Command.make(
           ...(syncActive ? {} : { hint: "Run: ntn-skills schedule install" }),
         },
       ];
-      const fullReport = { ...report, checks: allChecks };
+      const ok = checks.every((c) => c.status !== "fail");
+      const fullReport = { ...report, ok, checks };
       if (!fullReport.ok) {
         process.exitCode = 1;
       }
       const lines = [
         `ntn-skills doctor: ${fullReport.ok ? "OK" : "ISSUES FOUND"}`,
-        ...allChecks.map((c) => {
+        ...checks.map((c) => {
           const icon = c.status === "pass" ? "✓" : c.status === "warn" ? "!" : "✗";
           return `  [${icon}] ${c.name}: ${c.detail}${c.hint ? `\n      hint: ${c.hint}` : ""}`;
         }),
