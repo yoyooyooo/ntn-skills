@@ -4,8 +4,7 @@ on:
   pull_request:
   push:
     branches:
-
-- main
+      - main
 
 permissions:
   contents: read
@@ -19,9 +18,7 @@ jobs:
 
     runs-on: ubuntu-latest
     steps:
-
-- name: Checkout
-
+      - name: Checkout
         uses: actions/checkout@v7
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
