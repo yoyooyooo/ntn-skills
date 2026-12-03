@@ -923,6 +923,13 @@ export function cleanWorkdirsCommand(
   });
 }
 
+function resolveImportedSkillVisibility(
+  disableModelInvocation: boolean,
+  requestedVisibility?: SkillVisibility,
+): SkillVisibility {
+  return disableModelInvocation ? "manual" : (requestedVisibility ?? "manual");
+}
+
 export function createNewSkillCommand(args: {
   readonly dir: string;
   readonly name?: string;
@@ -937,6 +944,7 @@ export function createNewSkillCommand(args: {
   {
     readonly skillId: string;
     readonly name: string;
+    readonly visibility: SkillVisibility;
     readonly uploadedFiles: number;
     readonly adoptedSourceDir: boolean;
   },
@@ -1003,19 +1011,23 @@ export function createNewSkillCommand(args: {
       });
     }
 
+    const resolvedVisibility: SkillVisibility =
+      args.visibility ??
+      (args.defaultContext !== undefined
+        ? args.defaultContext
+          ? "always"
+          : "manual"
+        : parsed.disableModelInvocation
+          ? "manual"
+          : "discoverable");
+
     const created = yield* notion.createSkillPage({
       libraryId,
       skillsDs: binding.skills_ds,
       name: skillName,
       description: (parsed.description ?? "").trim(),
       enabled: true,
-      visibility:
-        args.visibility ??
-        (args.defaultContext !== undefined
-          ? args.defaultContext
-            ? "always"
-            : "manual"
-          : "discoverable"),
+      visibility: resolvedVisibility,
       ...(args.kind ? { kind: args.kind } : {}),
       profiles: args.profiles?.length ? args.profiles : ["default"],
       scenes: args.scenes ?? [],
@@ -1081,6 +1093,7 @@ export function createNewSkillCommand(args: {
     return {
       skillId: created.id,
       name: skillName,
+      visibility: resolvedVisibility,
       uploadedFiles: createdFileIds.length,
       adoptedSourceDir,
     };
@@ -1691,7 +1704,7 @@ export function addSourceCommand(args: {
             name: d.name,
             description: d.description,
             enabled: true,
-            visibility: args.visibility ?? "manual",
+            visibility: resolveImportedSkillVisibility(d.disableModelInvocation, args.visibility),
             profiles: ["default"],
             scenes: args.scenes ? [...args.scenes] : [],
             requiresIds: [],
@@ -1929,7 +1942,7 @@ export function syncSourceSkillsCommand(args: {
             name: d.name,
             description: d.description,
             enabled: true,
-            visibility: "manual",
+            visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
             profiles: ["default"],
             scenes: [],
             requiresIds: [],
@@ -2510,7 +2523,7 @@ export function upstreamCheckOrApplyCommand(
                   name: d.name,
                   description: d.description,
                   enabled: true,
-                  visibility: "manual",
+                  visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
                   profiles: ["default"],
                   scenes: [],
                   requiresIds: [],

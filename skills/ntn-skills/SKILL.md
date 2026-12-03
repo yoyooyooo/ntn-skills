@@ -96,6 +96,7 @@ ntn-skills push "$WORKDIR" </dev/null
 # 从含合法 SKILL.md（带 name/description frontmatter）的本地目录创建纯 Notion 草稿/自有 Skill
 # 注：--profiles / --scenes / --add-profile / --add-scene / --require 既支持逗号分隔（ops,ci）也支持重复传参（--add-scene ops --add-scene ci）
 # 注：new / set / push / attach / detach / reset-overlay / rm / source add / upstream apply 成功后均会自动同步本地 catalog.json 并刷新已配置的 exports 软链，无需额外手动跑 sync 或 export！
+# 注：未显式指定单技能可见性时默认 discoverable，含 disable-model-invocation: true 的技能会自动归入 manual
 # 若 <dir> 直接位于导出目录内（如先在 ~/.agents/skills/<name> 本地孵化试跑），上传成功后会自动将该本地目录移入废纸篓并原地接管为受管软链或编入 skill-catalog；其他临时目录可加 --adopt 自动回收
 ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt] </dev/null
 
@@ -142,6 +143,7 @@ ntn-skills rm <name> </dev/null
 ### 5.1 接入与更新上游 Git 源
 ```bash
 # 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 仅扫指定子目录，自动跳过 dist/skill-snapshots 等历史产物目录）
+# 注：即使传入 --discoverable（或 --visibility always）整仓导入，含 disable-model-invocation: true 的子技能也会自动归入 manual
 ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--scenes ops,coding] </dev/null
 
 # 调整已有上游源的策略、分支或启停状态

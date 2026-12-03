@@ -41,6 +41,7 @@ export {
   resolveStorePaths,
 } from "./store/store.ts";
 export {
+  type DiscoveredRepoSkill,
   UpstreamLiveLayer,
   UpstreamPort,
   type UpstreamService,

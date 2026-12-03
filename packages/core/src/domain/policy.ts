@@ -42,6 +42,7 @@ export function computeOverlapWindowIso(watermarkIso: string, overlapMs = 120_00
 export interface ParsedFrontmatter {
   readonly name?: string;
   readonly description?: string;
+  readonly disableModelInvocation: boolean;
   readonly extraLines: ReadonlyArray<string>;
   readonly body: string;
   readonly hasFrontmatter: boolean;
@@ -65,15 +66,30 @@ function unquoteYamlScalar(val: string): string {
 export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
   const normalized = markdown.replace(/\r\n/g, "\n");
   if (!normalized.startsWith("---\n") && normalized !== "---") {
-    return { extraLines: [], body: normalized, hasFrontmatter: false };
+    return {
+      disableModelInvocation: false,
+      extraLines: [],
+      body: normalized,
+      hasFrontmatter: false,
+    };
   }
   const closeIdx = normalized.indexOf("\n---", 3);
   if (closeIdx < 0) {
-    return { extraLines: [], body: normalized, hasFrontmatter: false };
+    return {
+      disableModelInvocation: false,
+      extraLines: [],
+      body: normalized,
+      hasFrontmatter: false,
+    };
   }
   const afterClose = closeIdx + 4;
   if (afterClose < normalized.length && normalized[afterClose] !== "\n") {
-    return { extraLines: [], body: normalized, hasFrontmatter: false };
+    return {
+      disableModelInvocation: false,
+      extraLines: [],
+      body: normalized,
+      hasFrontmatter: false,
+    };
   }
   const fmBlock = normalized.slice(4, closeIdx);
   const restBody = normalized.slice(afterClose).replace(/^\n+/, "");
@@ -81,12 +97,13 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
 
   let name: string | undefined;
   let description: string | undefined;
+  let disableModelInvocation = false;
   const extraLines: string[] = [];
 
   let i = 0;
   while (i < lines.length) {
     const line = lines[i]!;
-    const keyMatch = line.match(/^([A-Za-z0-9_-]+|"[^"]+")\s*:\s*(.*)$/);
+    const keyMatch = line.match(/^([A-Za-z0-9_-]+|"[^"]+"|'[^']+')\s*:\s*(.*)$/);
     if (!keyMatch) {
       if (line.trim().length > 0) extraLines.push(line);
       i++;
@@ -117,6 +134,10 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
         description = unquoteYamlScalar(rhs);
       }
     } else {
+      if (rawKey === "disable-model-invocation") {
+        const scalar = rhs.replace(/\s+#.*$/, "").trim();
+        disableModelInvocation = /^['"]?(true|yes|1)['"]?$/i.test(scalar);
+      }
       extraLines.push(...blockLines);
     }
   }
@@ -124,6 +145,7 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
   return {
     ...(name !== undefined ? { name } : {}),
     ...(description !== undefined ? { description } : {}),
+    disableModelInvocation,
     extraLines,
     body: restBody,
     hasFrontmatter: true,

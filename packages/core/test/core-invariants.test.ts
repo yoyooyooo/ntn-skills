@@ -28,6 +28,7 @@ import {
   makeStoreService,
   markdownToBlocks,
   moveToSystemTrash,
+  parseSkillFrontmatter,
   pushWorkdirCommand,
   removeInternalCachePath,
   removeSkillCommand,
@@ -1672,5 +1673,140 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
         .then(() => true)
         .catch(() => false),
     ).toBe(false);
+  });
+
+  test("18. disable-model-invocation frontmatter maps to manual visibility by default and overrides repo-wide --discoverable import", async () => {
+    expect(
+      parseSkillFrontmatter(
+        "---\nname: s-a\ndescription: desc\ndisable-model-invocation: true\n---\n# Body\n",
+      ).disableModelInvocation,
+    ).toBe(true);
+    expect(
+      parseSkillFrontmatter(
+        "---\nname: s-b\ndescription: desc\ndisable-model-invocation: 'yes'\n---\n# Body\n",
+      ).disableModelInvocation,
+    ).toBe(true);
+    expect(
+      parseSkillFrontmatter(
+        "---\nname: s-c\ndescription: desc\ndisable-model-invocation: false\nmetadata:\n  disable-model-invocation: true\n---\n# Body\n",
+      ).disableModelInvocation,
+    ).toBe(false);
+
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    // (a) createNewSkillCommand defaults to manual when disable-model-invocation: true, unless visibility is explicitly provided
+    const manualNativeDir = nodePath.join(tmpRoot, "manual-native-skill");
+    await fsp.mkdir(manualNativeDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(manualNativeDir, "SKILL.md"),
+      [
+        "---",
+        'name: "manual-only-draft"',
+        'description: "Explicitly invoked rehearsal skill"',
+        "disable-model-invocation: true",
+        "---",
+        "",
+        "# Manual Only Draft",
+      ].join("\n"),
+    );
+
+    const createdManual = await runWithFake(
+      createNewSkillCommand({
+        dir: manualNativeDir,
+        adopt: false,
+      }),
+    );
+    expect(createdManual.visibility).toBe("manual");
+
+    const manualLoaded = await runWithFake(loadSkillCommand({ name: "manual-only-draft" }));
+    expect(manualLoaded.entry.visibility).toBe("manual");
+    const roundtrippedMd = await fsp.readFile(
+      nodePath.join(manualLoaded.storeDir, "SKILL.md"),
+      "utf8",
+    );
+    expect(roundtrippedMd).toContain("disable-model-invocation: true");
+
+    const explicitOverrideDir = nodePath.join(tmpRoot, "explicit-discoverable-skill");
+    await fsp.mkdir(explicitOverrideDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(explicitOverrideDir, "SKILL.md"),
+      [
+        "---",
+        'name: "explicit-override-draft"',
+        'description: "Caller explicitly requested discoverable"',
+        'disable-model-invocation: "true"',
+        "---",
+        "",
+        "# Explicit Override",
+      ].join("\n"),
+    );
+
+    const createdOverride = await runWithFake(
+      createNewSkillCommand({
+        dir: explicitOverrideDir,
+        visibility: "discoverable",
+        scenes: ["ops"],
+        adopt: false,
+      }),
+    );
+    expect(createdOverride.visibility).toBe("discoverable");
+
+    // (b) addSourceCommand with visibility: "discoverable" keeps normal skills discoverable while forcing disable-model-invocation: true child skills to manual
+    const mixedRepoUrl = "https://github.com/acme/mixed-invocation-skills.git";
+    const mixedCommit = "1234567890abcdef1234567890abcdef12345678";
+    fakeUpstream.setRepo(mixedRepoUrl, "main", mixedCommit, [
+      {
+        path: "skills/normal-ops/SKILL.md",
+        bytes: new TextEncoder().encode(
+          '---\nname: "normal-ops"\ndescription: "Auto-routed ops skill"\n---\n\n# Normal Ops\n',
+        ),
+        executable: false,
+      },
+      {
+        path: "skills/blind-rehearsal/SKILL.md",
+        bytes: new TextEncoder().encode(
+          '---\nname: "blind-rehearsal"\ndescription: "Operator-triggered rehearsal"\ndisable-model-invocation: true\n---\n\n# Blind Rehearsal\n',
+        ),
+        executable: false,
+      },
+    ]);
+
+    const addedMixed = await runWithFake(
+      addSourceCommand({
+        repoUrl: mixedRepoUrl,
+        name: "mixed-invocation",
+        visibility: "discoverable",
+        scenes: ["ops"],
+      }),
+    );
+    expect(addedMixed.registeredSkills.sort()).toEqual(["blind-rehearsal", "normal-ops"]);
+
+    const foundDiscoverable = await runWithFake(findSkillsCommand({ visibility: "discoverable" }));
+    expect(foundDiscoverable.map((e) => e.name).sort()).toEqual([
+      "explicit-override-draft",
+      "normal-ops",
+    ]);
+
+    const foundManual = await runWithFake(findSkillsCommand({ visibility: "manual" }));
+    expect(foundManual.map((e) => e.name).sort()).toEqual(["blind-rehearsal", "manual-only-draft"]);
+
+    const opsCatalogRef = await fsp.readFile(
+      nodePath.join(exportDir, "skill-catalog/references/ops.md"),
+      "utf8",
+    );
+    expect(opsCatalogRef).toContain("normal-ops");
+    expect(opsCatalogRef).toContain("explicit-override-draft");
+    expect(opsCatalogRef).not.toContain("blind-rehearsal");
+    expect(opsCatalogRef).not.toContain("manual-only-draft");
+
+    const loadedRehearsal = await runWithFake(loadSkillCommand({ name: "blind-rehearsal" }));
+    expect(
+      await fsp.readFile(nodePath.join(loadedRehearsal.storeDir, "SKILL.md"), "utf8"),
+    ).toContain("disable-model-invocation: true");
   });
 });

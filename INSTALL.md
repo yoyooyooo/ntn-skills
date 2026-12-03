@@ -80,7 +80,7 @@ Once `credentials.env` is in place and the user provides `<NOTION_PAGE_URL>`, ru
 
   # Existing large library (100+ skills or external Git sources):
   # Bind config immediately (<2s), then run initial cold-start sync with a generous timeout (>=600s or background job):
-  # ntn-skills init --root "<NOTION_PAGE_URL>" --no-sync --json </dev/null
+  # ntn-skills init --root "<NOTION_PAGE_URL>" --no-create --no-sync --json </dev/null
   # ntn-skills sync --json </dev/null
   ```
 - **Custom or multi-surface export directories** (e.g., Grok Box `${HOME}/agent-data/workflows` using `copy` mode alongside `~/.agents/skills` using `symlink`, or `~/.claude/skills`):
