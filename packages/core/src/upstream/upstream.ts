@@ -66,17 +66,117 @@ export function parseGitHubRepo(
   return null;
 }
 
+const DEFAULT_INTERNAL_NO_PROXY =
+  ".ts.net,.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1";
+
+function extractHostForProxyCheck(rawUrl: string): string | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  try {
+    if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+      const u = new URL(trimmed);
+      return u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+    }
+  } catch {
+    // try scp-like git@host:path below
+  }
+  const scpMatch = trimmed.match(/^(?:[^@\s]+@)?([^:/\s]+):/);
+  if (scpMatch?.[1]) {
+    return scpMatch[1].replace(/^\[|\]$/g, "").toLowerCase();
+  }
+  return null;
+}
+
+export function shouldBypassProxyForUrl(rawUrl: string): boolean {
+  const host = extractHostForProxyCheck(rawUrl);
+  if (!host) return false;
+  if (
+    host === "localhost" ||
+    host === "127.0.0.1" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    !host.includes(".")
+  ) {
+    return true;
+  }
+  if (
+    host.endsWith(".ts.net") ||
+    host.endsWith(".local") ||
+    host.endsWith(".lan") ||
+    host.endsWith(".internal") ||
+    host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+  const ipv4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const a = Number(ipv4[1]);
+    const b = Number(ipv4[2]);
+    if (a === 10 || a === 127) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    // Tailscale CGNAT 100.64.0.0/10
+    if (a === 100 && b >= 64 && b <= 127) return true;
+  }
+  return false;
+}
+
+function buildSubprocessEnv(bypassProxy: boolean): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
+  const existingNoProxy = env.NO_PROXY || env.no_proxy || "";
+  const mergedNoProxy = Array.from(
+    new Set(
+      `${existingNoProxy},${DEFAULT_INTERNAL_NO_PROXY}`
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ).join(",");
+  env.NO_PROXY = mergedNoProxy;
+  env.no_proxy = mergedNoProxy;
+  if (bypassProxy) {
+    for (const k of [
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+    ]) {
+      Reflect.deleteProperty(env, k);
+    }
+  }
+  return env;
+}
+
+const repoGitLocks = new Map<string, Promise<unknown>>();
+async function withRepoGitLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = repoGitLocks.get(key) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(fn);
+  repoGitLocks.set(key, next);
+  try {
+    return await next;
+  } finally {
+    if (repoGitLocks.get(key) === next) {
+      repoGitLocks.delete(key);
+    }
+  }
+}
+
 async function runCmd(
   bin: string,
   args: ReadonlyArray<string>,
-  opts?: { readonly cwd?: string; readonly timeoutMs?: number },
+  opts?: { readonly cwd?: string; readonly timeoutMs?: number; readonly bypassProxy?: boolean },
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   const timeoutMs = opts?.timeoutMs ?? 60_000;
+  const bypassProxy = Boolean(opts?.bypassProxy);
+  const finalArgs =
+    bypassProxy && bin === "git" ? ["-c", "http.proxy=", "-c", "https.proxy=", ...args] : [...args];
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, [...args], {
+    const child = spawn(bin, finalArgs, {
       cwd: opts?.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+      env: buildSubprocessEnv(bypassProxy),
     });
     let stdout = "";
     let stderr = "";
@@ -148,8 +248,23 @@ export const UpstreamLiveLayer = Layer.effect(
   Effect.gen(function* () {
     const store = yield* StorePort;
 
-    const ensureFullCommitTree = async (repoUrl: string, commitSha: string): Promise<string> => {
+    const fullTreeInFlight = new Map<string, Promise<string>>();
+    const ensureFullCommitTree = (repoUrl: string, commitSha: string): Promise<string> => {
       const treeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+      const existingFlight = fullTreeInFlight.get(treeKey);
+      if (existingFlight) return existingFlight;
+      const p = ensureFullCommitTreeImpl(repoUrl, commitSha, treeKey).finally(() => {
+        fullTreeInFlight.delete(treeKey);
+      });
+      fullTreeInFlight.set(treeKey, p);
+      return p;
+    };
+
+    const ensureFullCommitTreeImpl = async (
+      repoUrl: string,
+      commitSha: string,
+      treeKey: string,
+    ): Promise<string> => {
       const cachedTreeDir = nodePath.join(store.paths.reposRoot, "trees", treeKey);
       const marker = nodePath.join(cachedTreeDir, ".ntn-tree-ready");
       if (
@@ -215,58 +330,59 @@ export const UpstreamLiveLayer = Layer.effect(
 
         // 2) Fallback to shallow git fetch + archive (supports AGS, private Forgejo/GitLab, SSH)
         if (!extractedRoot) {
-          const gitCacheDir = nodePath.join(
-            store.paths.reposRoot,
-            "git",
-            sha256Hex(repoUrl.trim()).slice(0, 16),
-          );
-          await fsp.mkdir(gitCacheDir, { recursive: true });
-          const hasHead = await fsp
-            .stat(nodePath.join(gitCacheDir, "HEAD"))
-            .then(() => true)
-            .catch(() => false);
-          if (!hasHead) {
-            await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
-          }
-          await runCmd("git", ["config", "remote.origin.url", repoUrl], { cwd: gitCacheDir });
-          await runCmd("git", ["config", "--unset", "remote.origin.promisor"], {
-            cwd: gitCacheDir,
-          }).catch(() => undefined);
-          await runCmd("git", ["config", "--unset", "remote.origin.partialclonefilter"], {
-            cwd: gitCacheDir,
-          }).catch(() => undefined);
-          const fetchRes = await runCmd("git", ["fetch", "--depth", "1", "origin", commitSha], {
-            cwd: gitCacheDir,
-            timeoutMs: 120_000,
+          const bypassProxy = shouldBypassProxyForUrl(repoUrl);
+          const repoLockKey = sha256Hex(repoUrl.trim()).slice(0, 16);
+          const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
+          extractedRoot = await withRepoGitLock(repoLockKey, async () => {
+            await fsp.mkdir(gitCacheDir, { recursive: true });
+            const hasHead = await fsp
+              .stat(nodePath.join(gitCacheDir, "HEAD"))
+              .then(() => true)
+              .catch(() => false);
+            if (!hasHead) {
+              await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
+            }
+            await runCmd("git", ["config", "remote.origin.url", repoUrl], { cwd: gitCacheDir });
+            await runCmd("git", ["config", "--unset", "remote.origin.promisor"], {
+              cwd: gitCacheDir,
+            }).catch(() => undefined);
+            await runCmd("git", ["config", "--unset", "remote.origin.partialclonefilter"], {
+              cwd: gitCacheDir,
+            }).catch(() => undefined);
+            const fetchRes = await runCmd("git", ["fetch", "--depth", "1", "origin", commitSha], {
+              cwd: gitCacheDir,
+              timeoutMs: 120_000,
+              bypassProxy,
+            });
+            if (fetchRes.code !== 0) {
+              throw new UpstreamError({
+                url: repoUrl,
+                message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
+              });
+            }
+            const tarPath = nodePath.join(tmpBase, "git-archive.tar");
+            const archRes = await runCmd(
+              "git",
+              ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD"],
+              { cwd: gitCacheDir, timeoutMs: 120_000 },
+            );
+            if (archRes.code !== 0) {
+              throw new UpstreamError({
+                url: repoUrl,
+                message: `Failed archiving ${repoUrl}@${commitSha}: ${archRes.stderr.trim()}`,
+              });
+            }
+            const subOut = nodePath.join(unpackDir, "git-tree");
+            await fsp.mkdir(subOut, { recursive: true });
+            const untar = await runCmd("tar", ["-xf", tarPath, "-C", subOut]);
+            if (untar.code !== 0) {
+              throw new UpstreamError({
+                url: repoUrl,
+                message: `Failed unpacking archive for ${repoUrl}@${commitSha}: ${untar.stderr.trim()}`,
+              });
+            }
+            return subOut;
           });
-          if (fetchRes.code !== 0) {
-            throw new UpstreamError({
-              url: repoUrl,
-              message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
-            });
-          }
-          const tarPath = nodePath.join(tmpBase, "git-archive.tar");
-          const archRes = await runCmd(
-            "git",
-            ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD"],
-            { cwd: gitCacheDir, timeoutMs: 120_000 },
-          );
-          if (archRes.code !== 0) {
-            throw new UpstreamError({
-              url: repoUrl,
-              message: `Failed archiving ${repoUrl}@${commitSha}: ${archRes.stderr.trim()}`,
-            });
-          }
-          const subOut = nodePath.join(unpackDir, "git-tree");
-          await fsp.mkdir(subOut, { recursive: true });
-          const untar = await runCmd("tar", ["-xf", tarPath, "-C", subOut]);
-          if (untar.code !== 0) {
-            throw new UpstreamError({
-              url: repoUrl,
-              message: `Failed unpacking archive for ${repoUrl}@${commitSha}: ${untar.stderr.trim()}`,
-            });
-          }
-          extractedRoot = subOut;
         }
 
         await fsp.writeFile(
@@ -313,7 +429,10 @@ export const UpstreamLiveLayer = Layer.effect(
               }
             }
 
-            const ls = await runCmd("git", ["ls-remote", repoUrl, ref], { timeoutMs: 30_000 });
+            const ls = await runCmd("git", ["ls-remote", repoUrl, ref], {
+              timeoutMs: 30_000,
+              bypassProxy: shouldBypassProxyForUrl(repoUrl),
+            });
             if (ls.code !== 0 || !ls.stdout.trim()) {
               throw new UpstreamError({
                 url: repoUrl,
@@ -450,46 +569,49 @@ export const UpstreamLiveLayer = Layer.effect(
               }
 
               // Sparse subpath git fetch + archive (`-- <cleanSub>` fetches ONLY blobs in that single skill subdir!)
-              const gitCacheDir = nodePath.join(
-                store.paths.reposRoot,
-                "git",
-                sha256Hex(repoUrl.trim()).slice(0, 16),
-              );
-              await fsp.mkdir(gitCacheDir, { recursive: true });
-              const hasHead = await fsp
-                .stat(nodePath.join(gitCacheDir, "HEAD"))
-                .then(() => true)
-                .catch(() => false);
-              if (!hasHead) {
-                await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
-              }
-              await runCmd("git", ["config", "remote.origin.url", repoUrl], { cwd: gitCacheDir });
-              await runCmd("git", ["config", "remote.origin.promisor", "true"], {
-                cwd: gitCacheDir,
-              });
-              await runCmd("git", ["config", "remote.origin.partialclonefilter", "blob:none"], {
-                cwd: gitCacheDir,
-              });
-              const fetchRes = await runCmd(
-                "git",
-                ["fetch", "--depth", "1", "--filter=blob:none", "origin", commitSha],
-                { cwd: gitCacheDir, timeoutMs: 60_000 },
-              );
-              if (fetchRes.code === 0) {
+              const bypassProxy = shouldBypassProxyForUrl(repoUrl);
+              const repoLockKey = sha256Hex(repoUrl.trim()).slice(0, 16);
+              const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
+              const sparseArchive = await withRepoGitLock(repoLockKey, async () => {
+                await fsp.mkdir(gitCacheDir, { recursive: true });
+                const hasHead = await fsp
+                  .stat(nodePath.join(gitCacheDir, "HEAD"))
+                  .then(() => true)
+                  .catch(() => false);
+                if (!hasHead) {
+                  await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
+                }
+                await runCmd("git", ["config", "remote.origin.url", repoUrl], { cwd: gitCacheDir });
+                await runCmd("git", ["config", "remote.origin.promisor", "true"], {
+                  cwd: gitCacheDir,
+                });
+                await runCmd("git", ["config", "remote.origin.partialclonefilter", "blob:none"], {
+                  cwd: gitCacheDir,
+                });
+                const fetchRes = await runCmd(
+                  "git",
+                  ["fetch", "--depth", "1", "--filter=blob:none", "origin", commitSha],
+                  { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
+                );
+                if (fetchRes.code !== 0) return null;
                 const tmpSub = nodePath.join(
                   store.paths.reposRoot,
                   ".tmp",
                   `gsub-${process.pid}-${randomUUID()}`,
                 );
                 await fsp.mkdir(tmpSub, { recursive: true });
+                const tarPath = nodePath.join(tmpSub, "sub.tar");
+                const archRes = await runCmd(
+                  "git",
+                  ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD", "--", cleanSub],
+                  { cwd: gitCacheDir, timeoutMs: 45_000 },
+                );
+                return { tmpSub, tarPath, archCode: archRes.code };
+              });
+              if (sparseArchive) {
+                const { tmpSub, tarPath, archCode } = sparseArchive;
                 try {
-                  const tarPath = nodePath.join(tmpSub, "sub.tar");
-                  const archRes = await runCmd(
-                    "git",
-                    ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD", "--", cleanSub],
-                    { cwd: gitCacheDir, timeoutMs: 45_000 },
-                  );
-                  if (archRes.code === 0) {
+                  if (archCode === 0) {
                     const unpackSub = nodePath.join(tmpSub, "unpack");
                     await fsp.mkdir(unpackSub, { recursive: true });
                     const untar = await runCmd("tar", ["-xf", tarPath, "-C", unpackSub]);
@@ -750,6 +872,28 @@ export const UpstreamLiveLayer = Layer.effect(
                 }
                 if (token && isGitHubApiAsset) {
                   headers.Authorization = `Bearer ${token}`;
+                }
+              }
+
+              if (shouldBypassProxyForUrl(url)) {
+                const tmpAsset = nodePath.join(
+                  store.paths.reposRoot,
+                  ".tmp",
+                  `asset-${process.pid}-${randomUUID()}`,
+                );
+                await fsp.mkdir(nodePath.dirname(tmpAsset), { recursive: true });
+                try {
+                  const dl = await runCmd(
+                    "curl",
+                    ["-fsSL", "--noproxy", "*", "--max-time", "30", "-o", tmpAsset, url],
+                    { timeoutMs: 35_000, bypassProxy: true },
+                  );
+                  if (dl.code === 0) {
+                    const buf = await fsp.readFile(tmpAsset);
+                    return new Uint8Array(buf);
+                  }
+                } finally {
+                  await moveToSystemTrash(tmpAsset).catch(() => undefined);
                 }
               }
 

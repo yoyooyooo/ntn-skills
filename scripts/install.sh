@@ -2,7 +2,9 @@
 set -euo pipefail
 
 REPO_URL="${NTN_SKILLS_REPO:-https://github.com/yoyooyooo/ntn-skills.git}"
-REF="${NTN_SKILLS_REF:-main}"
+REF="${NTN_SKILLS_REF:-}"
+EXPLICIT_REF=0
+[ -n "$REF" ] && EXPLICIT_REF=1
 XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
 HOME_DIR="${NTN_SKILLS_HOME:-$XDG_DATA/ntn-skills}"
 RELEASE_DIR="$HOME_DIR/release"
@@ -22,6 +24,7 @@ while [ "$#" -gt 0 ]; do
     --ref)
       shift
       REF="${1:-main}"
+      EXPLICIT_REF=1
       ;;
     --repo)
       shift
@@ -65,6 +68,18 @@ fi
 
 BUN_BIN="$(command -v bun)"
 mkdir -p "$HOME_DIR" "$BIN_DIR" "$USER_BIN_DIR"
+
+if [ "$EXPLICIT_REF" = "0" ]; then
+  LATEST_TAG="$(GIT_TERMINAL_PROMPT=0 git ls-remote --tags --refs "$REPO_URL" 'v[0-9]*.[0-9]*.[0-9]*' 2>/dev/null \
+    | awk '{sub("refs/tags/","",$2); if ($2 ~ /^v[0-9]+\.[0-9]+\.[0-9]+$/) print $2}' \
+    | sort -t. -k1,1V -k2,2n -k3,3n \
+    | tail -n 1 || true)"
+  if [ -n "$LATEST_TAG" ]; then
+    REF="$LATEST_TAG"
+  else
+    REF="main"
+  fi
+fi
 
 if [ -d "$RELEASE_DIR/.git" ]; then
   echo "[ntn-skills] Updating existing installation in $RELEASE_DIR ($REF)..."
