@@ -3,3 +3,10 @@ dist/
 *.tsbuildinfo
 .DS_Store
 *.bun-build
+packages/cli/README.md
+packages/cli/README.zh-CN.md
+packages/cli/INSTALL.md
+packages/cli/LICENSE
+packages/cli/CHANGELOG.md
+packages/cli/CONTRIBUTING.md
+packages/cli/SECURITY.md

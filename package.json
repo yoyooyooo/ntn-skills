@@ -1,7 +1,7 @@
 {
   "name": "ntn-skills-monorepo",
   "private": true,
-  "version": "2.0.0",
+  "version": "0.3.0",
   "type": "module",
   "workspaces": ["packages/*"],
   "scripts": {
@@ -9,7 +9,10 @@
     "lint": "biome check .",
     "test": "bun test --timeout 20000 packages/core/test packages/cli/test packages/pi-extension/test",
     "loc": "find packages -path \"*/src/*.ts\" -print0 | xargs -0 wc -l",
-    "check": "bun run lint && bun run typecheck && bun run test"
+    "check": "bun run lint && bun run typecheck && bun run build && bun run test",
+    "release": "bun scripts/release.ts",
+    "release:precheck": "bun scripts/release.ts --precheck",
+    "build": "bun scripts/build-cli.ts"
   },
   "devDependencies": {
     "@biomejs/biome": "^1.9.4",
@@ -28,6 +31,7 @@
     "url": "https://github.com/yoyooyooo/ntn-skills/issues"
   },
   "engines": {
+    "node": ">=20.0.0",
     "bun": ">=1.2.0"
   }
 }

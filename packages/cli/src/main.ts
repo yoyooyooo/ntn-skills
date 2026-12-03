@@ -47,7 +47,12 @@ import {
 } from "@ntn-skills/core";
 import { Console, Effect, Layer, Option } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
-import { installBundledSkill, readBundledSkill, uninstallBundledSkill } from "./bundled-skill.js";
+import {
+  BUNDLED_SKILL_VERSION,
+  installBundledSkill,
+  readBundledSkill,
+  uninstallBundledSkill,
+} from "./bundled-skill.js";
 
 function splitMulti(values: ReadonlyArray<string>): string[] {
   return values
@@ -1634,7 +1639,7 @@ const DOMAIN_ERROR_TAGS = new Set([
 
 export function runCli(argv: ReadonlyArray<string>) {
   const appLayer = Layer.mergeAll(NodeServices.layer, makeCoreLiveLayer());
-  return Command.runWith(rootCommand, { version: "2.0.0" })(argv).pipe(
+  return Command.runWith(rootCommand, { version: BUNDLED_SKILL_VERSION })(argv).pipe(
     Effect.provide(appLayer),
     Effect.catch((err) => {
       const tag = (err as { readonly _tag?: string } | null)?._tag;
