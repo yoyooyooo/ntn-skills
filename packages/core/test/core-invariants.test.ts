@@ -1692,12 +1692,21 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       ).disableModelInvocation,
     ).toBe(false);
 
-    await runWithFake(
-      initLibraryCommand({
-        rootPageId: TEST_LIBRARY_ID,
-        exportDirs: [exportDir],
-      }),
-    );
+    const prevUmask = process.umask(0o002);
+    try {
+      await runWithFake(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: [exportDir],
+        }),
+      );
+    } finally {
+      process.umask(prevUmask);
+    }
+    if (process.platform !== "win32") {
+      const cfgStat = await fsp.stat(configPath);
+      expect(cfgStat.mode & 0o777).toBe(0o600);
+    }
 
     // (a) createNewSkillCommand defaults to manual when disable-model-invocation: true, unless visibility is explicitly provided
     const manualNativeDir = nodePath.join(tmpRoot, "manual-native-skill");

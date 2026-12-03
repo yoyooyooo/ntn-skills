@@ -57,7 +57,7 @@ fi
 if ! command -v bun >/dev/null 2>&1; then
   if [ "$INSTALL_BUN" = "1" ]; then
     echo "[ntn-skills] Installing Bun..."
-    curl -fsSL https://bun.sh/install | bash </dev/null
+    curl -fsSL https://bun.sh/install | bash
     export PATH="$HOME/.bun/bin:$PATH"
   else
     echo "[ntn-skills] Error: Bun (>= 1.2) is required but not found in PATH." >&2

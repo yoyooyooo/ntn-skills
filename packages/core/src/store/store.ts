@@ -167,7 +167,11 @@ export function isProcessAlive(pid: number): boolean {
   }
 }
 
-export async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
+export async function atomicWriteJson(
+  filePath: string,
+  data: unknown,
+  options?: { readonly mode?: number },
+): Promise<void> {
   const dir = nodePath.dirname(filePath);
   await fsp.mkdir(dir, { recursive: true });
   const tmpPath = nodePath.join(
@@ -175,7 +179,14 @@ export async function atomicWriteJson(filePath: string, data: unknown): Promise<
     `.${nodePath.basename(filePath)}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`,
   );
   const payload = `${JSON.stringify(data, null, 2)}\n`;
-  await fsp.writeFile(tmpPath, payload, "utf8");
+  await fsp.writeFile(
+    tmpPath,
+    payload,
+    options?.mode !== undefined ? { encoding: "utf8", mode: options.mode } : "utf8",
+  );
+  if (options?.mode !== undefined && process.platform !== "win32") {
+    await fsp.chmod(tmpPath, options.mode);
+  }
   await fsp.rename(tmpPath, filePath);
 }
 
@@ -261,7 +272,7 @@ export function makeStoreService(overrides?: {
 
     writeConfig: (config) =>
       Effect.tryPromise({
-        try: () => atomicWriteJson(paths.configPath, config),
+        try: () => atomicWriteJson(paths.configPath, config, { mode: 0o600 }),
         catch: (err) =>
           new StoreError({
             path: paths.configPath,
