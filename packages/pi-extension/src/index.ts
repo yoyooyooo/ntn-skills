@@ -1,0 +1,506 @@
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  type CatalogEntry,
+  type LoadedSkillResult,
+  type SkillKind,
+  type SkillVisibility,
+  findSkillsCommand,
+  loadSkillCommand,
+  makeCoreLiveLayer,
+  normalizeUuid,
+  resolveStorePaths,
+  sha256Hex,
+  syncCommand,
+} from "@ntn-skills/core";
+import { Effect } from "effect";
+import { Type } from "typebox";
+import { renderLoadedSkillBox, renderPendingSkillBox, skillLoadToolRenderers } from "./tui-view.ts";
+
+const STALE_CATALOG_MS = 10 * 60 * 1000;
+const PENDING_WIDGET_KEY = "ntn-skills-pending";
+export const SKILL_CONTEXT_CUSTOM_TYPE = "ntn-skills-context";
+
+export class EscapeCancelledError extends Error {
+  readonly _tag = "EscapeCancelledError";
+  constructor(skillName: string) {
+    super(`Cancelled loading skill '$${skillName}' via Escape.`);
+  }
+}
+
+export interface CatalogView {
+  readonly updatedAt: string | null;
+  readonly catalogEntries: ReadonlyArray<CatalogEntry>;
+  readonly localSkillDirs: ReadonlyMap<string, string>;
+}
+
+export type SkillLoader = (
+  name: string,
+  lib: string | undefined,
+  sig: AbortSignal,
+) => Promise<LoadedSkillResult>;
+
+export interface PrefetchRunner {
+  readonly load: SkillLoader;
+  readonly syncIncremental: (immediate?: boolean) => Promise<void>;
+  readonly readCatalogEntries: (cwd: string) => Promise<CatalogView>;
+}
+
+type InFlight = {
+  key: string;
+  promise: Promise<LoadedSkillResult>;
+  waiters: Set<symbol>;
+  ac: AbortController;
+  settled: boolean;
+};
+
+type ResolvedItem = {
+  identity: string;
+  name: string;
+  filePath: string;
+  block?: string;
+  alreadyLoaded: boolean;
+};
+
+export function makeInFlightKey(libraryId: string, skillId: string, effectiveRev: string): string {
+  return `${normalizeUuid(libraryId)}:${normalizeUuid(skillId)}:${effectiveRev}`;
+}
+
+export function createPrefetchCoordinator(runner: PrefetchRunner) {
+  const inFlight = new Map<string, InFlight>();
+  const ensureStarted = (e: CatalogEntry): InFlight => {
+    const key = makeInFlightKey(e.libraryId, e.skillId, e.effectiveRev);
+    const existing = inFlight.get(key);
+    if (existing && !existing.settled) return existing;
+    const ac = new AbortController();
+    let promise: Promise<LoadedSkillResult>;
+    try {
+      promise = runner.load(e.name, e.libraryId, ac.signal);
+    } catch (err) {
+      promise = Promise.reject(err);
+    }
+    const rec: InFlight = { key, waiters: new Set(), ac, settled: false, promise };
+    const settle = () => {
+      rec.settled = true;
+      inFlight.delete(key);
+    };
+    rec.promise.then(settle, settle);
+    inFlight.set(key, rec);
+    return rec;
+  };
+  return {
+    prefetch(entry: CatalogEntry): void {
+      ensureStarted(entry);
+    },
+    awaitSkill(entry: CatalogEntry, turnToken: symbol) {
+      const rec = ensureStarted(entry);
+      rec.waiters.add(turnToken);
+      let rejectEsc!: (err: Error) => void;
+      const escP = new Promise<never>((_r, rej) => {
+        rejectEsc = rej;
+      });
+      const cancelWaiter = () => {
+        if (!rec.waiters.delete(turnToken)) return;
+        if (rec.waiters.size === 0 && !rec.settled) {
+          rec.settled = true;
+          inFlight.delete(rec.key);
+          rec.ac.abort();
+        }
+        rejectEsc(new EscapeCancelledError(entry.name));
+      };
+      const promise = Promise.race([rec.promise, escP]).finally(() =>
+        rec.waiters.delete(turnToken),
+      );
+      return { promise, cancelWaiter };
+    },
+  };
+}
+
+export function extractDollarSkillTokens(text: string): ReadonlyArray<string> {
+  const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
+  const re = /(?:^|(?<=\s))\$([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=\s|$|[.,;:!?])/g;
+  const found = new Set<string>();
+  for (const m of stripped.matchAll(re)) if (m[1]) found.add(m[1]);
+  return [...found];
+}
+
+async function scanLocalSkillDirs(cwd: string): Promise<Map<string, string>> {
+  const map = new Map<string, string>();
+  const roots = [
+    nodePath.join(process.env.HOME?.trim() || os.homedir(), ".agents/skills"),
+    nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills"),
+    nodePath.join(cwd, ".pi/skills"),
+  ];
+  for (const root of roots) {
+    for (const e of await fsp.readdir(root, { withFileTypes: true }).catch(() => [])) {
+      if (e.name.startsWith(".")) continue;
+      const full = nodePath.join(root, e.name);
+      const st = await fsp.stat(nodePath.join(full, "SKILL.md")).catch(() => null);
+      if (st?.isFile()) map.set(e.name, full);
+    }
+  }
+  return map;
+}
+
+const runCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+  Effect.runPromise(eff.pipe(Effect.provide(makeCoreLiveLayer())) as Effect.Effect<A, E, never>);
+
+function makeDefaultRunner(): PrefetchRunner {
+  return {
+    load: (name, libraryId) =>
+      runCore(loadSkillCommand({ name, ...(libraryId ? { libraryId } : {}) })),
+    syncIncremental: async (immediate = false) => {
+      await runCore(syncCommand({ dedupeWindowMs: immediate ? 0 : 5_000 }));
+    },
+    readCatalogEntries: async (cwd) => {
+      const localSkillDirs = await scanLocalSkillDirs(cwd);
+      const raw = await fsp.readFile(resolveStorePaths().catalogPath, "utf8").catch(() => "");
+      const doc = raw
+        ? (JSON.parse(raw) as { updatedAt?: string; entries?: CatalogEntry[] })
+        : null;
+      return {
+        updatedAt: doc?.updatedAt ?? null,
+        catalogEntries: doc?.entries ?? [],
+        localSkillDirs,
+      };
+    },
+  };
+}
+
+function formatSkillBlock(
+  name: string,
+  dir: string,
+  md: string,
+  reqs?: Record<string, string>,
+): string {
+  const pairs = Object.entries(reqs ?? {}).map(([k, v]) => `${k}=${v}`);
+  const reqLine = pairs.length > 0 ? `\nRequires: ${pairs.join(", ")}` : "";
+  return `<skill name="${name}" location="${dir}" path="${dir}">\nReferences are relative to ${dir}.${reqLine}\n\n${md.trim()}\n</skill>`;
+}
+
+function getActiveLoadedIdentities(ctx: ExtensionContext): Set<string> {
+  const out = new Set<string>();
+  for (const m of ctx.sessionManager?.buildSessionContext?.()?.messages ?? []) {
+    const det = m?.details as { identities?: unknown; identity?: unknown } | undefined;
+    if (!det || typeof det !== "object") continue;
+    const isCustom = m.role === "custom" && m.customType === SKILL_CONTEXT_CUSTOM_TYPE;
+    if (isCustom && Array.isArray(det.identities)) {
+      for (const id of det.identities) if (typeof id === "string") out.add(id);
+    } else if (m.role === "toolResult" && typeof det.identity === "string") {
+      out.add(det.identity);
+    }
+  }
+  return out;
+}
+
+async function resolveLocalDir(
+  name: string,
+  dir: string,
+  active: Set<string>,
+): Promise<ResolvedItem | null> {
+  const md = await fsp.readFile(nodePath.join(dir, "SKILL.md"), "utf8").catch(() => null);
+  if (md === null) return null;
+  const real = await fsp.realpath(dir).catch(() => dir);
+  const filePath = nodePath.join(real, "SKILL.md");
+  const identity = `local:${real}:${sha256Hex(md).slice(0, 16)}`;
+  if (active.has(identity)) return { identity, name, filePath, alreadyLoaded: true };
+  return {
+    identity,
+    name,
+    filePath,
+    block: formatSkillBlock(name, real, md),
+    alreadyLoaded: false,
+  };
+}
+
+export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: PrefetchRunner): void {
+  const runner = customRunner ?? makeDefaultRunner();
+  const coordinator = createPrefetchCoordinator(runner);
+  let tuiAutocompleteInstalled = false;
+  let pending: { prompt: string; items: ResolvedItem[] } | null = null;
+
+  pi.registerMessageRenderer?.(SKILL_CONTEXT_CUSTOM_TYPE, renderLoadedSkillBox);
+
+  const prepareDollarSkills = async (text: string, ctx: ExtensionContext, interactive: boolean) => {
+    const names = extractDollarSkillTokens(text);
+    if (names.length === 0) return { ok: true as const, items: [] as ResolvedItem[] };
+    const isTui = interactive && ctx.mode === "tui";
+    const showPending = (n: string, stage: string) =>
+      isTui &&
+      ctx.ui.setWidget?.(PENDING_WIDGET_KEY, (_t, th) => renderPendingSkillBox(n, stage, th));
+    const clearPending = () => {
+      if (!isTui) return;
+      ctx.ui.setWidget?.(PENDING_WIDGET_KEY, undefined);
+      ctx.ui.setStatus("ntn-skills", undefined);
+    };
+
+    const turnToken = Symbol("ntn-skill-turn");
+    const activeIds = getActiveLoadedIdentities(ctx);
+    let snap = await runner.readCatalogEntries(ctx.cwd);
+    const items: ResolvedItem[] = [];
+
+    try {
+      for (const name of names) {
+        const hiDirs = [
+          nodePath.join(ctx.cwd, ".pi/skills", name),
+          nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills", name),
+        ];
+        const hi =
+          (await resolveLocalDir(name, hiDirs[0]!, activeIds)) ??
+          (await resolveLocalDir(name, hiDirs[1]!, activeIds));
+        if (hi) {
+          items.push(hi);
+          continue;
+        }
+        let ce = snap.catalogEntries.find((e) => e.name.toLowerCase() === name.toLowerCase());
+        if (!ce) {
+          showPending(name, "syncing catalog…");
+          await runner.syncIncremental(true).catch(() => undefined);
+          snap = await runner.readCatalogEntries(ctx.cwd);
+          ce = snap.catalogEntries.find((e) => e.name.toLowerCase() === name.toLowerCase());
+        }
+        if (!ce) {
+          const lDir = snap.localSkillDirs.get(name);
+          const lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
+          if (lItem) {
+            items.push(lItem);
+            continue;
+          }
+          clearPending();
+          if (isTui)
+            ctx.ui.notify(`Skill '$${name}' not found in local directories or catalog.`, "error");
+          return { ok: false as const };
+        }
+        const identity = makeInFlightKey(ce.libraryId, ce.skillId, ce.effectiveRev);
+        if (activeIds.has(identity)) {
+          const fp = ce.materializedPath ? nodePath.join(ce.materializedPath, "SKILL.md") : "";
+          items.push({ identity, name: ce.name, filePath: fp, alreadyLoaded: true });
+          continue;
+        }
+        const handle = coordinator.awaitSkill(ce, turnToken);
+        let unsubEsc: (() => void) | undefined;
+        if (isTui) {
+          showPending(ce.name, "fetching…");
+          unsubEsc = ctx.ui.onTerminalInput((d) => {
+            if (d !== "\x1b") return undefined;
+            handle.cancelWaiter();
+            return { consume: true };
+          });
+        }
+        try {
+          const r = await handle.promise;
+          const id = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
+          const reqs = r.requiresPaths as Record<string, string>;
+          const block = formatSkillBlock(r.entry.name, r.storeDir, r.skillMarkdown, reqs);
+          items.push({
+            identity: id,
+            name: r.entry.name,
+            filePath: r.skillMarkdownPath,
+            block,
+            alreadyLoaded: activeIds.has(id),
+          });
+        } catch (err) {
+          clearPending();
+          if (isTui) {
+            const isEsc = err instanceof EscapeCancelledError;
+            ctx.ui.notify(
+              isEsc ? err.message : `Failed loading '$${name}': ${String(err)}`,
+              isEsc ? "warning" : "error",
+            );
+          }
+          return { ok: false as const };
+        } finally {
+          unsubEsc?.();
+        }
+      }
+      return { ok: true as const, items };
+    } finally {
+      clearPending();
+    }
+  };
+
+  pi.registerTool({
+    name: "skill_find",
+    label: "Find Skills",
+    description:
+      "Search the local Notion skills catalog by keyword, scene, visibility (always|discoverable|manual), or kind (skill|router|prompt).",
+    promptSnippet: "Search the local Notion skills catalog by keyword, scene, visibility, or kind",
+    parameters: Type.Object({
+      query: Type.Optional(Type.String({ description: "Keyword for name, description, or scene" })),
+      scene: Type.Optional(Type.String({ description: "Exact scene filter" })),
+      visibility: Type.Optional(
+        Type.Union([Type.Literal("always"), Type.Literal("discoverable"), Type.Literal("manual")], {
+          description: "Exact visibility filter (always | discoverable | manual)",
+        }),
+      ),
+      kind: Type.Optional(
+        Type.Union([Type.Literal("skill"), Type.Literal("router"), Type.Literal("prompt")], {
+          description: "Exact kind filter (skill | router | prompt)",
+        }),
+      ),
+    }),
+    annotations: { readOnlyHint: true },
+    async execute(_id, p) {
+      const q = {
+        ...(p.query ? { query: p.query } : {}),
+        ...(p.scene ? { scene: p.scene } : {}),
+        ...(p.visibility ? { visibility: p.visibility as SkillVisibility } : {}),
+        ...(p.kind ? { kind: p.kind as SkillKind } : {}),
+      };
+      let items = await runCore(findSkillsCommand(q)).catch(async () => {
+        await runner.syncIncremental(true);
+        return runCore(findSkillsCommand(q));
+      });
+      if (items.length === 0 && !p.query && !p.scene && !p.visibility && !p.kind) {
+        await runner.syncIncremental().catch(() => undefined);
+        items = await runCore(findSkillsCommand({}));
+      }
+      const fmt = (i: CatalogEntry) =>
+        `[${i.visibility}]${i.kind === "router" ? " {router}" : ""} ${i.name} (${i.effectiveRev.slice(0, 8)})${i.scenes.length ? ` [scenes: ${i.scenes.join(",")}]` : ""} — ${i.description}`;
+      const text =
+        items.length === 0 ? "No matching skills found in catalog." : items.map(fmt).join("\n");
+      return { content: [{ type: "text", text }], details: { count: items.length } };
+    },
+  });
+
+  pi.registerTool({
+    name: "skill_load",
+    label: "Load Skill",
+    description: "Materialize a skill into the immutable store and return its path and SKILL.md.",
+    promptSnippet: "Materialize a skill by name and read its SKILL.md and directory path",
+    parameters: Type.Object({
+      name: Type.String({ description: "Exact skill name to materialize" }),
+      refresh: Type.Optional(Type.Boolean({ description: "Force sync before loading" })),
+    }),
+    annotations: { readOnlyHint: true },
+    ...skillLoadToolRenderers,
+    async execute(_id, p) {
+      const r = p.refresh
+        ? await runCore(loadSkillCommand({ name: p.name, refresh: true }))
+        : await runner.load(p.name, undefined, new AbortController().signal);
+      const reqs = r.requiresPaths as Record<string, string>;
+      const text = formatSkillBlock(r.entry.name, r.storeDir, r.skillMarkdown, reqs);
+      const identity = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
+      const details = { identity, storeDir: r.storeDir, effectiveRev: r.entry.effectiveRev };
+      return { content: [{ type: "text", text }], details };
+    },
+  });
+
+  pi.registerCommand("skills", {
+    description: "Inspect local Notion skills catalog or run `/skills sync [--full]`",
+    async handler(args, ctx) {
+      const trimmed = args.trim();
+      const defs = (es: ReadonlyArray<CatalogEntry>) =>
+        new Set(
+          es.filter((e) => e.visibility === "always").map((e) => `${e.name}@${e.effectiveRev}`),
+        );
+      if (trimmed === "sync" || trimmed.startsWith("sync ")) {
+        const prev = defs((await runner.readCatalogEntries(ctx.cwd)).catalogEntries);
+        const full = trimmed.includes("--full");
+        const rep = await runCore(syncCommand({ full, dedupeWindowMs: 0 }));
+        const next = defs((await runner.readCatalogEntries(ctx.cwd)).catalogEntries);
+        const changed = prev.size !== next.size || [...next].some((k) => !prev.has(k));
+        const hint = changed ? " Run `/reload` to refresh active session default skills." : "";
+        const msg = `Synced ${rep.catalogCount} skills (exported=${rep.exportedCount}).${hint}`;
+        if (ctx.mode === "tui") ctx.ui.notify(msg, "info");
+        return;
+      }
+      const st = await runner.readCatalogEntries(ctx.cwd);
+      const nAlways = st.catalogEntries.filter((e) => e.visibility === "always").length;
+      const nDisc = st.catalogEntries.filter((e) => e.visibility === "discoverable").length;
+      const msg = `Skills catalog: ${st.catalogEntries.length} total (always=${nAlways}, discoverable=${nDisc}), updated ${st.updatedAt ?? "never"}.`;
+      if (ctx.mode === "tui") ctx.ui.notify(msg, "info");
+    },
+  });
+
+  pi.on("session_start", async (_event, ctx) => {
+    if (ctx.mode !== "tui") return;
+    if (!tuiAutocompleteInstalled) {
+      tuiAutocompleteInstalled = true;
+      ctx.ui.addAutocompleteProvider((current) => ({
+        triggerCharacters: [...new Set([...(current.triggerCharacters ?? []), "$"])],
+        async getSuggestions(lines, cursorLine, cursorCol, options) {
+          const prefixLine = (lines[cursorLine] ?? "").slice(0, cursorCol);
+          const m = prefixLine.match(/(?:^|\s)\$([a-z0-9._-]*)$/i);
+          if (!m) return current.getSuggestions(lines, cursorLine, cursorCol, options);
+          const q = (m[1] ?? "").toLowerCase();
+          const snap = await runner.readCatalogEntries(ctx.cwd);
+          const byName = new Map<string, { label: string; description: string }>();
+          for (const [n, dir] of snap.localSkillDirs)
+            byName.set(n, { label: `$${n}`, description: `[local] ${dir}` });
+          for (const ce of snap.catalogEntries) {
+            const tag = ce.scenes.length > 0 ? `[${ce.scenes.join(",")}] ` : "";
+            const desc = `${tag}${ce.description}`.slice(0, 90);
+            byName.set(ce.name, { label: `$${ce.name}`, description: desc });
+          }
+          const matchQ = (n: string, d: string) =>
+            !q || n.toLowerCase().includes(q) || d.toLowerCase().includes(q);
+          const items = [...byName.entries()]
+            .filter(([n, i]) => matchQ(n, i.description))
+            .sort(([a], [b]) => a.localeCompare(b))
+            .slice(0, 30)
+            .map(([value, i]) => ({ value, label: i.label, description: i.description }));
+          return items.length > 0 ? { items, prefix: `$${m[1] ?? ""}` } : null;
+        },
+        applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
+          if (!prefix.startsWith("$"))
+            return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+          void runner.readCatalogEntries(ctx.cwd).then((snap) => {
+            const ce = snap.catalogEntries.find((e) => e.name === item.value);
+            if (ce) coordinator.prefetch(ce);
+          });
+          const line = lines[cursorLine] ?? "";
+          const col = Math.max(0, cursorCol - prefix.length);
+          const rep = `$${item.value} `;
+          const next = [...lines];
+          next[cursorLine] = line.slice(0, col) + rep + line.slice(cursorCol);
+          return { lines: next, cursorLine, cursorCol: col + rep.length };
+        },
+      }));
+    }
+    const updatedMs = Date.parse((await runner.readCatalogEntries(ctx.cwd)).updatedAt ?? "") || 0;
+    if (!updatedMs || Date.now() - updatedMs > STALE_CATALOG_MS)
+      void runner.syncIncremental().catch(() => undefined);
+  });
+
+  pi.on("input", async (event, ctx) => {
+    const res = await prepareDollarSkills(event.text, ctx, true);
+    if (!res.ok) return { action: "handled" };
+    if (res.items.length > 0) pending = { prompt: event.text, items: res.items };
+    return { action: "continue" };
+  });
+
+  pi.on("before_agent_start", async (event, ctx) => {
+    let items: ResolvedItem[];
+    if (pending && pending.prompt === event.prompt) {
+      items = pending.items;
+      pending = null;
+    } else {
+      pending = null;
+      const fb = await prepareDollarSkills(event.prompt, ctx, false);
+      if (!fb.ok || fb.items.length === 0) return undefined;
+      items = fb.items;
+    }
+    const active = getActiveLoadedIdentities(ctx);
+    const toInject = items.filter((i) => !i.alreadyLoaded && !active.has(i.identity) && i.block);
+    const loaded = items.filter((i) => i.alreadyLoaded || active.has(i.identity));
+    if (ctx.mode === "tui" && loaded.length > 0) {
+      const names = loaded.map((i) => i.name).join(", ");
+      ctx.ui.notify(`ntn-skills: already in context — ${names}`, "info");
+    }
+    if (toInject.length === 0) return undefined;
+    const entries = toInject.map((i) => ({ name: i.name, filePath: i.filePath }));
+    const identities = toInject.map((i) => i.identity);
+    const skills = toInject.map((i) => i.name);
+    const content = toInject.map((i) => i.block!).join("\n\n");
+    const customType = SKILL_CONTEXT_CUSTOM_TYPE;
+    const display = ctx.mode === "tui";
+    return { message: { customType, content, display, details: { identities, skills, entries } } };
+  });
+}
+
+export default function ntnSkillsPiExtension(pi: ExtensionAPI): void {
+  registerNtnSkillsExtension(pi);
+}

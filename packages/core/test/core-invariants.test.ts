@@ -1,0 +1,1571 @@
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+import { Effect } from "effect";
+import {
+  type ConflictError,
+  PRODUCTION_LIBRARY_ID,
+  TEST_LIBRARY_ID,
+  UPSTREAM_FILES_PAGE_TITLE,
+  addSourceCommand,
+  applyAuthoritativeFrontmatter,
+  attachSkillCommand,
+  binaryBase64ToBlocks,
+  computeOverlapWindowIso,
+  createNewSkillCommand,
+  decodeSupportingFilePayload,
+  detachSkillCommand,
+  diffWorkdirCommand,
+  doctorCommand,
+  editOrPullSkillCommand,
+  extractSkillPageContent,
+  extractSupportingFileContent,
+  findSkillsCommand,
+  initLibraryCommand,
+  loadSkillCommand,
+  makeStoreService,
+  markdownToBlocks,
+  moveToSystemTrash,
+  pushWorkdirCommand,
+  removeSkillCommand,
+  resetOverlayCommand,
+  resolveStorePaths,
+  setSkillMetaCommand,
+  setSourceMetaCommand,
+  sha256Hex,
+  statusCommand,
+  syncCommand,
+  syncSourceSkillsCommand,
+  upstreamCheckOrApplyCommand,
+} from "../src/core.public.ts";
+import { FakeNotionBackend, FakeUpstreamBackend, makeCoreFakeLayer } from "./fakes.ts";
+
+describe("ntn-skills v2 core invariants & behavioral contracts", () => {
+  let tmpRoot = "";
+  let homeDir = "";
+  let configPath = "";
+  let exportDir = "";
+  let copyExportDir = "";
+  let fakeNotion: FakeNotionBackend;
+  let fakeUpstream: FakeUpstreamBackend;
+
+  beforeEach(async () => {
+    tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-v2-test-"));
+    homeDir = nodePath.join(tmpRoot, "home");
+    configPath = nodePath.join(tmpRoot, "config", "config.json");
+    exportDir = nodePath.join(tmpRoot, "agents-skills");
+    copyExportDir = nodePath.join(tmpRoot, "box-workflows");
+    fakeNotion = new FakeNotionBackend();
+    fakeUpstream = new FakeUpstreamBackend();
+    fakeNotion.seedLibrary(TEST_LIBRARY_ID);
+    process.env.NTN_SKILLS_TEST_ONLY = "1";
+  });
+
+  afterEach(async () => {
+    if (tmpRoot) {
+      await moveToSystemTrash(tmpRoot).catch(() => undefined);
+    }
+  });
+
+  const runWithFake = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> => {
+    const layer = makeCoreFakeLayer({
+      homeDir,
+      configPath,
+      fakeNotion,
+      fakeUpstream,
+    });
+    return Effect.runPromise(eff.pipe(Effect.provide(layer)));
+  };
+
+  test("1. overlap window, authoritative frontmatter, and row-1 Upstream Files child page isolation", async () => {
+    // 2-minute overlap window protects against Notion's minute-truncated `:00.000Z` timestamps
+    expect(computeOverlapWindowIso("2026-12-01T08:05:42.900Z")).toBe("2026-12-01T08:03:42.900Z");
+
+    // Authoritative Name & Description override while preserving custom frontmatter fields
+    const raw = [
+      "---",
+      'name: "stale-name"',
+      'description: "stale-desc"',
+      "disable-model-invocation: true",
+      "allowed-tools: Bash(git:*)",
+      "---",
+      "",
+      "# Body Heading",
+      "Hello world.",
+    ].join("\n");
+
+    const synthesized = applyAuthoritativeFrontmatter(
+      raw,
+      "canonical-skill",
+      "Canonical description",
+    );
+    expect(synthesized).toContain('name: "canonical-skill"');
+    expect(synthesized).toContain('description: "Canonical description"');
+    expect(synthesized).toContain("disable-model-invocation: true");
+    expect(synthesized).toContain("allowed-tools: Bash(git:*)");
+    expect(synthesized).not.toContain("stale-name");
+
+    // Row-1 `Upstream Files` child_page block is cleanly skipped when reading SKILL.md
+    const bodyBlocks = markdownToBlocks("# Real Skill Title\n\n```sh\necho 'hi'\n```");
+    const blocksWithChild = [
+      {
+        id: "00000000000040008000000000000091",
+        type: "child_page",
+        child_page: { title: UPSTREAM_FILES_PAGE_TITLE },
+      },
+      ...bodyBlocks,
+    ];
+    const extracted = await extractSkillPageContent(blocksWithChild, async () => []);
+    expect(extracted.upstreamFilesPageId).toBe("00000000-0000-4000-8000-000000000091");
+    expect(extracted.rawMarkdown).toContain("# Real Skill Title");
+    expect(extracted.rawMarkdown).not.toContain(UPSTREAM_FILES_PAGE_TITLE);
+  });
+
+  test("2. same-minute edit detection, flock deduplication, 4-tier sets, hot-hit 0 requests, and foreign dir protection", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const store = makeStoreService({ homeDir, configPath });
+    const cfg = await Effect.runPromise(store.readConfig());
+    await Effect.runPromise(
+      store.writeConfig({
+        ...cfg,
+        exports: [
+          { dir: exportDir, profiles: ["default"], default_only: true, mode: "symlink" },
+          { dir: copyExportDir, profiles: ["box"], default_only: true, mode: "copy" },
+        ],
+      }),
+    );
+
+    // Pre-create a foreign non-managed skill directory in exportDir — sync MUST NOT touch or delete it!
+    const foreignSkillDir = nodePath.join(exportDir, "foreign-local-skill");
+    await fsp.mkdir(foreignSkillDir, { recursive: true });
+    await fsp.writeFile(nodePath.join(foreignSkillDir, "SKILL.md"), "# Foreign\n", "utf8");
+
+    // Create:
+    // - `dep-helper` (Default=false, Enabled=true) — required by `alpha-default`
+    // - `disabled-dep` (Enabled=false) — must NEVER be resurrected
+    // - `alpha-default` (Default=true, Profiles=["default", "box"], Requires=[dep-helper, disabled-dep])
+    // - `long-tail-tool` (Default=false, Profiles=["default"])
+    const localTmpSkill = nodePath.join(tmpRoot, "src-dep");
+    await fsp.mkdir(localTmpSkill, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(localTmpSkill, "SKILL.md"),
+      '---\nname: "dep-helper"\ndescription: "Dependency helper"\n---\n\n# Dep Helper\n',
+      "utf8",
+    );
+    await runWithFake(createNewSkillCommand({ dir: localTmpSkill, defaultContext: false }));
+
+    const localAlpha = nodePath.join(tmpRoot, "src-alpha");
+    await fsp.mkdir(nodePath.join(localAlpha, "scripts"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(localAlpha, "SKILL.md"),
+      '---\nname: "alpha-default"\ndescription: "Alpha default skill"\n---\n\n# Alpha v1\n',
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(localAlpha, "scripts/run.sh"),
+      "#!/bin/sh\necho alpha\n",
+      "utf8",
+    );
+    await runWithFake(
+      createNewSkillCommand({
+        dir: localAlpha,
+        profiles: ["default", "box"],
+        defaultContext: true,
+      }),
+    );
+    await runWithFake(
+      setSkillMetaCommand({
+        name: "alpha-default",
+        requireNames: ["dep-helper"],
+      }),
+    );
+
+    const localTail = nodePath.join(tmpRoot, "src-tail");
+    await fsp.mkdir(localTail, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(localTail, "SKILL.md"),
+      '---\nname: "long-tail-tool"\ndescription: "Long tail skill"\n---\n\n# Long Tail\n',
+      "utf8",
+    );
+    await runWithFake(
+      createNewSkillCommand({ dir: localTail, profiles: ["default"], defaultContext: false }),
+    );
+
+    // Verify 4-tier export boundaries:
+    // - `alpha-default` is exported to BOTH symlink `exportDir` and copy `copyExportDir`
+    // - `dep-helper` is materialized in `store/` via Requires, but NOT in `exportDir`!
+    // - `long-tail-tool` is in `catalog.json`, NOT in `exportDir`, and NOT materialized yet!
+    // - `foreign-local-skill` remains untouched!
+    const exportedNames = await fsp.readdir(exportDir);
+    expect(exportedNames.sort()).toEqual(["alpha-default", "foreign-local-skill"]);
+    const boxNames = await fsp.readdir(copyExportDir);
+    expect(boxNames).toEqual(["alpha-default"]);
+    expect(
+      await fsp.readFile(nodePath.join(copyExportDir, "alpha-default", "SKILL.md"), "utf8"),
+    ).toContain("# Alpha v1");
+
+    // Executable bit preserved on `scripts/run.sh`
+    const runShStat = await fsp.stat(nodePath.join(exportDir, "alpha-default", "scripts/run.sh"));
+    expect((runShStat.mode & 0o111) !== 0).toBe(true);
+
+    // Flock deduplication: immediate second sync within dedupeWindow coalesces with 0 remote requests!
+    const reqBeforeCoalesce = fakeNotion.requestCount;
+    const coalescedRes = await runWithFake(syncCommand({ dedupeWindowMs: 60_000 }));
+    expect(coalescedRes.coalesced).toBe(true);
+    expect(fakeNotion.requestCount).toBe(reqBeforeCoalesce);
+
+    // Same-minute DOUBLE web edit in Notion (`last_edited_time` truncated to `:00.000Z`, Revision NOT changed!)
+    const alphaEntry = (await runWithFake(findSkillsCommand({ query: "alpha-default" })))[0]!;
+    // Edit #1 at 08:01:15Z -> Notion truncates last_edited_time to 08:01:00.000Z
+    fakeNotion.clockMs = Date.parse("2026-12-01T08:01:15.000Z");
+    fakeNotion.skillBodies.set(alphaEntry.skillId, {
+      rawMarkdown: "# Alpha Edited Once At 08:01:15",
+      upstreamFilesMarkdown: null,
+      upstreamPageId: null,
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    const skRec = fakeNotion.skills.get(alphaEntry.skillId)!;
+    fakeNotion.skills.set(alphaEntry.skillId, {
+      ...skRec,
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    await runWithFake(syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }));
+    expect(
+      await fsp.readFile(nodePath.join(exportDir, "alpha-default", "SKILL.md"), "utf8"),
+    ).toContain("# Alpha Edited Once At 08:01:15");
+
+    // Edit #2 at 08:01:50Z (STILL in the exact same integer minute -> last_edited_time stays 08:01:00.000Z!)
+    fakeNotion.clockMs = Date.parse("2026-12-01T08:01:50.000Z");
+    fakeNotion.skillBodies.set(alphaEntry.skillId, {
+      rawMarkdown: "# Alpha Edited TWICE In Same Minute",
+      upstreamFilesMarkdown: null,
+      upstreamPageId: null,
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    await runWithFake(syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }));
+    const updatedMd = await fsp.readFile(
+      nodePath.join(exportDir, "alpha-default", "SKILL.md"),
+      "utf8",
+    );
+    expect(updatedMd).toContain("# Alpha Edited TWICE In Same Minute");
+
+    // Once >= 2 minutes pass (08:04:00Z), one sync seals `settled=true`, and subsequent steady-state sync makes 0 body reads!
+    fakeNotion.clockMs = Date.parse("2026-12-01T08:04:00.000Z");
+    await runWithFake(syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }));
+
+    // Lazy load long-tail skill -> materializes into store/, NEVER enters default exportDir, second load = 0 HTTP requests!
+    const loaded1 = await runWithFake(loadSkillCommand({ name: "long-tail-tool" }));
+    expect(loaded1.skillMarkdown).toContain("# Long Tail");
+    expect(await fsp.readdir(exportDir)).not.toContain("long-tail-tool");
+
+    const reqBeforeHotLoad = fakeNotion.requestCount;
+    const loaded2 = await runWithFake(loadSkillCommand({ name: "long-tail-tool" }));
+    expect(loaded2.storeDir).toBe(loaded1.storeDir);
+    expect(fakeNotion.requestCount).toBe(reqBeforeHotLoad);
+  });
+
+  test("3. upstream source, External URL SHA256 waterfall, edit/diff/push conflict & 503 readback recovery, preview drift warning, reset-overlay, detach", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const repoUrl = "https://github.com/acme/demo-skills";
+    const commit1 = "1111111111111111111111111111111111111111";
+    const commit2 = "2222222222222222222222222222222222222222";
+
+    fakeUpstream.setRepo(repoUrl, "main", commit1, [
+      {
+        path: "skills/web-tool/SKILL.md",
+        bytes: new TextEncoder().encode(
+          '---\nname: "web-tool"\ndescription: "Upstream web tool"\n---\n\n# Upstream v1\n',
+        ),
+        executable: false,
+      },
+      {
+        path: "skills/web-tool/references/guide.md",
+        bytes: new TextEncoder().encode("# Upstream Guide v1\n"),
+        executable: false,
+      },
+      {
+        path: "skills/web-tool/references/obsolete.md",
+        bytes: new TextEncoder().encode("Obsolete file\n"),
+        executable: false,
+      },
+    ]);
+
+    const added = await runWithFake(addSourceCommand({ repoUrl, ref: "main", policy: "track" }));
+    expect(added.registeredSkills).toEqual(["web-tool"]);
+
+    // Pull isolated workspace A and workspace B concurrently
+    const workA = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
+    const workB = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
+    expect(workA.workdir).not.toBe(workB.workdir);
+
+    // Modify guide.md and delete obsolete.md in workA; inject simulated 503 AFTER server persisted write to prove readback recovery!
+    await fsp.writeFile(
+      nodePath.join(workA.workdir, "references/guide.md"),
+      "# Custom Guide Overlay\n",
+      "utf8",
+    );
+    await fsp.unlink(nodePath.join(workA.workdir, "references/obsolete.md"));
+    const diffA = await runWithFake(diffWorkdirCommand({ workdir: workA.workdir, remote: true }));
+    expect(diffA.remoteDrifted).toBe(false);
+    expect(diffA.items.map((i) => `${i.path}:${i.plannedAction}`)).toEqual([
+      "references/guide.md:upsert_file_override",
+      "references/obsolete.md:upsert_file_delete_overlay",
+    ]);
+
+    fakeNotion.failAfterWriteOnce = true; // Simulate Notion returning 503 after saving the file page!
+    const pushA = await runWithFake(pushWorkdirCommand({ workdir: workA.workdir }));
+    expect(pushA.updatedFiles).toBe(2);
+    expect(pushA.workdirCleaned).toBe(true);
+    // Verify no duplicate file pages were created during 503 recovery!
+    const skillFilesAfterPush = [...fakeNotion.files.values()].filter(
+      (f) => f.skillId === workA.meta.skillId,
+    );
+    expect(skillFilesAfterPush.length).toBe(2);
+
+    // Now try pushing stale workB without --force -> MUST fail with baseline_drift ConflictError and preserve workB!
+    await fsp.writeFile(nodePath.join(workB.workdir, "SKILL.md"), "# Conflicting Edit\n", "utf8");
+    let caughtConflict: ConflictError | null = null;
+    try {
+      await runWithFake(pushWorkdirCommand({ workdir: workB.workdir }));
+    } catch (err: any) {
+      caughtConflict = err;
+    }
+    expect(caughtConflict).toBeTruthy();
+    expect(
+      await fsp
+        .stat(workB.workdir)
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(true);
+
+    // Simulate accidental human edit on Notion preview while Custom Main=false -> must emit explicit warning and block silent overwrite on upstream apply!
+    const prevBody = fakeNotion.skillBodies.get(workA.meta.skillId)!;
+    fakeNotion.clockMs += 120_000;
+    fakeNotion.skillBodies.set(workA.meta.skillId, {
+      ...prevBody,
+      rawMarkdown: "# Accidental Unchecked Preview Edit",
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    const skBefore = fakeNotion.skills.get(workA.meta.skillId)!;
+    fakeNotion.skills.set(workA.meta.skillId, {
+      ...skBefore,
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+
+    const syncWarnRes = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+    expect(syncWarnRes.warnings.some((w) => w.includes("未进入消费"))).toBe(true);
+
+    // Advance upstream to commit2 and run `upstream apply` -> refuses overwriting drifted preview, updates pinnedCommit & Upstream Files child!
+    fakeUpstream.setRepo(repoUrl, "main", commit2, [
+      {
+        path: "skills/web-tool/SKILL.md",
+        bytes: new TextEncoder().encode(
+          '---\nname: "web-tool"\ndescription: "Upstream web tool"\n---\n\n# Upstream v2\n',
+        ),
+        executable: false,
+      },
+      {
+        path: "skills/web-tool/references/guide.md",
+        bytes: new TextEncoder().encode("# Upstream Guide v2\n"),
+        executable: false,
+      },
+    ]);
+    const applyRes = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+    expect(applyRes.sources[0]!.previewDriftWarnings.length).toBe(2);
+    expect(applyRes.sources[0]!.previewDriftWarnings.some((w) => w.includes("Custom Main"))).toBe(
+      true,
+    );
+    expect(
+      applyRes.sources[0]!.previewDriftWarnings.some((w) => w.includes("references/guide.md")),
+    ).toBe(true);
+    // And consumer STILL gets authoritative Upstream v2 (because Custom Main=false), with our guide.md overlay!
+    const loadedV2 = await runWithFake(loadSkillCommand({ name: "web-tool" }));
+    expect(loadedV2.skillMarkdown).toContain("# Upstream v2");
+    expect(
+      await fsp.readFile(nodePath.join(loadedV2.storeDir, "references/guide.md"), "utf8"),
+    ).toContain("# Custom Guide Overlay");
+
+    // External URL + SHA256 verification & GitHub private asset AuthError
+    const assetBytes = new TextEncoder().encode("BINARY-PAYLOAD-123");
+    const assetSha = sha256Hex(assetBytes);
+    const assetUrl = "https://api.github.com/repos/acme/private/releases/assets/99";
+    fakeUpstream.assets.set(assetUrl, { bytes: assetBytes, requireGithubAuth: true });
+
+    const fileId = fakeNotion.nextId();
+    fakeNotion.clockMs += 120_000;
+    fakeNotion.files.set(fileId, {
+      id: fileId,
+      skillId: workA.meta.skillId,
+      path: "assets/tool.bin",
+      status: "override",
+      externalUrl: assetUrl,
+      sha256: assetSha,
+      executable: true,
+      attachmentUrls: [],
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    const prevGhToken = process.env.GITHUB_TOKEN;
+    Reflect.deleteProperty(process.env, "GITHUB_TOKEN");
+    await expect(
+      runWithFake(loadSkillCommand({ name: "web-tool", refresh: true })),
+    ).rejects.toThrow();
+
+    process.env.GITHUB_TOKEN = "ghs_test_token";
+    const loadedWithAsset = await runWithFake(
+      loadSkillCommand({ name: "web-tool", refresh: true }),
+    );
+    expect(
+      await fsp.readFile(nodePath.join(loadedWithAsset.storeDir, "assets/tool.bin"), "utf8"),
+    ).toBe("BINARY-PAYLOAD-123");
+    if (prevGhToken === undefined) Reflect.deleteProperty(process.env, "GITHUB_TOKEN");
+    else process.env.GITHUB_TOKEN = prevGhToken;
+
+    // Reset overlay -> reverts back to clean upstream guide.md
+    await runWithFake(resetOverlayCommand({ name: "web-tool", path: "references/guide.md" }));
+    const afterReset = await runWithFake(loadSkillCommand({ name: "web-tool" }));
+    expect(
+      await fsp.readFile(nodePath.join(afterReset.storeDir, "references/guide.md"), "utf8"),
+    ).toContain("# Upstream Guide v2");
+
+    // Detach -> converts upstream skill into pure native skill and archives Upstream Files child page!
+    const detached = await runWithFake(detachSkillCommand({ name: "web-tool" }));
+    expect(detached.skillName).toBe("web-tool");
+    const postDetachSkill = fakeNotion.skills.get(workA.meta.skillId)!;
+    expect(postDetachSkill.originSourceId).toBeNull();
+    expect(fakeNotion.skillBodies.get(workA.meta.skillId)!.upstreamPageId).toBeNull();
+  });
+
+  test("4. store retention GC (14 days AND >= 3 versions AND active export protection) & production guard", async () => {
+    const store = makeStoreService({ homeDir, configPath });
+    const skillId = "00000000-0000-4000-8000-000000000099";
+    const nowMs = Date.parse("2026-12-20T00:00:00.000Z");
+
+    // Publish 5 versions: v1 (30d old, exported!), v2 (25d old), v3 (20d old), v4 (10d old), v5 (1d old)
+    const agesDays = [30, 25, 20, 10, 1];
+    const dirs: string[] = [];
+    for (let i = 0; i < agesDays.length; i++) {
+      const rev = sha256Hex(`rev-${i}`);
+      const d = await Effect.runPromise(
+        store.publishImmutablePackage({
+          libraryId: TEST_LIBRARY_ID,
+          skillId,
+          effectiveRev: rev,
+          files: [
+            { path: "SKILL.md", bytes: new TextEncoder().encode(`# v${i}`), executable: false },
+          ],
+        }),
+      );
+      // Rewrite manifest publishedAt for deterministic age testing
+      const mf = nodePath.join(d, ".ntn-manifest.json");
+      await fsp.chmod(d, 0o755);
+      await fsp.chmod(mf, 0o644);
+      const parsed = JSON.parse(await fsp.readFile(mf, "utf8"));
+      parsed.publishedAt = new Date(nowMs - agesDays[i]! * 86_400_000).toISOString();
+      await fsp.writeFile(mf, JSON.stringify(parsed), "utf8");
+      await fsp.chmod(mf, 0o444);
+      await fsp.chmod(d, 0o555);
+      dirs.push(d);
+    }
+
+    // Protect dirs[0] (v1, 30d old) as active export target.
+    // Top 3 newest are dirs[4] (1d), dirs[3] (10d), dirs[2] (20d — kept because top 3!).
+    // dirs[1] (25d old, rank 4) is the ONLY version older than 14d AND outside top 3 AND unprotected!
+    const pruned = await Effect.runPromise(
+      store.pruneStore({
+        protectedDirs: new Set([dirs[0]!]),
+        nowMs,
+        minKeepVersions: 3,
+        retentionDays: 14,
+      }),
+    );
+    expect(pruned).toEqual([dirs[1]!]);
+    expect(
+      await fsp
+        .stat(dirs[0]!)
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(true);
+    expect(
+      await fsp
+        .stat(dirs[2]!)
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(true);
+
+    // Verify NTN_SKILLS_TEST_ONLY=1 blocks writes to production library
+    fakeNotion.seedLibrary(PRODUCTION_LIBRARY_ID);
+    await expect(
+      runWithFake(
+        Effect.gen(function* () {
+          const svc = fakeNotion.toService();
+          return yield* svc.archivePage({ libraryId: PRODUCTION_LIBRARY_ID, pageId: skillId });
+        }),
+      ),
+    ).rejects.toThrow(/Blocked write to production library/);
+  });
+
+  test("5. rm retires skill and withdraws local export cleanly", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const store = makeStoreService({ homeDir, configPath });
+    const cfg = await Effect.runPromise(store.readConfig());
+    await Effect.runPromise(
+      store.writeConfig({
+        ...cfg,
+        exports: [{ dir: exportDir, profiles: ["default"], default_only: true, mode: "symlink" }],
+      }),
+    );
+
+    const tmpSkill = nodePath.join(tmpRoot, "temp-rm-skill");
+    await fsp.mkdir(tmpSkill, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(tmpSkill, "SKILL.md"),
+      '---\nname: "ephemeral-skill"\ndescription: "Will be retired"\n---\n\n# Ephemeral\n',
+      "utf8",
+    );
+    await runWithFake(createNewSkillCommand({ dir: tmpSkill, defaultContext: true }));
+    expect(await fsp.readdir(exportDir)).toContain("ephemeral-skill");
+
+    // Regression guard: `load --refresh` and duplicate `publishImmutablePackage` against an already-sealed `0555` store package MUST NOT throw EACCES on macOS APFS!
+    const refreshed = await runWithFake(
+      loadSkillCommand({ name: "ephemeral-skill", refresh: true }),
+    );
+    const dupDir = await Effect.runPromise(
+      store.publishImmutablePackage({
+        libraryId: TEST_LIBRARY_ID,
+        skillId: refreshed.entry.skillId,
+        effectiveRev: refreshed.entry.effectiveRev,
+        files: [
+          {
+            path: "SKILL.md",
+            bytes: new TextEncoder().encode(refreshed.skillMarkdown),
+            executable: false,
+          },
+        ],
+      }),
+    );
+    expect(dupDir).toBe(refreshed.storeDir);
+
+    await runWithFake(removeSkillCommand({ name: "ephemeral-skill" }));
+    expect(await fsp.readdir(exportDir)).not.toContain("ephemeral-skill");
+
+    // Regression guard: recreating a same-name skill after `rm` (retired row still in libState.skills)
+    // and running `setSkillMetaCommand` MUST update the newly created active skill, NOT the historical retired row!
+    const recreated = await runWithFake(
+      createNewSkillCommand({ dir: tmpSkill, defaultContext: false }),
+    );
+    expect(recreated.skillId).not.toBe(refreshed.entry.skillId);
+    await runWithFake(
+      setSkillMetaCommand({
+        name: "ephemeral-skill",
+        defaultContext: true,
+        addScenes: ["ops", "ci"],
+      }),
+    );
+    const activeAfterSet = await runWithFake(findSkillsCommand({ query: "ephemeral-skill" }));
+    expect(activeAfterSet).toHaveLength(1);
+    expect(activeAfterSet[0]?.skillId).toBe(recreated.skillId);
+    expect(activeAfterSet[0]?.visibility).toBe("always");
+    expect(activeAfterSet[0]?.scenes.sort()).toEqual(["ci", "ops"]);
+    expect(await fsp.readdir(exportDir)).toContain("ephemeral-skill");
+  });
+
+  test("6. nested list first-child indentation preserved & bounded repo cache GC", async () => {
+    const childrenMap: Record<string, any[]> = {
+      "ul-parent": [
+        {
+          id: "ul-child-1",
+          type: "bulleted_list_item",
+          has_children: true,
+          bulleted_list_item: { rich_text: [{ type: "text", plain_text: "Child A" }] },
+        },
+        {
+          id: "ul-child-2",
+          type: "bulleted_list_item",
+          has_children: false,
+          bulleted_list_item: { rich_text: [{ type: "text", plain_text: "Child B" }] },
+        },
+      ],
+      "ul-child-1": [
+        {
+          id: "ul-grand-1",
+          type: "bulleted_list_item",
+          has_children: false,
+          bulleted_list_item: { rich_text: [{ type: "text", plain_text: "Grandchild A1" }] },
+        },
+      ],
+      "ol-parent": [
+        {
+          id: "ol-child-1",
+          type: "bulleted_list_item",
+          has_children: false,
+          bulleted_list_item: { rich_text: [{ type: "text", plain_text: "Sub 1" }] },
+        },
+        {
+          id: "ol-child-2",
+          type: "bulleted_list_item",
+          has_children: false,
+          bulleted_list_item: { rich_text: [{ type: "text", plain_text: "Sub 2" }] },
+        },
+      ],
+    };
+
+    const topBlocks = [
+      {
+        id: "ul-parent",
+        type: "bulleted_list_item",
+        has_children: true,
+        bulleted_list_item: { rich_text: [{ type: "text", plain_text: "Parent Bullet" }] },
+      },
+      {
+        id: "ol-parent",
+        type: "numbered_list_item",
+        has_children: true,
+        numbered_list_item: { rich_text: [{ type: "text", plain_text: "Parent Number" }] },
+      },
+    ];
+
+    const extracted = await extractSkillPageContent(topBlocks, async (id) => childrenMap[id] ?? []);
+    expect(extracted.rawMarkdown).toBe(
+      [
+        "- Parent Bullet",
+        "  - Child A",
+        "    - Grandchild A1",
+        "  - Child B",
+        "1. Parent Number",
+        "   - Sub 1",
+        "   - Sub 2",
+      ].join("\n"),
+    );
+
+    // Bounded repo cache GC: protect active repo trees/subtrees/git & fresh grace-window dirs, prune old unreferenced caches
+    const store = makeStoreService({ homeDir, configPath });
+    const repoUrl = "https://github.com/acme/demo";
+    const activeCommit = "1111111111111111111111111111111111111111";
+    const staleCommit = "2222222222222222222222222222222222222222";
+    const freshCommit = "3333333333333333333333333333333333333333";
+
+    const activeTreeKey = sha256Hex(`${repoUrl}@${activeCommit}`).slice(0, 24);
+    const staleTreeKey = sha256Hex(`${repoUrl}@${staleCommit}`).slice(0, 24);
+    const freshTreeKey = sha256Hex(`${repoUrl}@${freshCommit}`).slice(0, 24);
+    const staleSubKey = `${sha256Hex(repoUrl).slice(0, 12)}-${staleCommit.slice(0, 16)}-aaaaaaaaaaaa`;
+    const activeSubKey = `${sha256Hex(repoUrl).slice(0, 12)}-${activeCommit.slice(0, 16)}-bbbbbbbbbbbb`;
+
+    const treesRoot = nodePath.join(store.paths.reposRoot, "trees");
+    const subtreesRoot = nodePath.join(store.paths.reposRoot, "subtrees");
+    const tmpRepoRoot = nodePath.join(store.paths.reposRoot, ".tmp");
+
+    for (const p of [
+      nodePath.join(treesRoot, activeTreeKey),
+      nodePath.join(treesRoot, staleTreeKey),
+      nodePath.join(treesRoot, freshTreeKey),
+      nodePath.join(subtreesRoot, activeSubKey),
+      nodePath.join(subtreesRoot, staleSubKey),
+      nodePath.join(tmpRepoRoot, "extract-stale"),
+    ]) {
+      await fsp.mkdir(p, { recursive: true });
+    }
+
+    const nowMs = Date.now();
+    const oldTime = new Date(nowMs - 10 * 86_400_000);
+    await fsp.utimes(nodePath.join(treesRoot, staleTreeKey), oldTime, oldTime);
+    await fsp.utimes(nodePath.join(subtreesRoot, staleSubKey), oldTime, oldTime);
+    await fsp.utimes(nodePath.join(tmpRepoRoot, "extract-stale"), oldTime, oldTime);
+
+    const pruned = await Effect.runPromise(
+      store.pruneStore({
+        protectedDirs: new Set(),
+        activeRepoCommits: [{ repoUrl, commitSha: activeCommit }],
+        nowMs,
+      }),
+    );
+
+    expect(pruned.length).toBe(3);
+    const exists = (p: string) =>
+      fsp
+        .stat(p)
+        .then(() => true)
+        .catch(() => false);
+    expect(await exists(nodePath.join(treesRoot, activeTreeKey))).toBe(true);
+    expect(await exists(nodePath.join(treesRoot, freshTreeKey))).toBe(true);
+    expect(await exists(nodePath.join(treesRoot, staleTreeKey))).toBe(false);
+    expect(await exists(nodePath.join(subtreesRoot, activeSubKey))).toBe(true);
+    expect(await exists(nodePath.join(subtreesRoot, staleSubKey))).toBe(false);
+    expect(await exists(nodePath.join(tmpRepoRoot, "extract-stale"))).toBe(false);
+  });
+
+  test("7. source add --root filters dist/snapshots, source set/sync discovers missing skills & repairs sourcePath, and workdir ignores runtime secrets", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const repoUrl = "https://git.example.com/team/workos.git";
+    const c1 = "aaaa111111111111111111111111111111111111";
+    const c2 = "bbbb222222222222222222222222222222222222";
+    const enc = (s: string) => new TextEncoder().encode(s);
+
+    fakeUpstream.setRepo(repoUrl, "main", c1, [
+      {
+        path: "dist/workos-0.1.0/workos/SKILL.md",
+        bytes: enc('---\nname: "workos"\ndescription: "OLD DIST"\n---\n# Old\n'),
+        executable: false,
+      },
+      {
+        path: "skill-snapshots/use-memory/SKILL.md",
+        bytes: enc('---\nname: "use-memory"\ndescription: "SNAPSHOT"\n---\n# Snap\n'),
+        executable: false,
+      },
+      {
+        path: "skills/workos/SKILL.md",
+        bytes: enc('---\nname: "workos"\ndescription: "Canonical WorkOS"\n---\n# WorkOS\n'),
+        executable: false,
+      },
+    ]);
+
+    const added = await runWithFake(
+      addSourceCommand({
+        repoUrl,
+        name: "workos",
+        ref: "main",
+        policy: "manual",
+        rootPrefix: "skills",
+      }),
+    );
+    expect(added.registeredSkills).toEqual(["workos"]);
+
+    // Update policy and ref via source set
+    await runWithFake(
+      setSourceMetaCommand({ sourceQuery: "workos", policy: "track", ref: "main" }),
+    );
+
+    // Add a new skill on upstream commit c2 and clear sourcePath on existing workos row to test repair + discover
+    fakeUpstream.setRepo(repoUrl, "main", c2, [
+      {
+        path: "skills/workos/SKILL.md",
+        bytes: enc('---\nname: "workos"\ndescription: "Canonical WorkOS"\n---\n# WorkOS v2\n'),
+        executable: false,
+      },
+      {
+        path: "skills/mainline-guard/SKILL.md",
+        bytes: enc('---\nname: "mainline-guard"\ndescription: "Guard mainline"\n---\n# Guard\n'),
+        executable: false,
+      },
+    ]);
+    const prevWorkos = (await runWithFake(findSkillsCommand({ query: "workos" })))[0]!;
+    await runWithFake(
+      fakeNotion.toService().updateSkillProps({
+        libraryId: TEST_LIBRARY_ID,
+        skillId: prevWorkos.skillId,
+        sourcePath: "",
+      }),
+    );
+
+    const synced = await runWithFake(
+      syncSourceSkillsCommand({ sourceQuery: "workos", rootPrefix: "skills", updatePinned: true }),
+    );
+    expect(synced.commitSha).toBe(c2);
+    expect(synced.registeredSkills).toEqual(["mainline-guard"]);
+    expect(synced.repairedSourcePaths).toEqual(["workos:skills/workos"]);
+
+    // Ensure createNewSkillCommand ignores .cache / .state / .env runtime secrets
+    const secretSkillDir = nodePath.join(tmpRoot, "secret-guarded");
+    await fsp.mkdir(nodePath.join(secretSkillDir, ".cache"), { recursive: true });
+    await fsp.mkdir(nodePath.join(secretSkillDir, ".state"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(secretSkillDir, "SKILL.md"),
+      '---\nname: "secret-guarded"\ndescription: "No secrets"\n---\n# Clean\n',
+      "utf8",
+    );
+    await fsp.writeFile(nodePath.join(secretSkillDir, ".cache/token.json"), '{"tok":"x"}', "utf8");
+    await fsp.writeFile(nodePath.join(secretSkillDir, ".state/sess.json"), '{"s":"y"}', "utf8");
+    await fsp.writeFile(nodePath.join(secretSkillDir, ".env"), "SECRET=1\n", "utf8");
+    const created = await runWithFake(createNewSkillCommand({ dir: secretSkillDir }));
+    expect(created.uploadedFiles).toBe(0);
+  });
+
+  test("8. binary Base64 lossless roundtrip (PNG icon) & oversized payload guard without orphan page", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+
+    // Real PNG magic header + NUL bytes + non-UTF8 0x80..0xff bytes
+    const pngBytes = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0xff, 0xfe, 0x80, 0x99, 0x00, 0x42, 0xc3, 0x28,
+    ]);
+
+    // Verify Notion block-level Base64 serialization & extraction roundtrip
+    const blocks = binaryBase64ToBlocks(Buffer.from(pngBytes).toString("base64"));
+    const extractedPayload = await extractSupportingFileContent(
+      blocks,
+      "assets/icon.png",
+      async () => [],
+    );
+    const restoredFromBlocks = decodeSupportingFilePayload(extractedPayload);
+    expect(Array.from(restoredFromBlocks)).toEqual(Array.from(pngBytes));
+
+    // Create skill with binary PNG file and verify materialized store bytes match 100%
+    const binSkillDir = nodePath.join(tmpRoot, "pet-skill");
+    await fsp.mkdir(nodePath.join(binSkillDir, "assets"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(binSkillDir, "SKILL.md"),
+      '---\nname: "pet-skill"\ndescription: "Binary icon test"\n---\n# Pet\n',
+      "utf8",
+    );
+    await fsp.writeFile(nodePath.join(binSkillDir, "assets/icon.png"), pngBytes);
+
+    const created = await runWithFake(createNewSkillCommand({ dir: binSkillDir }));
+    expect(created.uploadedFiles).toBe(1);
+
+    const loaded = await runWithFake(loadSkillCommand({ name: "pet-skill" }));
+    const onDiskPng = new Uint8Array(
+      await fsp.readFile(nodePath.join(loaded.storeDir, "assets/icon.png")),
+    );
+    expect(sha256Hex(onDiskPng)).toBe(sha256Hex(pngBytes));
+    expect(Array.from(onDiskPng)).toEqual(Array.from(pngBytes));
+
+    // Edit -> modify binary icon -> push roundtrip
+    const edited = await runWithFake(editOrPullSkillCommand({ name: "pet-skill" }));
+    const pngBytesV2 = new Uint8Array([...pngBytes, 0xde, 0xad, 0xbe, 0xef, 0x00]);
+    await fsp.writeFile(nodePath.join(edited.workdir, "assets/icon.png"), pngBytesV2);
+    const pushed = await runWithFake(pushWorkdirCommand({ workdir: edited.workdir }));
+    expect(pushed.updatedFiles).toBe(1);
+
+    const loadedV2 = await runWithFake(loadSkillCommand({ name: "pet-skill" }));
+    const onDiskPngV2 = new Uint8Array(
+      await fsp.readFile(nodePath.join(loadedV2.storeDir, "assets/icon.png")),
+    );
+    expect(sha256Hex(onDiskPngV2)).toBe(sha256Hex(pngBytesV2));
+
+    // Oversized binary (> 200 KB) must fail cleanly BEFORE creating an orphan Notion skill page
+    const hugeDir = nodePath.join(tmpRoot, "huge-bin-skill");
+    await fsp.mkdir(hugeDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(hugeDir, "SKILL.md"),
+      '---\nname: "huge-bin-skill"\ndescription: "Too big"\n---\n# Huge\n',
+      "utf8",
+    );
+    const hugeBytes = new Uint8Array(210 * 1024);
+    hugeBytes[0] = 0x89;
+    hugeBytes[1] = 0x00;
+    hugeBytes[2] = 0xff;
+    await fsp.writeFile(nodePath.join(hugeDir, "video.bin"), hugeBytes);
+
+    const skillCountBefore = fakeNotion.skills.size;
+    await expect(runWithFake(createNewSkillCommand({ dir: hugeDir }))).rejects.toThrow(
+      /exceeds the 200 KB inline Notion limit/,
+    );
+    expect(fakeNotion.skills.size).toBe(skillCountBefore);
+  });
+
+  test("9. full draft -> tune -> pull --clean -> attach graduation & upstream apply auto-reset of Custom Main + delete tombstones", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const enc = (s: string) => new TextEncoder().encode(s);
+    const myRepo = "https://github.com/acme/my-personal-skills";
+    const c1 = "aaaa000000000000000000000000000000000001";
+    const c2 = "bbbb000000000000000000000000000000000002";
+    const c3 = "cccc000000000000000000000000000000000003";
+
+    // Seed personal repo with one existing skill so source exists
+    fakeUpstream.setRepo(myRepo, "main", c1, [
+      {
+        path: "skills/seed-sk/SKILL.md",
+        bytes: enc('---\nname: "seed-sk"\ndescription: "Seed"\n---\n# Seed\n'),
+        executable: false,
+      },
+    ]);
+    await runWithFake(addSourceCommand({ repoUrl: myRepo, name: "my-skills" }));
+
+    // 1) Create a pure Notion draft skill with old.sh
+    const draftDir = nodePath.join(tmpRoot, "draft-flow");
+    await fsp.mkdir(nodePath.join(draftDir, "scripts"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(draftDir, "SKILL.md"),
+      '---\nname: "flow-guard"\ndescription: "Draft flow"\n---\n\n# Flow v1\n',
+      "utf8",
+    );
+    await fsp.writeFile(nodePath.join(draftDir, "scripts/old.sh"), "#!/bin/sh\necho old\n", "utf8");
+    const draftCreated = await runWithFake(
+      createNewSkillCommand({ dir: draftDir, defaultContext: true, scenes: ["workflow"] }),
+    );
+
+    // 2) Tune in Notion: rename old.sh -> new.sh & refine SKILL.md
+    const w1 = await runWithFake(editOrPullSkillCommand({ name: "flow-guard" }));
+    await moveToSystemTrash(nodePath.join(w1.workdir, "scripts/old.sh"));
+    await fsp.writeFile(
+      nodePath.join(w1.workdir, "scripts/new.sh"),
+      "#!/bin/sh\necho tuned\n",
+      "utf8",
+    );
+    await fsp.chmod(nodePath.join(w1.workdir, "scripts/new.sh"), 0o755);
+    await fsp.writeFile(
+      nodePath.join(w1.workdir, "SKILL.md"),
+      '---\nname: "flow-guard"\ndescription: "Draft flow"\n---\n\n# Flow Tuned\n',
+      "utf8",
+    );
+    await runWithFake(pushWorkdirCommand({ workdir: w1.workdir }));
+
+    // 3) Export clean tree into a simulated Git repo directory (pre-populated with a stale file to verify cleanup & no .ntn-skill.json)
+    const gitSubdir = nodePath.join(tmpRoot, "git-checkout", "skills", "flow-guard");
+    await fsp.mkdir(nodePath.join(gitSubdir, "scripts"), { recursive: true });
+    await fsp.writeFile(nodePath.join(gitSubdir, "scripts/stale.sh"), "stale", "utf8");
+    const cleanRes = await runWithFake(
+      editOrPullSkillCommand({ name: "flow-guard", targetDir: gitSubdir, clean: true }),
+    );
+    expect(cleanRes.removedStaleFiles).toBe(1);
+    expect(
+      await fsp
+        .stat(nodePath.join(gitSubdir, ".ntn-skill.json"))
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(false);
+    expect(
+      await fsp
+        .stat(nodePath.join(gitSubdir, "scripts/stale.sh"))
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(false);
+
+    // Commit clean tree into myRepo @ c2 and run `attach`!
+    const committedMain = await fsp.readFile(nodePath.join(gitSubdir, "SKILL.md"));
+    const committedScript = await fsp.readFile(nodePath.join(gitSubdir, "scripts/new.sh"));
+    fakeUpstream.setRepo(myRepo, "main", c2, [
+      {
+        path: "skills/seed-sk/SKILL.md",
+        bytes: enc('---\nname: "seed-sk"\ndescription: "Seed"\n---\n# Seed\n'),
+        executable: false,
+      },
+      {
+        path: "skills/flow-guard/SKILL.md",
+        bytes: new Uint8Array(committedMain),
+        executable: false,
+      },
+      {
+        path: "skills/flow-guard/scripts/new.sh",
+        bytes: new Uint8Array(committedScript),
+        executable: true,
+      },
+    ]);
+
+    const attached = await runWithFake(
+      attachSkillCommand({ name: "flow-guard", sourceQuery: "my-skills" }),
+    );
+    expect(attached.skillId).toBe(draftCreated.skillId); // Preserved exact Skill ID!
+    expect(attached.sourcePath).toBe("skills/flow-guard");
+    expect(attached.archivedFiles).toBe(1);
+    expect(attached.remainingOverrides).toBe(0);
+    expect(attached.customMain).toBe(false);
+
+    const afterAttach = (await runWithFake(findSkillsCommand({ query: "flow-guard" })))[0]!;
+    expect(afterAttach.visibility).toBe("always");
+    expect(afterAttach.scenes).toEqual(["workflow"]);
+    expect(afterAttach.overlays).toHaveLength(0);
+
+    // 4) Patch an upstream-backed skill via Overlay (Custom Main + delete scripts/new.sh + add scripts/v2.sh), then merge into Git c3 -> upstream apply auto-clears ALL!
+    const w2 = await runWithFake(editOrPullSkillCommand({ name: "flow-guard" }));
+    await moveToSystemTrash(nodePath.join(w2.workdir, "scripts/new.sh"));
+    await fsp.writeFile(nodePath.join(w2.workdir, "scripts/v2.sh"), "#!/bin/sh\necho v2\n", "utf8");
+    await fsp.writeFile(
+      nodePath.join(w2.workdir, "SKILL.md"),
+      '---\nname: "flow-guard"\ndescription: "Draft flow"\n---\n\n# Flow V2 Overlay\n',
+      "utf8",
+    );
+    await runWithFake(pushWorkdirCommand({ workdir: w2.workdir }));
+
+    const patchedEntry = (await runWithFake(findSkillsCommand({ query: "flow-guard" })))[0]!;
+    expect(patchedEntry.customMain).toBe(true);
+    expect(patchedEntry.overlays).toHaveLength(2); // 1 delete + 1 override
+
+    // Export patched tree cleanly and commit to Git c3
+    await runWithFake(
+      editOrPullSkillCommand({ name: "flow-guard", targetDir: gitSubdir, clean: true }),
+    );
+    fakeUpstream.setRepo(myRepo, "main", c3, [
+      {
+        path: "skills/seed-sk/SKILL.md",
+        bytes: enc('---\nname: "seed-sk"\ndescription: "Seed"\n---\n# Seed\n'),
+        executable: false,
+      },
+      {
+        path: "skills/flow-guard/SKILL.md",
+        bytes: new Uint8Array(await fsp.readFile(nodePath.join(gitSubdir, "SKILL.md"))),
+        executable: false,
+      },
+      {
+        path: "skills/flow-guard/scripts/v2.sh",
+        bytes: new Uint8Array(await fsp.readFile(nodePath.join(gitSubdir, "scripts/v2.sh"))),
+        executable: true,
+      },
+    ]);
+
+    const applyC3 = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+    expect(applyC3.applied).toBe(1);
+
+    const convergedEntry = (await runWithFake(findSkillsCommand({ query: "flow-guard" })))[0]!;
+    expect(convergedEntry.customMain).toBe(false); // Auto-reset back to false!
+    expect(convergedEntry.overlays).toHaveLength(0); // Both override & delete tombstone auto-archived!
+  });
+
+  test("10. bootstrapLibrary creates 3 tables idempotently on blank page, init supports custom exports/profiles, and doctor diagnoses health & foreign conflicts", async () => {
+    const blankRoot = "00000000-0000-4000-8000-000000000098";
+
+    // --no-create fails on blank page
+    await expect(
+      runWithFake(
+        initLibraryCommand({
+          rootPageId: blankRoot,
+          createMissingTables: false,
+        }),
+      ),
+    ).rejects.toThrow();
+
+    // Default init bootstraps all 3 tables on blank page + custom export dir & profile
+    const customExport = nodePath.join(tmpRoot, "custom-agent-skills");
+    const first = await runWithFake(
+      initLibraryCommand({
+        rootPageId: blankRoot,
+        exportDirs: [customExport],
+        profiles: ["default", "work"],
+      }),
+    );
+    expect(first.createdTables).toEqual(["sources", "skills", "files"]);
+    expect(first.exports).toHaveLength(1);
+    expect(first.exports[0]?.dir).toBe(customExport);
+    expect(first.exports[0]?.profiles).toEqual(["default", "work"]);
+
+    // Second init on the same page is idempotent (0 newly created tables)
+    const second = await runWithFake(
+      initLibraryCommand({
+        rootPageId: blankRoot,
+      }),
+    );
+    expect(second.createdTables).toEqual([]);
+    expect(second.binding).toEqual(first.binding);
+
+    // Sync & doctor healthy check
+    const prevNotion = process.env.NOTION_TOKEN;
+    process.env.NOTION_TOKEN = "ntn_fake_test_token";
+    try {
+      await runWithFake(syncCommand({ libraryId: blankRoot, full: true, dedupeWindowMs: 0 }));
+      await fsp.mkdir(customExport, { recursive: true });
+      const healthy = await runWithFake(doctorCommand({ libraryId: blankRoot }));
+      expect(healthy.ok).toBe(true);
+      expect(healthy.checks.find((c) => c.name === "notion_connection")?.status).toBe("pass");
+      expect(healthy.checks.find((c) => c.name === `export:${customExport}`)?.status).toBe("pass");
+
+      // Drop a non-managed directory into customExport -> doctor warns instead of failing silently
+      await fsp.mkdir(nodePath.join(customExport, "legacy-local-skill"), { recursive: true });
+      const withForeign = await runWithFake(doctorCommand({ libraryId: blankRoot }));
+      expect(withForeign.ok).toBe(true);
+      const expCheck = withForeign.checks.find((c) => c.name === `export:${customExport}`);
+      expect(expCheck?.status).toBe("warn");
+      expect(expCheck?.detail).toContain("legacy-local-skill");
+    } finally {
+      if (prevNotion === undefined) Reflect.deleteProperty(process.env, "NOTION_TOKEN");
+      else process.env.NOTION_TOKEN = prevNotion;
+    }
+  });
+
+  test("11. Visibility (always | discoverable | manual), auto-synthesized skill-catalog router, static manifest.json, and status governance report", async () => {
+    const exportDir = nodePath.join(tmpRoot, "vis-export");
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    // 1) Create an `always` skill, two `discoverable` skills (one strategy router + one ops skill with Requires), and one `manual` skill
+    const makeLocal = async (sub: string, name: string, desc: string) => {
+      const d = nodePath.join(tmpRoot, sub);
+      await fsp.mkdir(d, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(d, "SKILL.md"),
+        `---\nname: "${name}"\ndescription: "${desc}"\n---\n\n# ${name}\n`,
+        "utf8",
+      );
+      return d;
+    };
+
+    const dirAlways = await makeLocal("v-always", "core-always", "Always loaded daily skill");
+    const dirRouter = await makeLocal("v-router", "lark-domain-router", "Strategy router for Lark");
+    const dirDisc = await makeLocal("v-disc", "lark-sheet-helper", "Spreadsheet specialist");
+    const dirManual = await makeLocal("v-manual", "obscure-game-shader", "Rare manual-only skill");
+
+    await runWithFake(createNewSkillCommand({ dir: dirAlways, visibility: "always" }));
+    await runWithFake(
+      createNewSkillCommand({
+        dir: dirRouter,
+        visibility: "discoverable",
+        kind: "router",
+        scenes: ["collab"],
+      }),
+    );
+    await runWithFake(
+      createNewSkillCommand({
+        dir: dirDisc,
+        visibility: "discoverable",
+        scenes: ["collab"],
+      }),
+    );
+    await runWithFake(
+      setSkillMetaCommand({
+        name: "lark-sheet-helper",
+        requireNames: ["core-always"],
+      }),
+    );
+    await runWithFake(
+      createNewSkillCommand({
+        dir: dirManual,
+        visibility: "manual",
+        scenes: ["gamedev"],
+      }),
+    );
+
+    // 2) Export dir must contain ONLY `core-always` + auto-synthesized `skill-catalog` (NOT individual discoverable/manual symlinks!)
+    const exported = (await fsp.readdir(exportDir)).sort();
+    expect(exported).toEqual(["core-always", "skill-catalog"]);
+
+    const catalogMain = await fsp.readFile(
+      nodePath.join(exportDir, "skill-catalog", "SKILL.md"),
+      "utf8",
+    );
+    expect(catalogMain).toContain("2 Discoverable Skills");
+    expect(catalogMain).toContain("Domain Strategy Routers");
+    expect(catalogMain).toContain("lark-domain-router");
+    expect(catalogMain).not.toContain("obscure-game-shader"); // manual stays out of router noise!
+
+    const collabRef = await fsp.readFile(
+      nodePath.join(exportDir, "skill-catalog", "references", "collab.md"),
+      "utf8",
+    );
+    // Strategy router sorted first, and Requires rendered clearly
+    expect(collabRef.indexOf("lark-domain-router")).toBeLessThan(
+      collabRef.indexOf("lark-sheet-helper"),
+    );
+    expect(collabRef).toContain("Requires: `core-always`");
+
+    // 3) Static manifest.json written cleanly with exact visibility & router metadata
+    const manifestPath = nodePath.join(homeDir, "manifest.json");
+    const manifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+    expect(manifest.schemaVersion).toBe(2);
+    expect(manifest.counts).toEqual({
+      total: 4,
+      always: 1,
+      discoverable: 2,
+      manual: 1,
+      routers: 1,
+    });
+    expect(manifest.exports[0]?.routerSkill).toBe("skill-catalog");
+
+    // 4) On-demand load records usage telemetry and `statusCommand` surfaces drafts + hot loads
+    await runWithFake(loadSkillCommand({ name: "obscure-game-shader" }));
+    await runWithFake(loadSkillCommand({ name: "obscure-game-shader" }));
+    const st = await runWithFake(statusCommand({ days: 7 }));
+    expect(st.counts).toEqual({
+      sources: 0,
+      totalEnabled: 4,
+      always: 1,
+      discoverable: 2,
+      manual: 1,
+      routers: 1,
+    });
+    expect(st.drafts.total).toBe(4);
+    expect(st.topOnDemandLoads[0]?.skillName).toBe("obscure-game-shader");
+    expect(st.topOnDemandLoads[0]?.loads).toBe(2);
+    expect(st.topOnDemandLoads[0]?.visibility).toBe("manual");
+  });
+
+  test("12. init defaults to prefetch=discoverable, source add supports --visibility/--scenes, and set supports multi-skill & --source batch updates", async () => {
+    const expDir = nodePath.join(tmpRoot, "batch-export");
+    const initRes = await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [expDir],
+      }),
+    );
+    expect(initRes.exports).toHaveLength(1);
+
+    const repoUrl = "https://github.com/acme/my-skills-demo.git";
+    const sha = "abababababababababababababababababababab";
+    fakeUpstream.setRepo(repoUrl, "main", sha, [
+      {
+        path: "skills/s1/SKILL.md",
+        bytes: new TextEncoder().encode('---\nname: "s1"\ndescription: "Skill 1"\n---\n\n# S1\n'),
+        executable: false,
+      },
+      {
+        path: "skills/s2/SKILL.md",
+        bytes: new TextEncoder().encode('---\nname: "s2"\ndescription: "Skill 2"\n---\n\n# S2\n'),
+        executable: false,
+      },
+      {
+        path: "skills/r1/SKILL.md",
+        bytes: new TextEncoder().encode('---\nname: "r1"\ndescription: "Router 1"\n---\n\n# R1\n'),
+        executable: false,
+      },
+    ]);
+
+    const added = await runWithFake(
+      addSourceCommand({
+        repoUrl,
+        name: "my-skills-demo",
+        visibility: "discoverable",
+        scenes: ["ops"],
+      }),
+    );
+    expect(added.registeredSkills.sort()).toEqual(["r1", "s1", "s2"]);
+
+    // Because init defaulted to prefetch="discoverable", skill-catalog is immediately synthesized AND all 3 have ready store paths!
+    const expEntries1 = await fsp.readdir(expDir);
+    expect(expEntries1).toEqual(["skill-catalog"]);
+    const opsRef = await fsp.readFile(
+      nodePath.join(expDir, "skill-catalog/references/ops.md"),
+      "utf8",
+    );
+    expect(opsRef).toContain("Entry: Read `");
+
+    // Batch promote s1 & r1 to always, mark r1 as router, and batch add scene 'automation' to entire source
+    const batch1 = await runWithFake(
+      setSkillMetaCommand({
+        names: ["s1", "r1"],
+        visibility: "always",
+      }),
+    );
+    expect(batch1.updatedSkills).toEqual(["r1", "s1"]);
+
+    await runWithFake(setSkillMetaCommand({ name: "r1", kind: "router" }));
+    const batchSrc = await runWithFake(
+      setSkillMetaCommand({
+        sourceQuery: "my-skills-demo",
+        addScenes: ["automation"],
+      }),
+    );
+    expect(batchSrc.updatedSkills).toEqual(["r1", "s1", "s2"]);
+
+    const expEntries2 = (await fsp.readdir(expDir)).sort();
+    expect(expEntries2).toEqual(["r1", "s1", "skill-catalog"]);
+  });
+
+  test("13. in-place local incubation inside export dir (~/.agents/skills/<temp>) seamlessly adopts into Notion as always symlink or discoverable catalog entry", async () => {
+    const expDir = nodePath.join(tmpRoot, "incubate-export");
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [expDir],
+      }),
+    );
+
+    const incAlwaysDir = nodePath.join(expDir, "local-proto-always");
+    await fsp.mkdir(nodePath.join(incAlwaysDir, "scripts"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(incAlwaysDir, "SKILL.md"),
+      '---\nname: "local-proto-always"\ndescription: "Incubated locally then promoted to always"\n---\n\n# Local Proto Always\n',
+    );
+    await fsp.writeFile(
+      nodePath.join(incAlwaysDir, "scripts/check.sh"),
+      "#!/usr/bin/env bash\necho ok\n",
+      { mode: 0o755 },
+    );
+
+    // Background sync during local incubation leaves the plain directory untouched AND surfaces it in localPending!
+    const syncDuringInc = await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+    expect((await fsp.lstat(incAlwaysDir)).isSymbolicLink()).toBe(false);
+    expect(syncDuringInc.pulled).toEqual({ added: [], updated: [], removed: [] });
+    expect(syncDuringInc.localPending.unmanagedLocalSkills.map((u) => u.name)).toEqual([
+      "local-proto-always",
+    ]);
+
+    // Promote to Notion as `always` -> adopts in-place without ConflictError and turns into a managed symlink!
+    const adoptedA = await runWithFake(
+      createNewSkillCommand({
+        dir: incAlwaysDir,
+        visibility: "always",
+        scenes: ["ops"],
+      }),
+    );
+    expect(adoptedA.adoptedSourceDir).toBe(true);
+    expect(adoptedA.uploadedFiles).toBe(1);
+    expect((await fsp.lstat(incAlwaysDir)).isSymbolicLink()).toBe(true);
+    expect(await fsp.readFile(nodePath.join(incAlwaysDir, "scripts/check.sh"), "utf8")).toContain(
+      "echo ok",
+    );
+
+    // Case B: Incubate plain unmanaged skill folder inside expDir, then adopt as `discoverable` -> moves plain dir to Trash & enters skill-catalog!
+    const incDiscDir = nodePath.join(expDir, "local-proto-disc");
+    await fsp.mkdir(incDiscDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(incDiscDir, "SKILL.md"),
+      '---\nname: "local-proto-disc"\ndescription: "Incubated locally then adopted as discoverable"\n---\n\n# Local Proto Discoverable\n',
+    );
+    const adoptedB = await runWithFake(
+      createNewSkillCommand({
+        dir: incDiscDir,
+        visibility: "discoverable",
+        scenes: ["coding"],
+      }),
+    );
+    expect(adoptedB.adoptedSourceDir).toBe(true);
+    expect(await fsp.lstat(incDiscDir).catch(() => null)).toBeNull();
+    const codingCatalog = await fsp.readFile(
+      nodePath.join(expDir, "skill-catalog/references/coding.md"),
+      "utf8",
+    );
+    expect(codingCatalog).toContain("local-proto-disc");
+
+    await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(nodePath.dirname(configPath), "credentials.env"),
+      "NOTION_TOKEN=ntn_test_token\n",
+      { mode: 0o600 },
+    );
+    // Open an edit workdir without pushing -> sync surfaces it in localPending.openWorkdirs; steady sync reports pulled=empty
+    const openWork = await runWithFake(editOrPullSkillCommand({ name: "local-proto-always" }));
+    const syncWithOpenWork = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+    expect(syncWithOpenWork.pulled).toEqual({ added: [], updated: [], removed: [] });
+    expect(syncWithOpenWork.localPending.unmanagedLocalSkills).toEqual([]);
+    expect(syncWithOpenWork.localPending.openWorkdirs.map((w) => w.skillName)).toEqual([
+      "local-proto-always",
+    ]);
+    await moveToSystemTrash(openWork.workdir);
+
+    const doc = await runWithFake(doctorCommand({}));
+    const expCheck = doc.checks.find((c) => c.name.startsWith("export:"));
+    expect(expCheck?.status).toBe("pass");
+  });
+
+  test("14. Grok Box style ${HOME}/agent-data/workflows:copy + ~/.agents/skills:symlink dual export targets, literal ${HOME} expansion, and doctor managed-copy recognition", async () => {
+    const prevHome = process.env.HOME;
+    process.env.HOME = tmpRoot;
+    try {
+      const initRes = await runWithFake(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: ["~/.agents/skills:symlink", "${HOME}/agent-data/workflows:copy"],
+        }),
+      );
+      expect(initRes.exports).toEqual([
+        { dir: "~/.agents/skills", profiles: ["default"], default_only: true, mode: "symlink" },
+        {
+          dir: "${HOME}/agent-data/workflows",
+          profiles: ["default"],
+          default_only: true,
+          mode: "copy",
+        },
+      ]);
+
+      const workflowsDir = nodePath.join(tmpRoot, "agent-data/workflows");
+      const agentsDir = nodePath.join(tmpRoot, ".agents/skills");
+
+      // Incubate a temporary workflow directly inside ${HOME}/agent-data/workflows/<name> and adopt into Notion!
+      const localWf = nodePath.join(workflowsDir, "box-daily-check");
+      await fsp.mkdir(localWf, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(localWf, "SKILL.md"),
+        '---\nname: "box-daily-check"\ndescription: "Grok box daily check"\n---\n\n# Box Daily Check\n',
+      );
+      const adopted = await runWithFake(
+        createNewSkillCommand({
+          dir: localWf,
+          visibility: "always",
+          scenes: ["ops"],
+        }),
+      );
+      expect(adopted.adoptedSourceDir).toBe(true);
+
+      // Add one discoverable skill -> verify skill-catalog is materialized as a REAL directory in workflowsDir (copy) and symlink in agentsDir!
+      const discSrc = nodePath.join(tmpRoot, "disc-src");
+      await fsp.mkdir(discSrc, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(discSrc, "SKILL.md"),
+        '---\nname: "box-hidden-ops"\ndescription: "On-demand ops skill"\n---\n\n# Box Hidden Ops\n',
+      );
+      await runWithFake(
+        createNewSkillCommand({
+          dir: discSrc,
+          visibility: "discoverable",
+          scenes: ["ops"],
+          adopt: true,
+        }),
+      );
+
+      // Verify ~/.agents/skills has symlinks while ${HOME}/agent-data/workflows has physical copy directories!
+      expect((await fsp.lstat(nodePath.join(agentsDir, "box-daily-check"))).isSymbolicLink()).toBe(
+        true,
+      );
+      expect(
+        (await fsp.lstat(nodePath.join(workflowsDir, "box-daily-check"))).isSymbolicLink(),
+      ).toBe(false);
+      expect((await fsp.lstat(nodePath.join(workflowsDir, "box-daily-check"))).isDirectory()).toBe(
+        true,
+      );
+      expect((await fsp.lstat(nodePath.join(workflowsDir, "skill-catalog"))).isSymbolicLink()).toBe(
+        false,
+      );
+      expect(
+        await fsp.readFile(nodePath.join(workflowsDir, "skill-catalog/references/ops.md"), "utf8"),
+      ).toContain("box-hidden-ops");
+
+      // Doctor recognizes both symlink surface AND managed-copy surface as 100% clean `pass`!
+      await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(nodePath.dirname(configPath), "credentials.env"),
+        "NOTION_TOKEN=ntn_test_token\n",
+        { mode: 0o600 },
+      );
+      const doc = await runWithFake(doctorCommand({}));
+      const expChecks = doc.checks.filter((c) => c.name.startsWith("export:"));
+      expect(expChecks).toHaveLength(2);
+      expect(expChecks.every((c) => c.status === "pass")).toBe(true);
+    } finally {
+      if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+      else process.env.HOME = prevHome;
+    }
+  });
+
+  test("15. XDG_DATA_HOME and XDG_CONFIG_HOME act as native defaults for store/config/credentials without custom NTN_SKILLS_* vars", async () => {
+    const prevXdgData = process.env.XDG_DATA_HOME;
+    const prevXdgCfg = process.env.XDG_CONFIG_HOME;
+    const prevNtnHome = process.env.NTN_SKILLS_HOME;
+    const prevNtnCfg = process.env.NTN_SKILLS_CONFIG;
+
+    const customXdgData = nodePath.join(tmpRoot, "xdg-data");
+    const customXdgCfg = nodePath.join(tmpRoot, "xdg-config");
+    process.env.XDG_DATA_HOME = customXdgData;
+    process.env.XDG_CONFIG_HOME = customXdgCfg;
+    Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+    Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+
+    try {
+      const paths = resolveStorePaths();
+      expect(paths.homeDir).toBe(nodePath.join(customXdgData, "ntn-skills"));
+      expect(paths.configPath).toBe(nodePath.join(customXdgCfg, "ntn-skills", "config.json"));
+      expect(paths.manifestPath).toBe(nodePath.join(customXdgData, "ntn-skills", "manifest.json"));
+
+      const xdgLayer = makeCoreFakeLayer({
+        homeDir: paths.homeDir,
+        configPath: paths.configPath,
+        fakeNotion,
+        fakeUpstream,
+      });
+
+      const expDir = nodePath.join(tmpRoot, "xdg-exports");
+      await Effect.runPromise(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: ["${XDG_DATA_HOME}/custom-skills", expDir],
+        }).pipe(Effect.provide(xdgLayer)),
+      );
+
+      const writtenCfg = JSON.parse(await fsp.readFile(paths.configPath, "utf8"));
+      expect(writtenCfg.default_library).toBe(TEST_LIBRARY_ID);
+      expect((await fsp.stat(nodePath.join(customXdgData, "custom-skills"))).isDirectory()).toBe(
+        true,
+      );
+    } finally {
+      if (prevXdgData === undefined) Reflect.deleteProperty(process.env, "XDG_DATA_HOME");
+      else process.env.XDG_DATA_HOME = prevXdgData;
+      if (prevXdgCfg === undefined) Reflect.deleteProperty(process.env, "XDG_CONFIG_HOME");
+      else process.env.XDG_CONFIG_HOME = prevXdgCfg;
+      if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+      else process.env.NTN_SKILLS_HOME = prevNtnHome;
+      if (prevNtnCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+      else process.env.NTN_SKILLS_CONFIG = prevNtnCfg;
+    }
+  });
+
+  test("16. Legacy stale Files.SHA256 property does not trigger false remote drift when decoded remote bytes match baseline, while real remote edits still block push", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const srcDir = nodePath.join(tmpRoot, "legacy-skill-src");
+    await fsp.mkdir(nodePath.join(srcDir, "references"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(srcDir, "SKILL.md"),
+      [
+        "---",
+        "name: legacy-hash-skill",
+        "description: Skill with legacy file sha256 property",
+        "---",
+        "",
+        "# Legacy Skill",
+        "",
+      ].join("\n"),
+    );
+    await fsp.writeFile(
+      nodePath.join(srcDir, "references", "checklist.md"),
+      "# Checklist v1\n- item a\n",
+    );
+
+    await runWithFake(
+      createNewSkillCommand({
+        dir: srcDir,
+        visibility: "always",
+        adopt: false,
+      }),
+    );
+
+    // Simulate a V1-migrated Files row where the Notion SHA256 text property holds a stale hash,
+    // while the actual Notion page body blocks still decode to "# Checklist v1\n- item a\n".
+    const fileRec = [...fakeNotion.files.values()].find(
+      (f) => f.path === "references/checklist.md",
+    );
+    expect(fileRec).toBeDefined();
+    if (!fileRec) throw new Error("Expected supporting file record");
+    fakeNotion.files.set(fileRec.id, {
+      ...fileRec,
+      sha256: "832626ea00000000000000000000000000000000000000000000000000000000",
+    });
+
+    await runWithFake(syncCommand({ full: true }));
+    const editRes = await runWithFake(editOrPullSkillCommand({ name: "legacy-hash-skill" }));
+    await fsp.writeFile(
+      nodePath.join(editRes.workdir, "references", "checklist.md"),
+      "# Checklist v2\n- item a\n- item b\n",
+    );
+
+    // Remote diff verifies decoded remote bytes against baseline -> 0 false drift!
+    const diffClean = await runWithFake(
+      diffWorkdirCommand({ workdir: editRes.workdir, remote: true }),
+    );
+    expect(diffClean.remoteDrifted).toBe(false);
+
+    // Push succeeds without --force and self-heals the Notion Files.SHA256 property!
+    const pushRes = await runWithFake(pushWorkdirCommand({ workdir: editRes.workdir }));
+    expect(pushRes.updatedFiles).toBe(1);
+    expect(pushRes.workdirCleaned).toBe(true);
+    const healedRec = fakeNotion.files.get(fileRec.id);
+    expect(healedRec?.sha256).toBe(sha256Hex("# Checklist v2\n- item a\n- item b\n"));
+
+    // Conversely, if someone genuinely edits the remote file body after baseline, push is blocked!
+    const editRes2 = await runWithFake(editOrPullSkillCommand({ name: "legacy-hash-skill" }));
+    await fsp.writeFile(
+      nodePath.join(editRes2.workdir, "references", "checklist.md"),
+      "# Checklist v3 (local)\n",
+    );
+    fakeNotion.fileBodies.set(fileRec.id, "```markdown\n# Concurrent remote change\n```");
+    fakeNotion.files.set(fileRec.id, {
+      ...(fakeNotion.files.get(fileRec.id) ?? fileRec),
+      sha256: sha256Hex("# Concurrent remote change\n"),
+    });
+
+    const diffDrifted = await runWithFake(
+      diffWorkdirCommand({ workdir: editRes2.workdir, remote: true }),
+    );
+    expect(diffDrifted.remoteDrifted).toBe(true);
+    await expect(runWithFake(pushWorkdirCommand({ workdir: editRes2.workdir }))).rejects.toThrow(
+      /drifted since edit baseline/,
+    );
+  });
+});

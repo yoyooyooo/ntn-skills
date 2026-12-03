@@ -1,0 +1,1653 @@
+import { NodeServices } from "@effect/platform-node";
+import {
+  ConfigError,
+  type ConfigFile,
+  ConflictError,
+  type ExportMode,
+  type ScheduleExportTarget,
+  type ScheduledJobKind,
+  type SkillKind,
+  type SkillVisibility,
+  StoreError,
+  StorePort,
+  type SyncReport,
+  type UpstreamBatchReport,
+  abortWorkdirCommand,
+  addSourceCommand,
+  attachSkillCommand,
+  classifyErrorExitCode,
+  cleanWorkdirsCommand,
+  createNewSkillCommand,
+  detachSkillCommand,
+  diffWorkdirCommand,
+  doctorCommand,
+  editOrPullSkillCommand,
+  exportCommand,
+  exportScheduleTemplateCommand,
+  findSkillsCommand,
+  initLibraryCommand,
+  installScheduleCommand,
+  listSourcesCommand,
+  listWorkdirsCommand,
+  loadSkillCommand,
+  makeCoreLiveLayer,
+  pushWorkdirCommand,
+  removeSkillCommand,
+  resetOverlayCommand,
+  runScheduledJobCommand,
+  setSkillMetaCommand,
+  setSourceMetaCommand,
+  statusCommand,
+  statusScheduleCommand,
+  summarizeTelemetry,
+  syncCommand,
+  syncSourceSkillsCommand,
+  uninstallScheduleCommand,
+  upstreamCheckOrApplyCommand,
+} from "@ntn-skills/core";
+import { Console, Effect, Layer, Option } from "effect";
+import { Argument, Command, Flag } from "effect/cli";
+import { installBundledSkill, readBundledSkill, uninstallBundledSkill } from "./bundled-skill.js";
+
+function splitMulti(values: ReadonlyArray<string>): string[] {
+  return values
+    .flatMap((v) => v.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function printOut(asJson: boolean, jsonPayload: unknown, humanText: string): Effect.Effect<void> {
+  return Console.log(asJson ? JSON.stringify(jsonPayload, null, 2) : humanText);
+}
+
+const jsonFlag = Flag.Boolean("json").pipe(
+  Flag.withDescription("Output machine-readable JSON"),
+  Flag.withDefault(false),
+);
+
+const libraryFlag = Flag.String("library").pipe(
+  Flag.withDescription("Override target Notion Library root page UUID"),
+  Flag.optional,
+);
+
+const DEFAULT_SELF_SKILL_REPO = "https://github.com/yoyooyooo/ntn-skills.git";
+
+// 1. init
+const initCmd = Command.make(
+  "init",
+  {
+    root: Flag.String("root").pipe(
+      Flag.withDescription(
+        "Notion Skills Library root page UUID or URL (optional if default_library is already set in XDG config or NTN_SKILLS_LIBRARY)",
+      ),
+      Flag.optional,
+    ),
+    exportDirs: Flag.String("export").pipe(
+      Flag.withDescription(
+        "Export directory (repeatable or comma-separated; append :copy or :symlink per target, e.g. '${HOME}/agent-data/workflows:copy')",
+      ),
+      Flag.atLeast(0),
+    ),
+    mode: Flag.Literals("mode", ["symlink", "copy"]).pipe(
+      Flag.withDescription(
+        "Default export mode for targets without explicit :copy/:symlink suffix (default: symlink; use copy for Grok Box workflows)",
+      ),
+      Flag.optional,
+    ),
+    profiles: Flag.String("profile").pipe(
+      Flag.withDescription(
+        "Machine profile filter (repeatable or comma-separated, e.g. default,work)",
+      ),
+      Flag.atLeast(0),
+    ),
+    prefetch: Flag.Literals("prefetch", ["exports-only", "discoverable", "all-profiles"]).pipe(
+      Flag.withDescription(
+        "Local store prefetch policy (default: discoverable so skill-catalog entries have ready local paths)",
+      ),
+      Flag.optional,
+    ),
+    noDefaultExports: Flag.Boolean("no-default-exports").pipe(
+      Flag.withDescription("Do not add default ~/.agents/skills export target"),
+      Flag.withDefault(false),
+    ),
+    noCreate: Flag.Boolean("no-create").pipe(
+      Flag.withDescription(
+        "Only discover existing 3 tables; fail instead of creating missing tables",
+      ),
+      Flag.withDefault(false),
+    ),
+    noSeedSelf: Flag.Boolean("no-seed-self").pipe(
+      Flag.withDescription(
+        "Skip linking the built-in ntn-skills guide into configured export directories",
+      ),
+      Flag.withDefault(false),
+    ),
+    noSync: Flag.Boolean("no-sync").pipe(
+      Flag.withDescription("Skip running initial full sync after writing config.json"),
+      Flag.withDefault(false),
+    ),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const storeForInit = yield* StorePort;
+      const existingCfg = yield* storeForInit
+        .readConfig()
+        .pipe(Effect.catchTag("ConfigError", () => Effect.succeed(null)));
+      const rootArg =
+        Option.getOrUndefined(cfg.root)?.trim() ||
+        process.env.NTN_SKILLS_LIBRARY?.trim() ||
+        existingCfg?.default_library?.trim() ||
+        "";
+      if (!rootArg) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Missing Notion root page. Pass --root <notion-page-url> or set default_library in ${storeForInit.paths.configPath}.`,
+          }),
+        );
+      }
+      const exportList = splitMulti(cfg.exportDirs);
+      const profileList = splitMulti(cfg.profiles);
+      const modeOpt: ExportMode | undefined = Option.getOrUndefined(cfg.mode);
+      const prefOpt: ConfigFile["prefetch"] | undefined = Option.getOrUndefined(cfg.prefetch);
+      const res = yield* initLibraryCommand({
+        rootPageId: rootArg,
+        setDefault: true,
+        addDefaultExports: !cfg.noDefaultExports,
+        ...(exportList.length > 0 ? { exportDirs: exportList } : {}),
+        ...(modeOpt ? { exportMode: modeOpt } : {}),
+        ...(profileList.length > 0 ? { profiles: profileList } : {}),
+        ...(prefOpt ? { prefetch: prefOpt } : {}),
+        createMissingTables: !cfg.noCreate,
+      });
+
+      const warnings: string[] = [];
+      let seededSelf = false;
+      let syncedSummary: {
+        readonly catalogCount: number;
+        readonly materializedCount: number;
+        readonly exportedCount: number;
+      } | null = null;
+
+      if (!cfg.noSync) {
+        const firstSync = yield* syncCommand({
+          libraryId: res.libraryId,
+          full: true,
+          dedupeWindowMs: 0,
+        }).pipe(Effect.result);
+        if (firstSync._tag === "Success") {
+          syncedSummary = {
+            catalogCount: firstSync.success.catalogCount,
+            materializedCount: firstSync.success.materializedCount,
+            exportedCount: firstSync.success.exportedCount,
+          };
+          warnings.push(...firstSync.success.warnings);
+        } else {
+          const err = firstSync.failure;
+          const msg =
+            err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
+          warnings.push(`Initial sync skipped/partial: ${msg}`);
+        }
+      }
+
+      if (!cfg.noSeedSelf && res.exports.length > 0) {
+        const store = yield* StorePort;
+        for (const exp of res.exports) {
+          const linkRes = yield* Effect.tryPromise(() =>
+            installBundledSkill({
+              destDir: exp.dir,
+              storeRoot: store.paths.storeRoot,
+              mode: exp.mode,
+            }),
+          ).pipe(Effect.result);
+          if (linkRes._tag === "Success") {
+            seededSelf = true;
+          }
+        }
+      }
+
+      const payload = {
+        ...res,
+        seededSelf,
+        synced: syncedSummary,
+        warnings,
+      };
+      const lines = [
+        `Initialized library ${res.libraryId}`,
+        `  config:     ${res.configPath}`,
+        `  sources_ds: ${res.binding.sources_ds}`,
+        `  skills_ds:  ${res.binding.skills_ds}`,
+        `  files_ds:   ${res.binding.files_ds}`,
+        `  created:    ${res.createdTables.length > 0 ? res.createdTables.join(", ") : "(existing 3 tables bound)"}`,
+        `  exports:    ${res.exports.length > 0 ? res.exports.map((e) => e.dir).join(", ") : "(none)"}`,
+        ...(seededSelf
+          ? ["  seeded:     ntn-skills management skill (Default Context = true)"]
+          : []),
+        ...(syncedSummary
+          ? [
+              `  synced:     catalog=${syncedSummary.catalogCount}, materialized=${syncedSummary.materializedCount}, exported=${syncedSummary.exportedCount}`,
+            ]
+          : []),
+        ...warnings.map((w) => `  warning:    ${w}`),
+      ];
+      yield* printOut(cfg.json, payload, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Bootstrap or bind 3 Notion tables under root page, write v2 config.json, and optionally seed/sync",
+  ),
+);
+
+// 1b. doctor
+const doctorCmd = Command.make(
+  "doctor",
+  {
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const libOpt = Option.getOrUndefined(cfg.library);
+      const report = yield* doctorCommand({ ...(libOpt ? { libraryId: libOpt } : {}) });
+      const sched = yield* statusScheduleCommand().pipe(Effect.catch(() => Effect.succeed(null)));
+      const syncActive = Boolean(sched?.units.some((u) => u.job === "sync" && u.active));
+      const allChecks = [
+        ...report.checks,
+        {
+          name: "background_sync",
+          status: syncActive ? ("pass" as const) : ("warn" as const),
+          detail: syncActive
+            ? `Background sync active (${sched?.platform ?? "unknown"}).`
+            : "Background sync timer is not installed/active.",
+          ...(syncActive ? {} : { hint: "Run: ntn-skills schedule install" }),
+        },
+      ];
+      const fullReport = { ...report, checks: allChecks };
+      if (!fullReport.ok) {
+        process.exitCode = 1;
+      }
+      const lines = [
+        `ntn-skills doctor: ${fullReport.ok ? "OK" : "ISSUES FOUND"}`,
+        ...allChecks.map((c) => {
+          const icon = c.status === "pass" ? "✓" : c.status === "warn" ? "!" : "✗";
+          return `  [${icon}] ${c.name}: ${c.detail}${c.hint ? `\n      hint: ${c.hint}` : ""}`;
+        }),
+      ];
+      yield* printOut(cfg.json, fullReport, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Diagnose credentials, Notion 3-table connectivity, exports, and background sync",
+  ),
+);
+
+// 2. sync
+const syncCmd = Command.make(
+  "sync",
+  {
+    full: Flag.Boolean("full").pipe(
+      Flag.withDescription("Run full reconciliation instead of overlap-window delta"),
+      Flag.withDefault(false),
+    ),
+    coalesce: Flag.Boolean("coalesce").pipe(
+      Flag.withDescription("Coalesce if synced within the last 5s (for background cron/hooks)"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const libOpt = Option.getOrUndefined(cfg.library);
+      const res = yield* syncCommand({
+        ...(libOpt ? { libraryId: libOpt } : {}),
+        full: cfg.full,
+        dedupeWindowMs: cfg.full || !cfg.coalesce ? 0 : 5_000,
+      });
+      const fmtList = (items: ReadonlyArray<string>, max = 6) =>
+        items.length <= max
+          ? items.join(", ")
+          : `${items.slice(0, max).join(", ")}, ... (+${items.length - max} more)`;
+
+      const formatSyncHuman = (r: SyncReport): string => {
+        if (r.coalesced) {
+          return `Sync coalesced (recent sync fresh for ${r.libraryId}, catalog=${r.catalogCount}).`;
+        }
+        const diffParts: string[] = [];
+        if (r.pulled.added.length > 0) {
+          diffParts.push(`+${r.pulled.added.length} added (${fmtList(r.pulled.added)})`);
+        }
+        if (r.pulled.updated.length > 0) {
+          diffParts.push(`~${r.pulled.updated.length} updated (${fmtList(r.pulled.updated)})`);
+        }
+        if (r.pulled.removed.length > 0) {
+          diffParts.push(`-${r.pulled.removed.length} removed (${fmtList(r.pulled.removed)})`);
+        }
+        const pulledLine =
+          diffParts.length === 0 ? "up to date (0 skill changes)" : diffParts.join("; ");
+
+        const vc = r.visibilityCounts;
+        const catalogLine = `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · exported=${r.exportedCount}, materialized=${r.materializedCount}, pruned=${r.prunedCount}`;
+
+        const lp = r.localPending;
+        const pendingLines: string[] = [];
+        if (lp.openWorkdirs.length > 0) {
+          const wList = lp.openWorkdirs.map((w) => `${w.skillName} (${w.workdir})`).join(", ");
+          pendingLines.push(
+            `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push <workdir>' or 'abort'`,
+          );
+        }
+        if (lp.unmanagedLocalSkills.length > 0) {
+          const uList = lp.unmanagedLocalSkills.map((u) => `${u.name} (${u.path})`).join(", ");
+          pendingLines.push(
+            `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new <path>' to save`,
+          );
+        }
+        if (lp.uninitializedSources.length > 0) {
+          pendingLines.push(
+            `  - ${lp.uninitializedSources.length} uninitialized Notion source(s): ${fmtList(lp.uninitializedSources)} -> run 'ntn-skills upstream apply <source>'`,
+          );
+        }
+
+        const lines = [
+          `Synced ${r.libraryId} (${r.full ? "full" : "incremental"})`,
+          `  Pulled:        ${pulledLine}`,
+          `  Catalog:       ${catalogLine}`,
+          pendingLines.length === 0
+            ? "  Local Pending: clean (0 unpushed workdirs, 0 unmanaged local skills)"
+            : `  Local Pending:\n${pendingLines.join("\n")}`,
+        ];
+        if (r.warnings.length > 0) {
+          lines.push(`  Warnings:\n${r.warnings.map((w) => `  - ${w}`).join("\n")}`);
+        }
+        return lines.join("\n");
+      };
+
+      yield* printOut(cfg.json, res, formatSyncHuman(res));
+    }),
+).pipe(
+  Command.withDescription(
+    "Incrementally sync Notion 3 tables, materialize defaults, and update exports",
+  ),
+);
+
+// 3. find
+const findCmd = Command.make(
+  "find",
+  {
+    query: Argument.String("query").pipe(Argument.optional),
+    scene: Flag.String("scene").pipe(Flag.optional),
+    visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
+      Flag.withDescription("Filter by Visibility tier (always | discoverable | manual)"),
+      Flag.optional,
+    ),
+    kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
+      Flag.withDescription("Filter by Kind (skill | router | prompt)"),
+      Flag.optional,
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const q = Option.getOrUndefined(cfg.query);
+      const sc = Option.getOrUndefined(cfg.scene);
+      const vis = Option.getOrUndefined(cfg.visibility);
+      const kd = Option.getOrUndefined(cfg.kind);
+      const lib = Option.getOrUndefined(cfg.library);
+      const items = yield* findSkillsCommand({
+        ...(q ? { query: q } : {}),
+        ...(sc ? { scene: sc } : {}),
+        ...(vis ? { visibility: vis } : {}),
+        ...(kd ? { kind: kd } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const lines =
+        items.length === 0
+          ? "No matching skills in local catalog."
+          : items
+              .map((e) => {
+                const kindTag = e.kind === "router" ? " {router}" : "";
+                return `[${e.visibility}]${kindTag} ${e.name} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`;
+              })
+              .join("\n");
+      yield* printOut(cfg.json, items, lines);
+    }),
+).pipe(Command.withDescription("Search local catalog.json offline with zero remote requests"));
+
+// 4. load
+const loadCmd = Command.make(
+  "load",
+  {
+    name: Argument.String("name"),
+    refresh: Flag.Boolean("refresh").pipe(Flag.withDefault(false)),
+    pathOnly: Flag.Boolean("path-only").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* loadSkillCommand({
+        name: cfg.name,
+        refresh: cfg.refresh,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (cfg.pathOnly && !cfg.json) {
+        yield* Console.log(res.storeDir);
+        return;
+      }
+      const reqStr =
+        Object.keys(res.requiresPaths).length > 0
+          ? `\nRequires: ${Object.entries(res.requiresPaths)
+              .map(([k, v]) => `${k}=${v}`)
+              .join(", ")}`
+          : "";
+      yield* printOut(
+        cfg.json,
+        res,
+        `Path: ${res.storeDir}\nSKILL.md: ${res.skillMarkdownPath}${reqStr}\n\n${res.skillMarkdown}`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Materialize a skill into immutable read-only store and print its real path & SKILL.md",
+  ),
+);
+
+// 5. info
+const infoCmd = Command.make(
+  "info",
+  {
+    name: Argument.String("name"),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const items = yield* findSkillsCommand({
+        query: cfg.name,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const exact = items.find((i) => i.name.toLowerCase() === cfg.name.trim().toLowerCase());
+      if (!exact) {
+        yield* Console.error(`Skill '${cfg.name}' not found in local catalog.`);
+        process.exitCode = 1;
+        return;
+      }
+      const text = [
+        `Name:           ${exact.name}`,
+        `Skill ID:       ${exact.skillId}`,
+        `Library ID:     ${exact.libraryId}`,
+        `Effective Rev:  ${exact.effectiveRev}`,
+        `Visibility:     ${exact.visibility}`,
+        `Kind:           ${exact.kind}`,
+        `Profiles:       ${exact.profiles.join(", ") || "(default)"}`,
+        `Scenes:         ${exact.scenes.join(", ") || "-"}`,
+        `Origin:         ${exact.originRepoUrl ? `${exact.originRepoUrl} @ ${exact.originPinnedCommit ?? exact.originRef} (${exact.sourcePath || "."})` : "native"}`,
+        `Custom Main:    ${exact.customMain}`,
+        `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
+        `Store Path:     ${exact.materializedPath ?? "(not materialized yet)"}`,
+        ...(exact.warnings.length > 0 ? [`Warnings:       ${exact.warnings.join("; ")}`] : []),
+      ].join("\n");
+      yield* printOut(cfg.json, exact, text);
+    }),
+).pipe(
+  Command.withDescription(
+    "Inspect skill provenance, effectiveRev, overlays, and local immutable store path",
+  ),
+);
+
+// 5b. status
+const statusCmd = Command.make(
+  "status",
+  {
+    days: Flag.Int("days").pipe(
+      Flag.withDescription("Lookback window in days for local on-demand load frequency"),
+      Flag.withDefault(30),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const rep = yield* statusCommand({
+        days: cfg.days,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const lines = [
+        `Library:      ${rep.libraryId}`,
+        `Manifest:     ${rep.manifestPath}`,
+        `Catalog:      ${rep.counts.totalEnabled} enabled skill(s) across ${rep.counts.sources} source(s) [always=${rep.counts.always}, discoverable=${rep.counts.discoverable}, manual=${rep.counts.manual}, routers=${rep.counts.routers}]`,
+        `Draft Buffer: ${rep.drafts.total} Notion-native skill(s)${
+          rep.drafts.items.length > 0
+            ? ` (recent: ${rep.drafts.items
+                .slice(0, 5)
+                .map((d) => `${d.name}[${d.visibility}]`)
+                .join(", ")})`
+            : ""
+        }`,
+        `Overlays:     ${
+          rep.activeOverlays.length === 0
+            ? "0 active upstream overlays (100% clean following)"
+            : `${rep.activeOverlays.length} patched upstream skill(s): ${rep.activeOverlays
+                .map(
+                  (o) =>
+                    `${o.name}(customMain=${o.customMain}, overrides=${o.overrides}, deletes=${o.deletes})`,
+                )
+                .join(", ")}`
+        }`,
+        `Hot Loads (${cfg.days}d): ${
+          rep.topOnDemandLoads.length === 0
+            ? "none recorded yet"
+            : rep.topOnDemandLoads
+                .slice(0, 8)
+                .map((u) => `${u.skillName}[${u.visibility}]=${u.loads}x`)
+                .join(", ")
+        }`,
+      ];
+      yield* printOut(cfg.json, rep, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Show Visibility distribution, draft buffer, active upstream overlays, and on-demand load frequency",
+  ),
+);
+
+// 6. export
+const exportCmd = Command.make(
+  "export",
+  {
+    to: Flag.String("to").pipe(Flag.optional),
+    profile: Flag.String("profile").pipe(Flag.optional),
+    scene: Flag.String("scene").pipe(Flag.optional),
+    mode: Flag.Literals("mode", ["symlink", "copy"]).pipe(Flag.optional),
+    includeNonDefault: Flag.Boolean("include-non-default").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const toDir = Option.getOrUndefined(cfg.to);
+      const prof = Option.getOrUndefined(cfg.profile);
+      const sc = Option.getOrUndefined(cfg.scene);
+      const md = Option.getOrUndefined(cfg.mode);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* exportCommand({
+        ...(toDir ? { toDir } : {}),
+        ...(prof ? { profile: prof } : {}),
+        ...(sc ? { scene: sc } : {}),
+        ...(md ? { mode: md } : {}),
+        includeNonDefault: cfg.includeNonDefault,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Exported ${res.exportedDirs.length} skill(s):\n${res.exportedDirs.map((d) => `  ${d}`).join("\n")}`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Idempotently publish store skills to host directories via symlink or copy",
+  ),
+);
+
+// 7. edit & pull
+const editCmd = Command.make(
+  "edit",
+  {
+    name: Argument.String("name"),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* editOrPullSkillCommand({
+        name: cfg.name,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(cfg.json, res, res.workdir);
+    }),
+).pipe(
+  Command.withDescription(
+    "Pull latest remote skill tree into an isolated work/<name>-<id>/ workspace",
+  ),
+);
+
+const pullCmd = Command.make(
+  "pull",
+  {
+    name: Argument.String("name"),
+    dir: Argument.String("dir").pipe(Argument.optional),
+    clean: Flag.Boolean("clean").pipe(
+      Flag.withDescription(
+        "Export clean synthesized file tree (no .ntn-skill.json, removes stale files) for committing into a Git repo",
+      ),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const targetDir = Option.getOrUndefined(cfg.dir);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* editOrPullSkillCommand({
+        name: cfg.name,
+        ...(targetDir ? { targetDir } : {}),
+        ...(cfg.clean ? { clean: true } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(cfg.json, res, res.workdir);
+    }),
+).pipe(
+  Command.withDescription(
+    "Pull latest remote skill tree into an explicit directory (--clean for Git repo checkout) or isolated workdir",
+  ),
+);
+
+// 8. diff
+const diffCmd = Command.make(
+  "diff",
+  {
+    workdir: Argument.String("workdir"),
+    remote: Flag.Boolean("remote").pipe(Flag.withDefault(false)),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const res = yield* diffWorkdirCommand({ workdir: cfg.workdir, remote: cfg.remote });
+      const lines: string[] = [`Workdir: ${res.workdir} (skill: ${res.skillName})`];
+      if (res.descriptionChanged) {
+        lines.push(
+          `  description: '${res.descriptionChanged.from}' -> '${res.descriptionChanged.to}'`,
+        );
+      }
+      if (res.items.length === 0 && !res.descriptionChanged) {
+        lines.push("  (clean — no local changes)");
+      } else {
+        for (const it of res.items) {
+          lines.push(
+            `  [${it.change}] ${it.path} -> ${it.plannedAction}${it.executable ? " (+x)" : ""}`,
+          );
+        }
+      }
+      if (res.remoteDrifted !== undefined) {
+        lines.push(
+          res.remoteDrifted
+            ? `  Remote drift detected:\n${(res.remoteDriftDetails ?? []).map((d) => `    - ${d}`).join("\n")}`
+            : "  Remote baseline: unchanged",
+        );
+      }
+      yield* printOut(cfg.json, res, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Show local modifications, planned Notion overlay actions, and optional remote drift",
+  ),
+);
+
+// 9. push
+const pushCmd = Command.make(
+  "push",
+  {
+    workdir: Argument.String("workdir"),
+    dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
+    force: Flag.Boolean("force").pipe(Flag.withDefault(false)),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const res = yield* pushWorkdirCommand({
+        workdir: cfg.workdir,
+        dryRun: cfg.dryRun,
+        force: cfg.force,
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        res.dryRun
+          ? `[dry-run] Skill '${res.skillName}': updatedFiles=${res.updatedFiles}, updatedMain=${res.updatedMain} (workdir retained)`
+          : `Pushed '${res.skillName}' (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, workdirCleaned=${res.workdirCleaned})`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Check baseline, push Files then SKILL.md to Notion, sync local store, and trash workdir",
+  ),
+);
+
+// 10. abort & work list|clean
+const abortCmd = Command.make(
+  "abort",
+  {
+    workdir: Argument.String("workdir"),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const trashed = yield* abortWorkdirCommand(cfg.workdir);
+      yield* printOut(cfg.json, { trashed }, `Moved workdir to system trash: ${trashed}`);
+    }),
+).pipe(Command.withDescription("Discard an edit workdir by moving it to the system trash"));
+
+const workListCmd = Command.make("list", { json: jsonFlag }, (cfg) =>
+  Effect.gen(function* () {
+    const items = yield* listWorkdirsCommand();
+    yield* printOut(
+      cfg.json,
+      items,
+      items.length === 0
+        ? "No active edit workdirs."
+        : items
+            .map((i) => `${i.workdir} (${i.meta.skillName}, created ${i.meta.createdAt})`)
+            .join("\n"),
+    );
+  }),
+);
+
+const workCleanCmd = Command.make(
+  "clean",
+  {
+    days: Flag.Int("days").pipe(Flag.withDefault(7)),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const cleaned = yield* cleanWorkdirsCommand(cfg.days);
+      yield* printOut(
+        cfg.json,
+        { cleaned },
+        `Cleaned ${cleaned.length} orphan workdir(s) older than ${cfg.days} day(s).`,
+      );
+    }),
+);
+
+const workCmd = Command.make("work").pipe(
+  Command.withDescription("Inspect or clean isolated edit workspaces"),
+  Command.withSubcommands([workListCmd, workCleanCmd]),
+);
+
+// 11. new
+const newCmd = Command.make(
+  "new",
+  {
+    dir: Argument.String("dir"),
+    name: Flag.String("name").pipe(Flag.optional),
+    profiles: Flag.String("profiles").pipe(Flag.atLeast(0)),
+    scenes: Flag.String("scenes").pipe(Flag.atLeast(0)),
+    visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
+      Flag.withDescription("Visibility tier (default: discoverable)"),
+      Flag.optional,
+    ),
+    kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
+      Flag.withDescription("Skill kind (default: skill)"),
+      Flag.optional,
+    ),
+    always: Flag.Boolean("always").pipe(
+      Flag.withDescription("Shorthand for --visibility always"),
+      Flag.withDefault(false),
+    ),
+    default: Flag.Boolean("default").pipe(
+      Flag.withDescription("Alias for --always"),
+      Flag.withDefault(false),
+    ),
+    adopt: Flag.Boolean("adopt").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription(
+        "Move the local source directory to OS Trash after Notion upload succeeds (automatic when <dir> is inside a configured export root like ~/.agents/skills/<name>)",
+      ),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const nm = Option.getOrUndefined(cfg.name);
+      const visOpt = Option.getOrUndefined(cfg.visibility);
+      const kindOpt = Option.getOrUndefined(cfg.kind);
+      const lib = Option.getOrUndefined(cfg.library);
+      const visibility: SkillVisibility =
+        visOpt ?? (cfg.always || cfg.default ? "always" : "discoverable");
+      const res = yield* createNewSkillCommand({
+        dir: cfg.dir,
+        ...(nm ? { name: nm } : {}),
+        profiles: splitMulti(cfg.profiles),
+        scenes: splitMulti(cfg.scenes),
+        visibility,
+        ...(kindOpt ? { kind: kindOpt } : {}),
+        adopt: cfg.adopt,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const adoptNote = res.adoptedSourceDir ? " [adopted local directory -> Trash]" : "";
+      yield* printOut(
+        cfg.json,
+        res,
+        `Created native skill '${res.name}' (${res.skillId}, visibility=${visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
+      );
+    }),
+).pipe(Command.withDescription("Create a brand-new native skill in Notion from a local directory"));
+
+// 12. set
+const setCmd = Command.make(
+  "set",
+  {
+    names: Argument.String("name").pipe(Argument.atLeast(0)),
+    source: Flag.String("source").pipe(
+      Flag.optional,
+      Flag.withDescription("Batch-select all skills belonging to this upstream Git Source"),
+    ),
+    visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
+      Flag.withDescription("Set Visibility tier (always | discoverable | manual)"),
+      Flag.optional,
+    ),
+    always: Flag.Boolean("always").pipe(
+      Flag.withDescription("Shorthand for --visibility always"),
+      Flag.withDefault(false),
+    ),
+    discoverable: Flag.Boolean("discoverable").pipe(
+      Flag.withDescription("Shorthand for --visibility discoverable"),
+      Flag.withDefault(false),
+    ),
+    manual: Flag.Boolean("manual").pipe(
+      Flag.withDescription("Shorthand for --visibility manual"),
+      Flag.withDefault(false),
+    ),
+    kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
+      Flag.withDescription("Set Kind (skill | router | prompt)"),
+      Flag.optional,
+    ),
+    default: Flag.Boolean("default").pipe(
+      Flag.withDescription("Alias for --visibility always"),
+      Flag.withDefault(false),
+    ),
+    noDefault: Flag.Boolean("no-default").pipe(
+      Flag.withDescription("Alias for --visibility discoverable"),
+      Flag.withDefault(false),
+    ),
+    enable: Flag.Boolean("enable").pipe(Flag.withDefault(false)),
+    disable: Flag.Boolean("disable").pipe(Flag.withDefault(false)),
+    addProfile: Flag.String("add-profile").pipe(Flag.atLeast(0)),
+    rmProfile: Flag.String("rm-profile").pipe(Flag.atLeast(0)),
+    addScene: Flag.String("add-scene").pipe(Flag.atLeast(0)),
+    rmScene: Flag.String("rm-scene").pipe(Flag.atLeast(0)),
+    require: Flag.String("require").pipe(Flag.atLeast(0)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const visOpt = Option.getOrUndefined(cfg.visibility);
+      const kindOpt = Option.getOrUndefined(cfg.kind);
+      const enable = cfg.enable ? true : cfg.disable ? false : undefined;
+      const visibility: SkillVisibility | undefined =
+        visOpt ??
+        (cfg.always || cfg.default
+          ? "always"
+          : cfg.discoverable || cfg.noDefault
+            ? "discoverable"
+            : cfg.manual
+              ? "manual"
+              : undefined);
+      const srcOpt = Option.getOrUndefined(cfg.source);
+      const nameList = splitMulti(cfg.names);
+      const reqs = splitMulti(cfg.require);
+      const res = yield* setSkillMetaCommand({
+        names: nameList,
+        ...(srcOpt ? { sourceQuery: srcOpt } : {}),
+        ...(enable !== undefined ? { enable } : {}),
+        ...(visibility !== undefined ? { visibility } : {}),
+        ...(kindOpt !== undefined ? { kind: kindOpt } : {}),
+        addProfiles: splitMulti(cfg.addProfile),
+        rmProfiles: splitMulti(cfg.rmProfile),
+        addScenes: splitMulti(cfg.addScene),
+        rmScenes: splitMulti(cfg.rmScene),
+        ...(reqs.length > 0 ? { requireNames: reqs } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Updated metadata for ${res.updatedSkills.length} skill(s): ${res.updatedSkills.join(", ")}`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Declaratively update Visibility (always|discoverable|manual), Kind, Enabled, Profiles, Scenes, or Requires",
+  ),
+);
+
+// 13. attach & detach
+const attachCmd = Command.make(
+  "attach",
+  {
+    name: Argument.String("name"),
+    source: Flag.String("source").pipe(
+      Flag.withDescription("Target upstream Git Source name or Notion page UUID"),
+    ),
+    path: Flag.String("path").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Skill directory path relative to Git repo root (e.g. skills/my-skill); omit to auto-discover by name under source Subdir",
+      ),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const sp = Option.getOrUndefined(cfg.path);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* attachSkillCommand({
+        name: cfg.name,
+        sourceQuery: cfg.source,
+        ...(sp ? { sourcePath: sp } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Attached '${res.skillName}' (${res.skillId}) -> ${res.sourceName}:${res.sourcePath} @ ${res.commitSha.slice(0, 12)} (archivedFiles=${res.archivedFiles}, remainingOverrides=${res.remainingOverrides}, customMain=${res.customMain}).`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Promote/bind a Notion-native draft skill onto an upstream Git Source while preserving its Skill ID and metadata",
+  ),
+);
+
+const detachCmd = Command.make(
+  "detach",
+  {
+    name: Argument.String("name"),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* detachSkillCommand({
+        name: cfg.name,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Detached '${res.skillName}' from upstream into a pure native skill (${res.persistedSupportingFiles} supporting files persisted).`,
+      );
+    }),
+).pipe(Command.withDescription("Convert an upstream Git skill into a pure Notion-native skill"));
+
+// 14. reset-overlay
+const resetOverlayCmd = Command.make(
+  "reset-overlay",
+  {
+    name: Argument.String("name"),
+    path: Argument.String("path").pipe(Argument.optional),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const p = Option.getOrUndefined(cfg.path);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* resetOverlayCommand({
+        name: cfg.name,
+        ...(p ? { path: p } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Reset overlay on '${res.skillName}' (resetMain=${res.resetMain}, archivedOverlays=${res.archivedOverlays}).`,
+      );
+    }),
+).pipe(
+  Command.withDescription("Revert Custom Main or supporting file overlays back to clean upstream"),
+);
+
+// 15. rm
+const rmCmd = Command.make(
+  "rm",
+  {
+    name: Argument.String("name"),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      yield* removeSkillCommand({
+        name: cfg.name,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        { removed: cfg.name },
+        `Retired skill '${cfg.name}' and withdrew local exports.`,
+      );
+    }),
+).pipe(Command.withDescription("Soft-disable/retire a skill in Notion and withdraw local exports"));
+
+// 16. source list | add
+const sourceListCmd = Command.make(
+  "list",
+  {
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const sources = yield* listSourcesCommand(lib ? { libraryId: lib } : undefined);
+      yield* printOut(
+        cfg.json,
+        sources,
+        sources.length === 0
+          ? "No upstream sources registered."
+          : sources
+              .map(
+                (s) =>
+                  `${s.enabled ? "[on]" : "[off]"} ${s.name} (${s.policy}) — ${s.repoUrl}@${s.ref} [${s.pinnedCommit.slice(0, 12) || "unpinned"}]`,
+              )
+              .join("\n"),
+      );
+    }),
+);
+
+const sourceAddCmd = Command.make(
+  "add",
+  {
+    repoUrl: Argument.String("repo-url"),
+    name: Flag.String("name").pipe(Flag.optional),
+    ref: Flag.String("ref").pipe(Flag.withDefault("main")),
+    policy: Flag.Literals("policy", ["track", "pinned", "manual"]).pipe(Flag.withDefault("track")),
+    root: Flag.String("root").pipe(Flag.optional),
+    visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
+      Flag.withDescription("Initial Visibility for discovered skills (default: manual)"),
+      Flag.optional,
+    ),
+    discoverable: Flag.Boolean("discoverable").pipe(
+      Flag.withDescription("Shorthand for --visibility discoverable"),
+      Flag.withDefault(false),
+    ),
+    always: Flag.Boolean("always").pipe(
+      Flag.withDescription("Shorthand for --visibility always"),
+      Flag.withDefault(false),
+    ),
+    scenes: Flag.String("scenes").pipe(
+      Flag.withDescription(
+        "Initial Scenes tags for discovered skills (comma-separated or repeatable)",
+      ),
+      Flag.atLeast(0),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const nm = Option.getOrUndefined(cfg.name);
+      const rt = Option.getOrUndefined(cfg.root);
+      const lib = Option.getOrUndefined(cfg.library);
+      const visOpt = Option.getOrUndefined(cfg.visibility);
+      const vis: SkillVisibility | undefined =
+        visOpt ?? (cfg.always ? "always" : cfg.discoverable ? "discoverable" : undefined);
+      const scList = splitMulti(cfg.scenes);
+      const res = yield* addSourceCommand({
+        repoUrl: cfg.repoUrl,
+        ...(nm ? { name: nm } : {}),
+        ref: cfg.ref,
+        policy: cfg.policy,
+        ...(rt ? { rootPrefix: rt } : {}),
+        ...(vis ? { visibility: vis } : {}),
+        ...(scList.length > 0 ? { scenes: scList } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Added source '${res.source.name}' @ ${res.source.pinnedCommit.slice(0, 12)}, registered ${res.registeredSkills.length} skill(s): ${res.registeredSkills.join(", ")}`,
+      );
+    }),
+);
+
+const sourceSetCmd = Command.make(
+  "set",
+  {
+    source: Argument.String("source"),
+    policy: Flag.Literals("policy", ["track", "pinned", "manual"]).pipe(Flag.optional),
+    ref: Flag.String("ref").pipe(Flag.optional),
+    enable: Flag.Boolean("enable").pipe(Flag.withDefault(false)),
+    disable: Flag.Boolean("disable").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const pol = Option.getOrUndefined(cfg.policy);
+      const refVal = Option.getOrUndefined(cfg.ref);
+      const enable = cfg.enable ? true : cfg.disable ? false : undefined;
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* setSourceMetaCommand({
+        sourceQuery: cfg.source,
+        ...(pol !== undefined ? { policy: pol } : {}),
+        ...(refVal !== undefined ? { ref: refVal } : {}),
+        ...(enable !== undefined ? { enable } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(cfg.json, res, `Updated source '${res.sourceName}' (${res.sourceId}).`);
+    }),
+).pipe(Command.withDescription("Update Policy, Ref, or Enabled flag on an existing Source"));
+
+const sourceSyncCmd = Command.make(
+  "sync",
+  {
+    source: Argument.String("source"),
+    root: Flag.String("root").pipe(Flag.optional),
+    updatePinned: Flag.Boolean("update-pinned").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const rt = Option.getOrUndefined(cfg.root);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* syncSourceSkillsCommand({
+        sourceQuery: cfg.source,
+        ...(rt ? { rootPrefix: rt } : {}),
+        updatePinned: cfg.updatePinned,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(
+        cfg.json,
+        res,
+        `Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}, repairedPaths=${res.repairedSourcePaths.length}, skippedExisting=${res.skippedExisting.length}`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Discover and register missing SKILL.md entries from an existing Source and repair empty Source Paths",
+  ),
+);
+
+const sourceCmd = Command.make("source").pipe(
+  Command.withDescription("Manage upstream Git repositories in Notion Sources table"),
+  Command.withSubcommands([sourceListCmd, sourceAddCmd, sourceSetCmd, sourceSyncCmd]),
+);
+
+function formatUpstreamReportHuman(rep: UpstreamBatchReport): string {
+  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)`;
+  if (rep.sources.length === 0) {
+    return `${header}\n  (no matching tracked sources)`;
+  }
+  const rows = rep.sources.map((r) => {
+    const details: string[] = [];
+    if (r.updatedSkills.length > 0) details.push(`updated: ${r.updatedSkills.join(", ")}`);
+    if (r.addedSkills && r.addedSkills.length > 0)
+      details.push(`added: ${r.addedSkills.join(", ")}`);
+    if (r.retiredSkills && r.retiredSkills.length > 0)
+      details.push(`retired: ${r.retiredSkills.join(", ")}`);
+    if (r.prunedSkills && r.prunedSkills.length > 0)
+      details.push(`unchanged: ${r.prunedSkills.length}`);
+    const summaryPart = details.length > 0 ? ` (${details.join("; ")})` : "";
+    const base = `  [${r.status}] ${r.sourceName}: ${r.currentCommit.slice(0, 12) || "none"} -> ${r.latestCommit.slice(0, 12) || "none"}${summaryPart}${r.error ? ` — ERROR: ${r.error}` : ""}`;
+    const warns =
+      r.previewDriftWarnings.length > 0
+        ? `\n${r.previewDriftWarnings.map((w) => `    ! ${w}`).join("\n")}`
+        : "";
+    return `${base}${warns}`;
+  });
+  return [header, ...rows].join("\n");
+}
+
+// 17. upstream check | apply
+const upstreamCheckCmd = Command.make(
+  "check",
+  {
+    source: Argument.String("source").pipe(Argument.optional),
+    timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
+    reportFile: Flag.String("report-file").pipe(Flag.optional),
+    strictDrift: Flag.Boolean("strict-drift").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const sq = Option.getOrUndefined(cfg.source);
+      const tSec = Option.getOrUndefined(cfg.timeoutSec);
+      const repFile = Option.getOrUndefined(cfg.reportFile);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* upstreamCheckOrApplyCommand({
+        ...(sq ? { sourceQuery: sq } : {}),
+        apply: false,
+        ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
+        ...(repFile ? { reportFile: repFile } : {}),
+        strictDrift: cfg.strictDrift,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (res.recommendedExitCode !== 0) {
+        process.exitCode = res.recommendedExitCode;
+      }
+      yield* printOut(cfg.json, res, formatUpstreamReportHuman(res));
+    }),
+);
+
+const upstreamApplyCmd = Command.make(
+  "apply",
+  {
+    source: Argument.String("source").pipe(Argument.optional),
+    dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
+    maxSources: Flag.Int("max-sources").pipe(Flag.optional),
+    timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
+    reportFile: Flag.String("report-file").pipe(Flag.optional),
+    strictDrift: Flag.Boolean("strict-drift").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const sq = Option.getOrUndefined(cfg.source);
+      const maxS = Option.getOrUndefined(cfg.maxSources);
+      const tSec = Option.getOrUndefined(cfg.timeoutSec);
+      const repFile = Option.getOrUndefined(cfg.reportFile);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* upstreamCheckOrApplyCommand({
+        ...(sq ? { sourceQuery: sq } : {}),
+        apply: true,
+        dryRun: cfg.dryRun,
+        ...(maxS !== undefined ? { maxSources: maxS } : {}),
+        ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
+        ...(repFile ? { reportFile: repFile } : {}),
+        strictDrift: cfg.strictDrift,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (res.recommendedExitCode !== 0) {
+        process.exitCode = res.recommendedExitCode;
+      }
+      yield* printOut(cfg.json, res, formatUpstreamReportHuman(res));
+    }),
+);
+
+const upstreamCmd = Command.make("upstream").pipe(
+  Command.withDescription(
+    "Unattended-ready check or apply for upstream Git commits and row-1 Upstream Files index",
+  ),
+  Command.withSubcommands([upstreamCheckCmd, upstreamApplyCmd]),
+);
+
+// 18. schedule install | status | uninstall | run | export
+const scheduleInstallCmd = Command.make(
+  "install",
+  {
+    syncEvery: Flag.String("sync-every").pipe(Flag.withDefault("12m")),
+    fullAt: Flag.String("full-at").pipe(Flag.withDefault("04:12")),
+    upstreamEvery: Flag.String("upstream-every").pipe(Flag.optional),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const upEvery = Option.getOrUndefined(cfg.upstreamEvery);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* installScheduleCommand({
+        syncEvery: cfg.syncEvery,
+        fullAt: cfg.fullAt,
+        ...(upEvery ? { upstreamEvery: upEvery } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const text = [
+        `Installed ntn-skills schedule (${res.platform}) for library ${res.libraryId}:`,
+        `  wrapper:     ${res.wrapperPath} (linked at ${res.binLinkPath})`,
+        `  runtimeRoot: ${res.runtimeRoot}${res.usedReleaseCopy ? " (macOS TCC-safe release copy)" : ""}`,
+        `  credentials: ${res.credentialsPath} (0600)`,
+        `  syncEvery:   ${res.syncIntervalSec}s | fullAt: ${res.fullAt}${res.upstreamIntervalSec ? ` | upstreamEvery: ${res.upstreamIntervalSec}s` : ""}`,
+        `  units:       ${res.installedUnits.join(", ")}`,
+        ...(res.retiredUnits.length > 0 ? [`  retired:     ${res.retiredUnits.join(", ")}`] : []),
+      ].join("\n");
+      yield* printOut(cfg.json, res, text);
+    }),
+).pipe(
+  Command.withDescription(
+    "Install OS-native background sync timers (launchd / systemd --user) with clean-room preflight",
+  ),
+);
+
+const scheduleStatusCmd = Command.make("status", { json: jsonFlag }, (cfg) =>
+  Effect.gen(function* () {
+    const res = yield* statusScheduleCommand();
+    const lines = [
+      `Platform:    ${res.platform}`,
+      `Wrapper:     ${res.wrapperPath} (${res.wrapperExists ? "present" : "missing"})`,
+      `Bin Link:    ${res.binLinkPath} -> ${res.binLinkTarget ?? "(none)"}`,
+      `Credentials: ${res.credentials.path} (${res.credentials.exists ? `${res.credentials.modeOctal}, notion=${res.credentials.hasNotionToken}, github=${res.credentials.hasGithubToken}` : "not created"})`,
+      "Units:",
+      ...res.units.map(
+        (u) =>
+          `  [${u.active ? "active" : u.installed ? "inactive" : "not-installed"}] ${u.label} (${u.unitPath})`,
+      ),
+      `Sync Log:    ${res.logs.syncLogPath} (${res.logs.syncLogBytes} B)${res.logs.syncLastLine ? `\n  last: ${res.logs.syncLastLine}` : ""}`,
+      ...(res.logs.lastUpstreamReport
+        ? [
+            `Last Upstream: ${res.logs.lastUpstreamReport.finishedAt} (checked=${res.logs.lastUpstreamReport.checked}, applied=${res.logs.lastUpstreamReport.applied}, failed=${res.logs.lastUpstreamReport.failed}, exit=${res.logs.lastUpstreamReport.recommendedExitCode})`,
+          ]
+        : []),
+    ];
+    yield* printOut(cfg.json, res, lines.join("\n"));
+  }),
+).pipe(Command.withDescription("Inspect background timer health, credentials status, and logs"));
+
+const scheduleUninstallCmd = Command.make("uninstall", { json: jsonFlag }, (cfg) =>
+  Effect.gen(function* () {
+    const res = yield* uninstallScheduleCommand();
+    yield* printOut(
+      cfg.json,
+      res,
+      res.removedUnits.length === 0
+        ? "No installed ntn-skills schedule units found."
+        : `Uninstalled and moved ${res.removedUnits.length} unit(s) to system trash:\n${res.removedUnits.map((u) => `  ${u}`).join("\n")}`,
+    );
+  }),
+).pipe(
+  Command.withDescription("Stop background timers and move managed launchd/systemd units to trash"),
+);
+
+const scheduleRunCmd = Command.make(
+  "run",
+  {
+    job: Argument.String("job"),
+    maxSources: Flag.Int("max-sources").pipe(Flag.optional),
+    timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
+    strictDrift: Flag.Boolean("strict-drift").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      if (cfg.job !== "sync" && cfg.job !== "sync-full" && cfg.job !== "upstream") {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Unknown scheduled job '${cfg.job}'. Expected 'sync', 'sync-full', or 'upstream'.`,
+          }),
+        );
+      }
+      const job: ScheduledJobKind = cfg.job;
+      const maxS = Option.getOrUndefined(cfg.maxSources);
+      const tSec = Option.getOrUndefined(cfg.timeoutSec);
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* runScheduledJobCommand({
+        job,
+        ...(maxS !== undefined ? { maxSources: maxS } : {}),
+        ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
+        strictDrift: cfg.strictDrift,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (res.exitCode !== 0) {
+        process.exitCode = res.exitCode;
+      }
+      yield* printOut(
+        cfg.json,
+        res,
+        `[${res.ok ? "OK" : "FAIL"}] job=${res.job} exit=${res.exitCode} (${res.durationMs}ms): ${res.summary}`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Execute one bounded scheduled job (sync | sync-full | upstream) with 2MiBx2 log rotation",
+  ),
+);
+
+const scheduleExportCmd = Command.make(
+  "export",
+  {
+    target: Argument.String("target"),
+    every: Flag.String("every").pipe(Flag.withDefault("2h")),
+    maxSources: Flag.Int("max-sources").pipe(Flag.withDefault(10)),
+    timeoutSec: Flag.Int("timeout-sec").pipe(Flag.withDefault(600)),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      if (cfg.target !== "dagu" && cfg.target !== "github-actions" && cfg.target !== "crontab") {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Unknown export target '${cfg.target}'. Expected 'dagu', 'github-actions', or 'crontab'.`,
+          }),
+        );
+      }
+      const target: ScheduleExportTarget = cfg.target;
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* exportScheduleTemplateCommand({
+        target,
+        every: cfg.every,
+        maxSources: cfg.maxSources,
+        timeoutSec: cfg.timeoutSec,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      yield* printOut(cfg.json, res, res.content.trimEnd());
+    }),
+).pipe(
+  Command.withDescription(
+    "Export ready-to-use scheduler config for dagu, github-actions, or crontab",
+  ),
+);
+
+const scheduleCmd = Command.make("schedule").pipe(
+  Command.withDescription(
+    "Manage native OS background sync timers or export external scheduler templates",
+  ),
+  Command.withSubcommands([
+    scheduleInstallCmd,
+    scheduleStatusCmd,
+    scheduleUninstallCmd,
+    scheduleRunCmd,
+    scheduleExportCmd,
+  ]),
+);
+
+const telemetryCmd = Command.make(
+  "telemetry",
+  {
+    hours: Flag.Int("hours").pipe(Flag.withDefault(24)),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const rep = yield* Effect.promise(() => summarizeTelemetry(cfg.hours));
+      const lines = [
+        `Window: last ${rep.windowHours}h | Total requests: ${rep.totalRequests} | Total bytes: ${rep.totalBytes} | Timeouts (>=60s): ${rep.timeoutsOver60s}`,
+        ...Object.entries(rep.byCaller).map(
+          ([k, b]) =>
+            `  [${k}] req=${b.requests}, bytes=${b.bytes}, maxMs=${b.maxDurationMs}, timeouts60s=${b.timeoutsOver60s}, errors=${b.errors}`,
+        ),
+      ];
+      yield* printOut(cfg.json, rep, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Inspect bounded request/byte/timeout telemetry across sync, load, and upstream callers",
+  ),
+);
+
+export // 20. skill (print or install the built-in self-contained ntn-skills guide shipped with this CLI)
+const skillCmd = Command.make(
+  "skill",
+  {
+    pathOnly: Flag.Boolean("path").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Print filesystem path to bundled SKILL.md"),
+    ),
+    install: Flag.Boolean("install").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Install bundled ntn-skills symlink into host skills directory"),
+    ),
+    uninstall: Flag.Boolean("uninstall").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Remove bundled ntn-skills symlink from host skills directory"),
+    ),
+    dest: Flag.String("dest").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Target skills directory for --install/--uninstall (default: ~/.agents/skills)",
+      ),
+    ),
+    force: Flag.Boolean("force").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription("Replace existing library-managed or foreign entry on --install"),
+    ),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const store = yield* StorePort;
+      const destDir = Option.getOrUndefined(cfg.dest);
+
+      if (cfg.install && cfg.uninstall) {
+        return yield* Effect.fail(
+          new ConfigError({ message: "Cannot pass both --install and --uninstall." }),
+        );
+      }
+
+      if (cfg.install) {
+        const res = yield* Effect.tryPromise({
+          try: () =>
+            installBundledSkill({
+              ...(destDir ? { destDir } : {}),
+              storeRoot: store.paths.storeRoot,
+              force: cfg.force,
+            }),
+          catch: (e) =>
+            e instanceof ConflictError || e instanceof StoreError
+              ? e
+              : new StoreError({ path: store.paths.storeRoot, message: String(e) }),
+        });
+        yield* printOut(
+          cfg.json,
+          res,
+          res.status === "managed_by_library"
+            ? `Skipped: ${res.linkPath} is already managed by Notion sync (${res.targetDir}). Pass --force to override.`
+            : `Bundled skill (${res.status}): ${res.linkPath} -> ${res.targetDir}`,
+        );
+        return;
+      }
+
+      if (cfg.uninstall) {
+        const res = yield* Effect.tryPromise({
+          try: () =>
+            uninstallBundledSkill({
+              ...(destDir ? { destDir } : {}),
+              storeRoot: store.paths.storeRoot,
+            }),
+          catch: (e) =>
+            e instanceof ConflictError || e instanceof StoreError
+              ? e
+              : new StoreError({ path: store.paths.storeRoot, message: String(e) }),
+        });
+        yield* printOut(
+          cfg.json,
+          res,
+          res.status === "managed_by_library"
+            ? `Skipped: ${res.linkPath} is managed by Notion sync, not bundled install.`
+            : `Bundled skill (${res.status}): ${res.linkPath}`,
+        );
+        return;
+      }
+
+      const payload = yield* Effect.tryPromise({
+        try: () => readBundledSkill(),
+        catch: (e) =>
+          e instanceof StoreError
+            ? e
+            : new StoreError({ path: "assets/ntn-skills/SKILL.md", message: String(e) }),
+      });
+
+      if (cfg.pathOnly) {
+        yield* printOut(
+          cfg.json,
+          {
+            name: payload.name,
+            version: payload.version,
+            sha256: payload.sha256,
+            bundledPath: payload.bundledPath,
+          },
+          payload.bundledPath,
+        );
+        return;
+      }
+
+      yield* printOut(cfg.json, payload, payload.markdown.trimEnd());
+    }),
+).pipe(
+  Command.withDescription(
+    "Print or install the built-in ntn-skills agent guide shipped with this CLI binary",
+  ),
+);
+
+const rootCommand = Command.make("ntn-skills").pipe(
+  Command.withDescription(
+    "Notion 3-table skill control-plane synchronizer & local-native CLI (v2)",
+  ),
+  Command.withSubcommands([
+    initCmd,
+    doctorCmd,
+    skillCmd,
+    syncCmd,
+    findCmd,
+    loadCmd,
+    exportCmd,
+    infoCmd,
+    statusCmd,
+    editCmd,
+    pullCmd,
+    diffCmd,
+    pushCmd,
+    abortCmd,
+    workCmd,
+    newCmd,
+    setCmd,
+    attachCmd,
+    detachCmd,
+    resetOverlayCmd,
+    rmCmd,
+    sourceCmd,
+    upstreamCmd,
+    scheduleCmd,
+    telemetryCmd,
+  ]),
+);
+
+const DOMAIN_ERROR_TAGS = new Set([
+  "ConfigError",
+  "AuthError",
+  "NotionApiError",
+  "UpstreamError",
+  "ConflictError",
+  "NotFoundError",
+  "PreviewDriftError",
+  "StoreError",
+]);
+
+export function runCli(argv: ReadonlyArray<string>) {
+  const appLayer = Layer.mergeAll(NodeServices.layer, makeCoreLiveLayer());
+  return Command.runWith(rootCommand, { version: "2.0.0" })(argv).pipe(
+    Effect.provide(appLayer),
+    Effect.catch((err) => {
+      const tag = (err as { readonly _tag?: string } | null)?._tag;
+      if (!tag || !DOMAIN_ERROR_TAGS.has(tag)) {
+        return Effect.fail(err);
+      }
+      const code = classifyErrorExitCode(err);
+      const msg =
+        err && typeof err === "object" && "message" in err
+          ? String((err as { readonly message: unknown }).message)
+          : String(err);
+      process.exitCode = code;
+      return Console.error(`[${tag}] ${msg}`);
+    }),
+  );
+}

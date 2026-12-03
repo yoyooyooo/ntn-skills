@@ -1,0 +1,132 @@
+# ntn-skills — Agent Setup Protocol
+
+> **Audience**: Coding Agents (Claude Code, Cursor, Pi, Codex, Antigravity, OpenBot, etc.) executing setup on behalf of a user.
+>
+> **Goal**: Install `ntn-skills`, bootstrap (or bind) a 3-table Notion Skills Library, configure local zero-latency exports, enable background sync, and verify everything passes `ntn-skills doctor --json`.
+
+---
+
+## Non-Negotiable Safety Rules
+
+1. **Never ask the user to paste secrets into chat.** Guide the user to write `NOTION_TOKEN` (and optional `GITHUB_TOKEN`) directly into `~/.config/ntn-skills/credentials.env` with `chmod 600`. Never print secret values in terminal output or replies.
+2. **Never overwrite or delete existing non-managed skill directories.** Before choosing export directories, inspect `~/.agents/skills` and `~/.claude/skills`. If either already contains non-managed skills, ask the user whether to export to a separate directory first (via `--export <dir>`) or migrate existing skills later.
+3. **Close stdin on all non-interactive CLI calls** (`</dev/null`). Use `--json` when parsing command output.
+4. **Verify with `ntn-skills doctor --json`.** Do not declare setup complete until `"ok": true` is confirmed.
+
+---
+
+## Step 1 — Inspect Local Environment (Automatic, Read-Only)
+
+Run a quick read-only probe to detect OS, `git`, `bun`, existing `ntn-skills`, existing skill folders, and whether Pi (`~/.pi/agent`) is present:
+
+```bash
+uname -s
+command -v git bun ntn-skills || true
+ls -la ~/.agents/skills ~/.claude/skills ~/.pi/agent 2>/dev/null || true
+ls -la ~/.config/ntn-skills/credentials.env ~/.config/ntn-skills/config.json 2>/dev/null || true
+```
+
+---
+
+## Step 2 — Install or Upgrade `ntn-skills` CLI
+
+Run the idempotent installer (add `--with-pi` if the user uses Pi; add `--install-bun` if Bun is missing and the user agrees):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash -s -- </dev/null
+# For Pi users (enables $skill inline loading + skill_find / skill_load tools):
+# curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash -s -- --with-pi </dev/null
+```
+
+Ensure `~/.local/bin` is on `PATH` (or invoke `~/.local/bin/ntn-skills` explicitly) and confirm:
+
+```bash
+ntn-skills --version </dev/null
+ntn-skills skill --path </dev/null   # Built-in management guide shipped with the binary
+```
+
+---
+
+## Step 3 — Collect Minimal User Authorization (2 Prerequisites)
+
+If `~/.config/ntn-skills/credentials.env` does not yet exist (and `NOTION_TOKEN` is not set in the environment), ask the user to complete these two quick steps in Notion and report back **only the Notion page URL** (plus their preferred export directory if Step 1 detected existing non-managed skills):
+
+1. **Create a Notion Integration & save token locally** (do **not** paste token into chat):
+   - Open `https://www.notion.so/profile/integrations` -> create an **Internal Integration** -> copy the token (`ntn_...`).
+   - Run locally in their terminal:
+     ```bash
+     mkdir -p ~/.config/ntn-skills
+     cat > ~/.config/ntn-skills/credentials.env <<'EOF'
+     NOTION_TOKEN=ntn_your_token_here
+     # Optional: avoids GitHub API rate limits & enables private GitHub skill repos
+     # GITHUB_TOKEN=ghp_your_token_here
+     EOF
+     chmod 600 ~/.config/ntn-skills/credentials.env
+     ```
+2. **Choose & share a Notion Root Page**:
+   - **First-time user**: Create a blank Notion page (e.g., `Agent Skills`), click `...` -> **Connections** -> add your Integration, and share the page URL with the Agent.
+   - **Adding a 2nd machine**: Open your existing `ntn-skills` Library root page and share its URL with the Agent.
+
+---
+
+## Step 4 — Bootstrap Notion 3-Table Library & Global Config (Single Idempotent Command)
+
+Once `credentials.env` is in place and the user provides `<NOTION_PAGE_URL>`, run `ntn-skills init`:
+
+- **Default setup** (exports to `~/.agents/skills` with `prefetch: discoverable`):
+  ```bash
+  ntn-skills init --root "<NOTION_PAGE_URL>" --json </dev/null
+  ```
+- **Custom or multi-surface export directories** (e.g., Grok Box `${HOME}/agent-data/workflows` using `copy` mode alongside `~/.agents/skills` using `symlink`, or `~/.claude/skills`):
+  ```bash
+  # Single custom directory (e.g. Grok Bot workflows in copy mode):
+  ntn-skills init --root "<NOTION_PAGE_URL>" --export '${HOME}/agent-data/workflows' --mode copy --json </dev/null
+  # Dual surfaces on a Grok Box (Grok Bot workflows as copy + Raft/Pi ~/.agents/skills as symlink):
+  ntn-skills init --root "<NOTION_PAGE_URL>" --export ~/.agents/skills --export '${HOME}/agent-data/workflows:copy' --json </dev/null
+  ```
+- **Machine profile filtering** (optional, e.g., `--profile default,work`):
+  ```bash
+  ntn-skills init --root "<NOTION_PAGE_URL>" --profile default,work --json </dev/null
+  ```
+
+What `ntn-skills init` handles automatically and idempotently:
+1. **Blank page**: Creates the clean v2 3-table schema (`Sources`, `Skills`, `Files`) with all bidirectional relations (`Origin <-> Skills`, `Skill <-> Supporting Files`, `Requires`). **Existing library**: Binds the 3 tables without modifying them.
+2. Writes `~/.config/ntn-skills/config.json`.
+3. Links the built-in `ntn-skills` management guide shipped with the CLI binary into the configured export directory (unless already managed by the library), keeping a brand-new Notion library 100% clean with 0 external seed rows.
+4. Runs the first `sync --full` and exports `always` skills as top-level symlinks plus an auto-generated `skill-catalog` index for `discoverable` skills.
+
+---
+
+## Step 5 — Enable Background Sync & Verify with `doctor`
+
+Install the native OS background sync timer (`launchd` on macOS, `systemd` on Linux; runs fast overlap-window incremental sync every 12 minutes + daily full reconciliation):
+
+```bash
+ntn-skills schedule install --json </dev/null
+```
+
+Run the end-to-end health check:
+
+```bash
+ntn-skills doctor --json </dev/null
+```
+
+Confirm `"ok": true` and that `credentials`, `config`, `notion_connection`, `catalog_cache`, `export:*`, and `background_sync` are healthy.
+
+---
+
+## Step 6 — Optional Onboarding Offer (After `"ok": true`)
+
+Report the setup summary clearly to the user (Library ID, 3 table status, export directory, exported skill count, background sync active). Then offer two optional next steps:
+
+1. **Import an existing upstream or private Git skill repo**:
+   ```bash
+   # Community/reference repo (defaults to Visibility=manual; zero context cost):
+   ntn-skills source add <git-repo-url> --name <source-name> [--root skills] --policy track </dev/null
+   # User's own primary skill repo (auto-indexed into skill-catalog via --discoverable):
+   ntn-skills source add <git-repo-url> --name <source-name> [--root skills] --policy track --discoverable </dev/null
+   ```
+2. **Import local standalone skills into the Notion Draft Buffer**:
+   ```bash
+   ntn-skills new <local-skill-dir> --visibility discoverable </dev/null
+   ```

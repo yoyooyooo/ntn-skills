@@ -1,0 +1,123 @@
+import { describe, expect, test } from "bun:test";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  StorePort,
+  createNewSkillCommand,
+  doctorCommand,
+  initLibraryCommand,
+  moveToSystemTrash,
+  syncCommand,
+} from "@ntn-skills/core";
+import { Effect } from "effect";
+import {
+  FakeNotionBackend,
+  FakeUpstreamBackend,
+  makeCoreFakeLayer,
+} from "../../core/test/fakes.js";
+import {
+  installBundledSkill,
+  readBundledSkill,
+  uninstallBundledSkill,
+} from "../src/bundled-skill.js";
+
+describe("bundled ntn-skills guide & CLI skill subcommand contracts", () => {
+  test("1. CLI package asset stays byte-identical to root skills/ntn-skills/SKILL.md", async () => {
+    const payload = await readBundledSkill();
+    const rootSkillPath = fileURLToPath(
+      new URL("../../../skills/ntn-skills/SKILL.md", import.meta.url),
+    );
+    const rootMarkdown = await fsp.readFile(rootSkillPath, "utf8");
+    expect(payload.name).toBe("ntn-skills");
+    expect(payload.markdown).toBe(rootMarkdown);
+    expect(payload.markdown).toContain("ntn-skills skill");
+  });
+
+  test("2. --install links immutable _bundled skill, survives blank-library sync, passes doctor, and yields cleanly when library manages ntn-skills", async () => {
+    const tmpHome = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-bundled-skill-"));
+    try {
+      const exportsDir = nodePath.join(tmpHome, ".agents/skills");
+      const configPath = nodePath.join(tmpHome, ".config/ntn-skills/config.json");
+      await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(nodePath.dirname(configPath), "credentials.env"),
+        "NOTION_TOKEN=ntn_test_token\n",
+        { mode: 0o600 },
+      );
+
+      const fakeNotion = new FakeNotionBackend();
+      const fakeUpstream = new FakeUpstreamBackend();
+      const blankPageId = "00000000-0000-4000-8000-000000000099";
+      const layer = makeCoreFakeLayer({
+        homeDir: tmpHome,
+        configPath,
+        fakeNotion,
+        fakeUpstream,
+      });
+      const storeRoot = await Effect.runPromise(
+        Effect.gen(function* () {
+          const st = yield* StorePort;
+          return st.paths.storeRoot;
+        }).pipe(Effect.provide(layer)),
+      );
+
+      const inst1 = await installBundledSkill({ destDir: exportsDir, storeRoot });
+      expect(inst1.status).toBe("installed");
+      expect(inst1.targetDir).toContain(`${nodePath.sep}_bundled${nodePath.sep}`);
+
+      const inst2 = await installBundledSkill({ destDir: exportsDir, storeRoot });
+      expect(inst2.status).toBe("up_to_date");
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* initLibraryCommand({
+            rootPageId: blankPageId,
+            exportDirs: [exportsDir],
+          });
+          yield* syncCommand({ full: true });
+          const doc = yield* doctorCommand({});
+          expect(doc.ok).toBe(true);
+          const expCheck = doc.checks.find((c) => c.name.startsWith("export:"));
+          expect(expCheck?.status).toBe("pass");
+        }).pipe(Effect.provide(layer)),
+      );
+
+      const linkAfterBlankSync = await fsp.readlink(nodePath.join(exportsDir, "ntn-skills"));
+      expect(linkAfterBlankSync).toContain(`${nodePath.sep}_bundled${nodePath.sep}`);
+
+      // When Notion library itself defines an always-visible skill named ntn-skills, sync adopts it seamlessly
+      const seedDir = nodePath.join(tmpHome, "seed-ntn-skills");
+      await fsp.mkdir(seedDir, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(seedDir, "SKILL.md"),
+        "---\nname: ntn-skills\ndescription: Library-hosted ntn-skills override\n---\n\n# Custom Library Override\n",
+      );
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* createNewSkillCommand({
+            dir: seedDir,
+            name: "ntn-skills",
+            description: "Library-hosted ntn-skills override",
+            visibility: "always",
+          });
+          yield* syncCommand({ full: true, dedupeWindowMs: 0 });
+        }).pipe(Effect.provide(layer)),
+      );
+
+      const linkAfterAdopt = await fsp.readlink(nodePath.join(exportsDir, "ntn-skills"));
+      expect(linkAfterAdopt).not.toContain(`${nodePath.sep}_bundled${nodePath.sep}`);
+
+      const skipped = await installBundledSkill({ destDir: exportsDir, storeRoot });
+      expect(skipped.status).toBe("managed_by_library");
+
+      const forced = await installBundledSkill({ destDir: exportsDir, storeRoot, force: true });
+      expect(forced.status).toBe("installed");
+      const uninst = await uninstallBundledSkill({ destDir: exportsDir, storeRoot });
+      expect(uninst.status).toBe("removed");
+    } finally {
+      await moveToSystemTrash(tmpHome).catch(() => undefined);
+    }
+  });
+});

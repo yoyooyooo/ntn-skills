@@ -1,0 +1,135 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_URL="${NTN_SKILLS_REPO:-https://github.com/yoyooyooo/ntn-skills.git}"
+REF="${NTN_SKILLS_REF:-main}"
+XDG_DATA="${XDG_DATA_HOME:-$HOME/.local/share}"
+HOME_DIR="${NTN_SKILLS_HOME:-$XDG_DATA/ntn-skills}"
+RELEASE_DIR="$HOME_DIR/release"
+BIN_DIR="$HOME_DIR/bin"
+USER_BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
+WITH_PI=0
+INSTALL_BUN=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --with-pi)
+      WITH_PI=1
+      ;;
+    --install-bun)
+      INSTALL_BUN=1
+      ;;
+    --ref)
+      shift
+      REF="${1:-main}"
+      ;;
+    --repo)
+      shift
+      REPO_URL="${1:-$REPO_URL}"
+      ;;
+    -h|--help)
+      cat <<'USAGE'
+Usage: install.sh [--with-pi] [--install-bun] [--ref <branch|tag>] [--repo <git-url>]
+
+Installs or upgrades ntn-skills cleanly into ~/.local/share/ntn-skills/release
+and links ~/.local/bin/ntn-skills.
+USAGE
+      exit 0
+      ;;
+    *)
+      echo "Unknown option: $1" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+export PATH="$HOME/.bun/bin:$USER_BIN_DIR:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${PATH:-}"
+
+if ! command -v git >/dev/null 2>&1; then
+  echo "[ntn-skills] Error: git is required but not found in PATH." >&2
+  exit 1
+fi
+
+if ! command -v bun >/dev/null 2>&1; then
+  if [ "$INSTALL_BUN" = "1" ]; then
+    echo "[ntn-skills] Installing Bun..."
+    curl -fsSL https://bun.sh/install | bash </dev/null
+    export PATH="$HOME/.bun/bin:$PATH"
+  else
+    echo "[ntn-skills] Error: Bun (>= 1.2) is required but not found in PATH." >&2
+    echo "Install Bun first (https://bun.sh) or re-run with --install-bun." >&2
+    exit 1
+  fi
+fi
+
+BUN_BIN="$(command -v bun)"
+mkdir -p "$HOME_DIR" "$BIN_DIR" "$USER_BIN_DIR"
+
+if [ -d "$RELEASE_DIR/.git" ]; then
+  echo "[ntn-skills] Updating existing installation in $RELEASE_DIR ($REF)..."
+  git -C "$RELEASE_DIR" remote set-url origin "$REPO_URL" </dev/null
+  git -C "$RELEASE_DIR" fetch --depth 1 origin "$REF" </dev/null
+  git -C "$RELEASE_DIR" checkout -q FETCH_HEAD </dev/null
+elif [ -e "$RELEASE_DIR" ]; then
+  echo "[ntn-skills] Error: $RELEASE_DIR exists but is not a git repository." >&2
+  echo "Move it aside first (e.g., to Trash) and re-run install.sh." >&2
+  exit 1
+else
+  echo "[ntn-skills] Cloning $REPO_URL ($REF) into $RELEASE_DIR..."
+  git clone --depth 1 --branch "$REF" "$REPO_URL" "$RELEASE_DIR" </dev/null
+fi
+
+LOCK_FILE="$RELEASE_DIR/bun.lock"
+LOCK_STAMP="$RELEASE_DIR/.bun-lock.sha256"
+if command -v shasum >/dev/null 2>&1; then
+  CUR_SHA="$(shasum -a 256 "$LOCK_FILE" | awk '{print $1}')"
+else
+  CUR_SHA="$(sha256sum "$LOCK_FILE" | awk '{print $1}')"
+fi
+PREV_SHA=""
+if [ -f "$LOCK_STAMP" ]; then
+  PREV_SHA="$(cat "$LOCK_STAMP" 2>/dev/null || true)"
+fi
+
+if [ ! -d "$RELEASE_DIR/node_modules" ] || [ "$CUR_SHA" != "$PREV_SHA" ]; then
+  echo "[ntn-skills] Installing dependencies with Bun..."
+  (cd "$RELEASE_DIR" && "$BUN_BIN" install --frozen-lockfile </dev/null)
+  printf '%s\n' "$CUR_SHA" > "$LOCK_STAMP"
+else
+  echo "[ntn-skills] Dependencies up to date (bun.lock unchanged)."
+fi
+
+WRAPPER_PATH="$BIN_DIR/ntn-skills"
+cat > "$WRAPPER_PATH" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+export PATH="\$HOME/.bun/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:\${PATH:-}"
+exec "$BUN_BIN" "$RELEASE_DIR/packages/cli/src/bin.ts" "\$@"
+EOF
+chmod 755 "$WRAPPER_PATH"
+ln -sfn "$WRAPPER_PATH" "$USER_BIN_DIR/ntn-skills"
+
+if [ "$WITH_PI" = "1" ]; then
+  PI_EXT_DIR="$HOME/.pi/agent/extensions"
+  PI_EXT_LINK="$PI_EXT_DIR/ntn-skills"
+  PI_EXT_TARGET="$RELEASE_DIR/packages/pi-extension"
+  mkdir -p "$PI_EXT_DIR"
+  if [ -L "$PI_EXT_LINK" ] || [ ! -e "$PI_EXT_LINK" ]; then
+    ln -sfn "$PI_EXT_TARGET" "$PI_EXT_LINK"
+    echo "[ntn-skills] Linked Pi extension -> $PI_EXT_LINK"
+  else
+    echo "[ntn-skills] Warning: $PI_EXT_LINK exists and is not a symlink; skipped Pi extension link." >&2
+  fi
+fi
+
+# Link built-in self-contained ntn-skills guide into ~/.agents/skills if not already managed
+"$WRAPPER_PATH" skill --install >/dev/null 2>&1 || true
+
+VERSION="$("$WRAPPER_PATH" --version </dev/null)"
+echo "[ntn-skills] Installed successfully: $VERSION"
+echo "  binary:  $USER_BIN_DIR/ntn-skills"
+echo "  release: $RELEASE_DIR"
+if ! command -v ntn-skills >/dev/null 2>&1; then
+  echo "  note:    Add \$HOME/.local/bin to your PATH to run 'ntn-skills' directly."
+fi

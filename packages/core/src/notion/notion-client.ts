@@ -1,0 +1,1316 @@
+import { spawn } from "node:child_process";
+import { Context, Effect, Layer } from "effect";
+import { AuthError, ConflictError, NotionApiError } from "../domain/errors.ts";
+import {
+  type FileOverlayStatus,
+  type FileRecord,
+  type LibraryBinding,
+  PRODUCTION_LIBRARY_ID,
+  type SkillKind,
+  type SkillRecord,
+  type SkillVisibility,
+  type SourcePolicy,
+  type SourceRecord,
+  UPSTREAM_FILES_PAGE_TITLE,
+} from "../domain/models.ts";
+import {
+  computeOverlapWindowIso,
+  formatSha256WithBase,
+  isScriptLikePath,
+  normalizeUuid,
+  parseSha256WithBase,
+} from "../domain/policy.ts";
+import { readStoredCredentials } from "../store/credentials.ts";
+import { appendBoundedTelemetry } from "../store/telemetry.ts";
+import {
+  NTN_BINARY_TEXT_PREFIX,
+  type NotionBlock,
+  binaryBase64ToBlocks,
+  codeContentToBlocks,
+  extractSkillPageContent,
+  extractSupportingFileContent,
+  markdownToBlocks,
+  prepareSkillMarkdownForNotionBody,
+  richTextToPlain,
+} from "./markdown-blocks.ts";
+
+export interface QueryDeltaResult {
+  readonly sources: ReadonlyArray<SourceRecord>;
+  readonly skills: ReadonlyArray<SkillRecord>;
+  readonly files: ReadonlyArray<FileRecord>;
+}
+
+export interface UpsertFileInput {
+  readonly libraryId: string;
+  readonly filesDs: string;
+  readonly existingPageId: string | null;
+  readonly skillId: string;
+  readonly path: string;
+  readonly status: "override" | "delete";
+  readonly externalUrl: string;
+  readonly sha256: string;
+  readonly baseSha256?: string;
+  readonly executable: boolean;
+  readonly textContent: string | null;
+}
+
+export interface UpdateSkillPropsInput {
+  readonly libraryId: string;
+  readonly skillId: string;
+  readonly name?: string;
+  readonly description?: string;
+  readonly enabled?: boolean;
+  readonly visibility?: SkillVisibility;
+  readonly kind?: SkillKind;
+  readonly profiles?: ReadonlyArray<string>;
+  readonly scenes?: ReadonlyArray<string>;
+  readonly requiresIds?: ReadonlyArray<string>;
+  readonly originSourceId?: string | null;
+  readonly sourcePath?: string;
+  readonly customMain?: boolean;
+  readonly revision?: string;
+  readonly previewHash?: string;
+  readonly status?: "active" | "draft" | "retired";
+}
+
+export interface CreateSkillInput {
+  readonly libraryId: string;
+  readonly skillsDs: string;
+  readonly name: string;
+  readonly description: string;
+  readonly enabled: boolean;
+  readonly visibility: SkillVisibility;
+  readonly kind?: SkillKind;
+  readonly profiles: ReadonlyArray<string>;
+  readonly scenes: ReadonlyArray<string>;
+  readonly requiresIds: ReadonlyArray<string>;
+  readonly originSourceId: string | null;
+  readonly sourcePath: string;
+  readonly customMain: boolean;
+  readonly revision: string;
+  readonly previewHash: string;
+  readonly markdownBody: string;
+}
+
+export interface CreateSourceInput {
+  readonly libraryId: string;
+  readonly sourcesDs: string;
+  readonly name: string;
+  readonly repoUrl: string;
+  readonly ref: string;
+  readonly pinnedCommit: string;
+  readonly policy: SourcePolicy;
+  readonly enabled: boolean;
+}
+
+export interface BootstrapLibraryResult {
+  readonly binding: LibraryBinding;
+  readonly createdTables: ReadonlyArray<"sources" | "skills" | "files">;
+}
+
+export interface NotionService {
+  readonly discoverLibrary: (
+    rootPageId: string,
+  ) => Effect.Effect<LibraryBinding, NotionApiError | AuthError>;
+  readonly bootstrapLibrary: (
+    rootPageId: string,
+  ) => Effect.Effect<BootstrapLibraryResult, NotionApiError | AuthError | ConflictError>;
+  readonly queryDelta: (args: {
+    readonly libraryId: string;
+    readonly binding: LibraryBinding;
+    readonly watermarkIso: string | null;
+  }) => Effect.Effect<QueryDeltaResult, NotionApiError | AuthError>;
+  readonly getSourceRecord: (
+    sourcePageId: string,
+  ) => Effect.Effect<SourceRecord | null, NotionApiError | AuthError>;
+  readonly getSkillRecord: (
+    skillPageId: string,
+  ) => Effect.Effect<SkillRecord | null, NotionApiError | AuthError>;
+  readonly getFileRecord: (
+    filePageId: string,
+  ) => Effect.Effect<FileRecord | null, NotionApiError | AuthError>;
+  readonly getSkillFiles: (args: {
+    readonly filesDs: string;
+    readonly skillId: string;
+  }) => Effect.Effect<ReadonlyArray<FileRecord>, NotionApiError | AuthError>;
+  readonly readSkillBody: (skillPageId: string) => Effect.Effect<
+    {
+      readonly rawMarkdown: string;
+      readonly upstreamFilesPageId: string | null;
+      readonly lastEditedTime: string;
+    },
+    NotionApiError | AuthError
+  >;
+  readonly readFileBody: (args: {
+    readonly filePageId: string;
+    readonly filePath: string;
+  }) => Effect.Effect<string, NotionApiError | AuthError>;
+  readonly upsertFilePage: (
+    input: UpsertFileInput,
+  ) => Effect.Effect<{ readonly pageId: string }, NotionApiError | AuthError | ConflictError>;
+  readonly archivePage: (args: {
+    readonly libraryId: string;
+    readonly pageId: string;
+  }) => Effect.Effect<void, NotionApiError | AuthError | ConflictError>;
+  readonly writeSkillBody: (args: {
+    readonly libraryId: string;
+    readonly skillId: string;
+    readonly markdownBody: string;
+    readonly preserveUpstreamChild: boolean;
+  }) => Effect.Effect<
+    { readonly upstreamFilesPageId: string | null },
+    NotionApiError | AuthError | ConflictError
+  >;
+  readonly updateSkillProps: (
+    input: UpdateSkillPropsInput,
+  ) => Effect.Effect<void, NotionApiError | AuthError | ConflictError>;
+  readonly createSkillPage: (
+    input: CreateSkillInput,
+  ) => Effect.Effect<SkillRecord, NotionApiError | AuthError | ConflictError>;
+  readonly createSourcePage: (
+    input: CreateSourceInput,
+  ) => Effect.Effect<SourceRecord, NotionApiError | AuthError | ConflictError>;
+  readonly updateSourceProps: (args: {
+    readonly libraryId: string;
+    readonly sourceId: string;
+    readonly ref?: string;
+    readonly pinnedCommit?: string;
+    readonly lastCheckedIso?: string;
+    readonly policy?: SourcePolicy;
+    readonly enabled?: boolean;
+  }) => Effect.Effect<void, NotionApiError | AuthError | ConflictError>;
+  readonly syncUpstreamFilesChildPage: (args: {
+    readonly libraryId: string;
+    readonly skillId: string;
+    readonly markdown: string;
+  }) => Effect.Effect<string, NotionApiError | AuthError | ConflictError>;
+}
+
+export class NotionPort extends Context.Service<NotionPort, NotionService>()(
+  "@ntn-skills/core/NotionPort",
+) {}
+
+function assertNotProductionInTestMode(libraryId: string): Effect.Effect<void, ConflictError> {
+  if (process.env.NTN_SKILLS_TEST_ONLY !== "1") {
+    return Effect.void;
+  }
+  const target = normalizeUuid(libraryId);
+  const protectedIds = new Set<string>([PRODUCTION_LIBRARY_ID]);
+  const envProtected = process.env.NTN_SKILLS_PROTECTED_LIBRARY_IDS ?? "";
+  for (const raw of envProtected.split(",")) {
+    const trimmed = raw.trim();
+    if (trimmed) protectedIds.add(normalizeUuid(trimmed));
+  }
+  if (protectedIds.has(target)) {
+    return Effect.fail(
+      new ConflictError({
+        kind: "production_guard",
+        message: `Blocked write to production library (${target}) while NTN_SKILLS_TEST_ONLY=1.`,
+      }),
+    );
+  }
+  const allowedTestLib = process.env.NTN_SKILLS_TEST_LIBRARY_ID?.trim();
+  if (allowedTestLib && target !== normalizeUuid(allowedTestLib)) {
+    return Effect.fail(
+      new ConflictError({
+        kind: "production_guard",
+        message: `Blocked write to non-test library (${target}) while NTN_SKILLS_TEST_ONLY=1 and NTN_SKILLS_TEST_LIBRARY_ID=${normalizeUuid(allowedTestLib)}.`,
+      }),
+    );
+  }
+  return Effect.void;
+}
+
+export interface LowLevelNotionTransport {
+  readonly requestJson: (
+    method: "GET" | "POST" | "PATCH" | "DELETE",
+    apiPath: string,
+    body?: unknown,
+  ) => Promise<any>;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export function makeHttpOrNtnTransport(options?: {
+  readonly notionToken?: string;
+  readonly ntnBin?: string;
+  readonly timeoutMs?: number;
+  readonly minIntervalMs?: number;
+  readonly configPath?: string;
+}): LowLevelNotionTransport {
+  const timeoutMs = options?.timeoutMs ?? 25_000;
+  const minIntervalMs = options?.minIntervalMs ?? 280;
+  let nextAllowedAt = 0;
+
+  const acquireSlot = async (): Promise<void> => {
+    if (minIntervalMs <= 0) return;
+    const now = Date.now();
+    const scheduled = Math.max(now, nextAllowedAt);
+    nextAllowedAt = scheduled + minIntervalMs;
+    const waitMs = scheduled - now;
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+  };
+
+  return {
+    async requestJson(method, apiPath, body) {
+      await acquireSlot();
+      const envToken =
+        options?.notionToken ?? process.env.NOTION_TOKEN ?? process.env.NOTION_API_TOKEN;
+      const token = envToken?.trim()
+        ? envToken
+        : (await readStoredCredentials(options?.configPath)).notionToken;
+      const startedAt = Date.now();
+      const caller = process.env.NTN_SKILLS_CALLER || "cli";
+      const normalizedPath = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
+
+      if (token && token.trim().length > 0) {
+        const url = `https://api.notion.com${normalizedPath}`;
+        const isSafeIdempotent =
+          method === "GET" ||
+          (method === "DELETE" && normalizedPath.startsWith("/v1/blocks/")) ||
+          (method === "PATCH" && normalizedPath.startsWith("/v1/pages/")) ||
+          normalizedPath.endsWith("/query");
+        let attempt = 0;
+        while (true) {
+          attempt++;
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+          try {
+            const init: RequestInit = {
+              method,
+              headers: {
+                Authorization: `Bearer ${token.trim()}`,
+                "Notion-Version": "2025-09-03",
+                ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
+              },
+              signal: ctrl.signal,
+              ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+            };
+            const res = await fetch(url, init);
+            if (res.status === 429 && attempt <= 4) {
+              const retryAfterSec = Number(res.headers.get("retry-after") ?? "1");
+              await sleep(Math.min(10_000, Math.max(500, retryAfterSec * 1000)));
+              continue;
+            }
+            if (res.status >= 500 && attempt <= 3 && isSafeIdempotent) {
+              await sleep(400 * attempt);
+              continue;
+            }
+            const text = await res.text();
+            void appendBoundedTelemetry({
+              ts: new Date().toISOString(),
+              caller,
+              provider: "notion",
+              method,
+              target: normalizedPath,
+              status: res.status,
+              bytes: Buffer.byteLength(text),
+              durationMs: Date.now() - startedAt,
+              timedOut: false,
+            });
+            const parsed = text ? JSON.parse(text) : {};
+            if (!res.ok) {
+              if (res.status === 401 || res.status === 403) {
+                throw new AuthError({
+                  provider: "notion",
+                  message: parsed.message ?? `Notion HTTP ${res.status}`,
+                });
+              }
+              throw new NotionApiError({
+                message:
+                  parsed.message ?? `Notion HTTP ${res.status} on ${method} ${normalizedPath}`,
+                status: res.status,
+                code: parsed.code,
+                retryable: res.status === 429 || res.status >= 500,
+              });
+            }
+            return parsed;
+          } catch (err) {
+            if (err instanceof AuthError || err instanceof NotionApiError) throw err;
+            if (isSafeIdempotent && attempt <= 4 && !ctrl.signal.aborted) {
+              await sleep(400 * attempt);
+              continue;
+            }
+            throw new NotionApiError({
+              message: `Notion network/timeout error on ${method} ${normalizedPath}: ${String(err)}`,
+              retryable: true,
+            });
+          } finally {
+            clearTimeout(timer);
+          }
+        }
+      }
+
+      // Fallback to authenticated `ntn api` CLI with strict closed stdin (`ignore`) and process timeout
+      const ntnBin = options?.ntnBin ?? "ntn";
+      const args = ["api", normalizedPath, "-X", method];
+      if (body !== undefined) {
+        args.push("-d", JSON.stringify(body));
+      }
+
+      return new Promise((resolve, reject) => {
+        const child = spawn(ntnBin, args, {
+          stdio: ["ignore", "pipe", "pipe"],
+          env: process.env,
+        });
+        let stdout = "";
+        let stderr = "";
+        let killedByTimeout = false;
+        const timer = setTimeout(() => {
+          killedByTimeout = true;
+          child.kill("SIGTERM");
+        }, timeoutMs);
+
+        child.stdout.setEncoding("utf8");
+        child.stderr.setEncoding("utf8");
+        child.stdout.on("data", (chunk) => {
+          stdout += chunk;
+        });
+        child.stderr.on("data", (chunk) => {
+          stderr += chunk;
+        });
+        child.on("error", (err) => {
+          clearTimeout(timer);
+          reject(
+            new AuthError({
+              provider: "notion",
+              message: `NOTION_TOKEN is unset and ntn CLI failed to spawn: ${err.message}`,
+            }),
+          );
+        });
+        child.on("close", (code) => {
+          clearTimeout(timer);
+          if (killedByTimeout) {
+            void appendBoundedTelemetry({
+              ts: new Date().toISOString(),
+              caller,
+              provider: "notion",
+              method,
+              target: normalizedPath,
+              status: 0,
+              bytes: Buffer.byteLength(stdout),
+              durationMs: Date.now() - startedAt,
+              timedOut: true,
+            });
+            reject(
+              new NotionApiError({
+                message: `ntn api timed out after ${timeoutMs}ms on ${method} ${normalizedPath}`,
+                retryable: true,
+              }),
+            );
+            return;
+          }
+          if (code !== 0) {
+            if (/not logged in|unauthorized|authentication/i.test(stderr + stdout)) {
+              reject(
+                new AuthError({
+                  provider: "notion",
+                  message: `Notion authentication failed: ${(stderr || stdout).trim().slice(0, 240)}`,
+                }),
+              );
+              return;
+            }
+            reject(
+              new NotionApiError({
+                message: `ntn api exited ${code} on ${method} ${normalizedPath}: ${(stderr || stdout).trim().slice(0, 300)}`,
+                retryable: /502|503|504|429|timeout/i.test(stderr + stdout),
+              }),
+            );
+            return;
+          }
+          try {
+            const jsonStart = stdout.indexOf("{");
+            const cleanJson = jsonStart >= 0 ? stdout.slice(jsonStart) : stdout;
+            const parsed = cleanJson.trim() ? JSON.parse(cleanJson) : {};
+            if (parsed.object === "error") {
+              reject(
+                new NotionApiError({
+                  message: parsed.message ?? `Notion API error on ${method} ${normalizedPath}`,
+                  status: parsed.status,
+                  code: parsed.code,
+                  retryable: parsed.status === 429 || parsed.status >= 500,
+                }),
+              );
+              return;
+            }
+            void appendBoundedTelemetry({
+              ts: new Date().toISOString(),
+              caller,
+              provider: "notion",
+              method,
+              target: normalizedPath,
+              status: 200,
+              bytes: Buffer.byteLength(cleanJson),
+              durationMs: Date.now() - startedAt,
+              timedOut: false,
+            });
+            resolve(parsed);
+          } catch (e) {
+            reject(
+              new NotionApiError({
+                message: `Invalid JSON from ntn api on ${method} ${normalizedPath}: ${String(e)}`,
+              }),
+            );
+          }
+        });
+      });
+    },
+  };
+}
+
+function propPlain(prop: any): string {
+  if (!prop) return "";
+  switch (prop.type) {
+    case "title":
+      return richTextToPlain(prop.title);
+    case "rich_text":
+      return richTextToPlain(prop.rich_text);
+    case "select":
+      return prop.select?.name ?? "";
+    case "url":
+      return prop.url ?? "";
+    default:
+      return "";
+  }
+}
+
+function propCheckbox(prop: any): boolean {
+  return Boolean(prop?.checkbox);
+}
+
+function propMultiSelect(prop: any): string[] {
+  if (!prop?.multi_select || !Array.isArray(prop.multi_select)) return [];
+  return prop.multi_select.map((o: any) => String(o.name)).filter(Boolean);
+}
+
+function propRelations(prop: any): string[] {
+  if (!prop?.relation || !Array.isArray(prop.relation)) return [];
+  return prop.relation.map((r: any) => normalizeUuid(String(r.id))).filter(Boolean);
+}
+
+function propFilesUrls(prop: any): string[] {
+  if (!prop?.files || !Array.isArray(prop.files)) return [];
+  const urls: string[] = [];
+  for (const f of prop.files) {
+    const u = f?.file?.url ?? f?.external?.url;
+    if (typeof u === "string" && u.length > 0) urls.push(u);
+  }
+  return urls;
+}
+
+export function decodeSourcePage(page: any): SourceRecord {
+  const p = page.properties ?? {};
+  const repoUrl = propPlain(p["Repo URL"]).trim();
+  const ref = propPlain(p.Ref).trim() || "main";
+  const explicitPinned = propPlain(p["Pinned Commit"]).trim();
+  const pinnedCommit = explicitPinned || (/^[0-9a-f]{40}$/i.test(ref) ? ref : "");
+  const rawPolicy = propPlain(p.Policy);
+  const policy: SourcePolicy =
+    rawPolicy === "track" || rawPolicy === "pinned" || rawPolicy === "manual"
+      ? rawPolicy
+      : "manual";
+
+  return {
+    id: normalizeUuid(page.id),
+    name: propPlain(p.Name).trim(),
+    repoUrl,
+    ref,
+    pinnedCommit,
+    policy,
+    enabled: propCheckbox(p.Enabled) && !page.in_trash && !page.archived,
+    lastChecked: p["Last Checked"]?.date?.start ?? null,
+    lastEditedTime: page.last_edited_time ?? new Date(0).toISOString(),
+  };
+}
+
+export function decodeSkillPage(page: any): SkillRecord {
+  const p = page.properties ?? {};
+  const origins = propRelations(p.Origin);
+  const sourcePath = propPlain(p["Source Path"]).trim();
+  const scenes = propMultiSelect(p.Scenes);
+  const rawKind = propPlain(p.Kind);
+  const kind: SkillKind = rawKind === "router" || rawKind === "prompt" ? rawKind : "skill";
+  const rawVis = propPlain(p.Visibility).trim();
+  const visibility: SkillVisibility =
+    rawVis === "always" || rawVis === "discoverable" || rawVis === "manual"
+      ? rawVis
+      : propCheckbox(p["Default Context"])
+        ? "always"
+        : "manual";
+  const statusSelect = propPlain(p.Status);
+  const enabled =
+    propCheckbox(p.Enabled) && statusSelect !== "retired" && !page.in_trash && !page.archived;
+
+  return {
+    id: normalizeUuid(page.id),
+    name: propPlain(p.Name).trim(),
+    description: propPlain(p.Description).trim(),
+    enabled,
+    visibility,
+    profiles: propMultiSelect(p.Profiles),
+    scenes,
+    requiresIds: propRelations(p.Requires),
+    originSourceId: origins[0] ?? null,
+    sourcePath,
+    customMain: propCheckbox(p["Custom Main"]),
+    revision: propPlain(p.Revision).trim(),
+    previewHash: propPlain(p["Preview Hash"]).trim(),
+    kind,
+    lastEditedTime: page.last_edited_time ?? new Date(0).toISOString(),
+  };
+}
+
+export function decodeFilePage(page: any): FileRecord | null {
+  if (page.in_trash || page.archived) return null;
+  const p = page.properties ?? {};
+  const skillIds = propRelations(p.Skill);
+  if (skillIds.length === 0) return null;
+  const path = (propPlain(p.Path) || propPlain(p.Name)).trim();
+  if (!path) return null;
+
+  const rawStatus = propPlain(p.Status);
+  const status: FileOverlayStatus = rawStatus === "delete" ? "delete" : "override";
+  const executable = propCheckbox(p.Executable) || path.toLowerCase().endsWith(".sh");
+  const attachmentUrls = propFilesUrls(p.Attachment);
+  const parsedSha = parseSha256WithBase(propPlain(p.SHA256).trim());
+
+  return {
+    id: normalizeUuid(page.id),
+    skillId: skillIds[0]!,
+    path,
+    status,
+    externalUrl: propPlain(p["External URL"]).trim(),
+    sha256: parsedSha.sha256,
+    ...(parsedSha.baseSha256 ? { baseSha256: parsedSha.baseSha256 } : {}),
+    executable,
+    attachmentUrls,
+    lastEditedTime: page.last_edited_time ?? new Date(0).toISOString(),
+  };
+}
+
+export function makeNotionServiceFromTransport(transport: LowLevelNotionTransport): NotionService {
+  const wrap = <A>(thunk: () => Promise<A>): Effect.Effect<A, NotionApiError | AuthError> =>
+    Effect.tryPromise({
+      try: thunk,
+      catch: (err) => {
+        if (err instanceof AuthError || err instanceof NotionApiError) return err;
+        return new NotionApiError({ message: String(err) });
+      },
+    });
+
+  const listAllBlockChildren = async (blockId: string): Promise<NotionBlock[]> => {
+    const id = normalizeUuid(blockId);
+    const out: NotionBlock[] = [];
+    let cursor: string | undefined;
+    while (true) {
+      const qs = cursor
+        ? `?page_size=100&start_cursor=${encodeURIComponent(cursor)}`
+        : "?page_size=100";
+      const d = await transport.requestJson("GET", `/v1/blocks/${id}/children${qs}`);
+      for (const b of d.results ?? []) {
+        if (!b.in_trash && !b.archived) out.push(b);
+      }
+      if (!d.has_more || !d.next_cursor) break;
+      cursor = d.next_cursor;
+    }
+    return out;
+  };
+
+  const queryDataSourcePages = async (
+    dsId: string,
+    bodyFilter?: Record<string, any>,
+  ): Promise<any[]> => {
+    const id = normalizeUuid(dsId);
+    const rows: any[] = [];
+    let cursor: string | undefined;
+    while (true) {
+      const payload: Record<string, any> = { page_size: 100, ...(bodyFilter ?? {}) };
+      if (cursor) payload.start_cursor = cursor;
+      const d = await transport.requestJson("POST", `/v1/data_sources/${id}/query`, payload);
+      rows.push(...(d.results ?? []));
+      if (!d.has_more || !d.next_cursor) break;
+      cursor = d.next_cursor;
+    }
+    return rows;
+  };
+
+  const appendBlockBatches = async (
+    parentId: string,
+    blocks: ReadonlyArray<NotionBlock>,
+  ): Promise<void> => {
+    const pid = normalizeUuid(parentId);
+    for (let i = 0; i < blocks.length; i += 95) {
+      const batch = blocks.slice(i, i + 95);
+      await transport.requestJson("PATCH", `/v1/blocks/${pid}/children`, { children: batch });
+    }
+  };
+
+  return {
+    discoverLibrary: (rootPageId) =>
+      wrap(async () => {
+        const blocks = await listAllBlockChildren(rootPageId);
+        const found: Partial<Record<"skills" | "sources" | "files", string>> = {};
+
+        for (const b of blocks) {
+          if (b.type !== "child_database") continue;
+          const title = String(b.child_database?.title ?? "")
+            .trim()
+            .toLowerCase();
+          if (title !== "skills" && title !== "sources" && title !== "files") continue;
+          const db = await transport.requestJson("GET", `/v1/databases/${normalizeUuid(b.id)}`);
+          const dsId = db.data_sources?.[0]?.id ?? b.id;
+          found[title] = normalizeUuid(dsId);
+        }
+
+        if (!found.skills || !found.sources || !found.files) {
+          throw new NotionApiError({
+            message: `Root page ${rootPageId} is missing required child databases (found: ${Object.keys(found).join(", ") || "none"}; expected: Skills, Sources, Files).`,
+          });
+        }
+
+        return {
+          skills_ds: found.skills,
+          sources_ds: found.sources,
+          files_ds: found.files,
+        };
+      }),
+
+    bootstrapLibrary: (rootPageId) =>
+      Effect.gen(function* () {
+        const rootId = normalizeUuid(rootPageId);
+        yield* assertNotProductionInTestMode(rootId);
+        return yield* wrap(async () => {
+          const blocks = await listAllBlockChildren(rootId);
+          const found: Partial<Record<"skills" | "sources" | "files", string>> = {};
+          let hasCallout = false;
+
+          for (const b of blocks) {
+            if (b.type === "callout") hasCallout = true;
+            if (b.type !== "child_database") continue;
+            const title = String(b.child_database?.title ?? "")
+              .trim()
+              .toLowerCase();
+            if (title !== "skills" && title !== "sources" && title !== "files") continue;
+            const db = await transport.requestJson("GET", `/v1/databases/${normalizeUuid(b.id)}`);
+            const dsId = db.data_sources?.[0]?.id ?? b.id;
+            found[title] = normalizeUuid(dsId);
+          }
+
+          const createdTables: Array<"sources" | "skills" | "files"> = [];
+
+          const createChildDb = async (title: string, properties: Record<string, any>) => {
+            const db = await transport.requestJson("POST", "/v1/databases", {
+              parent: { type: "page_id", page_id: rootId },
+              title: [{ type: "text", text: { content: title } }],
+              is_inline: true,
+              initial_data_source: { properties },
+            });
+            const dsId = normalizeUuid(db.data_sources?.[0]?.id ?? db.id);
+            const ds = await transport.requestJson("GET", `/v1/data_sources/${dsId}`);
+            return { dbId: normalizeUuid(db.id), dsId, ds };
+          };
+
+          if (!found.sources) {
+            const created = await createChildDb("Sources", {
+              Name: { title: {} },
+              "Repo URL": { url: {} },
+              Ref: { rich_text: {} },
+              "Pinned Commit": { rich_text: {} },
+              Policy: {
+                select: {
+                  options: [
+                    { name: "track", color: "green" },
+                    { name: "pinned", color: "yellow" },
+                    { name: "manual", color: "gray" },
+                  ],
+                },
+              },
+              Enabled: { checkbox: {} },
+              "Last Checked": { date: {} },
+            });
+            found.sources = created.dsId;
+            createdTables.push("sources");
+          }
+
+          if (!found.skills) {
+            const created = await createChildDb("Skills", {
+              Name: { title: {} },
+              Description: { rich_text: {} },
+              Enabled: { checkbox: {} },
+              Visibility: {
+                select: {
+                  options: [
+                    { name: "always", color: "green" },
+                    { name: "discoverable", color: "blue" },
+                    { name: "manual", color: "gray" },
+                  ],
+                },
+              },
+              Profiles: {
+                multi_select: {
+                  options: [{ name: "default", color: "blue" }],
+                },
+              },
+              Scenes: { multi_select: {} },
+              Origin: {
+                relation: {
+                  data_source_id: found.sources,
+                  dual_property: {},
+                },
+              },
+              "Source Path": { rich_text: {} },
+              "Custom Main": { checkbox: {} },
+              Revision: { rich_text: {} },
+              "Preview Hash": { rich_text: {} },
+              Kind: {
+                select: {
+                  options: [
+                    { name: "skill", color: "blue" },
+                    { name: "router", color: "purple" },
+                    { name: "prompt", color: "orange" },
+                  ],
+                },
+              },
+              Status: {
+                select: {
+                  options: [
+                    { name: "active", color: "green" },
+                    { name: "draft", color: "yellow" },
+                    { name: "retired", color: "gray" },
+                  ],
+                },
+              },
+            });
+            found.skills = created.dsId;
+            createdTables.push("skills");
+
+            // Rename reverse relation on Sources to "Skills"
+            const syncedSkillsPropId =
+              created.ds?.properties?.Origin?.relation?.dual_property?.synced_property_id;
+            if (syncedSkillsPropId) {
+              await transport.requestJson("PATCH", `/v1/data_sources/${found.sources}`, {
+                properties: {
+                  [syncedSkillsPropId]: { name: "Skills" },
+                },
+              });
+            }
+
+            // Add self-relation Requires on Skills
+            await transport.requestJson("PATCH", `/v1/data_sources/${found.skills}`, {
+              properties: {
+                Requires: {
+                  relation: {
+                    data_source_id: found.skills,
+                    single_property: {},
+                  },
+                },
+              },
+            });
+          }
+
+          if (!found.files) {
+            const created = await createChildDb("Files", {
+              Name: { title: {} },
+              Skill: {
+                relation: {
+                  data_source_id: found.skills,
+                  dual_property: {},
+                },
+              },
+              Path: { rich_text: {} },
+              Status: {
+                select: {
+                  options: [
+                    { name: "override", color: "blue" },
+                    { name: "delete", color: "red" },
+                  ],
+                },
+              },
+              Executable: { checkbox: {} },
+              SHA256: { rich_text: {} },
+              "External URL": { url: {} },
+              Attachment: { files: {} },
+            });
+            found.files = created.dsId;
+            createdTables.push("files");
+
+            // Rename reverse relation on Skills to "Supporting Files"
+            const syncedFilesPropId =
+              created.ds?.properties?.Skill?.relation?.dual_property?.synced_property_id;
+            if (syncedFilesPropId) {
+              await transport.requestJson("PATCH", `/v1/data_sources/${found.skills}`, {
+                properties: {
+                  [syncedFilesPropId]: { name: "Supporting Files" },
+                },
+              });
+            }
+          }
+
+          if (createdTables.length === 3 && !hasCallout) {
+            await transport.requestJson("PATCH", `/v1/blocks/${rootId}/children`, {
+              children: [
+                {
+                  object: "block",
+                  type: "callout",
+                  callout: {
+                    icon: { type: "emoji", emoji: "📦" },
+                    rich_text: [
+                      {
+                        type: "text",
+                        text: {
+                          content:
+                            "ntn-skills (v2) control plane: Sources (upstream & private Git repos), Skills (catalog & draft bodies), Files (draft supporting files & diff overlays).",
+                        },
+                      },
+                    ],
+                  },
+                },
+              ],
+            });
+          }
+
+          return {
+            binding: {
+              skills_ds: found.skills,
+              sources_ds: found.sources,
+              files_ds: found.files,
+            },
+            createdTables,
+          };
+        });
+      }),
+
+    queryDelta: ({ binding, watermarkIso }) =>
+      wrap(async () => {
+        const filterObj = watermarkIso
+          ? {
+              filter: {
+                timestamp: "last_edited_time",
+                last_edited_time: {
+                  on_or_after: computeOverlapWindowIso(watermarkIso),
+                },
+              },
+            }
+          : undefined;
+
+        const [rawSources, rawSkills, rawFiles] = await Promise.all([
+          queryDataSourcePages(binding.sources_ds, filterObj),
+          queryDataSourcePages(binding.skills_ds, filterObj),
+          queryDataSourcePages(binding.files_ds, filterObj),
+        ]);
+
+        return {
+          sources: rawSources.filter((p) => !p.in_trash && !p.archived).map(decodeSourcePage),
+          skills: rawSkills.map(decodeSkillPage),
+          files: rawFiles.map(decodeFilePage).filter((f): f is FileRecord => f !== null),
+        };
+      }),
+
+    getSourceRecord: (sourcePageId) =>
+      wrap(async () => {
+        const page = await transport.requestJson("GET", `/v1/pages/${normalizeUuid(sourcePageId)}`);
+        if (page.in_trash || page.archived) return null;
+        return decodeSourcePage(page);
+      }),
+
+    getSkillRecord: (skillPageId) =>
+      wrap(async () => {
+        const page = await transport.requestJson("GET", `/v1/pages/${normalizeUuid(skillPageId)}`);
+        if (page.in_trash || page.archived) return null;
+        return decodeSkillPage(page);
+      }),
+
+    getFileRecord: (filePageId) =>
+      wrap(async () => {
+        const page = await transport.requestJson("GET", `/v1/pages/${normalizeUuid(filePageId)}`);
+        return decodeFilePage(page);
+      }),
+
+    getSkillFiles: ({ filesDs, skillId }) =>
+      wrap(async () => {
+        const pages = await queryDataSourcePages(filesDs, {
+          filter: {
+            property: "Skill",
+            relation: { contains: normalizeUuid(skillId) },
+          },
+        });
+        return pages.map(decodeFilePage).filter((f): f is FileRecord => f !== null);
+      }),
+
+    readSkillBody: (skillPageId) =>
+      wrap(async () => {
+        const pid = normalizeUuid(skillPageId);
+        const [page, topBlocks] = await Promise.all([
+          transport.requestJson("GET", `/v1/pages/${pid}`),
+          listAllBlockChildren(pid),
+        ]);
+        const extracted = await extractSkillPageContent(topBlocks, listAllBlockChildren);
+        return {
+          rawMarkdown: extracted.rawMarkdown,
+          upstreamFilesPageId: extracted.upstreamFilesPageId,
+          lastEditedTime: page.last_edited_time ?? new Date(0).toISOString(),
+        };
+      }),
+
+    readFileBody: ({ filePageId, filePath }) =>
+      wrap(async () => {
+        const topBlocks = await listAllBlockChildren(filePageId);
+        return extractSupportingFileContent(topBlocks, filePath, listAllBlockChildren);
+      }),
+
+    upsertFilePage: (input) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(input.libraryId);
+        return yield* wrap(async () => {
+          let targetPageId = input.existingPageId ? normalizeUuid(input.existingPageId) : null;
+
+          // Dedup lookup by (skillId, path) before create — supports idempotent timeout recovery
+          if (!targetPageId) {
+            const existing = await queryDataSourcePages(input.filesDs, {
+              filter: {
+                and: [
+                  { property: "Skill", relation: { contains: normalizeUuid(input.skillId) } },
+                  { property: "Path", rich_text: { equals: input.path } },
+                ],
+              },
+            });
+            const active = existing.find((p) => !p.in_trash && !p.archived);
+            if (active) targetPageId = normalizeUuid(active.id);
+          }
+
+          const formattedSha = formatSha256WithBase(input.sha256, input.baseSha256);
+          const properties: Record<string, any> = {
+            Name: { title: [{ type: "text", text: { content: input.path } }] },
+            Path: { rich_text: [{ type: "text", text: { content: input.path } }] },
+            Status: { select: { name: input.status } },
+            "External URL": { url: input.externalUrl || null },
+            SHA256: {
+              rich_text: formattedSha ? [{ type: "text", text: { content: formattedSha } }] : [],
+            },
+            Executable: { checkbox: input.executable },
+            Skill: { relation: [{ id: normalizeUuid(input.skillId) }] },
+          };
+
+          const bodyBlocks =
+            input.textContent !== null
+              ? input.textContent.startsWith(NTN_BINARY_TEXT_PREFIX)
+                ? binaryBase64ToBlocks(input.textContent.slice(NTN_BINARY_TEXT_PREFIX.length))
+                : isScriptLikePath(input.path)
+                  ? codeContentToBlocks(input.textContent, input.path)
+                  : markdownToBlocks(input.textContent)
+              : [];
+
+          if (!targetPageId) {
+            const created = await transport.requestJson("POST", "/v1/pages", {
+              parent: { type: "data_source_id", data_source_id: normalizeUuid(input.filesDs) },
+              properties,
+              children: bodyBlocks.slice(0, 95),
+            });
+            const newId = normalizeUuid(created.id);
+            if (bodyBlocks.length > 95) {
+              await appendBlockBatches(newId, bodyBlocks.slice(95));
+            }
+            return { pageId: newId };
+          }
+
+          await transport.requestJson("PATCH", `/v1/pages/${targetPageId}`, { properties });
+          if (input.textContent !== null || input.status === "delete") {
+            const oldBlocks = await listAllBlockChildren(targetPageId);
+            for (const b of oldBlocks) {
+              await transport.requestJson("DELETE", `/v1/blocks/${normalizeUuid(b.id)}`);
+            }
+            if (bodyBlocks.length > 0) {
+              await appendBlockBatches(targetPageId, bodyBlocks);
+            }
+          }
+          return { pageId: targetPageId };
+        });
+      }),
+
+    archivePage: ({ libraryId, pageId }) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(libraryId);
+        yield* wrap(async () => {
+          await transport.requestJson("PATCH", `/v1/pages/${normalizeUuid(pageId)}`, {
+            in_trash: true,
+          });
+        });
+      }),
+
+    writeSkillBody: ({ libraryId, skillId, markdownBody, preserveUpstreamChild }) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(libraryId);
+        return yield* wrap(async () => {
+          const pid = normalizeUuid(skillId);
+          const topBlocks = await listAllBlockChildren(pid);
+          let upstreamChildId: string | null = null;
+
+          for (let i = 0; i < topBlocks.length; i++) {
+            const b = topBlocks[i]!;
+            if (
+              i === 0 &&
+              b.type === "child_page" &&
+              b.child_page?.title === UPSTREAM_FILES_PAGE_TITLE
+            ) {
+              if (preserveUpstreamChild) {
+                upstreamChildId = normalizeUuid(b.id);
+                continue;
+              }
+              await transport.requestJson("PATCH", `/v1/pages/${normalizeUuid(b.id)}`, {
+                in_trash: true,
+              });
+              continue;
+            }
+            if (b.type === "child_page" || b.type === "child_database") continue;
+            await transport.requestJson("DELETE", `/v1/blocks/${normalizeUuid(b.id)}`);
+          }
+
+          const prepared = prepareSkillMarkdownForNotionBody(markdownBody);
+          const newBlocks = markdownToBlocks(prepared.cleanNotionMarkdown);
+          if (newBlocks.length > 0) {
+            await appendBlockBatches(pid, newBlocks);
+          }
+          return { upstreamFilesPageId: upstreamChildId };
+        });
+      }),
+
+    updateSkillProps: (input) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(input.libraryId);
+        yield* wrap(async () => {
+          const props: Record<string, any> = {};
+          if (input.name !== undefined) {
+            props.Name = { title: [{ type: "text", text: { content: input.name } }] };
+          }
+          if (input.description !== undefined) {
+            props.Description = {
+              rich_text: input.description
+                ? [{ type: "text", text: { content: input.description.slice(0, 1900) } }]
+                : [],
+            };
+          }
+          if (input.enabled !== undefined) props.Enabled = { checkbox: input.enabled };
+          if (input.visibility !== undefined) {
+            props.Visibility = { select: { name: input.visibility } };
+          }
+          if (input.kind !== undefined) {
+            props.Kind = { select: { name: input.kind } };
+          }
+          if (input.profiles !== undefined) {
+            props.Profiles = { multi_select: input.profiles.map((name) => ({ name })) };
+          }
+          if (input.scenes !== undefined) {
+            props.Scenes = { multi_select: input.scenes.map((name) => ({ name })) };
+          }
+          if (input.requiresIds !== undefined) {
+            props.Requires = {
+              relation: input.requiresIds.map((id) => ({ id: normalizeUuid(id) })),
+            };
+          }
+          if (input.originSourceId !== undefined) {
+            props.Origin = {
+              relation: input.originSourceId ? [{ id: normalizeUuid(input.originSourceId) }] : [],
+            };
+          }
+          if (input.sourcePath !== undefined) {
+            const rt = input.sourcePath
+              ? [{ type: "text", text: { content: input.sourcePath } }]
+              : [];
+            props["Source Path"] = { rich_text: rt };
+          }
+          if (input.customMain !== undefined) props["Custom Main"] = { checkbox: input.customMain };
+          if (input.revision !== undefined) {
+            props.Revision = {
+              rich_text: input.revision
+                ? [{ type: "text", text: { content: input.revision } }]
+                : [],
+            };
+          }
+          if (input.previewHash !== undefined) {
+            props["Preview Hash"] = {
+              rich_text: input.previewHash
+                ? [{ type: "text", text: { content: input.previewHash } }]
+                : [],
+            };
+          }
+          if (input.status !== undefined) {
+            props.Status = { select: { name: input.status } };
+          }
+
+          await transport.requestJson("PATCH", `/v1/pages/${normalizeUuid(input.skillId)}`, {
+            properties: props,
+          });
+        });
+      }),
+
+    createSkillPage: (input) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(input.libraryId);
+        return yield* wrap(async () => {
+          const prepared = prepareSkillMarkdownForNotionBody(input.markdownBody);
+          const blocks = markdownToBlocks(prepared.cleanNotionMarkdown);
+          const rtPath = input.sourcePath
+            ? [{ type: "text", text: { content: input.sourcePath } }]
+            : [];
+
+          const properties: Record<string, any> = {
+            Name: { title: [{ type: "text", text: { content: input.name } }] },
+            Description: {
+              rich_text: input.description
+                ? [{ type: "text", text: { content: input.description.slice(0, 1900) } }]
+                : [],
+            },
+            Enabled: { checkbox: input.enabled },
+            Visibility: { select: { name: input.visibility } },
+            Profiles: { multi_select: input.profiles.map((name) => ({ name })) },
+            Scenes: { multi_select: input.scenes.map((name) => ({ name })) },
+            Requires: { relation: input.requiresIds.map((id) => ({ id: normalizeUuid(id) })) },
+            Origin: {
+              relation: input.originSourceId ? [{ id: normalizeUuid(input.originSourceId) }] : [],
+            },
+            "Source Path": { rich_text: rtPath },
+            "Custom Main": { checkbox: input.customMain },
+            Revision: {
+              rich_text: input.revision
+                ? [{ type: "text", text: { content: input.revision } }]
+                : [],
+            },
+            "Preview Hash": {
+              rich_text: input.previewHash
+                ? [{ type: "text", text: { content: input.previewHash } }]
+                : [],
+            },
+            Kind: { select: { name: input.kind ?? "skill" } },
+            Status: { select: { name: "active" } },
+          };
+
+          const created = await transport.requestJson("POST", "/v1/pages", {
+            parent: { type: "data_source_id", data_source_id: normalizeUuid(input.skillsDs) },
+            properties,
+            children: blocks.slice(0, 95),
+          });
+          const newId = normalizeUuid(created.id);
+          if (blocks.length > 95) {
+            await appendBlockBatches(newId, blocks.slice(95));
+          }
+          return decodeSkillPage(created);
+        });
+      }),
+
+    createSourcePage: (input) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(input.libraryId);
+        return yield* wrap(async () => {
+          const properties: Record<string, any> = {
+            Name: { title: [{ type: "text", text: { content: input.name } }] },
+            "Repo URL": { url: input.repoUrl },
+            Ref: { rich_text: [{ type: "text", text: { content: input.ref } }] },
+            "Pinned Commit": {
+              rich_text: input.pinnedCommit
+                ? [{ type: "text", text: { content: input.pinnedCommit } }]
+                : [],
+            },
+            Policy: { select: { name: input.policy } },
+            Enabled: { checkbox: input.enabled },
+          };
+          const created = await transport.requestJson("POST", "/v1/pages", {
+            parent: { type: "data_source_id", data_source_id: normalizeUuid(input.sourcesDs) },
+            properties,
+          });
+          return decodeSourcePage(created);
+        });
+      }),
+
+    updateSourceProps: (input) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(input.libraryId);
+        yield* wrap(async () => {
+          const props: Record<string, any> = {};
+          if (input.ref !== undefined) {
+            props.Ref = {
+              rich_text: input.ref ? [{ type: "text", text: { content: input.ref } }] : [],
+            };
+          }
+          if (input.pinnedCommit !== undefined) {
+            props["Pinned Commit"] = {
+              rich_text: input.pinnedCommit
+                ? [{ type: "text", text: { content: input.pinnedCommit } }]
+                : [],
+            };
+          }
+          if (input.lastCheckedIso !== undefined) {
+            props["Last Checked"] = { date: { start: input.lastCheckedIso } };
+          }
+          if (input.policy !== undefined) {
+            props.Policy = { select: { name: input.policy } };
+          }
+          if (input.enabled !== undefined) {
+            props.Enabled = { checkbox: input.enabled };
+          }
+          await transport.requestJson("PATCH", `/v1/pages/${normalizeUuid(input.sourceId)}`, {
+            properties: props,
+          });
+        });
+      }),
+
+    syncUpstreamFilesChildPage: ({ libraryId, skillId, markdown }) =>
+      Effect.gen(function* () {
+        yield* assertNotProductionInTestMode(libraryId);
+        return yield* wrap(async () => {
+          const pid = normalizeUuid(skillId);
+          const topBlocks = await listAllBlockChildren(pid);
+          let childId: string | null = null;
+
+          const existingChild = topBlocks.find(
+            (b) => b.type === "child_page" && b.child_page?.title === UPSTREAM_FILES_PAGE_TITLE,
+          );
+          if (existingChild) {
+            childId = normalizeUuid(existingChild.id);
+            const oldChildBlocks = await listAllBlockChildren(childId);
+            for (const b of oldChildBlocks) {
+              await transport.requestJson("DELETE", `/v1/blocks/${normalizeUuid(b.id)}`);
+            }
+          } else {
+            // Insert at the very top of the skill page: if there are existing blocks, create child page at start using position or page parent
+            // Notion REST POST /v1/pages with parent page_id appends by default unless `position` is supported or body is written after.
+            // To guarantee first-row placement even on existing pages: if topBlocks exist, create child page, and if needed re-append or use position!
+            const created = await transport.requestJson("POST", "/v1/pages", {
+              parent: { type: "page_id", page_id: pid },
+              properties: {
+                title: { title: [{ type: "text", text: { content: UPSTREAM_FILES_PAGE_TITLE } }] },
+              },
+            });
+            childId = normalizeUuid(created.id);
+            // If there were already body blocks above it, move body blocks below childId so `Upstream Files` stays row 1
+            if (topBlocks.length > 0) {
+              const extracted = await extractSkillPageContent(topBlocks, listAllBlockChildren);
+              for (const b of topBlocks) {
+                if (b.type === "child_page" || b.type === "child_database") continue;
+                await transport.requestJson("DELETE", `/v1/blocks/${normalizeUuid(b.id)}`);
+              }
+              const bodyBlocks = markdownToBlocks(extracted.rawMarkdown);
+              if (bodyBlocks.length > 0) {
+                await appendBlockBatches(pid, bodyBlocks);
+              }
+            }
+          }
+
+          const newBlocks = markdownToBlocks(markdown);
+          if (newBlocks.length > 0) {
+            await appendBlockBatches(childId, newBlocks);
+          }
+          return childId;
+        });
+      }),
+  };
+}
+
+export const NotionLiveLayer = (options?: {
+  readonly notionToken?: string;
+  readonly ntnBin?: string;
+  readonly configPath?: string;
+}) => Layer.succeed(NotionPort, makeNotionServiceFromTransport(makeHttpOrNtnTransport(options)));

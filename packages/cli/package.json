@@ -1,0 +1,29 @@
+{
+  "name": "ntn-skills",
+  "version": "2.0.0",
+  "type": "module",
+  "bin": {
+    "ntn-skills": "./src/bin.ts"
+  },
+  "dependencies": {
+    "@effect/platform-node": "4.1.7",
+    "@ntn-skills/core": "workspace:*",
+    "effect": "4.1.7"
+  },
+  "files": ["src", "assets"],
+  "description": "CLI and local synchronizer for Notion-backed AI agent skills.",
+  "keywords": ["ai-agents", "skills", "notion", "claude-code", "codex", "cursor", "pi"],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yoyooyooo/ntn-skills.git",
+    "directory": "packages/cli"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/yoyooyooo/ntn-skills#readme",
+  "bugs": {
+    "url": "https://github.com/yoyooyooo/ntn-skills/issues"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}

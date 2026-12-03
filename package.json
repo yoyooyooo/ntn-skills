@@ -1,0 +1,33 @@
+{
+  "name": "ntn-skills-monorepo",
+  "private": true,
+  "version": "2.0.0",
+  "type": "module",
+  "workspaces": ["packages/*"],
+  "scripts": {
+    "typecheck": "tsc --noEmit -p packages/core && tsc --noEmit -p packages/cli && tsc --noEmit -p packages/pi-extension",
+    "lint": "biome check .",
+    "test": "bun test --timeout 20000 packages/core/test packages/cli/test packages/pi-extension/test",
+    "loc": "find packages -path \"*/src/*.ts\" -print0 | xargs -0 wc -l",
+    "check": "bun run lint && bun run typecheck && bun run test"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^1.9.4",
+    "@types/bun": "latest",
+    "@types/node": "^22.13.0",
+    "typescript": "^5.8.2"
+  },
+  "description": "Notion 3-table control plane and zero-latency local skill runtime for AI coding agents.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/yoyooyooo/ntn-skills.git"
+  },
+  "license": "MIT",
+  "homepage": "https://github.com/yoyooyooo/ntn-skills#readme",
+  "bugs": {
+    "url": "https://github.com/yoyooyooo/ntn-skills/issues"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  }
+}

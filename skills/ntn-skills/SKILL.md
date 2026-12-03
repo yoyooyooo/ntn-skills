@@ -1,0 +1,187 @@
+---
+name: "ntn-skills"
+description: "Manage, maintain, synchronize, and schedule Notion 3-table Skills (v2). Use ONLY when the user asks to create, edit, diff, push, configure metadata, detach, reset overlays, or retire Skills in Notion, onboard/update upstream Git Sources, or inspect/install/export background sync timers, Dagu DAGs, GitHub Actions, and request telemetry. Do NOT load for ordinary Skill consumption."
+---
+
+# ntn-skills (v2) — 控制面维护与调度运维手册
+
+## 1. 核心心智与硬铁律
+
+1. **消费侧与管理侧严格分离**
+   - **日常消费 Skill 时**：直接按系统提示词读取本地导出路径，或在 Pi 中用 `skill_find` / `skill_load` / `$skill`；**不要**在普通业务任务里调用本手册中的维护命令。
+   - **管理与运维时**：统一使用 CLI `ntn-skills`（若非登录 shell 未包含 `~/.local/bin`，使用 `~/.local/bin/ntn-skills`）。所有非交互 CLI 调用无需输入，建议追加 `</dev/null`；需要结构化解析时加 `--json`。
+2. **只读不可变 `store/` 严禁原地修改**
+   - `~/.local/share/ntn-skills/store/<lib8>/<skill-id>/<effectiveRev>/` 为 `0444/0555` 只读不可变快照。
+   - **绝不允许** `chmod` 或直接编辑 `store/` 及导出软链下的文件；一切内容修改必须走 `edit -> 修改 work/ -> diff --remote -> push` 隔离工作区闭环。
+3. **极简 3 表（`Sources` / `Skills` / `Files`）正本规则**
+   - `Skills` 页面正文是自有 `SKILL.md` 唯一住处；`Skills.Name` 与 `Skills.Description` 是落盘 frontmatter `name/description` 的唯一权威（其余合法 frontmatter 字段原样保留）。
+   - 上游 Git 导入的 Skill 页面第 1 行固定挂载只读子页 `Upstream Files`；当 `Custom Main = false` 时消费端以 Git 正本为准，当 `edit -> push` 修改了 `SKILL.md` 后自动置 `Custom Main = true`。
+   - `Files` 表仅存放非 `SKILL.md` 的自有附属文件与局部覆盖（`Status = override` 或屏蔽上游文件的 `Status = delete` 墓碑）。支持 `<= 200 KB` 小二进制文件（如 PNG 图标）Base64 字节无损往返；超出 `200 KB` 二进制或 `512 KB` 文本请挂载 Git Source 或设置 `External URL + SHA256`。
+4. **安全删除与环境隔离**
+   - 严禁物理硬删 Notion 页面或使用 `rm`；下线统一走 `ntn-skills rm <name>`（软标记 `retired` 并自动撤回本地导出）。在本地工作区删除附属文件时，在 macOS 上使用 `/usr/bin/trash <abs-path>`。
+   - 环境变量 `NTN_SKILLS_CONFIG` / `NTN_SKILLS_HOME`（或 `--library <uuid>`）可切换目标库；开启 `NTN_SKILLS_TEST_ONLY=1`（配合 `NTN_SKILLS_PROTECTED_LIBRARY_IDS` / `NTN_SKILLS_TEST_LIBRARY_ID`）时内核硬拒绝写入受保护生产库。
+
+---
+
+## 2. 查询、检查与手动同步（只读/本地）
+
+```bash
+# 打印随当前已安装 CLI 二进制内置的最新权威手册（或一键安装内置技能软链）
+ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall] [--json] </dev/null
+
+# 搜索本地目录缓存（零网络请求）
+ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json] </dev/null
+
+# 查看单个 Skill 详情（Skill ID、Effective Rev、Origin、Custom Main、Overlays、本地 Store Path）
+ntn-skills info <name> [--json] </dev/null
+
+# 按需物化单个 Skill 到只读 store（仅拿目录路径可加 --path-only）
+ntn-skills load <name> [--refresh] [--path-only] [--json] </dev/null
+
+# 增量同步（默认 2 分钟重叠窗口）或全量对账（--full）
+ntn-skills sync [--full] [--coalesce] [--json] </dev/null
+
+# 幂等导出到指定宿主目录（symlink 或 copy）
+ntn-skills export [--to <dir>] [--profile <p>] [--scene <s>] [--mode symlink|copy] [--include-non-default] </dev/null
+
+# 初始化新库（空白 Notion 页自动创建纯净 3 表及双向关系；已有 3 表则直接绑定）或扩展新机器
+# 支持任意宿主目录（如 Grok Box 的 ${HOME}/agent-data/workflows:copy 实体拷贝模式 + ~/.agents/skills 软链双面同时导出）
+ntn-skills init --root "<notion-page-url>" [--export ~/.agents/skills] [--export '${HOME}/agent-data/workflows:copy'] [--mode symlink|copy] [--profile default] [--json] </dev/null
+
+# 全链路健康体检（凭据 0600 权限、Notion 连通性、目录缓存、导出目录冲突、后台定时同步）
+ntn-skills doctor [--json] </dev/null
+
+# 演进池治理总览（Visibility 分布、草稿缓冲池、活跃 Overlay 热补丁、近 30 天按需加载热度榜）
+ntn-skills status [--days 30] [--json] </dev/null
+
+# 查看上游源列表 / 孤儿编辑工作区 / 请求遥测统计
+ntn-skills source list [--json] </dev/null
+ntn-skills work list [--json] </dev/null
+ntn-skills telemetry [--hours 24] [--json] </dev/null
+```
+
+---
+
+## 3. 修改已有 Skill（标准 `edit -> diff -> push` 闭环）
+
+```bash
+# 1) 拉取最新远端树到隔离工作区 work/<name>-<id>/（自动记录基线哈希）
+WORKDIR=$(ntn-skills edit "<name>" </dev/null)
+
+# 2) 在 "$WORKDIR" 内编辑文件：
+#    - 修改 SKILL.md 正文或 frontmatter description
+#    - 新增/修改附属文件（如 references/guide.md、scripts/check.sh；.sh 或 +x 自动保留可执行位）
+#    - 删除某个附属文件：移出工作区（如 /usr/bin/trash "$WORKDIR/scripts/old.sh"），
+#      push 时对自有 Skill 会归档对应 Files 页，对上游 Skill 会写入 Status=delete 墓碑屏蔽上游文件
+
+# 3) 推送前必须检查本地差异与远端并发漂移
+ntn-skills diff "$WORKDIR" --remote </dev/null
+
+# 4) （可选）预演校验，不写入远端且保留工作区
+ntn-skills push "$WORKDIR" --dry-run </dev/null
+
+# 5) 正式有序推送（先 Files -> 后 SKILL.md -> 再属性 -> 本地同步 -> 自动将 workdir 移入废纸篓）
+ntn-skills push "$WORKDIR" </dev/null
+```
+
+- **冲突处置**：若 `diff --remote` 显示 `Remote drift detected` 或 `push` 报 `baseline_drift` 冲突，**严禁未经用户明确授权盲目加 `--force`**！应先核对远端变更，或用 `ntn-skills abort "$WORKDIR" </dev/null` 安全放弃旧工作区后重新 `edit`。
+- **清理陈旧工作区**：`ntn-skills work clean --days 7 </dev/null`。
+
+---
+
+## 4. 新建草稿、元数据、Overlay 调优与「草稿 -> 入仓沉淀」全链路
+
+### 4.1 常用单命令
+```bash
+# 从含合法 SKILL.md（带 name/description frontmatter）的本地目录创建纯 Notion 草稿/自有 Skill
+# 注：--profiles / --scenes / --add-profile / --add-scene / --require 既支持逗号分隔（ops,ci）也支持重复传参（--add-scene ops --add-scene ci）
+# 注：new / set / push / attach / detach / reset-overlay / rm / source add / upstream apply 成功后均会自动同步本地 catalog.json 并刷新已配置的 exports 软链，无需额外手动跑 sync 或 export！
+# 若 <dir> 直接位于导出目录内（如先在 ~/.agents/skills/<name> 本地孵化试跑），上传成功后会自动将该本地目录移入废纸篓并原地接管为受管软链或编入 skill-catalog；其他临时目录可加 --adopt 自动回收
+ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt] </dev/null
+
+# 声明式修改单个或批量技能元数据（支持多个 <name...> 或 --source <源名> 批量修改，无需 edit/push）
+ntn-skills set [<name...>] [--source <source-name-or-id>] \
+  [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
+  [--kind skill|router|prompt] \
+  [--enable | --disable] \
+  [--add-profile <p>] [--rm-profile <p>] \
+  [--add-scene <s>] [--rm-scene <s>] \
+  [--require <dep1,dep2>] </dev/null
+
+# 将当前合成后的干净技能源码树（不含 .ntn-skill.json 元数据，自动清理已被删除/改名的旧文件）导出到指定 Git 仓库目录
+ntn-skills pull <name> <git-repo-skill-dir> --clean </dev/null
+
+# 将已在 Git 仓库落盘的纯 Notion 草稿 Skill 一键毕业挂源（保留原 Skill ID、Visibility、Kind、Profiles、Requires 等全部元数据，自动归档已入仓的 Files 行）
+# 注：省略 --path 时自动在该源的 Subdir 范围内按同名发现；显式传 --path 时请填相对 Git 仓库根目录的路径（如 skills/<name>）
+ntn-skills attach <name> --source <source-name-or-id> [--path <repo-relative-dir>] </dev/null
+
+# 回退上游 Skill 的局部魔改，恢复跟随干净上游：
+#   - 传 <path>（如 references/guide.md 或 SKILL.md）仅回退该单文件/预览漂移
+#   - 省略 <path> 回退全部（重置 Custom Main=false 并归档所有 Files overlay）
+ntn-skills reset-overlay <name> [<path>] </dev/null
+
+# 将上游 Git Skill 解绑转为纯 Notion 自有 Skill（与 attach 严格互逆：自动把附属文件持久化进 Files 表并清空 Origin）
+ntn-skills detach <name> </dev/null
+
+# 软下线退役 Skill（仅通过 Notion API 更新属性 Enabled=false, Default=false, Status=retired 并撤回本地软链导出，不涉及任何永久删除）
+ntn-skills rm <name> </dev/null
+```
+
+### 4.2 三层演进工作流（草稿孵化 -> Overlay 在线调优 -> 沉淀入自有 Git 仓）
+- **阶段 ① 孵化草稿**：临时想法无需建 Git 分支，直接 `ntn-skills new <dir>` 放入 Notion 缓冲池，通过 `edit -> push` 跨机器快速迭代试跑。
+- **阶段 ② 在线打补丁调优（Overlay）**：对任意上游/自有 Git 正式技能跑 `edit -> 修改/新增/删除/重命名附属文件 -> push`（重命名自动表达为旧路径 `delete` + 新路径 `override`；在 Notion 修改 `Skills.Name` / `Description` 可无损定制别名与触发描述）。新开会话即可让 Agent 实测合成态；不理想用 `reset-overlay` 秒退。
+- **阶段 ③ 定稿沉淀入 Git 仓**：
+  1. 执行 `ntn-skills pull <name> <repo/skills/name> --clean </dev/null` 导出干净源码树到私有 Git 仓库，审查 `git diff` 后 `commit & push`；
+  2. 若原为纯 Notion 草稿：执行 `ntn-skills attach <name> --source <my-repo> </dev/null` 完成无损挂源并清空冗余 `Files` 行；
+  3. 若原已挂载在该 Git 源：执行 `ntn-skills upstream apply <my-repo> </dev/null`（或等待后台定时调度），内核检测到 Git 新提交已追平 Notion 的 `Custom Main` 与 `override / delete` 后，会**自动归档冗余 `Files` 行并将 `Custom Main` 复位回 `false`**，回到零差分的干净跟随状态。
+
+---
+
+## 5. 上游 Git 源、漂移保护与定时调度 / CI 运维
+
+### 5.1 接入与更新上游 Git 源
+```bash
+# 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 仅扫指定子目录，自动跳过 dist/skill-snapshots 等历史产物目录）
+ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--scenes ops,coding] </dev/null
+
+# 调整已有上游源的策略、分支或启停状态
+ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [--enable | --disable] </dev/null
+
+# 扫描已有上游源补注册缺失的 SKILL.md 并修复空 Source Path（可加 --update-pinned 同步最新 HEAD）
+ntn-skills source sync <source> [--root <subdir>] [--update-pinned] [--json] </dev/null
+
+# 只读检查 track 源（或指定源）是否有新 commit
+ntn-skills upstream check [<source>] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null
+
+# 应用上游新 commit（子树哈希剪枝未变更子技能 0 写入、自动发现新增 SKILL.md、安全退役无定制已删子技能、自动消解已合入的冗余 override；单源故障隔离且后置提交 Pinned Commit）
+ntn-skills upstream apply [<source>] [--dry-run] [--max-sources 10] [--timeout-sec 600] [--report-file <path>] [--strict-drift] [--json] </dev/null
+```
+
+- **未勾 `Custom Main` 的网页预览漂移告警**：
+  若某上游 Skill 保持 `Custom Main = false`，但有人直接在 Notion 网页修改了正文，`sync` 与 `upstream apply` 会保留网页内容不静默覆盖并发出漂移告警（消费侧仍使用 Git 正本）。
+  - 若要**丢弃网页误改、恢复干净上游预览**：执行 `ntn-skills reset-overlay <name> SKILL.md </dev/null`。
+  - 若要**正式接管网页修改使其生效**：执行 `edit -> 修改 -> push`（自动勾选 `Custom Main = true`）。
+- **标准退出码契约（供 Dagu / CI / 调度器消费）**：
+  - `0`：全部成功（含已最新 0 写入）；
+  - `2`：配置、参数、鉴权或子路径 404 等终态错误（不应盲目重试）；
+  - `3`：开启 `--strict-drift` 时检测到未勾 `Custom Main` 的网页预览漂移告警；
+  - `75`（`EX_TEMPFAIL`）：网络波动、Notion 429/5xx、Git 超时或达到 `--timeout-sec` 批次截止，属可重试瞬态错误。
+
+### 5.2 本机后台定时同步与外部调度导出（`schedule`）
+```bash
+# 安装/幂等更新本机原生定时器（macOS launchd `io.ntn-skills.*` / Linux `systemd --user`）
+# 自动将凭据以 0600 存入 ~/.config/ntn-skills/credentials.env，处理 macOS TCC 运行目录，并通过 env -i 沙箱预检
+ntn-skills schedule install [--sync-every 12m] [--full-at 04:12] [--upstream-every <dur>] [--library <uuid>] </dev/null
+
+# 查看定时器运行状态、凭据就绪情况（不暴露明文）与最近同步/上游日志摘要
+ntn-skills schedule status [--json] </dev/null
+
+# 手动单次执行受管作业（内置 2 MiB × 2 日志轮转；sync-full 会顺带清理 >7d 孤儿 workdir）
+ntn-skills schedule run <sync | sync-full | upstream> [--max-sources <n>] [--timeout-sec <sec>] [--strict-drift] </dev/null
+
+# 停止并卸载本机受管定时器（单元文件移入系统废纸篓）
+ntn-skills schedule uninstall </dev/null
+
+# 一键导出标准外部调度配置模板（Dagu YAML / GitHub Actions Workflow / POSIX Crontab）
+ntn-skills schedule export <dagu | github-actions | crontab> [--every 2h] [--max-sources 10] [--timeout-sec 600] [--library <uuid>] </dev/null
+```

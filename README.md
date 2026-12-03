@@ -1,0 +1,269 @@
+<h1 align="center">ntn-skills</h1>
+<p align="center">Notion 3-table control plane and zero-latency local skill runtime for AI coding agents.</p>
+<p align="center">
+  <a href="./README.md">English</a> · <a href="./README.zh-CN.md">简体中文</a>
+</p>
+<p align="center">
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#how-it-works">How It Works</a> ·
+  <a href="#cli-reference">CLI Reference</a> ·
+  <a href="#security-privacy--data-boundaries">Security</a> ·
+  <a href="./INSTALL.md">Agent Setup (<code>INSTALL.md</code>)</a> ·
+  <a href="./skills/ntn-skills/SKILL.md">Built-in Guide (<code>SKILL.md</code>)</a>
+</p>
+
+---
+
+`ntn-skills` turns a **3-table Notion database** (`Sources`, `Skills`, `Files`) into a visual, cross-machine control plane for your AI Agent skills — while keeping **everyday skill consumption 100% local, immutable, and zero-latency** via standard symlinks (`~/.agents/skills`), managed directory copies (e.g. cloud sandboxes), and an auto-synthesized local directory skill (`skill-catalog`).
+
+No MCP tool overhead on every prompt. No bloated git-submodule choreography across machines. Just clean local files for every agent host, and a clean Notion cockpit for you.
+
+---
+
+## Quick Start
+
+Paste this single sentence into **Claude Code, Cursor, Pi, Codex, Grok Bot, Antigravity**, or any coding agent with shell access:
+
+```text
+Read https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/INSTALL.md and set up ntn-skills for me.
+```
+
+Your agent will inspect your machine, install the CLI (linking the built-in `ntn-skills` guide), help you store your Notion token in a `0600` local file (never pasted into chat), automatically create the 3 Notion tables on a blank page, enable background sync, and verify everything with `ntn-skills doctor` (`6/6 pass`).
+
+<details>
+<summary>Prefer manual installation?</summary>
+
+```bash
+# 1. Install CLI (requires git + bun >= 1.2.0; add --with-pi for Pi extension)
+curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash
+
+# 2. Save your Notion Integration token (0600 permissions; respects XDG_CONFIG_HOME)
+mkdir -p "${XDG_CONFIG_HOME:-$HOME/.config}/ntn-skills"
+cat > "${XDG_CONFIG_HOME:-$HOME/.config}/ntn-skills/credentials.env" <<'EOF'
+NOTION_TOKEN=ntn_your_token_here
+# Optional: GITHUB_TOKEN=ghp_...
+EOF
+chmod 600 "${XDG_CONFIG_HOME:-$HOME/.config}/ntn-skills/credentials.env"
+
+# 3. Bootstrap a blank Notion page (defaults to prefetch=discoverable) + initial sync
+ntn-skills init --root "https://www.notion.so/your-page-url"
+
+# 4. Enable native background sync (launchd on macOS / systemd on Linux)
+ntn-skills schedule install
+
+# 5. Verify health (expect 0 fail)
+ntn-skills doctor
+ntn-skills skill                # Print built-in agent guide shipped with this binary
+```
+
+</details>
+
+---
+
+## Prerequisites & Supported Platforms
+
+- **OS**: macOS (launchd background timer, Finder Trash) and Linux (systemd user timer, XDG Trash). Windows is supported via WSL2.
+- **Runtime**: `git` and [Bun](https://bun.sh) `>= 1.2.0`.
+- **Notion**: A [Notion Internal Integration](https://www.notion.so/profile/integrations) token granted access to one blank Notion page (or an existing `ntn-skills` root page).
+- **Host Compatibility**: Works out of the box with Claude Code, Codex, Cursor, Pi, Antigravity, Grok Bot (`${HOME}/agent-data/workflows:copy`), and any agent reading Markdown skills from disk.
+
+---
+
+## How It Works
+
+You do **not** need to memorize CLI flags for daily use. `ntn-skills` separates **what you do as a human** from **how your agents consume or maintain skills**.
+
+### 1. The Human Perspective (What You Care About)
+
+1. **Tweaking Properties Directly in Notion (Desktop or Mobile)**
+   - **What you do**: Change `Visibility` (`always` for top-level daily skills, `discoverable` for curated on-demand skills indexed into `skill-catalog`, `manual` for silent external reserves), edit `Description` triggers, organize `Scenes` / `Profiles`, or uncheck `Enabled`.
+   - **How it takes effect**: Just close the tab. Each machine's 12-minute background sync updates local symlinks and rebuilds `skill-catalog` automatically — or tell your agent *"sync my skills"* (`ntn-skills sync`) to apply immediately.
+
+2. **Editing `SKILL.md` Body Text in Notion (One Important Distinction)**
+   - **Notion-native draft skills (`Origin` is empty)**: The Notion page body *is* the single source of truth. Any edit you make in Notion flows straight to your machines on sync (`ntn-skills sync --full` forces an immediate body refresh if Notion omits page-body timestamps).
+   - **Upstream Git skills (`Origin` is set)**: By default (`Custom Main` unchecked), the Notion page body is a **read-only preview mirror** of the upstream Git file, and local consumption follows Git. If you intentionally edit an upstream skill's body in Notion and want machines to consume your version, **check `Custom Main`** (otherwise `sync` surfaces a drift warning so you never wonder why a web edit didn't go live).
+
+3. **Live-Patching an Upstream Skill Without Forking Its Repo**
+   - **What you do**: Tell your agent in plain language: *"Add our local directory conventions and a helper script to the `dagu` skill and push the patch to Notion so I can test it this week."*
+   - **What happens**: Your agent runs an isolated `edit -> diff --remote -> push` cycle, setting `Custom Main = true` and recording `override / delete` entries in `Files`. Every machine immediately consumes the merged UnionFS snapshot (Upstream Git + Notion overlay).
+   - **Two clean exits**:
+     - Discard the experiment: say *"Revert local overlays on `dagu`"* (`reset-overlay`) to snap back to clean upstream in one second.
+     - Graduate into your personal Git repo: say *"Export `dagu` cleanly into my personal skills repo"* (`pull --clean` + `attach` / `upstream apply`). Once upstream Git catches up, redundant Notion overlays auto-archive back to zero.
+
+4. **Incubating a Temporary Local Skill First, Then Saving It to Notion**
+   - **Incubate locally**: Have your agent create a plain local skill folder right inside `~/.agents/skills/<temp-skill>/` and iterate across local sessions without touching Notion (background sync never touches unmanaged local folders, and `sync` reports unmanaged local candidates under `Local Pending`).
+   - **Save & adopt in place**: Once happy, tell your agent *"Save `<temp-skill>` to Notion"* (`ntn-skills new ~/.agents/skills/<temp-skill> [--always | --discoverable]`). After Notion upload succeeds, `ntn-skills` automatically moves the temporary folder to OS Trash and seamlessly replaces it with an immutable managed symlink (`always`) or indexes it into `skill-catalog` (`discoverable`).
+
+5. **Collecting Huge External Repos + Checking Governance Health**
+   - Import 200-skill community repos safely as `manual` (zero context cost); import your own primary repo with `--discoverable`.
+   - Run `ntn-skills status` anytime to see 30-day on-demand `Hot Loads` (promote frequent winners to `always`), active `Overlays`, and `Draft Buffer` candidates ready to graduate to Git.
+
+### 2. The Agent Perspective (99% Consumer Mode vs. 1% Maintainer Mode)
+
+| Mode | When Active | What the Agent Sees & Does |
+| :--- | :--- | :--- |
+| **Consumer Mode (99% of sessions)** | Normal coding, research, design, and ops tasks | **Zero Notion awareness, zero network calls**:<br>1. **`always` skills**: Linked directly at `~/.agents/skills/<name>` (or copied for `:copy` targets) for `0 ms` reads.<br>2. **`discoverable` skills**: Every host sees one auto-synthesized read-only skill **`skill-catalog`**. When a specialized task arises, the agent reads `skill-catalog/SKILL.md` -> `references/<scene>.md` -> directly `Read`s the pre-materialized local `store/.../SKILL.md` (two pure file reads, no plugins required).<br>3. **`manual` skills**: Hidden from default context and `skill-catalog`; woken on demand via `$skill` / `skill_find` / `skill_load` in Pi, strategy routers, or `ntn-skills load`.<br>4. **Read-only rule**: `store/` snapshots are `0444/0555` immutable; agents never edit them in place. |
+| **Maintainer Mode (1% of sessions)** | Only when you ask to set up, import, create, patch, or diagnose skills | Reads the built-in **`ntn-skills`** guide shipped with the CLI (or runs `ntn-skills skill`), executes isolated `new / set / edit / diff --remote / push` workflows, and moves temporary workdirs to OS Trash on completion. |
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Control["Notion Control Plane (Human Visual Cockpit)"]
+    SRC["Sources
+(Upstream & Private Git Repos)"]
+    SKL["Skills
+(Visibility / Scenes / SKILL.md)"]
+    FIL["Files
+(Draft Assets & Overlay Diffs)"]
+  end
+
+  subgraph Local["Local Runtime ($XDG_DATA_HOME/ntn-skills)"]
+    CAT["catalog.json & manifest.json
+(Delta Watermark + Static Lockfile)"]
+    STO["Immutable Store
+(0444/0555 · always + discoverable prefetched)"]
+  end
+
+  subgraph Hosts["Host-Agnostic Zero-Latency Consumption"]
+    EXP["~/.agents/skills/ or :copy target
+(always skills + auto skill-catalog)"]
+    ANY["Any Agent Host (Claude Code / Codex / Grok Bot / Cursor / Antigravity)
+2-hop pure file Read"]
+    PI["Pi Extension
+($skill inline injection + skill_find / skill_load)"]
+  end
+
+  SRC --> SKL
+  FIL --> SKL
+  Control -- "12m delta sync
+(launchd / systemd)" --> CAT
+  CAT --> STO
+  STO -- "Atomic Symlink / Copy" --> EXP
+  EXP --> ANY
+  CAT --> PI
+  STO --> PI
+```
+
+---
+
+## Minimal 3-Table Notion Schema
+
+Created automatically by `ntn-skills init --root <blank-page-url>`:
+
+| Table | Purpose | Key Properties |
+| :--- | :--- | :--- |
+| **`Sources`** | Upstream & private Git skill repositories | `Name`, `Repo URL`, `Ref`, `Pinned Commit`, `Policy` (`track \| pinned \| manual`), `Enabled`, `Last Checked`, `Skills` |
+| **`Skills`** | Master catalog, 3-tier routing & `SKILL.md` body | `Name`, `Description`, `Enabled`, `Visibility` (`always \| discoverable \| manual`), `Kind` (`skill \| router \| prompt`), `Profiles`, `Scenes`, `Requires`, `Origin`, `Source Path`, `Custom Main`, `Revision`, `Preview Hash`, `Status`, `Supporting Files` |
+| **`Files`** | Draft supporting files & upstream diff overlays | `Name`, `Skill`, `Path`, `Status` (`override \| delete`), `Executable`, `SHA256`, `External URL`, `Attachment` |
+
+> **Subtree-Hash Pruning & Zero Redundancy**: Unmodified upstream skills store **0 rows** in `Files` (an auto-maintained read-only `Upstream Files` child page at row 1 of each Skill page shows the upstream file tree). When a multi-skill upstream repo gets a new commit, untouched sibling skills incur **0 Notion writes** and keep a stable `effectiveRev`.
+
+---
+
+## CLI Reference
+
+### Setup, Built-in Guide & Diagnostics
+```bash
+# Omit --root when re-initializing if default_library is already set in XDG config
+ntn-skills init [--root <notion-page-url>] [--export ~/.agents/skills] [--export '${HOME}/agent-data/workflows:copy'] [--profile default] [--prefetch discoverable]
+ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall]
+ntn-skills doctor [--json]
+ntn-skills status [--days 30] [--json]
+ntn-skills sync [--full] [--coalesce] [--json]
+ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json]
+ntn-skills info <name> [--json]
+ntn-skills load <name> [--refresh] [--path-only]
+```
+
+### Editing, Batch Metadata, Drafts & Overlay Tuning
+```bash
+# Safe isolated edit workflow (never mutates read-only store/)
+WORKDIR=$(ntn-skills edit "<name>")
+ntn-skills diff "$WORKDIR" --remote
+ntn-skills push "$WORKDIR" [--dry-run]
+ntn-skills abort "$WORKDIR"
+
+# Create/adopt a Notion-native draft skill & single/batch update metadata
+ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual] [--profiles default] [--scenes ops] [--no-adopt]
+ntn-skills set [<name...>] [--source <source-name>] \
+  [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
+  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--add-scene <s>] [--require <dep>]
+
+# Graduate draft or overlay back to Git, or revert overlays
+ntn-skills pull <name> <git-repo-skill-dir> --clean
+ntn-skills attach <name> --source <source-name> [--path <repo-relative-dir>]
+ntn-skills detach <name>
+ntn-skills reset-overlay <name> [<file-path>]
+ntn-skills rm <name>   # Soft retire (never hard-deletes)
+```
+
+### Upstream Git Sources & Scheduling
+```bash
+# Onboard Git repos (community repos default to manual; pass --discoverable for personal primary repos)
+ntn-skills source add <repo-url> [--name <name>] [--ref main] [--root skills] [--policy track|pinned|manual] [--discoverable] [--scenes ops,coding]
+ntn-skills source list
+ntn-skills source sync <name> [--update-pinned]
+ntn-skills upstream check [<source>]
+ntn-skills upstream apply [<source>] [--dry-run] [--max-sources 10] [--timeout-sec 180]
+
+# Native OS background timers (macOS launchd / Linux systemd) & CI/CD exports
+ntn-skills schedule install [--sync-every 12m] [--full-at 04:12] [--upstream-every 6h]
+ntn-skills schedule status
+ntn-skills schedule uninstall
+ntn-skills schedule export --target dagu|github-actions|crontab
+```
+
+---
+
+## Pi Extension
+
+Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/extensions/ntn-skills`) to unlock:
+- **Inline `$skill-name` triggers**: Type `$my-long-tail-skill` in any prompt — even if its `Visibility` is `discoverable` or `manual` — and Pi automatically materializes it into the immutable local store and injects its path into the turn;
+- **`skill_find` & `skill_load` tools**: Search the local catalog by keyword, `scene`, `visibility`, or `kind` (0 network requests), load long-tail skills on demand, and record `Hot Loads` usage counts.
+
+---
+
+## Security, Privacy & Data Boundaries
+
+- **Zero Consumer-Time Network Access**: Everyday skill consumption reads immutable local files (`0444/0555`) under `$XDG_DATA_HOME/ntn-skills/store/` (default `~/.local/share/ntn-skills/store/`). Network requests to `api.notion.com` and your configured Git remotes happen only during explicit CLI invocations or scheduled sync jobs.
+- **Local-Only Credentials & Telemetry**: `credentials.env` lives under `$XDG_CONFIG_HOME/ntn-skills/` (default `~/.config/ntn-skills/credentials.env`) with enforced `0600` permissions. Usage counters (`telemetry/usage.jsonl`) and bounded sync logs (`2 MiB` rotation) never leave your machine.
+- **Foreign Directory Guard & Trash-Only Cleanup**: `export` never overwrites unmanaged files or symlinks inside host skill directories. Workdir and expired cache cleanups move files to the OS Trash rather than permanently unlinking them; retiring skills in Notion marks `Status = retired`.
+- **Formal Verification**: Core concurrency locks, overlap-window delta sync, and atomic snapshot switching are verified with TLA+ specifications under [`verification/`](./verification).
+
+---
+
+## Scope & Non-Goals
+
+- **Focused on Agent Skills**: `ntn-skills` governs Markdown/script-based Agent Skills (`SKILL.md` + supporting references/scripts). It is **not** an MCP server proxy, secret manager, or general machine provisioning tool.
+- **One-Way Sync by Design**: `ntn-skills sync` strictly pulls from Notion/Git to local snapshots and reports `Local Pending` items without silently pushing local scratch edits to Notion. Publishing always requires explicit `new` or `edit -> diff --remote -> push`.
+
+---
+
+## Upgrade & Uninstall
+
+```bash
+# Upgrade to the latest release (preserves config, credentials, and local store)
+curl -fsSL https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/scripts/install.sh | bash
+
+# Uninstall cleanly (never deletes your Notion database)
+ntn-skills schedule uninstall
+ntn-skills skill --uninstall
+# Then move ~/.local/share/ntn-skills, ~/.config/ntn-skills, and ~/.local/bin/ntn-skills to Trash
+```
+
+---
+
+## Development, Contributing & License
+
+```bash
+bun install
+bun run check   # Runs biome lint + tsc typecheck + 28 invariant & unit tests
+```
+
+- [Contributing Guide (`CONTRIBUTING.md`)](./CONTRIBUTING.md)
+- [Security Policy (`SECURITY.md`)](./SECURITY.md)
+- [Changelog (`CHANGELOG.md`)](./CHANGELOG.md)
+- [MIT License (`LICENSE`)](./LICENSE)

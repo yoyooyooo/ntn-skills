@@ -1,0 +1,236 @@
+import { Schema } from "effect";
+
+export const PRODUCTION_LIBRARY_ID = "00000000-0000-4000-8000-000000000001";
+export const TEST_LIBRARY_ID = "00000000-0000-4000-8000-000000000002";
+export const UPSTREAM_FILES_PAGE_TITLE = "Upstream Files";
+
+export type SourcePolicy = "track" | "pinned" | "manual";
+export type SkillVisibility = "always" | "discoverable" | "manual";
+export type SkillKind = "skill" | "router" | "prompt";
+export type FileOverlayStatus = "override" | "delete";
+export type ExportMode = "symlink" | "copy";
+
+export const SourceRecordSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  repoUrl: Schema.String,
+  ref: Schema.String,
+  pinnedCommit: Schema.String,
+  policy: Schema.Literals(["track", "pinned", "manual"]),
+  enabled: Schema.Boolean,
+  lastChecked: Schema.NullOr(Schema.String),
+  lastEditedTime: Schema.String,
+});
+export type SourceRecord = typeof SourceRecordSchema.Type;
+
+export const SkillRecordSchema = Schema.Struct({
+  id: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
+  enabled: Schema.Boolean,
+  visibility: Schema.Literals(["always", "discoverable", "manual"]),
+  profiles: Schema.Array(Schema.String),
+  scenes: Schema.Array(Schema.String),
+  requiresIds: Schema.Array(Schema.String),
+  originSourceId: Schema.NullOr(Schema.String),
+  sourcePath: Schema.String,
+  customMain: Schema.Boolean,
+  revision: Schema.String,
+  previewHash: Schema.String,
+  kind: Schema.Literals(["skill", "router", "prompt"]),
+  lastEditedTime: Schema.String,
+});
+export type SkillRecord = typeof SkillRecordSchema.Type;
+
+export const FileRecordSchema = Schema.Struct({
+  id: Schema.String,
+  skillId: Schema.String,
+  path: Schema.String,
+  status: Schema.Literals(["override", "delete"]),
+  externalUrl: Schema.String,
+  sha256: Schema.String,
+  baseSha256: Schema.optional(Schema.String),
+  executable: Schema.Boolean,
+  attachmentUrls: Schema.Array(Schema.String),
+  lastEditedTime: Schema.String,
+});
+export type FileRecord = typeof FileRecordSchema.Type;
+
+export const LibraryBindingSchema = Schema.Struct({
+  skills_ds: Schema.String,
+  sources_ds: Schema.String,
+  files_ds: Schema.String,
+});
+export type LibraryBinding = typeof LibraryBindingSchema.Type;
+
+export const ExportRouterConfigSchema = Schema.Struct({
+  enabled: Schema.Boolean,
+  name: Schema.optional(Schema.String),
+});
+export type ExportRouterConfig = typeof ExportRouterConfigSchema.Type;
+
+export const ExportTargetSchema = Schema.Struct({
+  dir: Schema.String,
+  profiles: Schema.optional(Schema.Array(Schema.String)),
+  scenes: Schema.optional(Schema.Array(Schema.String)),
+  default_only: Schema.optional(Schema.Boolean),
+  include_non_default: Schema.optional(Schema.Boolean),
+  include_all: Schema.optional(Schema.Boolean),
+  router: Schema.optional(ExportRouterConfigSchema),
+  mode: Schema.Literals(["symlink", "copy"]),
+});
+export type ExportTarget = typeof ExportTargetSchema.Type;
+
+export const ConfigFileSchema = Schema.Struct({
+  version: Schema.Literal(2),
+  default_library: Schema.String,
+  libraries: Schema.Record(Schema.String, LibraryBindingSchema),
+  profiles: Schema.optional(Schema.Array(Schema.String)),
+  prefetch: Schema.optional(Schema.Literals(["exports-only", "discoverable", "all-profiles"])),
+  exports: Schema.Array(ExportTargetSchema),
+});
+export type ConfigFile = typeof ConfigFileSchema.Type;
+
+export const CatalogFileOverlaySchema = Schema.Struct({
+  id: Schema.String,
+  path: Schema.String,
+  status: Schema.Literals(["override", "delete"]),
+  externalUrl: Schema.String,
+  sha256: Schema.String,
+  executable: Schema.Boolean,
+  lastEditedTime: Schema.String,
+});
+export type CatalogFileOverlay = typeof CatalogFileOverlaySchema.Type;
+
+export const CatalogEntrySchema = Schema.Struct({
+  libraryId: Schema.String,
+  skillId: Schema.String,
+  name: Schema.String,
+  description: Schema.String,
+  enabled: Schema.Boolean,
+  visibility: Schema.Literals(["always", "discoverable", "manual"]),
+  kind: Schema.Literals(["skill", "router", "prompt"]),
+  profiles: Schema.Array(Schema.String),
+  scenes: Schema.Array(Schema.String),
+  requiresIds: Schema.Array(Schema.String),
+  originSourceId: Schema.NullOr(Schema.String),
+  originRepoUrl: Schema.NullOr(Schema.String),
+  originRef: Schema.NullOr(Schema.String),
+  originPinnedCommit: Schema.NullOr(Schema.String),
+  sourcePath: Schema.String,
+  customMain: Schema.Boolean,
+  revision: Schema.String,
+  previewHash: Schema.String,
+  effectiveRev: Schema.String,
+  materializedPath: Schema.NullOr(Schema.String),
+  warnings: Schema.Array(Schema.String),
+  overlays: Schema.Array(CatalogFileOverlaySchema),
+  lastEditedTime: Schema.String,
+});
+export type CatalogEntry = typeof CatalogEntrySchema.Type;
+
+export const LibrarySnapshotStateSchema = Schema.Struct({
+  watermark: Schema.NullOr(Schema.String),
+  lastSyncedAt: Schema.NullOr(Schema.String),
+  sources: Schema.Record(Schema.String, SourceRecordSchema),
+  skills: Schema.Record(Schema.String, SkillRecordSchema),
+  files: Schema.Record(Schema.String, FileRecordSchema),
+  mainHashCache: Schema.Record(
+    Schema.String,
+    Schema.Struct({
+      lastEditedTime: Schema.String,
+      settled: Schema.optional(Schema.Boolean),
+      rawBody: Schema.String,
+      rawBodySha256: Schema.String,
+      upstreamFilesPageId: Schema.NullOr(Schema.String),
+    }),
+  ),
+  fileBodyCache: Schema.Record(
+    Schema.String,
+    Schema.Struct({
+      lastEditedTime: Schema.String,
+      contentBase64: Schema.String,
+      sha256: Schema.String,
+    }),
+  ),
+});
+export type LibrarySnapshotState = typeof LibrarySnapshotStateSchema.Type;
+
+export const CatalogDocumentSchema = Schema.Struct({
+  version: Schema.Literal(2),
+  updatedAt: Schema.String,
+  libraries: Schema.Record(Schema.String, LibrarySnapshotStateSchema),
+  entries: Schema.Array(CatalogEntrySchema),
+});
+export type CatalogDocument = typeof CatalogDocumentSchema.Type;
+
+export const WorkBaselineFileSchema = Schema.Struct({
+  pageId: Schema.NullOr(Schema.String),
+  sha256: Schema.String,
+  upstreamSha256: Schema.optional(Schema.String),
+  executable: Schema.Boolean,
+  origin: Schema.Literals(["native", "upstream", "override"]),
+  externalUrl: Schema.String,
+});
+export type WorkBaselineFile = typeof WorkBaselineFileSchema.Type;
+
+export const WorkMetaSchema = Schema.Struct({
+  version: Schema.Literal(2),
+  libraryId: Schema.String,
+  skillId: Schema.String,
+  skillName: Schema.String,
+  originSourceId: Schema.NullOr(Schema.String),
+  originRepoUrl: Schema.NullOr(Schema.String),
+  originPinnedCommit: Schema.NullOr(Schema.String),
+  sourcePath: Schema.String,
+  baseCustomMain: Schema.Boolean,
+  baseDescription: Schema.String,
+  baseRevision: Schema.String,
+  baseMainSha256: Schema.String,
+  baseRemoteRawMainSha256: Schema.String,
+  upstreamFilesPageId: Schema.NullOr(Schema.String),
+  baseFiles: Schema.Record(Schema.String, WorkBaselineFileSchema),
+  createdAt: Schema.String,
+});
+export type WorkMeta = typeof WorkMetaSchema.Type;
+
+export interface MaterializedFile {
+  readonly path: string;
+  readonly bytes: Uint8Array;
+  readonly executable: boolean;
+}
+
+export interface SkillManifestItem {
+  readonly id: string;
+  readonly name: string;
+  readonly description: string;
+  readonly visibility: SkillVisibility;
+  readonly kind: SkillKind;
+  readonly scenes: ReadonlyArray<string>;
+  readonly profiles: ReadonlyArray<string>;
+  readonly requires: ReadonlyArray<string>;
+  readonly effectiveRev: string;
+  readonly materializedPath: string | null;
+  readonly originRepoUrl: string | null;
+  readonly originCommit: string | null;
+  readonly sourcePath: string;
+}
+
+export interface SkillManifestDocument {
+  readonly schemaVersion: 2;
+  readonly generatedAt: string;
+  readonly libraryId: string;
+  readonly counts: {
+    readonly total: number;
+    readonly always: number;
+    readonly discoverable: number;
+    readonly manual: number;
+    readonly routers: number;
+  };
+  readonly exports: ReadonlyArray<{
+    readonly dir: string;
+    readonly mode: ExportMode;
+    readonly routerSkill: string | null;
+  }>;
+  readonly skills: ReadonlyArray<SkillManifestItem>;
+}
