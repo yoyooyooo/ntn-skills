@@ -10,6 +10,7 @@ import {
   findSkillsCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
+  normalizeSkillSlug,
   normalizeUuid,
   resolveStorePaths,
   sha256Hex,
@@ -380,12 +381,20 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
           items.push(hi);
           continue;
         }
-        let ce = snap.catalogEntries.find((e) => e.name.toLowerCase() === name.toLowerCase());
+        let ce = snap.catalogEntries.find(
+          (e) =>
+            e.name.toLowerCase() === name.toLowerCase() ||
+            normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
+        );
         if (!ce) {
           showPending(name, "syncing catalog…");
           await runner.syncIncremental(true).catch(() => undefined);
           snap = await runner.readCatalogEntries(ctx.cwd);
-          ce = snap.catalogEntries.find((e) => e.name.toLowerCase() === name.toLowerCase());
+          ce = snap.catalogEntries.find(
+            (e) =>
+              e.name.toLowerCase() === name.toLowerCase() ||
+              normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
+          );
         }
         if (!ce) {
           const lDir = snap.localSkillDirs.get(name);
@@ -451,14 +460,17 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
     name: "skill_find",
     label: "Find Skills",
     description:
-      "Search the local Notion skills catalog by keyword, scene, visibility (always|discoverable|manual), or kind (skill|router|prompt).",
-    promptSnippet: "Search the local Notion skills catalog by keyword, scene, visibility, or kind",
+      "Search the local skills catalog by keyword query and/or scene (returns top ranked matches; omit all filters to view scene summary). Call skill_load(name) to read a matched skill.",
+    promptSnippet: "Search the local skills catalog by keyword query or scene",
     parameters: Type.Object({
-      query: Type.Optional(Type.String({ description: "Keyword for name, description, or scene" })),
-      scene: Type.Optional(Type.String({ description: "Exact scene filter" })),
+      query: Type.Optional(
+        Type.String({ description: "Keywords matching skill name, description, or scene" }),
+      ),
+      scene: Type.Optional(Type.String({ description: "Exact scene filter (e.g. ops, coding)" })),
       visibility: Type.Optional(
         Type.Union([Type.Literal("always"), Type.Literal("discoverable"), Type.Literal("manual")], {
-          description: "Exact visibility filter (always | discoverable | manual)",
+          description:
+            "Optional visibility filter (defaults to discoverable when only scene is set)",
         }),
       ),
       kind: Type.Optional(
@@ -466,36 +478,104 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
           description: "Exact kind filter (skill | router | prompt)",
         }),
       ),
+      limit: Type.Optional(
+        Type.Number({ description: "Max results to return (default 20, max 50)" }),
+      ),
     }),
     annotations: { readOnlyHint: true },
     async execute(_id, p) {
+      const hasQuery = Boolean(p.query?.trim());
+      const hasScene = Boolean(p.scene?.trim());
+      const hasVis = Boolean(p.visibility);
+      const hasKind = Boolean(p.kind);
+
+      if (!hasQuery && !hasScene && !hasVis && !hasKind) {
+        let all = await runCore(findSkillsCommand({})).catch(async () => {
+          await runner.syncIncremental(true);
+          return runCore(findSkillsCommand({}));
+        });
+        if (all.length === 0) {
+          await runner.syncIncremental().catch(() => undefined);
+          all = await runCore(findSkillsCommand({}));
+        }
+        if (all.length === 0) {
+          return {
+            content: [{ type: "text", text: "Catalog is empty." }],
+            details: { count: 0, shown: 0 },
+          };
+        }
+        const disc = all.filter((e) => e.visibility === "discoverable");
+        const sceneCounts = new Map<string, number>();
+        for (const e of disc) {
+          const scs = e.scenes.length > 0 ? e.scenes : ["general"];
+          for (const s of scs) sceneCounts.set(s, (sceneCounts.get(s) ?? 0) + 1);
+        }
+        const summary = [...sceneCounts.entries()]
+          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+          .map(([s, c]) => `${s} (${c})`)
+          .join(", ");
+        const text = `Catalog overview: ${disc.length} discoverable skills (${all.length} total) across scenes: ${summary}.\nPass \`query\` (keywords) and/or \`scene\` to search specific skills.`;
+        return {
+          content: [{ type: "text", text }],
+          details: { count: disc.length, shown: 0 },
+        };
+      }
+
+      const defaultSceneVis: SkillVisibility | undefined =
+        hasScene && !hasQuery && !hasVis
+          ? "discoverable"
+          : (p.visibility as SkillVisibility | undefined);
       const q = {
-        ...(p.query ? { query: p.query } : {}),
-        ...(p.scene ? { scene: p.scene } : {}),
-        ...(p.visibility ? { visibility: p.visibility as SkillVisibility } : {}),
-        ...(p.kind ? { kind: p.kind as SkillKind } : {}),
+        ...(hasQuery ? { query: p.query!.trim() } : {}),
+        ...(hasScene ? { scene: p.scene!.trim() } : {}),
+        ...(defaultSceneVis ? { visibility: defaultSceneVis } : {}),
+        ...(hasKind ? { kind: p.kind as SkillKind } : {}),
       };
-      let items = await runCore(findSkillsCommand(q)).catch(async () => {
+      const items = await runCore(findSkillsCommand(q)).catch(async () => {
         await runner.syncIncremental(true);
         return runCore(findSkillsCommand(q));
       });
-      if (items.length === 0 && !p.query && !p.scene && !p.visibility && !p.kind) {
-        await runner.syncIncremental().catch(() => undefined);
-        items = await runCore(findSkillsCommand({}));
+
+      const maxLimit = Math.min(50, Math.max(1, Math.floor(p.limit ?? 20)));
+      const shown = items.slice(0, maxLimit);
+      const fmt = (i: CatalogEntry) => {
+        const visTag = i.visibility !== "discoverable" ? ` [${i.visibility}]` : "";
+        const routerTag = i.kind === "router" ? " [router]" : "";
+        const sceneTag = !hasScene && i.scenes.length > 0 ? ` (${i.scenes.join(",")})` : "";
+        const flatDesc = i.description.replace(/\s+/g, " ").trim();
+        const shortDesc = flatDesc.length > 200 ? `${flatDesc.slice(0, 197)}...` : flatDesc;
+        return `- ${i.name}${visTag}${routerTag}${sceneTag}: ${shortDesc}`;
+      };
+
+      const lines = shown.length === 0 ? ["No matching skills found in catalog."] : shown.map(fmt);
+      if (items.length > maxLimit) {
+        lines.push(
+          `... showing top ${maxLimit} of ${items.length} matches (narrow \`query\` or pass \`scene\`/\`visibility\`).`,
+        );
       }
-      const fmt = (i: CatalogEntry) =>
-        `[${i.visibility}]${i.kind === "router" ? " {router}" : ""} ${i.name} (${i.effectiveRev.slice(0, 8)})${i.scenes.length ? ` [scenes: ${i.scenes.join(",")}]` : ""} — ${i.description}`;
-      const text =
-        items.length === 0 ? "No matching skills found in catalog." : items.map(fmt).join("\n");
-      return { content: [{ type: "text", text }], details: { count: items.length } };
+      if (hasScene && !hasQuery && !hasVis) {
+        const manualInScene = await runCore(
+          findSkillsCommand({ scene: p.scene!.trim(), visibility: "manual" }),
+        ).catch(() => [] as ReadonlyArray<CatalogEntry>);
+        if (manualInScene.length > 0) {
+          lines.push(
+            `(${manualInScene.length} manual skill(s) in scene '${p.scene!.trim()}' omitted; pass \`query\` or \`visibility: "manual"\` to search them.)`,
+          );
+        }
+      }
+      return {
+        content: [{ type: "text", text: lines.join("\n") }],
+        details: { count: items.length, shown: shown.length },
+      };
     },
   });
 
   pi.registerTool({
     name: "skill_load",
     label: "Load Skill",
-    description: "Materialize a skill into the immutable store and return its path and SKILL.md.",
-    promptSnippet: "Materialize a skill by name and read its SKILL.md and directory path",
+    description:
+      "Load one skill by exact name (or hyphenated slug) and return its SKILL.md content and directory path.",
+    promptSnippet: "Load a skill by name and read its SKILL.md and directory path",
     parameters: Type.Object({
       name: Type.String({ description: "Exact skill name to materialize" }),
       refresh: Type.Optional(Type.Boolean({ description: "Force sync before loading" })),

@@ -524,7 +524,10 @@ export function synthesizeSkillCatalogPackage(args: {
     ? `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
     : 'Open the matching scene file below, then run `ntn-skills load "<name>" --path-only </dev/null` and read `<dir>/SKILL.md`.';
 
-  const topDescription = `On-demand index of ${sorted.length} specialized skills by scene (${orderedGroupKeys.join(", ")}). Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.`;
+  const byNameDescClause = normalizedByNameRoot
+    ? `; skill files live at ${normalizedByNameRoot}/<name>/SKILL.md`
+    : "";
+  const topDescription = `On-demand index of ${sorted.length} specialized skills by scene (${orderedGroupKeys.join(", ")})${byNameDescClause}. Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.`;
 
   const mainMd = [
     "---",

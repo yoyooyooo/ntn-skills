@@ -627,7 +627,11 @@ export function materializeOneSkill(args: {
   readonly effectiveRev: string;
   readonly forceRefreshBodies?: boolean;
 }): Effect.Effect<
-  { readonly storeDir: string; readonly updatedLibState: LibrarySnapshotState },
+  {
+    readonly storeDir: string;
+    readonly updatedLibState: LibrarySnapshotState;
+    readonly hotHit: boolean;
+  },
   NotionApiError | AuthError | UpstreamError | StoreError,
   NotionPort | StorePort | UpstreamPort
 > {
@@ -648,7 +652,7 @@ export function materializeOneSkill(args: {
             fsp.realpath(store.getStoreSkillDir(args.libraryId, args.skill.id, args.effectiveRev)),
           catch: (e) => new StoreError({ message: String(e) }),
         });
-        return { storeDir: real, updatedLibState: args.libState };
+        return { storeDir: real, updatedLibState: args.libState, hotHit: true };
       }
     }
 
@@ -761,6 +765,7 @@ export function materializeOneSkill(args: {
         mainHashCache: nextMainCache,
         fileBodyCache: nextFileBodyCache,
       },
+      hotHit: false,
     };
   });
 }
@@ -1553,10 +1558,14 @@ export function syncCommand(
         const materializedPaths = new Map<string, string>();
         let materializedCount = 0;
         const closureList = [...closureIds];
-        if (closureList.length >= 20) {
-          emitSyncProgress(`Materializing ${closureList.length} skill snapshot(s)...`);
+        const coldCandidates = closureList.filter((sid) => {
+          const prev = prevEntryById.get(sid);
+          return !prev?.materializedPath || prev.effectiveRev !== getEffectiveRevFor(sid);
+        });
+        if (coldCandidates.length >= 5) {
+          emitSyncProgress(`Materializing ${coldCandidates.length} updated skill snapshot(s)...`);
         }
-        let finishedMat = 0;
+        let finishedColdMat = 0;
 
         yield* Effect.forEach(
           closureList,
@@ -1647,14 +1656,16 @@ export function syncCommand(
               }
               materializedPaths.set(sid, mat.storeDir);
               materializedCount++;
-              finishedMat++;
-              if (finishedMat % 25 === 0) {
-                if (closureList.length >= 20) {
-                  emitSyncProgress(
-                    `Materialized ${finishedMat}/${closureList.length} skill snapshot(s)...`,
-                  );
+              if (!mat.hotHit) {
+                finishedColdMat++;
+                if (finishedColdMat % 25 === 0) {
+                  if (coldCandidates.length >= 5) {
+                    emitSyncProgress(
+                      `Materialized ${finishedColdMat}/${coldCandidates.length} updated skill snapshot(s)...`,
+                    );
+                  }
+                  yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
                 }
-                yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
               }
             }),
           { concurrency: 4 },
@@ -1972,6 +1983,115 @@ export function syncCommand(
   });
 }
 
+const SEARCH_STOP_WORDS = new Set([
+  "a",
+  "an",
+  "the",
+  "to",
+  "for",
+  "of",
+  "in",
+  "on",
+  "at",
+  "by",
+  "with",
+  "from",
+  "and",
+  "or",
+  "is",
+  "are",
+  "be",
+  "as",
+  "use",
+  "when",
+  "how",
+  "our",
+  "my",
+  "new",
+  "skill",
+  "skills",
+]);
+
+export function normalizeSkillSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+function tokenizeMultiWordQuery(q: string): string[] {
+  if (!/\s/.test(q)) return [];
+  const parts = q
+    .toLowerCase()
+    .split(/[^a-z0-9\u4e00-\u9fff-]+/i)
+    .map((t) => t.replace(/^-+|-+$/g, "").trim())
+    .filter((t) => t.length >= 2 && !SEARCH_STOP_WORDS.has(t));
+  return [...new Set(parts)];
+}
+
+function scoreCatalogEntryForQuery(
+  e: CatalogEntry,
+  q: string,
+  qSlug: string,
+  tokens: string[],
+): number {
+  const nameLower = e.name.toLowerCase();
+  const nameSlug = normalizeSkillSlug(e.name);
+  const descLower = e.description.toLowerCase();
+  const scenesLower = e.scenes.map((s) => s.toLowerCase());
+
+  let score = 0;
+  let fullHit = false;
+  if (nameLower === q || (qSlug.length > 0 && nameSlug === qSlug)) {
+    score += 1000;
+    fullHit = true;
+  } else if (nameLower.includes(q) || (qSlug.length >= 3 && nameSlug.includes(qSlug))) {
+    score += 350;
+    fullHit = true;
+  }
+  if (scenesLower.some((s) => s === q || s.includes(q))) {
+    score += 200;
+    fullHit = true;
+  }
+  if (descLower.includes(q)) {
+    score += 150;
+    fullHit = true;
+  }
+
+  // Single-token queries (no whitespace) require exact substring/slug match — zero false positives!
+  if (tokens.length <= 1) {
+    return fullHit ? score : 0;
+  }
+
+  let matchedCount = 0;
+  let nameHitCount = 0;
+  for (const tok of tokens) {
+    const tokSlug = normalizeSkillSlug(tok);
+    let hit = false;
+    if (nameLower.includes(tok) || (tokSlug.length >= 2 && nameSlug.includes(tokSlug))) {
+      score += 55;
+      nameHitCount++;
+      hit = true;
+    }
+    if (scenesLower.some((s) => s.includes(tok))) {
+      score += 25;
+      hit = true;
+    }
+    if (descLower.includes(tok)) {
+      score += 12;
+      hit = true;
+    }
+    if (hit) matchedCount++;
+  }
+
+  if (fullHit) return score;
+  const minRequired =
+    tokens.length <= 3 ? 2 : nameHitCount >= 1 ? 2 : Math.min(3, Math.ceil(tokens.length * 0.34));
+  return matchedCount >= minRequired ? score : 0;
+}
+
 export function findSkillsCommand(args: {
   readonly query?: string;
   readonly scene?: string;
@@ -1989,29 +2109,43 @@ export function findSkillsCommand(args: {
     const q = (args.query ?? "").trim().toLowerCase();
     const scene = args.scene?.trim();
 
-    const matched = catalog.entries.filter((e) => {
+    const candidates = catalog.entries.filter((e) => {
       if (e.libraryId !== targetLib) return false;
       if (scene && !e.scenes.includes(scene)) return false;
       if (args.visibility && e.visibility !== args.visibility) return false;
       if (args.kind && e.kind !== args.kind) return false;
-      if (!q) return true;
-      return (
-        e.name.toLowerCase().includes(q) ||
-        e.description.toLowerCase().includes(q) ||
-        e.scenes.some((s) => s.toLowerCase().includes(q))
-      );
+      return true;
     });
 
-    return matched.sort((a, b) => {
-      if (q) {
-        const aExact = a.name.toLowerCase() === q ? 1 : 0;
-        const bExact = b.name.toLowerCase() === q ? 1 : 0;
-        if (aExact !== bExact) return bExact - aExact;
-      }
-      if (a.kind === "router" && b.kind !== "router") return -1;
-      if (a.kind !== "router" && b.kind === "router") return 1;
-      return a.name.localeCompare(b.name);
+    if (!q) {
+      return candidates.sort((a, b) => {
+        if (a.kind === "router" && b.kind !== "router") return -1;
+        if (a.kind !== "router" && b.kind === "router") return 1;
+        return a.name.localeCompare(b.name);
+      });
+    }
+
+    const qSlug = normalizeSkillSlug(q);
+    const tokens = tokenizeMultiWordQuery(q);
+    const scored: Array<{ entry: CatalogEntry; score: number }> = [];
+    for (const e of candidates) {
+      const score = scoreCatalogEntryForQuery(e, q, qSlug, tokens);
+      if (score > 0) scored.push({ entry: e, score });
+    }
+
+    const visRank = (v: SkillVisibility): number =>
+      v === "always" ? 0 : v === "discoverable" ? 1 : 2;
+
+    scored.sort((a, b) => {
+      if (b.score !== a.score) return b.score - a.score;
+      const vr = visRank(a.entry.visibility) - visRank(b.entry.visibility);
+      if (vr !== 0) return vr;
+      if (a.entry.kind === "router" && b.entry.kind !== "router") return -1;
+      if (a.entry.kind !== "router" && b.entry.kind === "router") return 1;
+      return a.entry.name.localeCompare(b.entry.name);
     });
+
+    return scored.map((s) => s.entry);
   });
 }
 
@@ -2039,18 +2173,29 @@ export function loadSkillCommand(args: {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
     }
 
+    const findEntryByNameOrSlug = (
+      entries: ReadonlyArray<CatalogEntry>,
+    ): CatalogEntry | undefined => {
+      const targetLower = args.name.trim().toLowerCase();
+      const exact = entries.find(
+        (e) => e.libraryId === libraryId && e.name.toLowerCase() === targetLower,
+      );
+      if (exact) return exact;
+      const targetSlug = normalizeSkillSlug(args.name);
+      if (!targetSlug) return undefined;
+      return entries.find(
+        (e) => e.libraryId === libraryId && normalizeSkillSlug(e.name) === targetSlug,
+      );
+    };
+
     let catalog = yield* store.readCatalog();
-    let entry = catalog.entries.find(
-      (e) => e.libraryId === libraryId && e.name.toLowerCase() === args.name.trim().toLowerCase(),
-    );
+    let entry = findEntryByNameOrSlug(catalog.entries);
 
     // Newly created skill fallback: run incremental sync once if missing from local catalog
     if (!entry && !args.refresh) {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
       catalog = yield* store.readCatalog();
-      entry = catalog.entries.find(
-        (e) => e.libraryId === libraryId && e.name.toLowerCase() === args.name.trim().toLowerCase(),
-      );
+      entry = findEntryByNameOrSlug(catalog.entries);
     }
 
     if (!entry) {
