@@ -1156,7 +1156,7 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       "utf8",
     );
     expect(catalogMain).toContain(
-      "On-demand index of 2 specialized skills by scene (collab). Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.",
+      `On-demand index of 2 specialized skills by scene (collab); skill files live at ${byNameDir}/<name>/SKILL.md. Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.`,
     );
     expect(catalogMain).toContain(
       `Open the matching scene file below, then read \`${byNameDir}/<name>/SKILL.md\`.`,
@@ -1244,6 +1244,29 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(st.topOnDemandLoads[0]?.skillName).toBe("obscure-game-shader");
     expect(st.topOnDemandLoads[0]?.loads).toBe(2);
     expect(st.topOnDemandLoads[0]?.visibility).toBe("manual");
+
+    // Multi-word tokenized search & space/hyphen slug normalization on load
+    const dirSpaced = await makeLocal(
+      "v-spaced",
+      "Github Cicd Bootstrap",
+      "Bootstrap GitHub Actions CI, tag-driven release scripts, and npm Trusted Publishing for new repositories.",
+    );
+    await runWithFake(
+      createNewSkillCommand({
+        dir: dirSpaced,
+        name: "Github Cicd Bootstrap",
+        visibility: "discoverable",
+        scenes: ["coding", "ops"],
+      }),
+    );
+    const multiHit = await runWithFake(
+      findSkillsCommand({
+        query: "npm OIDC Trusted Publishing GitHub Actions CI tag release TypeScript CLI",
+      }),
+    );
+    expect(multiHit[0]?.name).toBe("Github Cicd Bootstrap");
+    const slugLoaded = await runWithFake(loadSkillCommand({ name: "github-cicd-bootstrap" }));
+    expect(slugLoaded.entry.name).toBe("Github Cicd Bootstrap");
   });
 
   test("12. init defaults to prefetch=discoverable, source add supports --visibility/--scenes, and set supports multi-skill & --source batch updates", async () => {

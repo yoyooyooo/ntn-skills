@@ -64,6 +64,7 @@ export {
   initLibraryCommand,
   loadResolvedLibrary,
   loadSkillCommand,
+  normalizeSkillSlug,
   publishExportTarget,
   resolveLibraryContext,
   resolveOverlayBytes,
