@@ -89,6 +89,7 @@ function main(): void {
       pkg.value.version = decision.next;
       writeJson(pkg.path, pkg.value);
     }
+    run("./node_modules/.bin/biome", ["format", "--write", ...config.versionFiles]);
     if (Array.isArray(config.lockfileCommand) && config.lockfileCommand.length > 0) {
       run(config.lockfileCommand[0]!, config.lockfileCommand.slice(1));
     }
