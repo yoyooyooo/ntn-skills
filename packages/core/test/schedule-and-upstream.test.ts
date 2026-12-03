@@ -2,15 +2,18 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { Effect } from "effect";
+import { Effect, Layer } from "effect";
 import {
   AuthError,
   ConfigError,
   NotionApiError,
   PreviewDriftError,
+  StoreLiveLayer,
   TEST_LIBRARY_ID,
   type UpstreamBatchReport,
   UpstreamError,
+  UpstreamLiveLayer,
+  UpstreamPort,
   addSourceCommand,
   appendBoundedJobLog,
   classifyErrorExitCode,
@@ -21,12 +24,13 @@ import {
   inspectCredentialsStatus,
   installScheduleCommand,
   loadSkillCommand,
-  moveToSystemTrash,
   parseCredentialsEnvText,
   parseDailyClock,
   parseDurationSeconds,
   pushWorkdirCommand,
   readStoredCredentials,
+  removeInternalCachePath,
+  repoGitCacheKey,
   runScheduledJobCommand,
   setSkillMetaCommand,
   statusScheduleCommand,
@@ -56,7 +60,7 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
 
   afterEach(async () => {
     if (tmpRoot) {
-      await moveToSystemTrash(tmpRoot).catch(() => undefined);
+      await removeInternalCachePath(tmpRoot).catch(() => undefined);
     }
   });
 
@@ -541,5 +545,63 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
     // Redundant override on evolving-sk MUST be auto-archived!
     const evolvingAfterC3 = (await runWithFake(findSkillsCommand({ query: "evolving-sk" })))[0]!;
     expect(evolvingAfterC3.overlays).toHaveLength(0);
+  });
+
+  test("UpstreamLiveLayer self-heals stale bare-repo shallow.lock/config.lock and dead-process .tmp dirs after SIGKILL", async () => {
+    const { execFileSync } = await import("node:child_process");
+    const originRepo = nodePath.join(tmpRoot, "origin-repo");
+    const skillSubdir = nodePath.join(originRepo, "skills", "lock-heal-sk");
+    await fsp.mkdir(skillSubdir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(skillSubdir, "SKILL.md"),
+      '---\nname: "lock-heal-sk"\ndescription: "Self-healing git lock test"\n---\n# Heal OK\n',
+      "utf8",
+    );
+    execFileSync("git", ["init", "-q"], { cwd: originRepo });
+    execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: originRepo });
+    execFileSync("git", ["config", "user.name", "Test"], { cwd: originRepo });
+    execFileSync("git", ["add", "."], { cwd: originRepo });
+    execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: originRepo });
+    const commitSha = execFileSync("git", ["rev-parse", "HEAD"], {
+      cwd: originRepo,
+      encoding: "utf8",
+    }).trim();
+
+    const repoUrl = `file://${originRepo}`;
+    const gitKey = repoGitCacheKey(repoUrl);
+    const bareCacheDir = nodePath.join(homeDir, "repos", "git", gitKey);
+    await fsp.mkdir(bareCacheDir, { recursive: true });
+    execFileSync("git", ["init", "--bare", "-q"], { cwd: bareCacheDir });
+    // Simulate SIGKILL mid-fetch leaving shallow.lock, config.lock, and a dead-PID .tmp dir
+    await fsp.writeFile(nodePath.join(bareCacheDir, "shallow.lock"), "deadbeef\n", "utf8");
+    await fsp.writeFile(nodePath.join(bareCacheDir, "config.lock"), "deadbeef\n", "utf8");
+    const orphanTmp = nodePath.join(homeDir, "repos", ".tmp", "gsub-99999999-sigkill-orphan");
+    await fsp.mkdir(orphanTmp, { recursive: true });
+
+    const liveLayer = UpstreamLiveLayer.pipe(
+      Layer.provideMerge(StoreLiveLayer({ homeDir, configPath })),
+    );
+    const files = await Effect.runPromise(
+      Effect.gen(function* () {
+        const up = yield* UpstreamPort;
+        return yield* up.fetchSubtree({
+          repoUrl,
+          commitSha,
+          sourcePath: "skills/lock-heal-sk",
+        });
+      }).pipe(Effect.provide(liveLayer)),
+    );
+
+    expect(files.map((f) => f.path)).toEqual(["SKILL.md"]);
+    const exists = (p: string) =>
+      fsp
+        .stat(p)
+        .then(() => true)
+        .catch(() => false);
+    expect(await exists(nodePath.join(bareCacheDir, "shallow.lock"))).toBe(false);
+    expect(await exists(nodePath.join(bareCacheDir, "config.lock"))).toBe(false);
+    expect(await exists(orphanTmp)).toBe(false);
+    const remainingTmp = await fsp.readdir(nodePath.join(homeDir, "repos", ".tmp")).catch(() => []);
+    expect(remainingTmp).toEqual([]);
   });
 });

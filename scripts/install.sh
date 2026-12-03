@@ -84,15 +84,19 @@ fi
 if [ -d "$RELEASE_DIR/.git" ]; then
   echo "[ntn-skills] Updating existing installation in $RELEASE_DIR ($REF)..."
   git -C "$RELEASE_DIR" remote set-url origin "$REPO_URL" </dev/null
-  git -C "$RELEASE_DIR" fetch --depth 1 origin "$REF" </dev/null
+  git -C "$RELEASE_DIR" fetch -q --depth 1 origin "$REF" </dev/null
   git -C "$RELEASE_DIR" checkout -q FETCH_HEAD </dev/null
 elif [ -e "$RELEASE_DIR" ]; then
   echo "[ntn-skills] Error: $RELEASE_DIR exists but is not a git repository." >&2
   echo "Move it aside first (e.g., to Trash) and re-run install.sh." >&2
   exit 1
 else
-  echo "[ntn-skills] Cloning $REPO_URL ($REF) into $RELEASE_DIR..."
-  git clone --depth 1 --branch "$REF" "$REPO_URL" "$RELEASE_DIR" </dev/null
+  echo "[ntn-skills] Installing $REPO_URL ($REF) into $RELEASE_DIR..."
+  mkdir -p "$RELEASE_DIR"
+  git -C "$RELEASE_DIR" init -q </dev/null
+  git -C "$RELEASE_DIR" remote add origin "$REPO_URL" </dev/null
+  git -C "$RELEASE_DIR" fetch -q --depth 1 origin "$REF" </dev/null
+  git -C "$RELEASE_DIR" checkout -q FETCH_HEAD </dev/null
 fi
 
 LOCK_FILE="$RELEASE_DIR/bun.lock"
