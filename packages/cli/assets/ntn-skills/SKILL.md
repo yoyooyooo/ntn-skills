@@ -56,6 +56,9 @@ ntn-skills doctor [--json] </dev/null
 # 演进池治理总览（Visibility 分布、草稿缓冲池、活跃 Overlay 热补丁、近 30 天按需加载热度榜）
 ntn-skills status [--days 30] [--json] </dev/null
 
+# 启动内置只读 stdio MCP Server（向 Claude Desktop / Cursor / agy 等任意 MCP 宿主暴露 skill_find 与 skill_load）
+ntn-skills mcp [--library <uuid>] [--scenes <a,b>] [--instructions "<text>"]
+
 # 查看上游源列表 / 孤儿编辑工作区 / 请求遥测统计
 ntn-skills source list [--json] </dev/null
 ntn-skills work list [--json] </dev/null

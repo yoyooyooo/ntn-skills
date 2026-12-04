@@ -235,6 +235,36 @@ ntn-skills schedule export --target dagu|github-actions|crontab
 
 ---
 
+## 内置只读 MCP Server（`ntn-skills mcp`）
+
+任意支持标准 `stdio` JSON-RPC 2.0 MCP 的 Agent 宿主（如 Antigravity `agy`、Claude Code、Cursor、Windsurf 等）均可直接按需检索与加载本地技能库：
+
+```bash
+ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"]
+```
+
+仅暴露 2 个只读工具（`readOnlyHint: true`）：
+- **`skill_find`**：空调用返回各场景 `discoverable` 数量概览防止刷屏；关键词/场景查询返回按相关性打分且截断的紧凑列表。
+- **`skill_load`**：按技能正本名或连字符 slug 按需物化并返回完整 `SKILL.md` 正文、本地目录及 `Requires` 依赖路径。
+
+通用 `mcp_config.json` 配置示例（`agy` 等支持即时加载的宿主可加 `"eager": true`）：
+
+```json
+{
+  "mcpServers": {
+    "ntn-skills": {
+      "command": "ntn-skills",
+      "args": ["mcp"],
+      "eager": true
+    }
+  }
+}
+```
+
+如需限定某宿主仅可见特定场景，可将 `args` 设为 `["mcp", "--scenes", "ops,coding"]`。
+
+---
+
 ## Pi 扩展
 
 安装时追加 `--with-pi`（或将 `packages/pi-extension` 软链至 `~/.pi/agent/extensions/ntn-skills`），即可在 Pi 中获得：

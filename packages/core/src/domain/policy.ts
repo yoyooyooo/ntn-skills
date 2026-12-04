@@ -780,3 +780,113 @@ export function synthesizeSkillCatalogPackage(args: {
   const effectiveRev = sha256Hex(JSON.stringify(files.map((f) => [f.path, sha256Hex(f.bytes)])));
   return { effectiveRev, files };
 }
+
+export function matchesAllowedScenes(
+  entryScenes: ReadonlyArray<string>,
+  allowedScenes: ReadonlyArray<string> | undefined,
+): boolean {
+  if (!allowedScenes || allowedScenes.length === 0) return true;
+  const allowedLower = new Set(allowedScenes.map((s) => s.trim().toLowerCase()).filter(Boolean));
+  if (allowedLower.size === 0) return true;
+  return entryScenes.some((s) => allowedLower.has(s.trim().toLowerCase()));
+}
+
+export function formatSkillCatalogOverview(
+  entries: ReadonlyArray<CatalogEntry>,
+  options?: { readonly allowedScenes?: ReadonlyArray<string> },
+): {
+  readonly text: string;
+  readonly discoverableCount: number;
+  readonly totalCount: number;
+} {
+  const allowedScenes = (options?.allowedScenes ?? []).map((s) => s.trim()).filter(Boolean);
+  const allowedLower =
+    allowedScenes.length > 0 ? new Set(allowedScenes.map((s) => s.toLowerCase())) : null;
+
+  if (entries.length === 0) {
+    return {
+      text:
+        allowedScenes.length > 0
+          ? `Catalog is empty (scoped to scenes: ${allowedScenes.join(", ")}).`
+          : "Catalog is empty.",
+      discoverableCount: 0,
+      totalCount: 0,
+    };
+  }
+
+  const disc = entries.filter((e) => e.visibility === "discoverable");
+  const sceneCounts = new Map<string, number>();
+  for (const e of disc) {
+    const rawScenes = e.scenes.length > 0 ? e.scenes : ["general"];
+    const scs = allowedLower
+      ? rawScenes.filter((s) => allowedLower.has(s.trim().toLowerCase()))
+      : rawScenes;
+    for (const s of scs) {
+      sceneCounts.set(s, (sceneCounts.get(s) ?? 0) + 1);
+    }
+  }
+  const summary =
+    [...sceneCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([s, c]) => `${s} (${c})`)
+      .join(", ") || "(none)";
+  const scopePrefix = allowedScenes.length > 0 ? ` (scenes: ${allowedScenes.join(", ")})` : "";
+  const text = `Catalog overview${scopePrefix}: ${disc.length} discoverable skills (${entries.length} total) across scenes: ${summary}.\nPass \`query\` (keywords) and/or \`scene\` to search specific skills.`;
+  return {
+    text,
+    discoverableCount: disc.length,
+    totalCount: entries.length,
+  };
+}
+
+export function formatSkillFindResults(args: {
+  readonly items: ReadonlyArray<CatalogEntry>;
+  readonly limit?: number;
+  readonly hasSceneFilter: boolean;
+  readonly omittedManualCount?: number;
+  readonly sceneName?: string;
+}): {
+  readonly text: string;
+  readonly shownCount: number;
+  readonly totalCount: number;
+} {
+  const rawLimit = typeof args.limit === "number" && Number.isFinite(args.limit) ? args.limit : 20;
+  const maxLimit = Math.min(50, Math.max(1, Math.floor(rawLimit)));
+  const shown = args.items.slice(0, maxLimit);
+  const fmt = (i: CatalogEntry): string => {
+    const visTag = i.visibility !== "discoverable" ? ` [${i.visibility}]` : "";
+    const routerTag = i.kind === "router" ? " [router]" : "";
+    const sceneTag = !args.hasSceneFilter && i.scenes.length > 0 ? ` (${i.scenes.join(",")})` : "";
+    const flatDesc = i.description.replace(/\s+/g, " ").trim();
+    const shortDesc = flatDesc.length > 200 ? `${flatDesc.slice(0, 197)}...` : flatDesc;
+    return `- ${i.name}${visTag}${routerTag}${sceneTag}: ${shortDesc}`;
+  };
+
+  const lines = shown.length === 0 ? ["No matching skills found in catalog."] : shown.map(fmt);
+  if (args.items.length > maxLimit) {
+    lines.push(
+      `... showing top ${maxLimit} of ${args.items.length} matches (narrow \`query\` or pass \`scene\`/\`visibility\`).`,
+    );
+  }
+  if (args.omittedManualCount && args.omittedManualCount > 0 && args.sceneName) {
+    lines.push(
+      `(${args.omittedManualCount} manual skill(s) in scene '${args.sceneName}' omitted; pass \`query\` or \`visibility: "manual"\` to search them.)`,
+    );
+  }
+  return {
+    text: lines.join("\n"),
+    shownCount: shown.length,
+    totalCount: args.items.length,
+  };
+}
+
+export function formatLoadedSkillBlock(args: {
+  readonly name: string;
+  readonly dir: string;
+  readonly markdown: string;
+  readonly requiresPaths?: Readonly<Record<string, string>>;
+}): string {
+  const pairs = Object.entries(args.requiresPaths ?? {}).map(([k, v]) => `${k}=${v}`);
+  const reqLine = pairs.length > 0 ? `\nRequires: ${pairs.join(", ")}` : "";
+  return `<skill name="${args.name}" location="${args.dir}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}\n\n${args.markdown.trim()}\n</skill>`;
+}
