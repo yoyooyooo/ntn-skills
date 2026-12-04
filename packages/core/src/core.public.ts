@@ -52,6 +52,8 @@ export {
   type ExportCommandOptions,
   type ExportCommandResult,
   type ExportCommandTargetResult,
+  type ExportConflictPolicy,
+  type ExportSkippedConflict,
   type LoadedExportSpecFile,
   type LoadedSkillResult,
   type ResolvedConfiguredExports,
