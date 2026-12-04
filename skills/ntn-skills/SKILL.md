@@ -41,8 +41,10 @@ ntn-skills load <name> [--refresh] [--path-only] [--json] </dev/null
 # 增量同步（默认 2 分钟重叠窗口）或全量对账（--full）
 ntn-skills sync [--full] [--coalesce] [--json] </dev/null
 
-# 幂等导出到指定宿主目录（symlink 或 copy）
-ntn-skills export [--to <dir>] [--profile <p>] [--scene <s>] [--mode symlink|copy] [--include-non-default] </dev/null
+# 幂等导出到指定宿主目录（支持属性过滤、精确 --skills 白名单、--exclude 排除、Requires 依赖闭合与 --spec 声明文件批量投影）
+# 注：精确白名单模式忽略全局 visibility/profiles/scenes，默认闭合 Requires（--no-requires 可关）且默认不生成 skill-catalog；对未预物化的 manual 技能会自动按需物化；copy 模式与目标目录中的非受管子目录安全共存
+ntn-skills export [--to <dir>] [--skills <a,b>] [--exclude <c>] [--with-requires | --no-requires] [--no-router] [--profile <p>] [--scene <s>] [--mode symlink|copy] [--include-non-default] [--json] </dev/null
+ntn-skills export --spec <export-spec.json> [--exclude <c>] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--json] </dev/null
 
 # 初始化新库（空白 Notion 页自动创建纯净 3 表及双向关系；已有 3 表则直接绑定）或扩展新机器
 # 支持任意宿主目录（如 Grok Box 的 ${HOME}/agent-data/workflows:copy 实体拷贝模式 + ~/.agents/skills 软链双面同时导出）

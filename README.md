@@ -179,6 +179,21 @@ ntn-skills info <name> [--json]
 ntn-skills load <name> [--refresh] [--path-only]
 ```
 
+### Targeted & Declarative Exports
+```bash
+# Reconcile all configured exports (including config.json `include_exports`)
+ntn-skills export [--json]
+
+# Project an exact allowlist (name or slug; includes manual skills, auto-closes Requires, omits skill-catalog by default)
+ntn-skills export --to <dir> --skills skill-a,skill-b [--exclude noisy-dep] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--json]
+
+# Batch-project from a standalone JSON spec (`{ bundles?, exports }`, `ExportTarget[]`, or single `ExportTarget`)
+# Relative target `dir` paths resolve against the spec file's directory; `copy` mode safely coexists with unmanaged folders
+ntn-skills export --spec ./exports.spec.json [--json]
+```
+
+In `~/.config/ntn-skills/config.json`, you can also declare reusable top-level `bundles` (`Record<string, string[]>`) and external manifest files via `include_exports` (`string[]`, supporting `~` and `${HOME}`). Each export target supports `skills`, `bundles`, `exclude`, and `include_requires` alongside `profiles`, `scenes`, `router`, and `mode`.
+
 ### Editing, Batch Metadata, Drafts & Overlay Tuning
 ```bash
 # Safe isolated edit workflow (never mutates read-only store/)

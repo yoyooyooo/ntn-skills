@@ -27,6 +27,15 @@ export function libShortHash(libraryId: string): string {
   return normalizeUuid(libraryId).replace(/-/g, "").slice(0, 8);
 }
 
+export function normalizeSkillSlug(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[\s_]+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
 /**
  * Compute Notion incremental query window start: `watermark - 2 minutes`.
  * Notion `last_edited_time` is truncated to whole minutes (`:00.000Z`), so strict `>` misses same-minute edits.
@@ -419,6 +428,224 @@ export function selectDiscoverableSkills(
     if (!matchesProfiles(sk.profiles, target.profiles)) return false;
     return sk.visibility === "discoverable";
   });
+}
+
+export function matchesSkillNameOrSlug(skillName: string, query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed) return false;
+  if (skillName.toLowerCase() === trimmed.toLowerCase()) return true;
+  const querySlug = normalizeSkillSlug(trimmed);
+  return querySlug.length > 0 && normalizeSkillSlug(skillName) === querySlug;
+}
+
+export function findSkillByNameOrSlug(
+  skills: ReadonlyArray<SkillRecord>,
+  query: string,
+): SkillRecord | undefined {
+  const trimmed = query.trim();
+  if (!trimmed) return undefined;
+  const lower = trimmed.toLowerCase();
+  const exact = skills.find((sk) => sk.name.toLowerCase() === lower);
+  if (exact) return exact;
+  const slug = normalizeSkillSlug(trimmed);
+  if (!slug) return undefined;
+  return skills.find((sk) => normalizeSkillSlug(sk.name) === slug);
+}
+
+function isSkillExcluded(
+  skill: SkillRecord,
+  excludeList: ReadonlyArray<string> | undefined,
+): boolean {
+  if (!excludeList || excludeList.length === 0) return false;
+  return excludeList.some((ex) => matchesSkillNameOrSlug(skill.name, ex));
+}
+
+export interface ExpandedBundlesAndSkills {
+  readonly explicitNames: ReadonlyArray<string>;
+  readonly missingBundles: ReadonlyArray<string>;
+  readonly isExplicitMode: boolean;
+}
+
+export function expandBundlesAndSkills(
+  target: ExportTarget,
+  bundles?: Readonly<Record<string, ReadonlyArray<string>>>,
+): ExpandedBundlesAndSkills {
+  const explicitNames: string[] = [];
+  const seenNames = new Set<string>();
+  const missingBundles: string[] = [];
+  const seenMissingBundles = new Set<string>();
+  const visitedBundles = new Set<string>();
+
+  const pushSkillName = (raw: string): void => {
+    const trimmed = raw.trim();
+    if (!trimmed || seenNames.has(trimmed)) return;
+    seenNames.add(trimmed);
+    explicitNames.push(trimmed);
+  };
+
+  const hasBundle = (name: string): boolean =>
+    Boolean(bundles && Object.prototype.hasOwnProperty.call(bundles, name));
+
+  const expandBundle = (rawBundleName: string): void => {
+    const bundleName = rawBundleName.trim();
+    if (!bundleName || visitedBundles.has(bundleName)) return;
+    visitedBundles.add(bundleName);
+
+    if (!hasBundle(bundleName)) {
+      if (!seenMissingBundles.has(bundleName)) {
+        seenMissingBundles.add(bundleName);
+        missingBundles.push(bundleName);
+      }
+      return;
+    }
+
+    const items = bundles![bundleName] ?? [];
+    for (const rawItem of items) {
+      const item = rawItem.trim();
+      if (!item) continue;
+      if (hasBundle(item) && item !== bundleName) {
+        expandBundle(item);
+      } else {
+        pushSkillName(item);
+      }
+    }
+  };
+
+  for (const b of target.bundles ?? []) {
+    expandBundle(b);
+  }
+  for (const s of target.skills ?? []) {
+    pushSkillName(s);
+  }
+
+  const isExplicitMode =
+    target.skills !== undefined ||
+    target.bundles !== undefined ||
+    explicitNames.length > 0 ||
+    missingBundles.length > 0;
+  return { explicitNames, missingBundles, isExplicitMode };
+}
+
+export interface ResolveExportSelectionInput {
+  readonly allEffectiveSkills: ReadonlyArray<SkillRecord>;
+  readonly catalogSkills: ReadonlyArray<SkillRecord>;
+  readonly target: ExportTarget;
+  readonly bundles?: Readonly<Record<string, ReadonlyArray<string>>>;
+}
+
+export interface ResolveExportSelectionResult {
+  readonly mode: "explicit" | "filtered";
+  readonly selected: ReadonlyArray<SkillRecord>;
+  readonly discoverable: ReadonlyArray<SkillRecord>;
+  readonly missingSkills: ReadonlyArray<string>;
+  readonly missingBundles: ReadonlyArray<string>;
+  readonly missingOrDisabledRequires: ReadonlyMap<string, ReadonlyArray<string>>;
+  readonly resolvedRouterEnabled: boolean;
+}
+
+export function resolveExportSelection(
+  input: ResolveExportSelectionInput,
+): ResolveExportSelectionResult {
+  const { allEffectiveSkills, catalogSkills, target, bundles } = input;
+  const effectiveById = new Map(allEffectiveSkills.map((sk) => [sk.id, sk]));
+  const expanded = expandBundlesAndSkills(target, bundles);
+
+  if (expanded.isExplicitMode) {
+    const seedIds = new Set<string>();
+    const missingSkills: string[] = [];
+    const seenMissing = new Set<string>();
+
+    for (const rawName of expanded.explicitNames) {
+      const matched = findSkillByNameOrSlug(allEffectiveSkills, rawName);
+      if (matched) {
+        seedIds.add(matched.id);
+      } else if (!seenMissing.has(rawName)) {
+        seenMissing.add(rawName);
+        missingSkills.push(rawName);
+      }
+    }
+
+    const shouldIncludeRequires = target.include_requires ?? true;
+    let selectedIds: Set<string>;
+    let missingOrDisabledRequires: Map<string, string[]>;
+    if (shouldIncludeRequires) {
+      const closure = computeRequiresClosure(seedIds, effectiveById);
+      selectedIds = closure.closureIds;
+      missingOrDisabledRequires = closure.missingOrDisabled;
+    } else {
+      selectedIds = seedIds;
+      missingOrDisabledRequires = new Map();
+    }
+
+    const selected = [...selectedIds]
+      .map((id) => effectiveById.get(id))
+      .filter((sk): sk is SkillRecord => Boolean(sk) && !isSkillExcluded(sk!, target.exclude))
+      .sort((a, b) => a.name.localeCompare(b.name));
+
+    const routerName = (target.router?.name ?? "skill-catalog").trim() || "skill-catalog";
+    const routerExcluded = Boolean(
+      target.exclude?.some((ex) => matchesSkillNameOrSlug(routerName, ex)),
+    );
+    const resolvedRouterEnabled =
+      !routerExcluded && (target.router ? target.router.enabled : false);
+    const discoverable = resolvedRouterEnabled
+      ? catalogSkills.filter(
+          (sk) =>
+            matchesProfiles(sk.profiles, target.profiles) &&
+            sk.visibility === "discoverable" &&
+            !isSkillExcluded(sk, target.exclude),
+        )
+      : [];
+
+    return {
+      mode: "explicit",
+      selected,
+      discoverable,
+      missingSkills,
+      missingBundles: expanded.missingBundles,
+      missingOrDisabledRequires,
+      resolvedRouterEnabled,
+    };
+  }
+
+  const baseSelected = selectExportSkills(catalogSkills, target);
+  let selectedCandidates: ReadonlyArray<SkillRecord>;
+  let missingOrDisabledRequires: Map<string, string[]>;
+  if (target.include_requires === true) {
+    const closure = computeRequiresClosure(
+      baseSelected.map((sk) => sk.id),
+      effectiveById,
+    );
+    selectedCandidates = [...closure.closureIds]
+      .map((id) => effectiveById.get(id))
+      .filter((sk): sk is SkillRecord => Boolean(sk));
+    missingOrDisabledRequires = closure.missingOrDisabled;
+  } else {
+    selectedCandidates = baseSelected;
+    missingOrDisabledRequires = new Map();
+  }
+
+  const selected = selectedCandidates
+    .filter((sk) => !isSkillExcluded(sk, target.exclude))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const routerName = (target.router?.name ?? "skill-catalog").trim() || "skill-catalog";
+  const routerExcluded = Boolean(
+    target.exclude?.some((ex) => matchesSkillNameOrSlug(routerName, ex)),
+  );
+  const resolvedRouterEnabled = !routerExcluded && target.router?.enabled !== false;
+  const discoverable = selectDiscoverableSkills(catalogSkills, target).filter(
+    (sk) => !isSkillExcluded(sk, target.exclude),
+  );
+
+  return {
+    mode: "filtered",
+    selected,
+    discoverable,
+    missingSkills: [],
+    missingBundles: [],
+    missingOrDisabledRequires,
+    resolvedRouterEnabled,
+  };
 }
 
 function sanitizeSceneSlug(raw: string): string {

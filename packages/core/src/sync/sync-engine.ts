@@ -1,31 +1,34 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
-import { Effect } from "effect";
+import { Effect, Schema } from "effect";
 import {
   type AuthError,
-  type ConfigError,
+  ConfigError,
   ConflictError,
   NotFoundError,
   type NotionApiError,
   StoreError,
   type UpstreamError,
 } from "../domain/errors.ts";
-import type {
-  CatalogDocument,
-  CatalogEntry,
-  ConfigFile,
-  ExportMode,
-  ExportTarget,
-  FileRecord,
-  LibraryBinding,
-  LibrarySnapshotState,
-  MaterializedFile,
-  SkillKind,
-  SkillManifestDocument,
-  SkillRecord,
-  SkillVisibility,
-  SourceRecord,
+import {
+  type CatalogDocument,
+  type CatalogEntry,
+  type ConfigFile,
+  type ExportMode,
+  ExportSpecFileSchema,
+  type ExportSpecTarget,
+  type ExportTarget,
+  type FileRecord,
+  type LibraryBinding,
+  type LibrarySnapshotState,
+  type MaterializedFile,
+  type SkillBundles,
+  type SkillKind,
+  type SkillManifestDocument,
+  type SkillRecord,
+  type SkillVisibility,
+  type SourceRecord,
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
@@ -35,9 +38,9 @@ import {
   filterCatalogSkills,
   filterEffectiveSkills,
   normalizeOverlayFiles,
+  normalizeSkillSlug,
   normalizeUuid,
-  selectDiscoverableSkills,
-  selectExportSkills,
+  resolveExportSelection,
   sha256Hex,
   synthesizeSkillCatalogPackage,
 } from "../domain/policy.ts";
@@ -101,6 +104,179 @@ export interface SyncReport {
   readonly pulled: SyncPulledSummary;
   readonly localPending: SyncLocalPendingSummary;
   readonly warnings: ReadonlyArray<string>;
+}
+
+function isHomeOrEnvPrefixed(raw: string): boolean {
+  return (
+    raw === "~" ||
+    raw.startsWith("~/") ||
+    raw === "$HOME" ||
+    raw.startsWith("$HOME/") ||
+    raw === "${HOME}" ||
+    raw.startsWith("${HOME}/") ||
+    raw === "$XDG_CONFIG_HOME" ||
+    raw.startsWith("$XDG_CONFIG_HOME/") ||
+    raw === "${XDG_CONFIG_HOME}" ||
+    raw.startsWith("${XDG_CONFIG_HOME}/") ||
+    raw === "$XDG_DATA_HOME" ||
+    raw.startsWith("$XDG_DATA_HOME/") ||
+    raw === "${XDG_DATA_HOME}" ||
+    raw.startsWith("${XDG_DATA_HOME}/")
+  );
+}
+
+export function resolveSpecRelativePath(rawPath: string, specFilePath: string): string {
+  const trimmed = rawPath.trim();
+  const baseDir = nodePath.dirname(nodePath.resolve(specFilePath));
+  if (!trimmed) return baseDir;
+  if (isHomeOrEnvPrefixed(trimmed)) {
+    return resolveHomePath(trimmed);
+  }
+  if (nodePath.isAbsolute(trimmed)) {
+    return nodePath.resolve(trimmed);
+  }
+  return nodePath.resolve(baseDir, trimmed);
+}
+
+function normalizeSpecTarget(
+  raw: ExportSpecTarget,
+  specFilePath: string,
+  defaultMode?: ExportMode,
+): ExportTarget {
+  return {
+    dir: resolveSpecRelativePath(raw.dir, specFilePath),
+    ...(raw.profiles !== undefined ? { profiles: [...raw.profiles] } : {}),
+    ...(raw.scenes !== undefined ? { scenes: [...raw.scenes] } : {}),
+    ...(raw.default_only !== undefined ? { default_only: raw.default_only } : {}),
+    ...(raw.include_non_default !== undefined
+      ? { include_non_default: raw.include_non_default }
+      : {}),
+    ...(raw.include_all !== undefined ? { include_all: raw.include_all } : {}),
+    ...(raw.skills !== undefined ? { skills: [...raw.skills] } : {}),
+    ...(raw.bundles !== undefined ? { bundles: [...raw.bundles] } : {}),
+    ...(raw.exclude !== undefined ? { exclude: [...raw.exclude] } : {}),
+    ...(raw.include_requires !== undefined ? { include_requires: raw.include_requires } : {}),
+    ...(raw.router !== undefined ? { router: raw.router } : {}),
+    mode: raw.mode ?? defaultMode ?? "symlink",
+  };
+}
+
+export interface LoadedExportSpecFile {
+  readonly specPath: string;
+  readonly bundles: SkillBundles;
+  readonly targets: ReadonlyArray<ExportTarget>;
+}
+
+export function loadExportSpecFile(args: {
+  readonly specPath: string;
+  readonly baseBundles?: SkillBundles;
+  readonly defaultMode?: ExportMode;
+}): Effect.Effect<LoadedExportSpecFile, ConfigError> {
+  const absSpecPath = resolveHomePath(args.specPath);
+  return Effect.tryPromise({
+    try: async () => {
+      const rawText = await fsp.readFile(absSpecPath, "utf8");
+      const parsed: unknown = JSON.parse(rawText);
+      const decoded = Schema.decodeUnknownSync(ExportSpecFileSchema)(parsed);
+
+      let localBundles: SkillBundles = {};
+      let rawTargets: ReadonlyArray<ExportSpecTarget>;
+      if (Array.isArray(decoded)) {
+        rawTargets = decoded;
+      } else if ("exports" in decoded) {
+        localBundles = decoded.bundles ?? {};
+        rawTargets = decoded.exports;
+      } else if ("dir" in decoded) {
+        rawTargets = [decoded];
+      } else {
+        throw new Error("Unsupported export spec shape.");
+      }
+
+      const mergedBundles: Record<string, ReadonlyArray<string>> = {
+        ...(args.baseBundles ?? {}),
+        ...localBundles,
+      };
+      const targets = rawTargets.map((t) => normalizeSpecTarget(t, absSpecPath, args.defaultMode));
+
+      return {
+        specPath: absSpecPath,
+        bundles: mergedBundles,
+        targets,
+      };
+    },
+    catch: (err) =>
+      new ConfigError({
+        path: absSpecPath,
+        message: `Invalid export spec file at ${absSpecPath}: ${String(err)}`,
+      }),
+  });
+}
+
+export interface ResolvedExportTarget {
+  readonly target: ExportTarget;
+  readonly bundles: SkillBundles;
+  readonly sourceFile: string | null;
+}
+
+export interface ResolvedConfiguredExports {
+  readonly targets: ReadonlyArray<ResolvedExportTarget>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export function resolveConfiguredExports(
+  config: ConfigFile,
+  configPath: string,
+): Effect.Effect<ResolvedConfiguredExports, never> {
+  return Effect.gen(function* () {
+    const baseBundles: SkillBundles = config.bundles ?? {};
+    const targets: ResolvedExportTarget[] = [];
+    const warnings: string[] = [];
+    const seenDirs = new Map<string, string>();
+
+    const registerTarget = (
+      target: ExportTarget,
+      bundles: SkillBundles,
+      sourceFile: string | null,
+    ): void => {
+      const resolvedDir = resolveHomePath(target.dir);
+      const prevOwner = seenDirs.get(resolvedDir);
+      if (prevOwner !== undefined) {
+        warnings.push(
+          `Duplicate export target directory '${resolvedDir}' (${sourceFile ?? "config.exports"} conflicts with ${prevOwner}); skipped duplicate target to avoid clobbering.`,
+        );
+        return;
+      }
+      seenDirs.set(resolvedDir, sourceFile ?? "config.exports");
+      targets.push({ target, bundles, sourceFile });
+    };
+
+    for (const target of config.exports) {
+      registerTarget(target, baseBundles, null);
+    }
+
+    for (const rawIncludePath of config.include_exports ?? []) {
+      const trimmed = rawIncludePath.trim();
+      if (!trimmed) continue;
+      const absIncludePath = resolveSpecRelativePath(trimmed, configPath);
+      const loadedRes = yield* loadExportSpecFile({
+        specPath: absIncludePath,
+        baseBundles,
+      }).pipe(Effect.result);
+
+      if (loadedRes._tag === "Failure") {
+        warnings.push(
+          `Failed to load include_exports '${trimmed}' (${absIncludePath}): ${loadedRes.failure.message}; skipped.`,
+        );
+        continue;
+      }
+
+      for (const target of loadedRes.success.targets) {
+        registerTarget(target, loadedRes.success.bundles, loadedRes.success.specPath);
+      }
+    }
+
+    return { targets, warnings };
+  });
 }
 
 async function inspectLocalPendingState(args: {
@@ -346,7 +522,9 @@ export function initLibraryCommand(
               mode: parsed.mode,
             };
           })
-        : existing && existing.exports.length > 0
+        : existing &&
+            (existing.exports.length > 0 ||
+              (existing.include_exports !== undefined && existing.include_exports.length > 0))
           ? [...existing.exports]
           : args.addDefaultExports !== false
             ? [
@@ -375,6 +553,8 @@ export function initLibraryCommand(
       libraries: nextLibraries,
       prefetch: args.prefetch ?? existing?.prefetch ?? "discoverable",
       ...(resolvedProfiles && resolvedProfiles.length > 0 ? { profiles: resolvedProfiles } : {}),
+      ...(existing?.bundles ? { bundles: existing.bundles } : {}),
+      ...(existing?.include_exports ? { include_exports: existing.include_exports } : {}),
       exports: resolvedExports,
     };
 
@@ -462,6 +642,7 @@ export function doctorCommand(args: {
       };
     }
 
+    const resolvedExports = yield* resolveConfiguredExports(cfg, store.paths.configPath);
     libraryId = normalizeUuid(args.libraryId ?? cfg.default_library);
     const binding = cfg.libraries[libraryId];
     if (!binding) {
@@ -472,10 +653,22 @@ export function doctorCommand(args: {
         hint: `Run: ntn-skills init --root ${libraryId}`,
       });
     } else {
+      const includeSuffix =
+        cfg.include_exports && cfg.include_exports.length > 0
+          ? ` (including ${cfg.include_exports.length} include_exports file(s))`
+          : "";
       checks.push({
         name: "config",
         status: "pass",
-        detail: `Library ${libraryId} configured with ${cfg.exports.length} export target(s).`,
+        detail: `Library ${libraryId} configured with ${resolvedExports.targets.length} export target(s)${includeSuffix}.`,
+      });
+    }
+    if (resolvedExports.warnings.length > 0) {
+      checks.push({
+        name: "include_exports",
+        status: "warn",
+        detail: resolvedExports.warnings.join(" | "),
+        hint: "Check or fix invalid file paths declared in config.json include_exports.",
       });
     }
 
@@ -537,7 +730,7 @@ export function doctorCommand(args: {
     const storePrefixes = Array.from(
       new Set([`${store.paths.storeRoot}${nodePath.sep}`, `${realStoreRoot}${nodePath.sep}`]),
     );
-    for (const target of cfg.exports) {
+    for (const { target } of resolvedExports.targets) {
       const targetDir = resolveHomePath(target.dir);
       const inspectTarget = yield* Effect.tryPromise(async () => {
         let entries: string[];
@@ -1124,6 +1317,9 @@ export function syncCommand(
           fileBodyCache: {},
         };
 
+        const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+        const allExportTargets = resolvedExports.targets.map((r) => r.target);
+
         if (!options.full && prevLib.lastSyncedAt && dedupeWindowMs > 0) {
           const age = Date.now() - Date.parse(prevLib.lastSyncedAt);
           if (age >= 0 && age < dedupeWindowMs) {
@@ -1133,7 +1329,7 @@ export function syncCommand(
                 libraryId,
                 workRoot: store.paths.workRoot,
                 storeRoot: store.paths.storeRoot,
-                exports: config.exports,
+                exports: allExportTargets,
                 sources: prevLib.sources,
                 skills: prevLib.skills,
               }),
@@ -1161,7 +1357,7 @@ export function syncCommand(
               prunedCount: 0,
               pulled: { added: [], updated: [], removed: [] },
               localPending: pending,
-              warnings: [],
+              warnings: resolvedExports.warnings,
             };
           }
         }
@@ -1272,22 +1468,43 @@ export function syncCommand(
         // Refresh Notion main body cache for native / CustomMain=true skills whose lastEditedTime changed
         // OR whose minute-bucket was not yet settled (`settled !== true` while still in overlap delta),
         // closing the same-minute double-web-edit window without steady-state polling overhead!
+        const warnings: string[] = [...resolvedExports.warnings];
+        const exportSelections = resolvedExports.targets.map((resolved) => ({
+          resolved,
+          selection: resolveExportSelection({
+            allEffectiveSkills: effectiveSkills,
+            catalogSkills,
+            target: resolved.target,
+            bundles: resolved.bundles,
+          }),
+        }));
+
         const exportSeedIds = new Set<string>();
+        for (const { resolved, selection } of exportSelections) {
+          if (selection.missingBundles.length > 0) {
+            warnings.push(
+              `Export target '${resolved.target.dir}' references unknown bundle(s): ${selection.missingBundles.join(", ")}.`,
+            );
+          }
+          if (selection.missingSkills.length > 0) {
+            warnings.push(
+              `Export target '${resolved.target.dir}' references unknown or disabled skill(s): ${selection.missingSkills.join(", ")}.`,
+            );
+          }
+          // Always materialize every explicitly or declaratively selected export skill (including manual / cross-profile skills)
+          for (const sk of selection.selected) exportSeedIds.add(sk.id);
+        }
+
         if (config.prefetch === "all-profiles") {
           for (const sk of catalogSkills) exportSeedIds.add(sk.id);
         } else if (config.prefetch === "discoverable") {
-          for (const exp of config.exports) {
-            for (const sk of selectExportSkills(catalogSkills, exp)) exportSeedIds.add(sk.id);
-            for (const sk of selectDiscoverableSkills(catalogSkills, exp)) exportSeedIds.add(sk.id);
+          for (const { selection } of exportSelections) {
+            for (const sk of selection.discoverable) exportSeedIds.add(sk.id);
           }
           for (const sk of catalogSkills) {
             if (sk.visibility === "always" || sk.visibility === "discoverable") {
               exportSeedIds.add(sk.id);
             }
-          }
-        } else {
-          for (const exp of config.exports) {
-            for (const sk of selectExportSkills(catalogSkills, exp)) exportSeedIds.add(sk.id);
           }
         }
         const { closureIds, missingOrDisabled } = computeRequiresClosure(
@@ -1301,7 +1518,6 @@ export function syncCommand(
         );
 
         const deltaSkillIds = new Set([...delta.skills.map((s) => s.id), ...rywSkillSet]);
-        const warnings: string[] = [];
         const skillWarnings = new Map<string, string[]>();
         for (const [sid, badReqs] of missingOrDisabled) {
           const skName = effectiveById.get(sid)?.name ?? sid;
@@ -1484,6 +1700,7 @@ export function syncCommand(
             resolvedCommits.set(src.id, cachedSourceCommits.get(src.id)!);
           } else if (!resolvedCommits.has(src.id) && !failedSourceHeadErrors.has(src.id)) {
             if (
+              closureIds.has(sk.id) ||
               sk.visibility === "always" ||
               (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
               config.prefetch === "all-profiles"
@@ -1677,61 +1894,75 @@ export function syncCommand(
           fileBodyCache: { ...mutableFileBodyCache },
         };
 
+        const buildCatalogEntryForSkill = (sk: SkillRecord) =>
+          Effect.gen(function* () {
+            const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+            const rev = getEffectiveRevFor(sk.id);
+            let matPath = materializedPaths.get(sk.id) ?? null;
+            if (!matPath) {
+              const prevEntry = prevEntryById.get(sk.id);
+              if (prevEntry?.effectiveRev === rev && prevEntry.materializedPath) {
+                const ok = yield* store.hasVerifiedStorePackage(libraryId, sk.id, rev);
+                if (ok) matPath = prevEntry.materializedPath;
+              }
+            }
+
+            return {
+              libraryId,
+              skillId: sk.id,
+              name: sk.name,
+              description: sk.description,
+              enabled: sk.enabled,
+              visibility: sk.visibility,
+              kind: sk.kind,
+              profiles: [...sk.profiles],
+              scenes: [...sk.scenes],
+              requiresIds: [...sk.requiresIds],
+              originSourceId: src?.id ?? null,
+              originRepoUrl: src?.repoUrl ?? null,
+              originRef: src?.ref ?? null,
+              originPinnedCommit: src
+                ? src.pinnedCommit || (resolvedCommits.get(src.id) ?? null)
+                : null,
+              sourcePath: sk.sourcePath,
+              customMain: sk.customMain,
+              revision: sk.revision,
+              previewHash: sk.previewHash,
+              effectiveRev: rev,
+              materializedPath: matPath,
+              warnings: skillWarnings.get(sk.id) ?? [],
+              overlays: normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
+                id: ov.id,
+                path: ov.path,
+                status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+                externalUrl: ov.externalUrl,
+                sha256: ov.sha256,
+                executable: ov.executable,
+                lastEditedTime: ov.lastEditedTime,
+              })),
+              lastEditedTime: sk.lastEditedTime,
+            } satisfies CatalogEntry;
+          });
+
         const nextLibEntries: CatalogEntry[] = [];
         for (const sk of catalogSkills) {
-          const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
-          const rev = getEffectiveRevFor(sk.id);
-          let matPath = materializedPaths.get(sk.id) ?? null;
-          if (!matPath) {
-            const prevEntry = prevEntryById.get(sk.id);
-            if (prevEntry?.effectiveRev === rev && prevEntry.materializedPath) {
-              const ok = yield* store.hasVerifiedStorePackage(libraryId, sk.id, rev);
-              if (ok) matPath = prevEntry.materializedPath;
-            }
-          }
-
-          nextLibEntries.push({
-            libraryId,
-            skillId: sk.id,
-            name: sk.name,
-            description: sk.description,
-            enabled: sk.enabled,
-            visibility: sk.visibility,
-            kind: sk.kind,
-            profiles: [...sk.profiles],
-            scenes: [...sk.scenes],
-            requiresIds: [...sk.requiresIds],
-            originSourceId: src?.id ?? null,
-            originRepoUrl: src?.repoUrl ?? null,
-            originRef: src?.ref ?? null,
-            originPinnedCommit: src
-              ? src.pinnedCommit || (resolvedCommits.get(src.id) ?? null)
-              : null,
-            sourcePath: sk.sourcePath,
-            customMain: sk.customMain,
-            revision: sk.revision,
-            previewHash: sk.previewHash,
-            effectiveRev: rev,
-            materializedPath: matPath,
-            warnings: skillWarnings.get(sk.id) ?? [],
-            overlays: normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
-              id: ov.id,
-              path: ov.path,
-              status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
-              externalUrl: ov.externalUrl,
-              sha256: ov.sha256,
-              executable: ov.executable,
-              lastEditedTime: ov.lastEditedTime,
-            })),
-            lastEditedTime: sk.lastEditedTime,
-          });
+          nextLibEntries.push(yield* buildCatalogEntryForSkill(sk));
         }
         nextLibEntries.sort((a, b) => a.name.localeCompare(b.name));
 
-        // Publish configured exports ( ONLY Default Context=true ∩ export.profiles, NEVER Requires or long-tail! )
+        // Publish configured exports (attribute-filtered targets and explicit whitelist/spec targets)
         const entryMapById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
+        const exportEntryMapById = new Map(entryMapById);
+        for (const { selection } of exportSelections) {
+          for (const sk of selection.selected) {
+            if (!exportEntryMapById.has(sk.id)) {
+              exportEntryMapById.set(sk.id, yield* buildCatalogEntryForSkill(sk));
+            }
+          }
+        }
+
         const protectedDirs = new Set<string>();
-        for (const e of nextLibEntries) {
+        for (const e of exportEntryMapById.values()) {
           if (e.materializedPath) protectedDirs.add(e.materializedPath);
         }
 
@@ -1741,15 +1972,15 @@ export function syncCommand(
           mode: ExportMode;
           routerSkill: string | null;
         }> = [];
-        for (const exp of config.exports) {
-          const selectedSkills = selectExportSkills(catalogSkills, exp);
-          const selectedEntries = selectedSkills
-            .map((s) => entryMapById.get(s.id))
+        for (const { resolved, selection } of exportSelections) {
+          const exp = resolved.target;
+          const selectedEntries = selection.selected
+            .map((s) => exportEntryMapById.get(s.id))
             .filter((e): e is CatalogEntry => Boolean(e?.materializedPath));
 
           const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
-          const discoverableEntries = selectDiscoverableSkills(catalogSkills, exp)
-            .map((s) => entryMapById.get(s.id))
+          const discoverableEntries = selection.discoverable
+            .map((s) => exportEntryMapById.get(s.id))
             .filter(
               (e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()),
             );
@@ -1757,14 +1988,14 @@ export function syncCommand(
           let routerEntry: CatalogEntry | null = null;
           const routerName = (exp.router?.name ?? "skill-catalog").trim() || "skill-catalog";
           if (
+            selection.resolvedRouterEnabled &&
             discoverableEntries.length > 0 &&
-            exp.router?.enabled !== false &&
             !directNameSet.has(routerName.toLowerCase())
           ) {
             const synth = synthesizeSkillCatalogPackage({
               routerName,
               discoverableEntries,
-              allEntriesById: entryMapById,
+              allEntriesById: exportEntryMapById,
               byNameRoot: store.paths.byNameRoot,
             });
             const routerSkillId = `_router-${routerName}`;
@@ -1943,7 +2174,7 @@ export function syncCommand(
             libraryId,
             workRoot: store.paths.workRoot,
             storeRoot: store.paths.storeRoot,
-            exports: config.exports,
+            exports: allExportTargets,
             sources: workingLibState.sources,
             skills: workingLibState.skills,
           }),
@@ -2011,15 +2242,6 @@ const SEARCH_STOP_WORDS = new Set([
   "skill",
   "skills",
 ]);
-
-export function normalizeSkillSlug(raw: string): string {
-  return raw
-    .trim()
-    .toLowerCase()
-    .replace(/[\s_]+/g, "-")
-    .replace(/-+/g, "-")
-    .replace(/^-|-$/g, "");
-}
 
 function tokenizeMultiWordQuery(q: string): string[] {
   if (!/\s/.test(q)) return [];
@@ -2423,15 +2645,179 @@ export function loadSkillCommand(args: {
   });
 }
 
-export function exportCommand(args: {
+export interface ExportCommandOptions {
   readonly toDir?: string;
+  readonly specPath?: string;
   readonly profile?: string;
   readonly scene?: string;
+  readonly skills?: ReadonlyArray<string>;
+  readonly bundles?: ReadonlyArray<string>;
+  readonly exclude?: ReadonlyArray<string>;
+  readonly includeRequires?: boolean;
+  readonly noRouter?: boolean;
   readonly mode?: ExportMode;
   readonly includeNonDefault?: boolean;
   readonly libraryId?: string;
+}
+
+export interface ExportCommandTargetResult {
+  readonly dir: string;
+  readonly mode: ExportMode;
+  readonly exportedDirs: ReadonlyArray<string>;
+  readonly routerSkill: string | null;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export interface ExportCommandResult {
+  readonly exportedDirs: ReadonlyArray<string>;
+  readonly targets: ReadonlyArray<ExportCommandTargetResult>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+function materializeSkillOutsideCatalog(args: {
+  readonly libraryId: string;
+  readonly skill: SkillRecord;
+  readonly sourcesById: ReadonlyMap<string, SourceRecord>;
 }): Effect.Effect<
-  { readonly exportedDirs: ReadonlyArray<string> },
+  CatalogEntry,
+  NotionApiError | AuthError | UpstreamError | StoreError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    const notion = yield* NotionPort;
+    const store = yield* StorePort;
+    const upstream = yield* UpstreamPort;
+
+    return yield* store.withExclusiveLock(
+      `load-${args.libraryId.slice(0, 8)}`,
+      Effect.gen(function* () {
+        const freshCat = yield* store.readCatalog();
+        let workingLib = freshCat.libraries[args.libraryId]!;
+        const filesBySkill = new Map<string, FileRecord[]>();
+        for (const f of Object.values(workingLib.files)) {
+          const arr = filesBySkill.get(f.skillId) ?? [];
+          arr.push(f);
+          filesBySkill.set(f.skillId, arr);
+        }
+
+        const sk = workingLib.skills[args.skill.id] ?? args.skill;
+        let src = sk.originSourceId
+          ? (workingLib.sources[sk.originSourceId] ??
+            args.sourcesById.get(sk.originSourceId) ??
+            null)
+          : null;
+        let commitSha = src?.pinnedCommit ?? null;
+        if (src && !commitSha) {
+          commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
+          src = { ...src, pinnedCommit: commitSha };
+        }
+
+        if (!src || sk.customMain) {
+          const cachedMain = workingLib.mainHashCache[sk.id];
+          if (!cachedMain || cachedMain.lastEditedTime !== sk.lastEditedTime) {
+            const fetched = yield* notion.readSkillBody(sk.id);
+            workingLib = {
+              ...workingLib,
+              mainHashCache: {
+                ...workingLib.mainHashCache,
+                [sk.id]: {
+                  lastEditedTime: sk.lastEditedTime,
+                  rawBody: fetched.rawMarkdown,
+                  rawBodySha256: sha256Hex(fetched.rawMarkdown),
+                  upstreamFilesPageId: fetched.upstreamFilesPageId,
+                },
+              },
+            };
+          }
+        }
+
+        const overlayFiles = normalizeOverlayFiles(filesBySkill.get(sk.id) ?? []);
+        const subDigest = src ? extractSubtreeDigestFromRevision(sk.revision) : null;
+        const baseIdentity = src ? (subDigest ? `sub:${subDigest}` : commitSha) : null;
+        const mainIdentity =
+          !src || sk.customMain
+            ? (workingLib.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
+            : `upstream:${baseIdentity}:${sk.sourcePath}`;
+        const effectiveRev = computeEffectiveRev({
+          originPinnedCommit: baseIdentity,
+          sourcePath: sk.sourcePath,
+          customMain: sk.customMain,
+          name: sk.name,
+          description: sk.description,
+          mainContentIdentity: mainIdentity,
+          overlays: overlayFiles.map((ov) => ({
+            path: ov.path,
+            status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+            contentIdentity: ov.sha256 || ov.externalUrl || ov.lastEditedTime,
+            executable: ov.executable,
+          })),
+          requiresRevs: [],
+        });
+
+        const mat = yield* materializeOneSkill({
+          libraryId: args.libraryId,
+          libState: workingLib,
+          skill: sk,
+          source: src,
+          overlayFiles,
+          effectiveRev,
+        });
+        workingLib = mat.updatedLibState;
+
+        yield* store.writeCatalog({
+          ...freshCat,
+          updatedAt: new Date().toISOString(),
+          libraries: { ...freshCat.libraries, [args.libraryId]: workingLib },
+        });
+
+        if (sk.enabled) {
+          yield* Effect.tryPromise(() =>
+            upsertByNameSymlink(store.paths.byNameRoot, sk.name, mat.storeDir),
+          ).pipe(Effect.catch(() => Effect.void));
+        }
+
+        return {
+          libraryId: args.libraryId,
+          skillId: sk.id,
+          name: sk.name,
+          description: sk.description,
+          enabled: sk.enabled,
+          visibility: sk.visibility,
+          kind: sk.kind,
+          profiles: [...sk.profiles],
+          scenes: [...sk.scenes],
+          requiresIds: [...sk.requiresIds],
+          originSourceId: src?.id ?? null,
+          originRepoUrl: src?.repoUrl ?? null,
+          originRef: src?.ref ?? null,
+          originPinnedCommit: commitSha,
+          sourcePath: sk.sourcePath,
+          customMain: sk.customMain,
+          revision: sk.revision,
+          previewHash: sk.previewHash,
+          effectiveRev,
+          materializedPath: mat.storeDir,
+          warnings: [],
+          overlays: overlayFiles.map((ov) => ({
+            id: ov.id,
+            path: ov.path,
+            status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+            externalUrl: ov.externalUrl,
+            sha256: ov.sha256,
+            executable: ov.executable,
+            lastEditedTime: ov.lastEditedTime,
+          })),
+          lastEditedTime: sk.lastEditedTime,
+        } satisfies CatalogEntry;
+      }),
+    );
+  });
+}
+
+export function exportCommand(
+  args: ExportCommandOptions,
+): Effect.Effect<
+  ExportCommandResult,
   | ConfigError
   | NotFoundError
   | NotionApiError
@@ -2445,54 +2831,298 @@ export function exportCommand(args: {
     const store = yield* StorePort;
     const { config, libraryId } = yield* loadResolvedLibrary(args.libraryId);
 
-    if (!args.toDir) {
-      yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
+    if (args.specPath && args.toDir) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "Cannot combine --spec with --to; choose either a spec file or a single target directory.",
+        }),
+      );
+    }
+
+    const hasFilterFlags = Boolean(
+      (args.skills && args.skills.length > 0) ||
+        (args.bundles && args.bundles.length > 0) ||
+        (args.exclude && args.exclude.length > 0) ||
+        args.includeRequires !== undefined ||
+        args.noRouter ||
+        args.profile ||
+        args.scene ||
+        args.includeNonDefault,
+    );
+
+    if (!args.toDir && !args.specPath) {
+      if (hasFilterFlags) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "Export filter flags (--skills, --exclude, --with-requires, --no-requires, --no-router, --profile, --scene) require --to <dir> or --spec <file>.",
+          }),
+        );
+      }
+      const syncRep = yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
+      const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
       const allExported: string[] = [];
-      for (const exp of config.exports) {
+      const targetResults: ExportCommandTargetResult[] = [];
+      for (const { target: exp } of resolvedExports.targets) {
         const root = resolveHomePath(exp.dir);
         const names = yield* Effect.tryPromise(() => fsp.readdir(root)).pipe(
           Effect.catch(() => Effect.succeed([] as string[])),
         );
-        for (const n of names.sort()) {
-          if (!n.startsWith(".")) allExported.push(nodePath.join(root, n));
-        }
+        const dirs = names
+          .filter((n) => !n.startsWith("."))
+          .sort()
+          .map((n) => nodePath.join(root, n));
+        allExported.push(...dirs);
+        targetResults.push({
+          dir: root,
+          mode: exp.mode,
+          exportedDirs: dirs,
+          routerSkill: null,
+          warnings: [],
+        });
       }
-      return { exportedDirs: allExported };
+      return { exportedDirs: allExported, targets: targetResults, warnings: syncRep.warnings };
     }
 
-    const adhocTarget: ExportTarget = {
-      dir: args.toDir,
-      ...(args.profile ? { profiles: [args.profile] } : {}),
-      ...(args.scene ? { scenes: [args.scene] } : {}),
-      default_only: !args.includeNonDefault && !args.scene,
-      ...(args.includeNonDefault ? { include_non_default: true } : {}),
-      mode: args.mode ?? "symlink",
-    };
+    let planItems: ReadonlyArray<ResolvedExportTarget>;
+    if (args.specPath) {
+      if (
+        (args.skills && args.skills.length > 0) ||
+        (args.bundles && args.bundles.length > 0) ||
+        args.profile ||
+        args.scene ||
+        args.includeNonDefault
+      ) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "Cannot combine --spec with --skills, --profile, --scene, or --include-non-default; declare target selectors inside the spec file (only --exclude, --with-requires/--no-requires, --no-router, and default --mode may override a spec).",
+          }),
+        );
+      }
+      const loadedSpec = yield* loadExportSpecFile({
+        specPath: args.specPath,
+        ...(config.bundles ? { baseBundles: config.bundles } : {}),
+        ...(args.mode ? { defaultMode: args.mode } : {}),
+      });
+      const seenSpecDirs = new Set<string>();
+      for (const rawTarget of loadedSpec.targets) {
+        const resolvedDir = resolveHomePath(rawTarget.dir);
+        if (seenSpecDirs.has(resolvedDir)) {
+          return yield* Effect.fail(
+            new ConfigError({
+              path: loadedSpec.specPath,
+              message: `Spec file declares duplicate export target directory '${resolvedDir}'; each target directory must be unique.`,
+            }),
+          );
+        }
+        seenSpecDirs.add(resolvedDir);
+      }
+      const cliExcludes = args.exclude ?? [];
+      planItems = loadedSpec.targets.map((rawTarget) => {
+        const mergedExclude =
+          cliExcludes.length > 0
+            ? Array.from(new Set([...(rawTarget.exclude ?? []), ...cliExcludes]))
+            : rawTarget.exclude;
+        const target: ExportTarget = {
+          ...rawTarget,
+          ...(mergedExclude !== undefined ? { exclude: mergedExclude } : {}),
+          ...(args.includeRequires !== undefined ? { include_requires: args.includeRequires } : {}),
+          ...(args.noRouter ? { router: { enabled: false } } : {}),
+        };
+        return {
+          target,
+          bundles: loadedSpec.bundles,
+          sourceFile: loadedSpec.specPath,
+        };
+      });
+    } else {
+      const adhocTarget: ExportTarget = {
+        dir: args.toDir!,
+        ...(args.profile ? { profiles: [args.profile] } : {}),
+        ...(args.scene ? { scenes: [args.scene] } : {}),
+        ...(args.skills && args.skills.length > 0 ? { skills: [...args.skills] } : {}),
+        ...(args.bundles && args.bundles.length > 0 ? { bundles: [...args.bundles] } : {}),
+        ...(args.exclude && args.exclude.length > 0 ? { exclude: [...args.exclude] } : {}),
+        ...(args.includeRequires !== undefined ? { include_requires: args.includeRequires } : {}),
+        ...(args.noRouter ? { router: { enabled: false } } : {}),
+        default_only: !args.includeNonDefault && !args.scene,
+        ...(args.includeNonDefault ? { include_non_default: true } : {}),
+        mode: args.mode ?? "symlink",
+      };
+      planItems = [
+        {
+          target: adhocTarget,
+          bundles: config.bundles ?? {},
+          sourceFile: null,
+        },
+      ];
+    }
 
     const catalog = yield* store.readCatalog();
-    const libState = catalog.libraries[libraryId];
-    if (!libState) {
+    if (!catalog.libraries[libraryId]) {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
     }
-    const freshCat = yield* store.readCatalog();
+    let freshCat = yield* store.readCatalog();
     const freshLib = freshCat.libraries[libraryId]!;
     const sourcesById = new Map(Object.entries(freshLib.sources));
     const effective = filterEffectiveSkills(Object.values(freshLib.skills), sourcesById);
-    const selectedSkills = selectExportSkills(effective, adhocTarget);
+    const effectiveById = new Map(effective.map((s) => [s.id, s]));
+    const catalogSkills = filterCatalogSkills(effective, config.profiles);
 
-    // Ensure every selected skill is materialized in store/ first
-    const selectedEntries: CatalogEntry[] = [];
-    for (const sk of selectedSkills) {
-      const loaded = yield* loadSkillCommand({ name: sk.name, libraryId });
-      selectedEntries.push(loaded.entry);
+    const entryCacheById = new Map<string, CatalogEntry>(
+      freshCat.entries.filter((e) => e.libraryId === libraryId).map((e) => [e.skillId, e]),
+    );
+
+    const ensureMaterializedEntry = (sk: SkillRecord) =>
+      Effect.gen(function* () {
+        const cached = entryCacheById.get(sk.id);
+        if (cached?.materializedPath && !cached.originPinnedCommit?.startsWith("ref:")) {
+          const verified = yield* store.hasVerifiedStorePackage(
+            libraryId,
+            sk.id,
+            cached.effectiveRev,
+          );
+          if (verified) {
+            yield* Effect.tryPromise(() =>
+              upsertByNameSymlink(store.paths.byNameRoot, cached.name, cached.materializedPath!),
+            ).pipe(Effect.catch(() => Effect.void));
+            return cached;
+          }
+        }
+
+        if (cached) {
+          const loaded = yield* loadSkillCommand({ name: sk.name, libraryId });
+          freshCat = yield* store.readCatalog();
+          for (const e of freshCat.entries) {
+            if (e.libraryId === libraryId) entryCacheById.set(e.skillId, e);
+          }
+          entryCacheById.set(sk.id, loaded.entry);
+          return loaded.entry;
+        }
+
+        const outsideEntry = yield* materializeSkillOutsideCatalog({
+          libraryId,
+          skill: sk,
+          sourcesById,
+        });
+        entryCacheById.set(sk.id, outsideEntry);
+        return outsideEntry;
+      });
+
+    const allExportedDirs: string[] = [];
+    const targetResults: ExportCommandTargetResult[] = [];
+    const allWarnings: string[] = [];
+    const nowIso = new Date().toISOString();
+
+    for (const planItem of planItems) {
+      const target = planItem.target;
+      const selection = resolveExportSelection({
+        allEffectiveSkills: effective,
+        catalogSkills,
+        target,
+        bundles: planItem.bundles,
+      });
+
+      const targetWarnings: string[] = [];
+      if (selection.missingBundles.length > 0) {
+        targetWarnings.push(
+          `Export target '${target.dir}' references unknown bundle(s): ${selection.missingBundles.join(", ")}.`,
+        );
+      }
+      if (selection.missingSkills.length > 0) {
+        targetWarnings.push(
+          `Export target '${target.dir}' references unknown or disabled skill(s): ${selection.missingSkills.join(", ")}.`,
+        );
+      }
+      for (const [sid, badReqs] of selection.missingOrDisabledRequires) {
+        const skName = effectiveById.get(sid)?.name ?? sid;
+        targetWarnings.push(
+          `Skill '${skName}' has disabled or missing Requires (${badReqs.join(", ")}); skipped without resurrecting.`,
+        );
+      }
+
+      const selectedEntries: CatalogEntry[] = [];
+      for (const sk of selection.selected) {
+        selectedEntries.push(yield* ensureMaterializedEntry(sk));
+      }
+
+      const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
+      const discoverableEntries = selection.discoverable
+        .map((s) => entryCacheById.get(s.id))
+        .filter((e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()));
+
+      let routerEntry: CatalogEntry | null = null;
+      const routerName = (target.router?.name ?? "skill-catalog").trim() || "skill-catalog";
+      if (
+        selection.resolvedRouterEnabled &&
+        discoverableEntries.length > 0 &&
+        !directNameSet.has(routerName.toLowerCase())
+      ) {
+        const synth = synthesizeSkillCatalogPackage({
+          routerName,
+          discoverableEntries,
+          allEntriesById: entryCacheById,
+          byNameRoot: store.paths.byNameRoot,
+        });
+        const routerSkillId = `_router-${routerName}`;
+        const routerStoreDir = yield* store.publishImmutablePackage({
+          libraryId,
+          skillId: routerSkillId,
+          effectiveRev: synth.effectiveRev,
+          files: synth.files,
+        });
+        routerEntry = {
+          libraryId,
+          skillId: routerSkillId,
+          name: routerName,
+          description: `Auto-generated local catalog of ${discoverableEntries.length} discoverable skills`,
+          enabled: true,
+          visibility: "always",
+          kind: "router",
+          profiles: target.profiles ? [...target.profiles] : ["default"],
+          scenes: [],
+          requiresIds: [],
+          originSourceId: null,
+          originRepoUrl: null,
+          originRef: null,
+          originPinnedCommit: null,
+          sourcePath: "",
+          customMain: false,
+          revision: synth.effectiveRev.slice(0, 12),
+          previewHash: "",
+          effectiveRev: synth.effectiveRev,
+          materializedPath: routerStoreDir,
+          warnings: [],
+          overlays: [],
+          lastEditedTime: nowIso,
+        };
+      }
+
+      const finalExportEntries = routerEntry ? [...selectedEntries, routerEntry] : selectedEntries;
+      const pub = yield* publishExportTarget({
+        target,
+        selectedEntries: finalExportEntries,
+        storeRoot: store.paths.storeRoot,
+      });
+
+      allExportedDirs.push(...pub.exportedDirs);
+      allWarnings.push(...targetWarnings);
+      targetResults.push({
+        dir: resolveHomePath(target.dir),
+        mode: target.mode,
+        exportedDirs: pub.exportedDirs,
+        routerSkill: routerEntry ? routerName : null,
+        warnings: targetWarnings,
+      });
     }
 
-    const pub = yield* publishExportTarget({
-      target: adhocTarget,
-      selectedEntries,
-      storeRoot: store.paths.storeRoot,
-    });
-    return { exportedDirs: pub.exportedDirs };
+    return {
+      exportedDirs: allExportedDirs,
+      targets: targetResults,
+      warnings: allWarnings,
+    };
   });
 }
 
