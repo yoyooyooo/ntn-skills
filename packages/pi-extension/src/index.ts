@@ -8,6 +8,9 @@ import {
   type SkillKind,
   type SkillVisibility,
   findSkillsCommand,
+  formatLoadedSkillBlock,
+  formatSkillCatalogOverview,
+  formatSkillFindResults,
   loadSkillCommand,
   makeCoreLiveLayer,
   normalizeSkillSlug,
@@ -302,9 +305,12 @@ function formatSkillBlock(
   md: string,
   reqs?: Record<string, string>,
 ): string {
-  const pairs = Object.entries(reqs ?? {}).map(([k, v]) => `${k}=${v}`);
-  const reqLine = pairs.length > 0 ? `\nRequires: ${pairs.join(", ")}` : "";
-  return `<skill name="${name}" location="${dir}" path="${dir}">\nReferences are relative to ${dir}.${reqLine}\n\n${md.trim()}\n</skill>`;
+  return formatLoadedSkillBlock({
+    name,
+    dir,
+    markdown: md,
+    ...(reqs ? { requiresPaths: reqs } : {}),
+  });
 }
 
 function getActiveLoadedIdentities(ctx: ExtensionContext): Set<string> {
@@ -498,26 +504,10 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
           await runner.syncIncremental().catch(() => undefined);
           all = await runCore(findSkillsCommand({}));
         }
-        if (all.length === 0) {
-          return {
-            content: [{ type: "text", text: "Catalog is empty." }],
-            details: { count: 0, shown: 0 },
-          };
-        }
-        const disc = all.filter((e) => e.visibility === "discoverable");
-        const sceneCounts = new Map<string, number>();
-        for (const e of disc) {
-          const scs = e.scenes.length > 0 ? e.scenes : ["general"];
-          for (const s of scs) sceneCounts.set(s, (sceneCounts.get(s) ?? 0) + 1);
-        }
-        const summary = [...sceneCounts.entries()]
-          .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-          .map(([s, c]) => `${s} (${c})`)
-          .join(", ");
-        const text = `Catalog overview: ${disc.length} discoverable skills (${all.length} total) across scenes: ${summary}.\nPass \`query\` (keywords) and/or \`scene\` to search specific skills.`;
+        const overview = formatSkillCatalogOverview(all);
         return {
-          content: [{ type: "text", text }],
-          details: { count: disc.length, shown: 0 },
+          content: [{ type: "text", text: overview.text }],
+          details: { count: overview.discoverableCount, shown: 0 },
         };
       }
 
@@ -536,36 +526,24 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
         return runCore(findSkillsCommand(q));
       });
 
-      const maxLimit = Math.min(50, Math.max(1, Math.floor(p.limit ?? 20)));
-      const shown = items.slice(0, maxLimit);
-      const fmt = (i: CatalogEntry) => {
-        const visTag = i.visibility !== "discoverable" ? ` [${i.visibility}]` : "";
-        const routerTag = i.kind === "router" ? " [router]" : "";
-        const sceneTag = !hasScene && i.scenes.length > 0 ? ` (${i.scenes.join(",")})` : "";
-        const flatDesc = i.description.replace(/\s+/g, " ").trim();
-        const shortDesc = flatDesc.length > 200 ? `${flatDesc.slice(0, 197)}...` : flatDesc;
-        return `- ${i.name}${visTag}${routerTag}${sceneTag}: ${shortDesc}`;
-      };
-
-      const lines = shown.length === 0 ? ["No matching skills found in catalog."] : shown.map(fmt);
-      if (items.length > maxLimit) {
-        lines.push(
-          `... showing top ${maxLimit} of ${items.length} matches (narrow \`query\` or pass \`scene\`/\`visibility\`).`,
-        );
-      }
+      let omittedManualCount = 0;
       if (hasScene && !hasQuery && !hasVis) {
         const manualInScene = await runCore(
           findSkillsCommand({ scene: p.scene!.trim(), visibility: "manual" }),
         ).catch(() => [] as ReadonlyArray<CatalogEntry>);
-        if (manualInScene.length > 0) {
-          lines.push(
-            `(${manualInScene.length} manual skill(s) in scene '${p.scene!.trim()}' omitted; pass \`query\` or \`visibility: "manual"\` to search them.)`,
-          );
-        }
+        omittedManualCount = manualInScene.length;
       }
+      const formatted = formatSkillFindResults({
+        items,
+        ...(p.limit !== undefined ? { limit: p.limit } : {}),
+        hasSceneFilter: hasScene,
+        ...(omittedManualCount > 0 && hasScene
+          ? { omittedManualCount, sceneName: p.scene!.trim() }
+          : {}),
+      });
       return {
-        content: [{ type: "text", text: lines.join("\n") }],
-        details: { count: items.length, shown: shown.length },
+        content: [{ type: "text", text: formatted.text }],
+        details: { count: formatted.totalCount, shown: formatted.shownCount },
       };
     },
   });

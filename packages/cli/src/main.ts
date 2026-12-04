@@ -4,6 +4,7 @@ import {
   type ConfigFile,
   ConflictError,
   type ExportMode,
+  type NotionPort,
   type ScheduleExportTarget,
   type ScheduledJobKind,
   type SkillKind,
@@ -12,6 +13,7 @@ import {
   StorePort,
   type SyncReport,
   type UpstreamBatchReport,
+  type UpstreamPort,
   abortWorkdirCommand,
   addSourceCommand,
   attachSkillCommand,
@@ -53,6 +55,7 @@ import {
   readBundledSkill,
   uninstallBundledSkill,
 } from "./bundled-skill.js";
+import { runStdioMcpServer } from "./mcp-server.js";
 
 function splitMulti(values: ReadonlyArray<string>): string[] {
   return values
@@ -1651,6 +1654,44 @@ const skillCmd = Command.make(
   ),
 );
 
+// 22. mcp
+const mcpCmd = Command.make(
+  "mcp",
+  {
+    library: libraryFlag,
+    scenes: Flag.String("scenes").pipe(
+      Flag.withDescription(
+        "Restrict skill_find and skill_load to specific scene(s) (comma-separated or repeatable)",
+      ),
+      Flag.atLeast(0),
+    ),
+    instructions: Flag.String("instructions").pipe(
+      Flag.withDescription("Override MCP initialize instructions text"),
+      Flag.optional,
+    ),
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const customInstructions = Option.getOrUndefined(cfg.instructions);
+      const allowedScenes = splitMulti(cfg.scenes);
+      const services = yield* Effect.context<NotionPort | StorePort | UpstreamPort>();
+      yield* Effect.promise(() =>
+        runStdioMcpServer({
+          version: BUNDLED_SKILL_VERSION,
+          ...(lib ? { libraryId: lib } : {}),
+          ...(allowedScenes.length > 0 ? { allowedScenes } : {}),
+          ...(customInstructions !== undefined ? { instructions: customInstructions } : {}),
+          runCore: (eff) => Effect.runPromise(eff.pipe(Effect.provide(services))),
+        }),
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Run a read-only stdio JSON-RPC 2.0 MCP server exposing skill_find and skill_load",
+  ),
+);
+
 const rootCommand = Command.make("ntn-skills").pipe(
   Command.withDescription(
     "Notion 3-table skill control-plane synchronizer & local-native CLI (v2)",
@@ -1659,6 +1700,7 @@ const rootCommand = Command.make("ntn-skills").pipe(
     initCmd,
     doctorCmd,
     skillCmd,
+    mcpCmd,
     syncCmd,
     findCmd,
     loadCmd,

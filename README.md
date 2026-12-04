@@ -234,6 +234,36 @@ ntn-skills schedule export --target dagu|github-actions|crontab
 
 ---
 
+## Built-in Read-Only MCP Server (`ntn-skills mcp`)
+
+Any MCP-compatible agent host (such as Antigravity `agy`, Claude Code, Cursor, or Windsurf) can discover and load skills on demand over standard `stdio` JSON-RPC 2.0 without duplicating `skill-catalog` prompts:
+
+```bash
+ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"]
+```
+
+Exposes two read-only tools (`readOnlyHint: true`):
+- **`skill_find`**: Empty call returns a compact per-scene discoverable count overview; keyword/scene queries return ranked, truncated matches.
+- **`skill_load`**: Materializes and returns a matched skill (by canonical name or slug) along with its local directory and `Requires` paths.
+
+Example `mcp_config.json` (with `eager: true` for hosts such as `agy` that support eager tool loading):
+
+```json
+{
+  "mcpServers": {
+    "ntn-skills": {
+      "command": "ntn-skills",
+      "args": ["mcp"],
+      "eager": true
+    }
+  }
+}
+```
+
+Use `"args": ["mcp", "--scenes", "ops,coding"]` to scope a host or profile to specific scenes.
+
+---
+
 ## Pi Extension
 
 Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/extensions/ntn-skills`) to unlock:
