@@ -1,6 +1,6 @@
 {
   "name": "ntn-skills",
-  "version": "0.3.0",
+  "version": "2.2.0",
   "type": "module",
   "bin": {
     "ntn-skills": "./dist/bin.js"
