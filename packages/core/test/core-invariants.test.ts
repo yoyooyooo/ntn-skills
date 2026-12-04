@@ -29,6 +29,7 @@ import {
   listSourcesCommand,
   loadExportSpecFile,
   loadSkillCommand,
+  makeNotionServiceFromTransport,
   makeStoreService,
   markdownToBlocks,
   moveToSystemTrash,
@@ -36,6 +37,7 @@ import {
   pushWorkdirCommand,
   removeInternalCachePath,
   removeSkillCommand,
+  renderBlocksToMarkdown,
   repoGitCacheKey,
   resetOverlayCommand,
   resolveConfiguredExports,
@@ -369,7 +371,12 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     });
 
     const syncWarnRes = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
-    expect(syncWarnRes.warnings.some((w) => w.includes("未进入消费"))).toBe(true);
+    const driftWarning = syncWarnRes.warnings.find((w) => w.includes("未进入消费"));
+    expect(driftWarning).toBeDefined();
+    expect(driftWarning).toContain("reset-overlay");
+    expect(driftWarning).toContain("ntn-skills edit");
+    expect(driftWarning).toContain("Custom Main=true");
+    expect(driftWarning).not.toContain("ntn-skills detach");
 
     // Advance upstream to commit2 and run `upstream apply` -> refuses overwriting drifted preview, updates pinnedCommit & Upstream Files child!
     fakeUpstream.setRepo(repoUrl, "main", commit2, [
@@ -2466,5 +2473,129 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     );
     const dupErr = await runWithFake(exportCommand({ specPath: dupSpecPath }).pipe(Effect.flip));
     expect(dupErr._tag).toBe("ConfigError");
+  });
+
+  test("23. markdownToBlocks preserves nested list hierarchy (2-level Notion cap), concurrent sibling has_children prefetch keeps deterministic order, and sync skips redundant GET /v1/pages", async () => {
+    // 1. Ordered list with indented unordered sub-items roundtrips cleanly without resetting numbering
+    const orderedWithSub = ["1. default", "  - sub a", "  - sub b", "2. second"].join("\n");
+    const blocks = markdownToBlocks(orderedWithSub);
+    expect(blocks.length).toBe(2);
+    expect(blocks[0]!.type).toBe("numbered_list_item");
+    expect(blocks[0]!.numbered_list_item.children?.length).toBe(2);
+    expect(blocks[0]!.numbered_list_item.children[0].type).toBe("bulleted_list_item");
+    expect(blocks[1]!.type).toBe("numbered_list_item");
+    expect(blocks[1]!.numbered_list_item.children).toBeUndefined();
+
+    const roundtrippedOrdered = await renderBlocksToMarkdown(blocks, async () => []);
+    expect(roundtrippedOrdered).toBe(
+      ["1. default", "   - sub a", "   - sub b", "2. second"].join("\n"),
+    );
+
+    // 2. Unordered parent preserves exact 2-space indent; >2-level input safely flattens into level-1 children (Notion API 2-level cap)
+    const deepNested = [
+      "- top item",
+      "  - child a",
+      "    - grand a1",
+      "\t- tabbed child b",
+      "- next top",
+    ].join("\n");
+    const deepBlocks = markdownToBlocks(deepNested);
+    expect(deepBlocks.length).toBe(2);
+    expect(deepBlocks[0]!.bulleted_list_item.children?.length).toBe(3);
+    for (const child of deepBlocks[0]!.bulleted_list_item.children) {
+      expect(child[child.type]?.children).toBeUndefined();
+    }
+    const roundtrippedDeep = await renderBlocksToMarkdown(deepBlocks, async () => []);
+    expect(roundtrippedDeep).toBe(
+      ["- top item", "  - child a", "  - grand a1", "  - tabbed child b", "- next top"].join("\n"),
+    );
+
+    // 3. Concurrent sibling has_children prefetch runs in parallel (<=4) and preserves exact original order
+    const siblingTopBlocks = Array.from({ length: 6 }, (_, idx) => ({
+      id: `item-${idx}`,
+      type: "numbered_list_item",
+      has_children: true,
+      numbered_list_item: { rich_text: [{ type: "text", plain_text: `Parent ${idx + 1}` }] },
+    }));
+    let activeFetches = 0;
+    let peakConcurrency = 0;
+    const renderedConcurrent = await renderBlocksToMarkdown(siblingTopBlocks, async (blockId) => {
+      activeFetches++;
+      peakConcurrency = Math.max(peakConcurrency, activeFetches);
+      const idx = Number(blockId.replace("item-", ""));
+      await new Promise((r) => setTimeout(r, (6 - idx) * 8));
+      activeFetches--;
+      return [
+        {
+          id: `child-${idx}`,
+          type: "bulleted_list_item",
+          has_children: false,
+          bulleted_list_item: { rich_text: [{ type: "text", plain_text: `Sub ${idx + 1}` }] },
+        },
+      ];
+    });
+    expect(peakConcurrency).toBeGreaterThan(1);
+    expect(peakConcurrency).toBeLessThanOrEqual(4);
+    expect(renderedConcurrent).toBe(
+      Array.from(
+        { length: 6 },
+        (_, idx) => `${idx + 1}. Parent ${idx + 1}\n   - Sub ${idx + 1}`,
+      ).join("\n"),
+    );
+
+    // 4. readSkillBody({ skipPageMeta: true }) skips GET /v1/pages/<id> while default still fetches page metadata
+    const requestedUrls: string[] = [];
+    const notionSvc = makeNotionServiceFromTransport({
+      requestJson: async (method, urlPath) => {
+        requestedUrls.push(`${method} ${urlPath}`);
+        if (urlPath.startsWith("/v1/pages/")) {
+          return { last_edited_time: "2026-12-02T10:00:00.000Z" };
+        }
+        return {
+          results: [
+            {
+              id: "blk-1",
+              type: "paragraph",
+              has_children: false,
+              paragraph: { rich_text: [{ type: "text", plain_text: "Hello body" }] },
+            },
+          ],
+          has_more: false,
+          next_cursor: null,
+        };
+      },
+    });
+
+    const pageId = "00000000-0000-4000-8000-000000000777";
+    const skippedRes = await Effect.runPromise(
+      notionSvc.readSkillBody(pageId, { skipPageMeta: true }),
+    );
+    expect(skippedRes.rawMarkdown).toBe("Hello body");
+    expect(requestedUrls).toEqual([`GET /v1/blocks/${pageId}/children?page_size=100`]);
+
+    requestedUrls.length = 0;
+    const fullRes = await Effect.runPromise(notionSvc.readSkillBody(pageId));
+    expect(fullRes.lastEditedTime).toBe("2026-12-02T10:00:00.000Z");
+    expect(requestedUrls.some((u) => u === `GET /v1/pages/${pageId}`)).toBe(true);
+
+    // 5. syncCommand uses skipPageMeta: true when refreshing skill bodies
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const seedDir = nodePath.join(tmpRoot, "seed-23");
+    await fsp.mkdir(seedDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(seedDir, "SKILL.md"),
+      '---\nname: "skip-meta-check"\ndescription: "Test skipPageMeta"\n---\n\n# Body\n',
+    );
+    await runWithFake(createNewSkillCommand({ dir: seedDir, visibility: "always", adopt: false }));
+    fakeNotion.readSkillBodyCalls.length = 0;
+    fakeNotion.clockMs += 180_000;
+    for (const [id, sk] of fakeNotion.skills.entries()) {
+      fakeNotion.skills.set(id, { ...sk, lastEditedTime: fakeNotion.minuteTruncatedIso() });
+    }
+    await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+    expect(fakeNotion.readSkillBodyCalls.length).toBeGreaterThan(0);
+    expect(fakeNotion.readSkillBodyCalls.every((c) => c.skipPageMeta === true)).toBe(true);
   });
 });

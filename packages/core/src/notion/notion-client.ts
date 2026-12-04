@@ -133,7 +133,10 @@ export interface NotionService {
     readonly filesDs: string;
     readonly skillId: string;
   }) => Effect.Effect<ReadonlyArray<FileRecord>, NotionApiError | AuthError>;
-  readonly readSkillBody: (skillPageId: string) => Effect.Effect<
+  readonly readSkillBody: (
+    skillPageId: string,
+    opts?: { readonly skipPageMeta?: boolean },
+  ) => Effect.Effect<
     {
       readonly rawMarkdown: string;
       readonly upstreamFilesPageId: string | null;
@@ -941,18 +944,26 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
         return pages.map(decodeFilePage).filter((f): f is FileRecord => f !== null);
       }),
 
-    readSkillBody: (skillPageId) =>
+    readSkillBody: (skillPageId, opts) =>
       wrap(async () => {
         const pid = normalizeUuid(skillPageId);
-        const [page, topBlocks] = await Promise.all([
-          transport.requestJson("GET", `/v1/pages/${pid}`),
-          listAllBlockChildren(pid),
-        ]);
+        let lastEditedTime = new Date(0).toISOString();
+        let topBlocks: ReadonlyArray<NotionBlock>;
+        if (opts?.skipPageMeta) {
+          topBlocks = await listAllBlockChildren(pid);
+        } else {
+          const [page, blocks] = await Promise.all([
+            transport.requestJson("GET", `/v1/pages/${pid}`),
+            listAllBlockChildren(pid),
+          ]);
+          topBlocks = blocks;
+          lastEditedTime = page.last_edited_time ?? lastEditedTime;
+        }
         const extracted = await extractSkillPageContent(topBlocks, listAllBlockChildren);
         return {
           rawMarkdown: extracted.rawMarkdown,
           upstreamFilesPageId: extracted.upstreamFilesPageId,
-          lastEditedTime: page.last_edited_time ?? new Date(0).toISOString(),
+          lastEditedTime,
         };
       }),
 

@@ -885,7 +885,7 @@ export function materializeOneSkill(args: {
       ) {
         rawMainMarkdown = cached.rawBody;
       } else {
-        const fetched = yield* notion.readSkillBody(args.skill.id);
+        const fetched = yield* notion.readSkillBody(args.skill.id, { skipPageMeta: true });
         rawMainMarkdown = fetched.rawMarkdown;
         nextMainCache[args.skill.id] = {
           lastEditedTime: args.skill.lastEditedTime,
@@ -1629,7 +1629,7 @@ export function syncCommand(
             bodyCheckTasks,
             ({ sk, settled }) =>
               Effect.gen(function* () {
-                const body = yield* notion.readSkillBody(sk.id);
+                const body = yield* notion.readSkillBody(sk.id, { skipPageMeta: true });
                 const rawHash = sha256Hex(body.rawMarkdown);
                 mutableMainCache[sk.id] = {
                   lastEditedTime: sk.lastEditedTime,
@@ -1661,7 +1661,7 @@ export function syncCommand(
           if (sk.originSourceId && !sk.customMain && sk.previewHash) {
             const latestBodyHash = workingLibState.mainHashCache[sk.id]?.rawBodySha256;
             if (latestBodyHash && latestBodyHash !== sk.previewHash) {
-              const msg = `Skill '${sk.name}': 网页预览存在未进入消费的修改（Custom Main=false），请勾选 Custom Main 或执行 'ntn-skills detach ${sk.name}'。`;
+              const msg = `Skill '${sk.name}': 网页预览存在未进入消费的修改（Custom Main=false）；若要丢弃网页误改请执行 'ntn-skills reset-overlay "${sk.name}" SKILL.md'，若要正式接管请执行 'ntn-skills edit "${sk.name}"' 并 'push'（自动勾选 Custom Main=true）。`;
               warnings.push(msg);
               skillWarnings.set(sk.id, [...(skillWarnings.get(sk.id) ?? []), msg]);
             }
@@ -2715,7 +2715,7 @@ function materializeSkillOutsideCatalog(args: {
         if (!src || sk.customMain) {
           const cachedMain = workingLib.mainHashCache[sk.id];
           if (!cachedMain || cachedMain.lastEditedTime !== sk.lastEditedTime) {
-            const fetched = yield* notion.readSkillBody(sk.id);
+            const fetched = yield* notion.readSkillBody(sk.id, { skipPageMeta: true });
             workingLib = {
               ...workingLib,
               mainHashCache: {
