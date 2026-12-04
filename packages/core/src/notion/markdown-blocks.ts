@@ -286,6 +286,47 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
     }
   }
 
+  // Track active top-level list parent so indented sub-list items attach to `[type].children`.
+  // Notion API block creation allows at most 2 nesting levels (request children -> block.children),
+  // so deeper levels (> 2) safely flatten into the deepest permitted children array (capped at 95).
+  let activeListParent: {
+    readonly indent: number;
+    readonly type: "bulleted_list_item" | "numbered_list_item" | "to_do";
+    readonly block: NotionBlock;
+  } | null = null;
+
+  const computeLeadingIndent = (rawLine: string): number => {
+    let cols = 0;
+    for (let k = 0; k < rawLine.length; k++) {
+      const ch = rawLine[k];
+      if (ch === " ") cols += 1;
+      else if (ch === "\t") cols += 2;
+      else break;
+    }
+    return cols;
+  };
+
+  const pushListItemBlock = (
+    indent: number,
+    type: "bulleted_list_item" | "numbered_list_item" | "to_do",
+    block: NotionBlock,
+  ): void => {
+    if (activeListParent && indent > activeListParent.indent) {
+      const parentPayload = activeListParent.block[activeListParent.type] as {
+        children?: NotionBlock[];
+      };
+      if (!parentPayload.children) {
+        parentPayload.children = [];
+      }
+      if (parentPayload.children.length < 95) {
+        parentPayload.children.push(block);
+        return;
+      }
+    }
+    blocks.push(block);
+    activeListParent = { indent, type, block };
+  };
+
   while (i < lines.length) {
     const line = lines[i]!;
     if (line.trim() === "") {
@@ -311,6 +352,7 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
         i++;
       }
       const codeText = codeLines.join("\n");
+      activeListParent = null;
       const chunks = chunkText(codeText);
       for (let c = 0; c < Math.max(1, chunks.length); c += MAX_RICH_TEXT_ITEMS) {
         const slice = chunks.slice(c, c + MAX_RICH_TEXT_ITEMS);
@@ -331,6 +373,7 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
 
     // Divider
     if (/^(-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {
+      activeListParent = null;
       blocks.push({ object: "block", type: "divider", divider: {} });
       i++;
       continue;
@@ -341,6 +384,7 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
     if (hMatch) {
       const depth = Math.min(3, hMatch[1]!.length) as 1 | 2 | 3;
       const key = `heading_${depth}`;
+      activeListParent = null;
       blocks.push({
         object: "block",
         type: key,
@@ -370,6 +414,7 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
         rows.push(normalizedRow);
         i++;
       }
+      activeListParent = null;
       blocks.push({
         object: "block",
         type: "table",
@@ -390,9 +435,9 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
     }
 
     // Todo item
-    const todoMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+    const todoMatch = line.match(/^[ \t]*[-*]\s+\[([ xX])\]\s+(.*)$/);
     if (todoMatch) {
-      blocks.push({
+      pushListItemBlock(computeLeadingIndent(line), "to_do", {
         object: "block",
         type: "to_do",
         to_do: {
@@ -405,9 +450,9 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
     }
 
     // Bulleted list
-    const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/);
+    const ulMatch = line.match(/^[ \t]*[-*+]\s+(.*)$/);
     if (ulMatch) {
-      blocks.push({
+      pushListItemBlock(computeLeadingIndent(line), "bulleted_list_item", {
         object: "block",
         type: "bulleted_list_item",
         bulleted_list_item: { rich_text: inlineMarkdownToRichText(ulMatch[1]!) },
@@ -417,9 +462,9 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
     }
 
     // Numbered list
-    const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+    const olMatch = line.match(/^[ \t]*\d+\.\s+(.*)$/);
     if (olMatch) {
-      blocks.push({
+      pushListItemBlock(computeLeadingIndent(line), "numbered_list_item", {
         object: "block",
         type: "numbered_list_item",
         numbered_list_item: { rich_text: inlineMarkdownToRichText(olMatch[1]!) },
@@ -427,6 +472,9 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
       i++;
       continue;
     }
+
+    // Any non-list block terminates the active list parent context
+    activeListParent = null;
 
     // Quote
     const qMatch = line.match(/^>\s?(.*)$/);
@@ -559,11 +607,82 @@ function normalizeNotionCodeLang(lang: string): string {
   return VALID_NOTION_LANGS.has(mapped) ? mapped : "plain text";
 }
 
+const CHILD_BEARING_BLOCK_TYPES = new Set([
+  "heading_1",
+  "heading_2",
+  "heading_3",
+  "bulleted_list_item",
+  "numbered_list_item",
+  "to_do",
+  "quote",
+  "callout",
+  "table",
+  "toggle",
+]);
+
+const SIBLING_CHILDREN_CONCURRENCY = 4;
+
+async function mapWithConcurrency<T, R>(
+  items: ReadonlyArray<T>,
+  concurrency: number,
+  fn: (item: T) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let nextIdx = 0;
+  const workers = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workers }, async () => {
+      while (true) {
+        const cur = nextIdx++;
+        if (cur >= items.length) break;
+        results[cur] = await fn(items[cur]!);
+      }
+    }),
+  );
+  return results;
+}
+
 export async function renderBlocksToMarkdown(
   blocks: ReadonlyArray<NotionBlock>,
   fetchChildren: (blockId: string) => Promise<ReadonlyArray<NotionBlock>>,
   indent = "",
 ): Promise<string> {
+  // Prefetch sibling blocks with `has_children` in bounded parallel batches, then render in strict order
+  const siblingIds: string[] = [];
+  const seenSiblingIds = new Set<string>();
+  for (const b of blocks) {
+    if (
+      b.has_children &&
+      typeof b.id === "string" &&
+      b.id &&
+      CHILD_BEARING_BLOCK_TYPES.has(b.type) &&
+      !seenSiblingIds.has(b.id)
+    ) {
+      seenSiblingIds.add(b.id);
+      siblingIds.push(b.id);
+    }
+  }
+  const prefetchedChildren = new Map<string, ReadonlyArray<NotionBlock>>();
+  if (siblingIds.length > 0) {
+    const fetched = await mapWithConcurrency(
+      siblingIds,
+      SIBLING_CHILDREN_CONCURRENCY,
+      async (id) => ({ id, kids: await fetchChildren(id) }),
+    );
+    for (const item of fetched) {
+      prefetchedChildren.set(item.id, item.kids);
+    }
+  }
+
+  const getDirectChildren = (b: NotionBlock, blockType: string): ReadonlyArray<NotionBlock> => {
+    if (b.has_children && typeof b.id === "string" && prefetchedChildren.has(b.id)) {
+      return prefetchedChildren.get(b.id)!;
+    }
+    const inlineKids = b[blockType]?.children;
+    return Array.isArray(inlineKids) ? (inlineKids as ReadonlyArray<NotionBlock>) : [];
+  };
+
   const sections: string[] = [];
   let numberedIndex = 0;
 
@@ -590,16 +709,16 @@ export async function renderBlocksToMarkdown(
     } else if (t === "heading_1" || t === "heading_2" || t === "heading_3") {
       const depth = t === "heading_1" ? "#" : t === "heading_2" ? "##" : "###";
       let text = `${indent}${depth} ${richTextToInlineMarkdown(b[t]?.rich_text)}`;
-      if (b.has_children) {
-        const kids = await fetchChildren(b.id);
+      const kids = getDirectChildren(b, t);
+      if (kids.length > 0) {
         const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, indent);
         if (kidMd) text += `\n\n${kidMd}`;
       }
       sections.push(text);
     } else if (t === "bulleted_list_item") {
       let text = `${indent}- ${richTextToInlineMarkdown(b.bulleted_list_item?.rich_text)}`;
-      if (b.has_children) {
-        const kids = await fetchChildren(b.id);
+      const kids = getDirectChildren(b, t);
+      if (kids.length > 0) {
         const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}  `);
         if (kidMd) text += `\n${kidMd}`;
       }
@@ -607,8 +726,8 @@ export async function renderBlocksToMarkdown(
     } else if (t === "numbered_list_item") {
       numberedIndex++;
       let text = `${indent}${numberedIndex}. ${richTextToInlineMarkdown(b.numbered_list_item?.rich_text)}`;
-      if (b.has_children) {
-        const kids = await fetchChildren(b.id);
+      const kids = getDirectChildren(b, t);
+      if (kids.length > 0) {
         const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}   `);
         if (kidMd) text += `\n${kidMd}`;
       }
@@ -616,8 +735,8 @@ export async function renderBlocksToMarkdown(
     } else if (t === "to_do") {
       const mark = b.to_do?.checked ? "x" : " ";
       let text = `${indent}- [${mark}] ${richTextToInlineMarkdown(b.to_do?.rich_text)}`;
-      if (b.has_children) {
-        const kids = await fetchChildren(b.id);
+      const kids = getDirectChildren(b, t);
+      if (kids.length > 0) {
         const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}  `);
         if (kidMd) text += `\n${kidMd}`;
       }
@@ -629,8 +748,8 @@ export async function renderBlocksToMarkdown(
         .split("\n")
         .map((l) => `${indent}> ${l}`)
         .join("\n");
-      if (b.has_children) {
-        const kids = await fetchChildren(b.id);
+      const kids = getDirectChildren(b, t);
+      if (kids.length > 0) {
         const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, "");
         if (kidMd) {
           quoted += `\n${kidMd
@@ -650,7 +769,7 @@ export async function renderBlocksToMarkdown(
     } else if (t === "divider") {
       sections.push(`${indent}---`);
     } else if (t === "table") {
-      const rows = b.has_children ? await fetchChildren(b.id) : (b.table?.children ?? []);
+      const rows = getDirectChildren(b, t);
       const renderedRows: string[] = [];
       rows.forEach((r: NotionBlock, rIdx: number) => {
         const cells: NotionRichText[][] = r.table_row?.cells ?? [];
@@ -663,8 +782,8 @@ export async function renderBlocksToMarkdown(
       if (renderedRows.length > 0) sections.push(renderedRows.join("\n"));
     } else if (t === "toggle") {
       let text = `${indent}- ${richTextToInlineMarkdown(b.toggle?.rich_text)}`;
-      if (b.has_children) {
-        const kids = await fetchChildren(b.id);
+      const kids = getDirectChildren(b, t);
+      if (kids.length > 0) {
         const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}  `);
         if (kidMd) text += `\n${kidMd}`;
       }

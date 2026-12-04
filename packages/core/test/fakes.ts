@@ -43,6 +43,7 @@ function guardProd(libraryId: string): Effect.Effect<void, ConflictError> {
 export class FakeNotionBackend {
   public clockMs = Date.parse("2026-12-01T08:00:35.500Z");
   public requestCount = 0;
+  public readonly readSkillBodyCalls: Array<{ skillPageId: string; skipPageMeta: boolean }> = [];
   public failAfterWriteOnce = false;
   public readonly bindings = new Map<string, LibraryBinding>();
   public readonly sources = new Map<string, SourceRecord>();
@@ -142,9 +143,13 @@ export class FakeNotionBackend {
           return [...self.files.values()].filter((f) => f.skillId === sid);
         }),
 
-      readSkillBody: (skillPageId) =>
+      readSkillBody: (skillPageId, opts) =>
         Effect.sync(() => {
           self.requestCount++;
+          self.readSkillBodyCalls.push({
+            skillPageId: normalizeUuid(skillPageId),
+            skipPageMeta: Boolean(opts?.skipPageMeta),
+          });
           const b = self.skillBodies.get(normalizeUuid(skillPageId));
           return {
             rawMarkdown: b?.rawMarkdown ?? "",
