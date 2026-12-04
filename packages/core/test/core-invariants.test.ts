@@ -34,6 +34,7 @@ import {
   markdownToBlocks,
   moveToSystemTrash,
   parseSkillFrontmatter,
+  publishExportTarget,
   pushWorkdirCommand,
   removeInternalCachePath,
   removeSkillCommand,
@@ -2597,5 +2598,243 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
     expect(fakeNotion.readSkillBodyCalls.length).toBeGreaterThan(0);
     expect(fakeNotion.readSkillBodyCalls.every((c) => c.skipPageMeta === true)).toBe(true);
+  });
+
+  test("24. syncCommand isolates per-entry export conflicts without blocking catalog, by-name, manifest, MCP, or healthy exports", async () => {
+    await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(nodePath.dirname(configPath), "credentials.env"),
+      "NOTION_TOKEN=ntn_test_token\n",
+      { mode: 0o600 },
+    );
+
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    // Seed an initially exported managed `stale-always` skill so we also verify stale reap still runs alongside conflicts
+    const seedStaleDir = nodePath.join(tmpRoot, "seed-stale-always");
+    await fsp.mkdir(seedStaleDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(seedStaleDir, "SKILL.md"),
+      '---\nname: "stale-always"\ndescription: "Previously exported managed skill"\n---\n\n# Stale Always\n',
+      "utf8",
+    );
+    const createdStale = await runWithFake(
+      createNewSkillCommand({ dir: seedStaleDir, visibility: "always", adopt: false }),
+    );
+    expect((await fsp.lstat(nodePath.join(exportDir, "stale-always"))).isSymbolicLink()).toBe(true);
+
+    // Pre-seed two non-managed conflicting entries in exportDir:
+    // 1) external non-managed symlink (`agent-kit -> <external>`)
+    // 2) non-managed plain directory (`imile-deploy/SKILL.md`, no .ntn-managed-copy.json)
+    const externalAgentKitDir = nodePath.join(tmpRoot, "external-agent-kit");
+    await fsp.mkdir(externalAgentKitDir, { recursive: true });
+    const externalAgentKitBody = "# External Agent Kit (Untouched)\n";
+    await fsp.writeFile(
+      nodePath.join(externalAgentKitDir, "SKILL.md"),
+      externalAgentKitBody,
+      "utf8",
+    );
+    const conflictSymlinkPath = nodePath.join(exportDir, "agent-kit");
+    await fsp.symlink(externalAgentKitDir, conflictSymlinkPath);
+
+    const conflictDirPath = nodePath.join(exportDir, "imile-deploy");
+    await fsp.mkdir(conflictDirPath, { recursive: true });
+    const conflictDirBody = "# Local Unmanaged Imile Deploy (Untouched)\n";
+    await fsp.writeFile(nodePath.join(conflictDirPath, "SKILL.md"), conflictDirBody, "utf8");
+
+    // Advance Notion server clock and stage remote changes directly in FakeNotionBackend:
+    // - Demote `stale-always` -> discoverable (should be reaped from exportDir)
+    // - Add conflicting `always` skills (`agent-kit`, `imile-deploy`)
+    // - Add healthy `always` skill (`healthy-always`)
+    // - Add new `discoverable` skill (`new-skill`)
+    fakeNotion.clockMs += 180_000;
+    const editedIso = fakeNotion.minuteTruncatedIso();
+    const prevStale = fakeNotion.skills.get(createdStale.skillId)!;
+    fakeNotion.skills.set(createdStale.skillId, {
+      ...prevStale,
+      visibility: "discoverable",
+      defaultContext: false,
+      lastEditedTime: editedIso,
+    });
+
+    const addRemoteSkill = (args: {
+      name: string;
+      description: string;
+      visibility: "always" | "discoverable";
+      scenes?: string[];
+      body: string;
+    }) => {
+      const id = fakeNotion.nextId();
+      const rec: SkillRecord = {
+        id,
+        name: args.name,
+        description: args.description,
+        enabled: true,
+        visibility: args.visibility,
+        kind: "skill",
+        defaultContext: args.visibility === "always",
+        profiles: ["default"],
+        scenes: args.scenes ?? [],
+        originSourceId: null,
+        sourcePath: "",
+        customMain: false,
+        requiresIds: [],
+        revision: "r1",
+        previewHash: "",
+        lastEditedTime: editedIso,
+      };
+      fakeNotion.skills.set(id, rec);
+      fakeNotion.skillBodies.set(id, {
+        rawMarkdown: args.body,
+        upstreamFilesMarkdown: null,
+        upstreamPageId: null,
+        lastEditedTime: editedIso,
+      });
+      return rec;
+    };
+
+    addRemoteSkill({
+      name: "agent-kit",
+      description: "Notion agent-kit conflicting with external symlink",
+      visibility: "always",
+      body: "# Notion Agent Kit\n",
+    });
+    addRemoteSkill({
+      name: "imile-deploy",
+      description: "Notion imile-deploy conflicting with unmanaged directory",
+      visibility: "always",
+      body: "# Notion Imile Deploy\n",
+    });
+    addRemoteSkill({
+      name: "healthy-always",
+      description: "Healthy always skill without conflict",
+      visibility: "always",
+      body: "# Healthy Always\n",
+    });
+    addRemoteSkill({
+      name: "new-skill",
+      description: "Fresh discoverable skill for MCP and catalog",
+      visibility: "discoverable",
+      scenes: ["ops"],
+      body: "# New Discoverable Skill Body\n",
+    });
+
+    // 1. syncCommand MUST succeed without throwing ConflictError
+    const syncReport = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+    expect(syncReport.coalesced).toBe(false);
+    expect(syncReport.pulled.added).toEqual([
+      "agent-kit",
+      "healthy-always",
+      "imile-deploy",
+      "new-skill",
+    ]);
+
+    // 2. catalog.json, by-name/, manifest.json are all committed & updated; find/load find `new-skill` immediately
+    const store = makeStoreService({ homeDir, configPath });
+    const catalog = await Effect.runPromise(store.readCatalog());
+    expect(catalog.entries.some((e) => e.name === "new-skill")).toBe(true);
+    expect(catalog.entries.some((e) => e.name === "healthy-always")).toBe(true);
+
+    const manifest = JSON.parse(await fsp.readFile(store.paths.manifestPath, "utf8")) as {
+      skills: Array<{ name: string }>;
+    };
+    expect(manifest.skills.some((s) => s.name === "new-skill")).toBe(true);
+    expect(manifest.skills.some((s) => s.name === "healthy-always")).toBe(true);
+
+    const byNameNewSkillMd = await fsp.readFile(
+      nodePath.join(store.paths.byNameRoot, "new-skill", "SKILL.md"),
+      "utf8",
+    );
+    expect(byNameNewSkillMd).toContain("# New Discoverable Skill Body");
+
+    const foundNew = await runWithFake(findSkillsCommand({ query: "new-skill" }));
+    expect(foundNew.map((e) => e.name)).toContain("new-skill");
+    const loadedNew = await runWithFake(loadSkillCommand({ name: "new-skill" }));
+    expect(loadedNew.skillMarkdown).toContain("# New Discoverable Skill Body");
+
+    // 3. Non-conflicting `healthy-always` and `skill-catalog` exported; stale managed `stale-always` reaped
+    const exportNames = (await fsp.readdir(exportDir)).sort();
+    expect(exportNames).toEqual(["agent-kit", "healthy-always", "imile-deploy", "skill-catalog"]);
+    expect((await fsp.lstat(nodePath.join(exportDir, "healthy-always"))).isSymbolicLink()).toBe(
+      true,
+    );
+    expect(
+      await fsp.readFile(nodePath.join(exportDir, "healthy-always", "SKILL.md"), "utf8"),
+    ).toContain("# Healthy Always");
+    expect((await fsp.lstat(nodePath.join(exportDir, "skill-catalog"))).isSymbolicLink()).toBe(
+      true,
+    );
+    expect(
+      await fsp.readFile(nodePath.join(exportDir, "skill-catalog", "references", "ops.md"), "utf8"),
+    ).toContain("new-skill");
+    expect(await fsp.lstat(nodePath.join(exportDir, "stale-always")).catch(() => null)).toBeNull();
+
+    // 4. Both non-managed conflicting entries remain completely untouched (0 overwrite)
+    expect((await fsp.lstat(conflictSymlinkPath)).isSymbolicLink()).toBe(true);
+    expect(await fsp.readlink(conflictSymlinkPath)).toBe(externalAgentKitDir);
+    expect(await fsp.readFile(nodePath.join(externalAgentKitDir, "SKILL.md"), "utf8")).toBe(
+      externalAgentKitBody,
+    );
+
+    expect((await fsp.lstat(conflictDirPath)).isDirectory()).toBe(true);
+    expect(
+      await fsp.stat(nodePath.join(conflictDirPath, ".ntn-managed-copy.json")).catch(() => null),
+    ).toBeNull();
+    expect(await fsp.readFile(nodePath.join(conflictDirPath, "SKILL.md"), "utf8")).toBe(
+      conflictDirBody,
+    );
+
+    // 5. SyncReport.warnings clearly reports both skipped conflicts with paths and details
+    const symlinkWarn = syncReport.warnings.find(
+      (w) => w.includes("agent-kit") && w.includes("non-managed symlink"),
+    );
+    const dirWarn = syncReport.warnings.find(
+      (w) => w.includes("imile-deploy") && w.includes("non-managed directory"),
+    );
+    expect(symlinkWarn).toBeDefined();
+    expect(symlinkWarn).toContain(conflictSymlinkPath);
+    expect(symlinkWarn).toContain(externalAgentKitDir);
+    expect(dirWarn).toBeDefined();
+    expect(dirWarn).toContain(conflictDirPath);
+
+    // 6. doctorCommand still reports `warn` on the export directory exposing both unmanaged entries
+    const doctorReport = await runWithFake(doctorCommand({}));
+    expect(doctorReport.ok).toBe(true);
+    const expCheck = doctorReport.checks.find((c) => c.name === `export:${exportDir}`);
+    expect(expCheck?.status).toBe("warn");
+    expect(expCheck?.detail).toContain("agent-kit");
+    expect(expCheck?.detail).toContain("imile-deploy");
+
+    // 7. publishExportTarget keeps strict default ("error") while returning structured skippedConflicts in "skip" mode
+    const alwaysEntries = catalog.entries.filter((e) => e.visibility === "always");
+    const defaultConflict = await Effect.runPromise(
+      publishExportTarget({
+        target: { dir: exportDir, mode: "symlink" },
+        selectedEntries: alwaysEntries,
+        storeRoot: store.paths.storeRoot,
+      }).pipe(Effect.flip),
+    );
+    expect((defaultConflict as ConflictError)._tag).toBe("ConflictError");
+    expect((defaultConflict as ConflictError).kind).toBe("foreign_target");
+
+    const skippedResult = await Effect.runPromise(
+      publishExportTarget({
+        target: { dir: exportDir, mode: "symlink" },
+        selectedEntries: alwaysEntries,
+        storeRoot: store.paths.storeRoot,
+        onConflict: "skip",
+      }),
+    );
+    expect(skippedResult.skippedConflicts.map((c) => `${c.name}:${c.kind}`).sort()).toEqual([
+      "agent-kit:foreign_symlink",
+      "imile-deploy:foreign_directory",
+    ]);
+    expect(skippedResult.warnings).toHaveLength(2);
+    expect(skippedResult.exportedDirs).toEqual([nodePath.join(exportDir, "healthy-always")]);
   });
 });

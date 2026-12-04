@@ -309,9 +309,10 @@ export function runScheduledJobCommand(args: {
           full: false,
           dedupeWindowMs: 5_000,
         });
+        const warnSuffix = res.warnings.length > 0 ? ` warnings=${res.warnings.length}` : "";
         const summary = res.coalesced
           ? `coalesced library=${res.libraryId} catalog=${res.catalogCount}`
-          : `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount}`;
+          : `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount}${warnSuffix}`;
         return {
           job: args.job,
           ok: true,
@@ -329,7 +330,8 @@ export function runScheduledJobCommand(args: {
           dedupeWindowMs: 0,
         });
         const cleaned = yield* cleanWorkdirsCommand(7);
-        const summary = `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount} pruned=${res.prunedCount} cleanedWorkdirs=${cleaned.length}`;
+        const warnSuffix = res.warnings.length > 0 ? ` warnings=${res.warnings.length}` : "";
+        const summary = `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount} pruned=${res.prunedCount} cleanedWorkdirs=${cleaned.length}${warnSuffix}`;
         return {
           job: args.job,
           ok: true,

@@ -735,7 +735,7 @@ export function doctorCommand(args: {
       const inspectTarget = yield* Effect.tryPromise(async () => {
         let entries: string[];
         try {
-          entries = await fsp.readdir(targetDir);
+          entries = (await fsp.readdir(targetDir)).sort();
         } catch {
           return { exists: false, managed: 0, foreign: [] as string[] };
         }
@@ -963,39 +963,80 @@ export function materializeOneSkill(args: {
   });
 }
 
+export type ExportConflictPolicy = "error" | "skip";
+
+export interface ExportSkippedConflict {
+  readonly name: string;
+  readonly path: string;
+  readonly kind: "foreign_symlink" | "foreign_directory" | "foreign_file" | "duplicate_name";
+  readonly linkTarget?: string;
+  readonly reason: string;
+}
+
 /**
  * Idempotently publish a set of materialized skills into a host target directory (`symlink` or `copy`).
- * Protects non-managed foreign directories and blocks duplicate skill names.
+ * Never overwrites non-managed foreign entries: throws ConflictError when `onConflict` is `"error"` (default),
+ * or isolates & skips conflicting entries with structured warnings when `onConflict` is `"skip"`.
  */
 export function publishExportTarget(args: {
   readonly target: ExportTarget;
   readonly selectedEntries: ReadonlyArray<CatalogEntry>;
   readonly storeRoot: string;
+  readonly onConflict?: ExportConflictPolicy;
 }): Effect.Effect<
   {
     readonly exportedDirs: ReadonlyArray<string>;
     readonly activeStoreTargets: ReadonlySet<string>;
+    readonly skippedConflicts: ReadonlyArray<ExportSkippedConflict>;
+    readonly warnings: ReadonlyArray<string>;
   },
   ConflictError | StoreError
 > {
   return Effect.gen(function* () {
+    const onConflict: ExportConflictPolicy = args.onConflict ?? "error";
+    const destRoot = resolveHomePath(args.target.dir);
+    const skippedConflicts: ExportSkippedConflict[] = [];
+    const warnings: string[] = [];
+
     // 1. Check duplicate skill names before touching filesystem
     const seenNames = new Map<string, CatalogEntry>();
+    const duplicateNames = new Map<string, Set<string>>();
     for (const entry of args.selectedEntries) {
       const prev = seenNames.get(entry.name);
       if (prev && prev.skillId !== entry.skillId) {
-        return yield* Effect.fail(
-          new ConflictError({
-            kind: "duplicate_name",
-            message: `Duplicate active skill name '${entry.name}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
-            details: [prev.skillId, entry.skillId],
-          }),
-        );
+        if (onConflict === "error") {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "duplicate_name",
+              message: `Duplicate active skill name '${entry.name}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
+              details: [prev.skillId, entry.skillId],
+            }),
+          );
+        }
+        const ids = duplicateNames.get(entry.name) ?? new Set<string>([prev.skillId]);
+        ids.add(entry.skillId);
+        duplicateNames.set(entry.name, ids);
+        continue;
       }
       seenNames.set(entry.name, entry);
     }
 
-    const destRoot = resolveHomePath(args.target.dir);
+    for (const [dupName, ids] of duplicateNames) {
+      seenNames.delete(dupName);
+      const idList = [...ids].sort().join(", ");
+      const entryPath = nodePath.join(destRoot, dupName);
+      const reason = `Duplicate active skill name '${dupName}' in Notion (${idList}); refusing export.`;
+      skippedConflicts.push({
+        name: dupName,
+        path: entryPath,
+        kind: "duplicate_name",
+        reason,
+      });
+      warnings.push(
+        `Skipped exporting '${dupName}' to '${entryPath}': duplicate active skill name in Notion (${idList}); resolve duplicate names in Notion and re-sync.`,
+      );
+    }
+
     const storeRootResolved = nodePath.resolve(args.storeRoot);
     const storeRootReal = yield* Effect.promise(() =>
       fsp.realpath(storeRootResolved).catch(() => storeRootResolved),
@@ -1006,11 +1047,17 @@ export function publishExportTarget(args: {
         await fsp.mkdir(destRoot, { recursive: true });
         const exportedDirs: string[] = [];
         const activeStoreTargets = new Set<string>();
-        const desiredNames = new Set(seenNames.keys());
+        const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateNames.keys()]);
 
-        const isManagedStoreLink = (linkTargetAbs: string): boolean =>
-          linkTargetAbs.startsWith(`${storeRootResolved}${nodePath.sep}`) ||
-          linkTargetAbs.startsWith(`${storeRootReal}${nodePath.sep}`);
+        const isManagedStoreLink = (linkTargetAbs: string, linkTargetReal?: string): boolean => {
+          const prefixes = [
+            `${storeRootResolved}${nodePath.sep}`,
+            `${storeRootReal}${nodePath.sep}`,
+          ];
+          return prefixes.some(
+            (pref) => linkTargetAbs.startsWith(pref) || Boolean(linkTargetReal?.startsWith(pref)),
+          );
+        };
 
         const isManagedCopyDir = async (dirPath: string): Promise<boolean> =>
           fsp
@@ -1018,7 +1065,8 @@ export function publishExportTarget(args: {
             .then((s) => s.isFile())
             .catch(() => false);
 
-        // 2. Verify no foreign directory conflicts before writing
+        // 2. Verify foreign directory/symlink/file conflicts before writing (never overwrite foreign entries!)
+        const publishableEntries = new Map<string, CatalogEntry>();
         for (const [skillName, entry] of seenNames) {
           if (!entry.materializedPath) {
             throw new Error(
@@ -1032,30 +1080,72 @@ export function publishExportTarget(args: {
             if (lst.isSymbolicLink()) {
               const rawLink = await fsp.readlink(entryPath);
               const resolvedLink = nodePath.resolve(nodePath.dirname(entryPath), rawLink);
-              if (!isManagedStoreLink(resolvedLink)) {
-                throw new ConflictError({
-                  kind: "foreign_target",
-                  message: `Refusing to overwrite non-managed symlink '${entryPath}' -> '${rawLink}'.`,
+              const realResolvedLink = await fsp.realpath(resolvedLink).catch(() => resolvedLink);
+              if (!isManagedStoreLink(resolvedLink, realResolvedLink)) {
+                const reason = `Refusing to overwrite non-managed symlink '${entryPath}' -> '${rawLink}'.`;
+                if (onConflict === "error") {
+                  throw new ConflictError({
+                    kind: "foreign_target",
+                    message: reason,
+                  });
+                }
+                skippedConflicts.push({
+                  name: skillName,
+                  path: entryPath,
+                  kind: "foreign_symlink",
+                  linkTarget: rawLink,
+                  reason,
                 });
+                warnings.push(
+                  `Skipped exporting '${skillName}' to '${entryPath}': non-managed symlink -> '${rawLink}' exists (left untouched; remove/relocate it or run 'ntn-skills doctor' to inspect).`,
+                );
+                continue;
               }
             } else if (lst.isDirectory()) {
               if (!(await isManagedCopyDir(entryPath))) {
-                throw new ConflictError({
-                  kind: "foreign_target",
-                  message: `Refusing to overwrite non-managed foreign directory '${entryPath}'.`,
+                const reason = `Refusing to overwrite non-managed foreign directory '${entryPath}'.`;
+                if (onConflict === "error") {
+                  throw new ConflictError({
+                    kind: "foreign_target",
+                    message: reason,
+                  });
+                }
+                skippedConflicts.push({
+                  name: skillName,
+                  path: entryPath,
+                  kind: "foreign_directory",
+                  reason,
                 });
+                warnings.push(
+                  `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory exists without .ntn-managed-copy.json (left untouched; migrate via 'ntn-skills new' or remove it, and run 'ntn-skills doctor' to inspect).`,
+                );
+                continue;
               }
             } else {
-              throw new ConflictError({
-                kind: "foreign_target",
-                message: `Refusing to overwrite non-managed file '${entryPath}'.`,
+              const reason = `Refusing to overwrite non-managed file '${entryPath}'.`;
+              if (onConflict === "error") {
+                throw new ConflictError({
+                  kind: "foreign_target",
+                  message: reason,
+                });
+              }
+              skippedConflicts.push({
+                name: skillName,
+                path: entryPath,
+                kind: "foreign_file",
+                reason,
               });
+              warnings.push(
+                `Skipped exporting '${skillName}' to '${entryPath}': non-managed file exists (left untouched; remove/relocate it or run 'ntn-skills doctor' to inspect).`,
+              );
+              continue;
             }
           }
+          publishableEntries.set(skillName, entry);
         }
 
-        // 3. Apply atomic symlink replacement or atomic staging copy
-        for (const [skillName, entry] of seenNames) {
+        // 3. Apply atomic symlink replacement or atomic staging copy for non-conflicting entries only
+        for (const [skillName, entry] of publishableEntries) {
           const storePath = entry.materializedPath!;
           const destPath = nodePath.join(destRoot, skillName);
 
@@ -1126,7 +1216,8 @@ export function publishExportTarget(args: {
           if (lst.isSymbolicLink()) {
             const rawLink = await fsp.readlink(full);
             const resolvedLink = nodePath.resolve(nodePath.dirname(full), rawLink);
-            if (isManagedStoreLink(resolvedLink)) {
+            const realResolvedLink = await fsp.realpath(resolvedLink).catch(() => resolvedLink);
+            if (isManagedStoreLink(resolvedLink, realResolvedLink)) {
               if (resolvedLink.includes(`${nodePath.sep}_bundled${nodePath.sep}`)) {
                 activeStoreTargets.add(resolvedLink);
                 continue;
@@ -1145,7 +1236,7 @@ export function publishExportTarget(args: {
           }
         }
 
-        return { exportedDirs, activeStoreTargets };
+        return { exportedDirs, activeStoreTargets, skippedConflicts, warnings };
       },
       catch: (err) =>
         err instanceof ConflictError
@@ -1966,12 +2057,16 @@ export function syncCommand(
           if (e.materializedPath) protectedDirs.add(e.materializedPath);
         }
 
-        let exportedCount = 0;
         const manifestExports: Array<{
           dir: string;
           mode: ExportMode;
           routerSkill: string | null;
         }> = [];
+        const preparedExports: Array<{
+          readonly target: ExportTarget;
+          readonly finalExportEntries: ReadonlyArray<CatalogEntry>;
+        }> = [];
+
         for (const { resolved, selection } of exportSelections) {
           const exp = resolved.target;
           const selectedEntries = selection.selected
@@ -2036,13 +2131,7 @@ export function syncCommand(
           const finalExportEntries = routerEntry
             ? [...selectedEntries, routerEntry]
             : selectedEntries;
-          const pub = yield* publishExportTarget({
-            target: exp,
-            selectedEntries: finalExportEntries,
-            storeRoot: store.paths.storeRoot,
-          });
-          exportedCount += pub.exportedDirs.length;
-          for (const p of pub.activeStoreTargets) protectedDirs.add(p);
+          preparedExports.push({ target: exp, finalExportEntries });
           manifestExports.push({
             dir: exp.dir,
             mode: exp.mode,
@@ -2050,7 +2139,8 @@ export function syncCommand(
           });
         }
 
-        // Write machine-readable static manifest.json for zero-overhead external & gateway consumers
+        // Commit core local state (manifest.json, catalog.json, by-name/) BEFORE publishing export targets
+        // so MCP skill_find/skill_load and Pi $skill stay fresh even if an export directory has conflicts or I/O errors!
         const manifestDoc: SkillManifestDocument = {
           schemaVersion: 2,
           generatedAt: syncStartIso,
@@ -2105,6 +2195,48 @@ export function syncCommand(
         };
         yield* store.writeCatalog(nextCatalog);
 
+        yield* Effect.tryPromise({
+          try: () =>
+            reconcileByNameDirectory({
+              byNameRoot: store.paths.byNameRoot,
+              entries: nextCatalog.entries,
+              defaultLibraryId: normalizeUuid(config.default_library),
+            }),
+          catch: (err) =>
+            new StoreError({
+              path: store.paths.byNameRoot,
+              message: `Failed reconciling by-name links: ${String(err)}`,
+            }),
+        });
+
+        // Publish each configured export target with per-entry conflict isolation and target-level fault isolation
+        let exportedCount = 0;
+        let allExportsScanned = true;
+        for (const { target: exp, finalExportEntries } of preparedExports) {
+          const pubResult = yield* publishExportTarget({
+            target: exp,
+            selectedEntries: finalExportEntries,
+            storeRoot: store.paths.storeRoot,
+            onConflict: "skip",
+          }).pipe(Effect.result);
+
+          if (pubResult._tag === "Failure") {
+            allExportsScanned = false;
+            const err = pubResult.failure;
+            const errMsg =
+              err && typeof err === "object" && "message" in err
+                ? String(err.message)
+                : String(err);
+            warnings.push(`Export target '${exp.dir}' failed and was isolated: ${errMsg}`);
+            continue;
+          }
+
+          const pub = pubResult.success;
+          exportedCount += pub.exportedDirs.length;
+          for (const p of pub.activeStoreTargets) protectedDirs.add(p);
+          if (pub.warnings.length > 0) warnings.push(...pub.warnings);
+        }
+
         const activeRepoCommits: Array<{ repoUrl: string; commitSha: string }> = [];
         for (const libSnapshot of Object.values(nextCatalog.libraries)) {
           for (const src of Object.values(libSnapshot.sources)) {
@@ -2125,21 +2257,14 @@ export function syncCommand(
           }
         }
 
-        const pruned = yield* store.pruneStore({ protectedDirs, activeRepoCommits });
-
-        yield* Effect.tryPromise({
-          try: () =>
-            reconcileByNameDirectory({
-              byNameRoot: store.paths.byNameRoot,
-              entries: nextCatalog.entries,
-              defaultLibraryId: normalizeUuid(config.default_library),
-            }),
-          catch: (err) =>
-            new StoreError({
-              path: store.paths.byNameRoot,
-              message: `Failed reconciling by-name links: ${String(err)}`,
-            }),
-        });
+        const pruned = allExportsScanned
+          ? yield* store.pruneStore({ protectedDirs, activeRepoCommits })
+          : [];
+        if (!allExportsScanned) {
+          warnings.push(
+            "Skipped store GC pruning during this sync because one or more export targets failed to scan.",
+          );
+        }
 
         // Compute pulled diff against previous local catalog snapshot for this library
         const nextEntryById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
@@ -2657,6 +2782,7 @@ export interface ExportCommandOptions {
   readonly noRouter?: boolean;
   readonly mode?: ExportMode;
   readonly includeNonDefault?: boolean;
+  readonly onConflict?: ExportConflictPolicy;
   readonly libraryId?: string;
 }
 
@@ -3105,8 +3231,12 @@ export function exportCommand(
         target,
         selectedEntries: finalExportEntries,
         storeRoot: store.paths.storeRoot,
+        ...(args.onConflict ? { onConflict: args.onConflict } : {}),
       });
 
+      if (pub.warnings.length > 0) {
+        targetWarnings.push(...pub.warnings);
+      }
       allExportedDirs.push(...pub.exportedDirs);
       allWarnings.push(...targetWarnings);
       targetResults.push({
