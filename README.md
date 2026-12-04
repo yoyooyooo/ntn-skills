@@ -174,7 +174,7 @@ ntn-skills init [--root <notion-page-url>] [--export ~/.agents/skills] [--export
 ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall]
 ntn-skills doctor [--json]
 ntn-skills status [--days 30] [--json]
-ntn-skills sync [--full] [--coalesce] [--json]
+ntn-skills sync [--full] [--dry-run] [--coalesce] [--json]
 ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json]
 ntn-skills info <name> [--json]
 ntn-skills load <name> [--refresh] [--path-only]
@@ -183,14 +183,14 @@ ntn-skills load <name> [--refresh] [--path-only]
 ### Targeted & Declarative Exports
 ```bash
 # Reconcile all configured exports (including config.json `include_exports`)
-ntn-skills export [--json]
+ntn-skills export [--dry-run] [--json]
 
 # Project an exact allowlist (name or slug; includes manual skills, auto-closes Requires, omits skill-catalog by default)
-ntn-skills export --to <dir> --skills skill-a,skill-b [--exclude noisy-dep] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--json]
+ntn-skills export --to <dir> --skills skill-a,skill-b [--exclude noisy-dep] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--dry-run] [--json]
 
 # Batch-project from a standalone JSON spec (`{ bundles?, exports }`, `ExportTarget[]`, or single `ExportTarget`)
 # Relative target `dir` paths resolve against the spec file's directory; `copy` mode safely coexists with unmanaged folders
-ntn-skills export --spec ./exports.spec.json [--json]
+ntn-skills export --spec ./exports.spec.json [--dry-run] [--json]
 ```
 
 In `~/.config/ntn-skills/config.json`, you can also declare reusable top-level `bundles` (`Record<string, string[]>`) and external manifest files via `include_exports` (`string[]`, supporting `~` and `${HOME}`). Each export target supports `skills`, `bundles`, `exclude`, and `include_requires` alongside `profiles`, `scenes`, `router`, and `mode`.
@@ -201,10 +201,12 @@ In `~/.config/ntn-skills/config.json`, you can also declare reusable top-level `
 WORKDIR=$(ntn-skills edit "<name>")
 ntn-skills diff "$WORKDIR" --remote
 ntn-skills push "$WORKDIR" [--dry-run]
+ntn-skills push [<workdir...>] [--pending] [--exclude <name,...>] [--dry-run] [--force] [--json]
+ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--dry-run] [--json]   # Direct overwrite (preserves source dir)
 ntn-skills abort "$WORKDIR"
 
-# Create/adopt a Notion-native draft skill & single/batch update metadata
-ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual] [--profiles default] [--scenes ops] [--no-adopt]
+# Create/adopt single or batch Notion-native skills (--pending requires explicit visibility; --dry-run previews conflicts & sensitive files)
+ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name...>] [--source <source-name>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
   [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--add-scene <s>] [--require <dep>]
@@ -318,7 +320,7 @@ magpie library mcp router ntn-skills direct
 ## Security, Privacy & Data Boundaries
 
 - **Zero Consumer-Time Network Access**: Everyday skill consumption reads immutable local files (`0444/0555`) under `$XDG_DATA_HOME/ntn-skills/store/` (default `~/.local/share/ntn-skills/store/`). Network requests to `api.notion.com` and your configured Git remotes happen only during explicit CLI invocations or scheduled sync jobs.
-- **Local-Only Credentials & Telemetry**: `credentials.env` lives under `$XDG_CONFIG_HOME/ntn-skills/` (default `~/.config/ntn-skills/credentials.env`) with enforced `0600` permissions. Usage counters (`telemetry/usage.jsonl`) and bounded sync logs (`2 MiB` rotation) never leave your machine.
+- **Local-Only Credentials, Fail-Closed Secret Scan & Telemetry**: `credentials.env` lives under `$XDG_CONFIG_HOME/ntn-skills/` (default `~/.config/ntn-skills/credentials.env`) with enforced `0600` permissions. Before uploading to Notion, `new` and `push` run a fail-closed scan blocking out-of-root symlinks and sensitive files (`.env`/`.env.*` except `.env.example`/`.sample`/`.template`/`.dist`, `*.pem`/`*.key`/`*.p12`/`*.pfx`/`id_rsa`/`id_ed25519`/`id_ecdsa`, `*credentials*.json`/`*secret*.json`/`token.json`/`secrets.yaml`/`.netrc`, and `.npmrc` containing `_authToken`) without ever printing file contents. Usage counters (`telemetry/usage.jsonl`) and bounded sync logs (`2 MiB` rotation) never leave your machine.
 - **Foreign Directory Guard & Trash-Only Cleanup**: `export` never overwrites unmanaged files or symlinks inside host skill directories. Workdir and expired cache cleanups move files to the OS Trash rather than permanently unlinking them; retiring skills in Notion marks `Status = retired`.
 - **Formal Verification**: Core concurrency locks, overlap-window delta sync, and atomic snapshot switching are verified with TLA+ specifications under [`verification/`](./verification).
 
@@ -327,7 +329,7 @@ magpie library mcp router ntn-skills direct
 ## Scope & Non-Goals
 
 - **Focused on Agent Skills**: `ntn-skills` governs Markdown/script-based Agent Skills (`SKILL.md` + supporting references/scripts). It is **not** an MCP server proxy, secret manager, or general machine provisioning tool.
-- **One-Way Sync by Design**: `ntn-skills sync` strictly pulls from Notion/Git to local snapshots and reports `Local Pending` items without silently pushing local scratch edits to Notion. Publishing always requires explicit `new` or `edit -> diff --remote -> push`.
+- **One-Way Three-Channel Architecture by Design**: `ntn-skills sync` strictly pulls from Notion/Git to local snapshots (with `--dry-run` zero-write previews) and reports `Local Pending` items without silently pushing local scratch edits to Notion. Creating/adopting goes through `new` (including `--pending` & `--dry-run`), and updating existing skills goes through `edit -> diff --remote -> push` (including batch `push --pending`) or explicit single-directory `push <dir> --overwrite | --to <name>`.
 
 ---
 

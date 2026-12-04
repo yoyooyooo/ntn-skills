@@ -24,7 +24,12 @@ export class UpstreamError extends Data.TaggedError("UpstreamError")<{
 
 export class ConflictError extends Data.TaggedError("ConflictError")<{
   readonly message: string;
-  readonly kind: "baseline_drift" | "duplicate_name" | "foreign_target" | "production_guard";
+  readonly kind:
+    | "baseline_drift"
+    | "duplicate_name"
+    | "foreign_target"
+    | "production_guard"
+    | "sensitive_files";
   readonly details?: ReadonlyArray<string>;
 }> {}
 

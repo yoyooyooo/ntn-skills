@@ -38,13 +38,14 @@ ntn-skills info <name> [--json] </dev/null
 # 按需物化单个 Skill 到只读 store（仅拿目录路径可加 --path-only）
 ntn-skills load <name> [--refresh] [--path-only] [--json] </dev/null
 
-# 增量同步（默认 2 分钟重叠窗口）或全量对账（--full）
-ntn-skills sync [--full] [--coalesce] [--json] </dev/null
+# 增量同步（默认 2 分钟重叠窗口）、全量对账（--full）或零磁盘写入预演（--dry-run）
+# 注：sync 严格单向只读 Notion，绝不静默向 Notion 回推本地改动；--dry-run 严格零磁盘变更并预览 pulled、plannedMaterializations、plannedExports、plannedPrunes 与 localPending
+ntn-skills sync [--full] [--dry-run] [--coalesce] [--json] </dev/null
 
-# 幂等导出到指定宿主目录（支持属性过滤、精确 --skills 白名单、--exclude 排除、Requires 依赖闭合与 --spec 声明文件批量投影）
+# 幂等导出到指定宿主目录（支持 --dry-run 零写入预览、属性过滤、精确 --skills 白名单、--exclude 排除、Requires 依赖闭合与 --spec 声明文件批量投影）
 # 注：精确白名单模式忽略全局 visibility/profiles/scenes，默认闭合 Requires（--no-requires 可关）且默认不生成 skill-catalog；对未预物化的 manual 技能会自动按需物化；copy 模式与目标目录中的非受管子目录安全共存
-ntn-skills export [--to <dir>] [--skills <a,b>] [--exclude <c>] [--with-requires | --no-requires] [--no-router] [--profile <p>] [--scene <s>] [--mode symlink|copy] [--include-non-default] [--json] </dev/null
-ntn-skills export --spec <export-spec.json> [--exclude <c>] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--json] </dev/null
+ntn-skills export [--to <dir>] [--skills <a,b>] [--exclude <c>] [--with-requires | --no-requires] [--no-router] [--profile <p>] [--scene <s>] [--mode symlink|copy] [--include-non-default] [--dry-run] [--json] </dev/null
+ntn-skills export --spec <export-spec.json> [--exclude <c>] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--dry-run] [--json] </dev/null
 
 # 初始化新库（空白 Notion 页自动创建纯净 3 表及双向关系；已有 3 表则直接绑定）或扩展新机器
 # 支持任意宿主目录（如 Grok Box 的 ${HOME}/agent-data/workflows:copy 实体拷贝模式 + ~/.agents/skills 软链双面同时导出）
@@ -87,8 +88,16 @@ ntn-skills push "$WORKDIR" --dry-run </dev/null
 
 # 5) 正式有序推送（先 Files -> 后 SKILL.md -> 再属性 -> 本地同步 -> 自动将 workdir 移入废纸篓）
 ntn-skills push "$WORKDIR" </dev/null
+
+# 6) 批量推送多个工作区或全部未推送工作区（--pending 扫描 work/；单条基线漂移失败隔离，末尾合并执行 1 次本地同步）
+ntn-skills push [<workdir...>] [--pending] [--exclude <name,...>] [--dry-run] [--force] [--library <uuid>] [--json] </dev/null
+
+# 7) 普通本地目录直推覆盖已有 Notion 技能（无 .ntn-skill.json 时必须显式传 --overwrite 或 --to <name>，强烈建议先 --dry-run 预览逐文件 diff；绝不删除源本地目录）
+ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--dry-run] [--library <uuid>] [--json] </dev/null
 ```
 
+- **单向三通道边界**：`sync` 永远只读单向拉取 Notion；新建与批量收编走 `new`；修改已有技能走 `edit -> diff --remote -> push`（或显式单目录 `push <dir> --overwrite | --to <name>`）。
+- **敏感文件 Fail-Closed 拦截**：`new` 与 `push` 在上传前自动扫描目录，阻断越界符号链接及高危敏感文件（`.env` / `.env.*`（豁免 `.env.example`/`.env.sample`/`.env.template`/`.env.dist`）、`*.pem`/`*.key`/`*.p12`/`*.pfx`/`id_rsa`/`id_ed25519`/`id_ecdsa`、`*credentials*.json`/`*secret*.json`/`token.json`/`secrets.yaml`/`.netrc`、含 `_authToken` 的 `.npmrc`），仅报相对路径且绝不打印文件内容。
 - **冲突处置**：若 `diff --remote` 显示 `Remote drift detected` 或 `push` 报 `baseline_drift` 冲突，**严禁未经用户明确授权盲目加 `--force`**！应先核对远端变更，或用 `ntn-skills abort "$WORKDIR" </dev/null` 安全放弃旧工作区后重新 `edit`。
 - **清理陈旧工作区**：`ntn-skills work clean --days 7 </dev/null`。
 
@@ -103,7 +112,9 @@ ntn-skills push "$WORKDIR" </dev/null
 # 注：new / set / push / attach / detach / reset-overlay / rm / source add / upstream apply 成功后均会自动同步本地 catalog.json 并刷新已配置的 exports 软链，无需额外手动跑 sync 或 export！
 # 注：未显式指定单技能可见性时默认 discoverable，含 disable-model-invocation: true 的技能会自动归入 manual
 # 若 <dir> 直接位于导出目录内（如先在 ~/.agents/skills/<name> 本地孵化试跑），上传成功后会自动将该本地目录移入废纸篓并原地接管为受管软链或编入 skill-catalog；其他临时目录可加 --adopt 自动回收
-ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] </dev/null
+# 支持多目录 <dir...>、--pending（扫描配置 exports 中所有非受管本地目录，强制要求显式指定可见性；默认跳过外部软链，--include-symlinks 可纳入）、--exclude 与 --dry-run 零写入预演
+# 批量模式下单条失败（重名/敏感文件/解析异常）隔离记入 failed[] 不连坐健康项，成功项先移入废纸篓，末尾合并执行 1 次本地 sync 重建受管软链
+ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual | --default] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] [--dry-run] [--library <uuid>] [--json] </dev/null
 
 # 声明式修改单个或批量技能元数据（支持多个 <name...> 或 --source <源名> 批量修改，无需 edit/push）
 ntn-skills set [<name...>] [--source <source-name-or-id>] \
