@@ -229,6 +229,7 @@ export interface StoreService {
     readonly repoTreeGraceMs?: number;
     readonly repoSubtreeRetentionDays?: number;
     readonly repoGitRetentionDays?: number;
+    readonly dryRun?: boolean;
   }) => Effect.Effect<ReadonlyArray<string>, StoreError>;
 }
 
@@ -508,6 +509,7 @@ export function makeStoreService(overrides?: {
       repoTreeGraceMs = 3_600_000,
       repoSubtreeRetentionDays = 7,
       repoGitRetentionDays = 14,
+      dryRun = false,
     }) =>
       Effect.tryPromise({
         try: async () => {
@@ -564,7 +566,7 @@ export function makeStoreService(overrides?: {
                 if (nowMs - v.publishedMs <= retentionMs) continue;
                 if (normalizedProtected.has(v.dir) || normalizedProtected.has(v.realDir)) continue;
 
-                await removeInternalCachePath(v.realDir);
+                if (!dryRun) await removeInternalCachePath(v.realDir);
                 pruned.push(v.realDir);
               }
             }
@@ -597,7 +599,7 @@ export function makeStoreService(overrides?: {
               if (!st?.isDirectory()) continue;
               if (nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await removeInternalCachePath(real);
+              if (!dryRun) await removeInternalCachePath(real);
               pruned.push(real);
             }
 
@@ -618,7 +620,7 @@ export function makeStoreService(overrides?: {
               if (!st?.isDirectory()) continue;
               if (nowMs - st.mtimeMs <= subRetMs) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await removeInternalCachePath(real);
+              if (!dryRun) await removeInternalCachePath(real);
               pruned.push(real);
             }
 
@@ -631,7 +633,7 @@ export function makeStoreService(overrides?: {
               if (!st?.isDirectory()) continue;
               if (nowMs - st.mtimeMs <= gitRetMs) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await removeInternalCachePath(real);
+              if (!dryRun) await removeInternalCachePath(real);
               pruned.push(real);
             }
 
@@ -643,7 +645,7 @@ export function makeStoreService(overrides?: {
               const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
               if (!st || (!holderDead && nowMs - st.mtimeMs <= repoTreeGraceMs)) continue;
               const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              await removeInternalCachePath(real);
+              if (!dryRun) await removeInternalCachePath(real);
               pruned.push(real);
             }
           }

@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as nodePath from "node:path";
 import { Effect } from "effect";
 import {
+  type ConfigError,
   type ConflictError,
   PRODUCTION_LIBRARY_ID,
   type SkillRecord,
@@ -13,8 +14,10 @@ import {
   applyAuthoritativeFrontmatter,
   attachSkillCommand,
   binaryBase64ToBlocks,
+  classifySensitiveFile,
   computeOverlapWindowIso,
   createNewSkillCommand,
+  createNewSkillsBatchCommand,
   decodeSupportingFilePayload,
   detachSkillCommand,
   diffWorkdirCommand,
@@ -35,7 +38,9 @@ import {
   moveToSystemTrash,
   parseSkillFrontmatter,
   publishExportTarget,
+  pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
+  pushWorkdirsBatchCommand,
   removeInternalCachePath,
   removeSkillCommand,
   renderBlocksToMarkdown,
@@ -44,6 +49,7 @@ import {
   resolveConfiguredExports,
   resolveExportSelection,
   resolveStorePaths,
+  scanLocalSkillDirectory,
   setSkillMetaCommand,
   setSourceMetaCommand,
   sha256Hex,
@@ -90,6 +96,120 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       fakeUpstream,
     });
     return Effect.runPromise(eff.pipe(Effect.provide(layer)));
+  };
+
+  const seedFakeSkill = (args: {
+    readonly name: string;
+    readonly description: string;
+    readonly visibility?: "always" | "discoverable" | "manual";
+    readonly markdownBody: string;
+    readonly enabled?: boolean;
+  }): SkillRecord => {
+    const id = fakeNotion.nextId();
+    const iso = fakeNotion.minuteTruncatedIso();
+    const rec: SkillRecord = {
+      id,
+      name: args.name,
+      description: args.description,
+      enabled: args.enabled ?? true,
+      visibility: args.visibility ?? "always",
+      kind: "skill",
+      profiles: ["default"],
+      scenes: [],
+      requiresIds: [],
+      originSourceId: null,
+      sourcePath: "",
+      customMain: false,
+      revision: "rev-seed",
+      previewHash: "",
+      lastEditedTime: iso,
+    };
+    fakeNotion.skills.set(id, rec);
+    fakeNotion.skillBodies.set(id, {
+      rawMarkdown: args.markdownBody,
+      upstreamFilesMarkdown: null,
+      upstreamPageId: null,
+      lastEditedTime: iso,
+    });
+    return rec;
+  };
+
+  const mutateFakeSkill = (
+    skillId: string,
+    patch: {
+      readonly markdownBody?: string;
+      readonly revision?: string;
+      readonly enabled?: boolean;
+      readonly description?: string;
+      readonly lastEditedTime?: string;
+    },
+  ) => {
+    const cur = fakeNotion.skills.get(skillId)!;
+    const iso = patch.lastEditedTime ?? new Date(Date.now() + 180_000).toISOString();
+    fakeNotion.skills.set(skillId, {
+      ...cur,
+      ...(patch.revision !== undefined ? { revision: patch.revision } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      ...(patch.description !== undefined ? { description: patch.description } : {}),
+      lastEditedTime: iso,
+    });
+    if (patch.markdownBody !== undefined) {
+      const prevBody = fakeNotion.skillBodies.get(skillId);
+      fakeNotion.skillBodies.set(skillId, {
+        rawMarkdown: patch.markdownBody,
+        upstreamFilesMarkdown: prevBody?.upstreamFilesMarkdown ?? null,
+        upstreamPageId: prevBody?.upstreamPageId ?? null,
+        lastEditedTime: iso,
+      });
+    }
+  };
+
+  const seedFakeFile = (args: {
+    readonly skillId: string;
+    readonly path: string;
+    readonly status: "override" | "delete";
+    readonly content: string;
+    readonly executable?: boolean;
+  }) => {
+    const id = fakeNotion.nextId();
+    const iso = fakeNotion.minuteTruncatedIso();
+    const sha = sha256Hex(args.content);
+    fakeNotion.files.set(id, {
+      id,
+      skillId: args.skillId,
+      path: args.path,
+      status: args.status,
+      externalUrl: "",
+      attachmentUrls: [],
+      sha256: sha,
+      executable: Boolean(args.executable),
+      lastEditedTime: iso,
+    });
+    fakeNotion.fileBodies.set(id, args.content);
+    return { id };
+  };
+
+  const seedFakeSource = (args: {
+    readonly name: string;
+    readonly repoUrl: string;
+    readonly ref: string;
+    readonly pinnedCommit: string;
+    readonly policy: "track" | "pinned" | "manual";
+  }) => {
+    const id = fakeNotion.nextId();
+    const iso = fakeNotion.minuteTruncatedIso();
+    fakeNotion.sources.set(id, {
+      id,
+      name: args.name,
+      repoUrl: args.repoUrl,
+      ref: args.ref,
+      pinnedCommit: args.pinnedCommit,
+      policy: args.policy,
+      enabled: true,
+      lastChecked: null,
+      lastEditedTime: iso,
+    });
+    return { id };
   };
 
   test("1. overlap window, authoritative frontmatter, and row-1 Upstream Files child page isolation", async () => {
@@ -803,7 +923,7 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(synced.registeredSkills).toEqual(["mainline-guard"]);
     expect(synced.repairedSourcePaths).toEqual(["workos:skills/workos"]);
 
-    // Ensure createNewSkillCommand ignores .cache / .state / .env runtime secrets
+    // Ensure createNewSkillCommand ignores .cache / .state runtime dirs while fail-closing on .env secrets
     const secretSkillDir = nodePath.join(tmpRoot, "secret-guarded");
     await fsp.mkdir(nodePath.join(secretSkillDir, ".cache"), { recursive: true });
     await fsp.mkdir(nodePath.join(secretSkillDir, ".state"), { recursive: true });
@@ -814,7 +934,18 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     );
     await fsp.writeFile(nodePath.join(secretSkillDir, ".cache/token.json"), '{"tok":"x"}', "utf8");
     await fsp.writeFile(nodePath.join(secretSkillDir, ".state/sess.json"), '{"s":"y"}', "utf8");
-    await fsp.writeFile(nodePath.join(secretSkillDir, ".env"), "SECRET=1\n", "utf8");
+    await fsp.writeFile(nodePath.join(secretSkillDir, ".env"), "SECRET=TOP_SECRET_VALUE\n", "utf8");
+    let blockedErr: unknown = null;
+    try {
+      await runWithFake(createNewSkillCommand({ dir: secretSkillDir }));
+    } catch (e) {
+      blockedErr = e;
+    }
+    expect(blockedErr).not.toBeNull();
+    expect(String(blockedErr)).toContain(".env");
+    expect(String(blockedErr)).not.toContain("TOP_SECRET_VALUE");
+
+    await fsp.unlink(nodePath.join(secretSkillDir, ".env"));
     const created = await runWithFake(createNewSkillCommand({ dir: secretSkillDir }));
     expect(created.uploadedFiles).toBe(0);
   });
@@ -3199,5 +3330,898 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(createdNoAdopt.exportedAtSourcePath).toBe(false);
     expect((await fsp.lstat(keepDir)).isDirectory()).toBe(true);
     expect((await fsp.lstat(keepDir)).isSymbolicLink()).toBe(false);
+  });
+
+  test("28. sync --dry-run proves strictly zero disk writes while accurately reporting pulled, plannedMaterializations, plannedExports, plannedPrunes, localPending, and warnings", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    fakeNotion.clockMs = Date.now();
+    const sKeep = seedFakeSkill({
+      name: "dry-keep",
+      description: "Will be updated remotely",
+      visibility: "always",
+      markdownBody: "# Keep v1\n",
+    });
+    const sRetire = seedFakeSkill({
+      name: "dry-retire",
+      description: "Will be disabled remotely",
+      visibility: "always",
+      markdownBody: "# Retire v1\n",
+    });
+    const sDisc = seedFakeSkill({
+      name: "dry-disc",
+      description: "Discoverable skill",
+      visibility: "discoverable",
+      markdownBody: "# Disc\n",
+    });
+    const sConflict = seedFakeSkill({
+      name: "dry-conflict",
+      description: "Will conflict with unmanaged foreign dir on export",
+      visibility: "always",
+      markdownBody: "# Conflict\n",
+    });
+
+    // Place a foreign unmanaged directory for dry-conflict BEFORE first sync, plus an unmanaged extra skill
+    const foreignConflictDir = nodePath.join(exportDir, "dry-conflict");
+    await fsp.mkdir(foreignConflictDir, { recursive: true });
+    await fsp.writeFile(nodePath.join(foreignConflictDir, "SKILL.md"), "# Foreign\n", "utf8");
+
+    const unmanagedDir = nodePath.join(exportDir, "local-unmanaged");
+    await fsp.mkdir(unmanagedDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(unmanagedDir, "SKILL.md"),
+      "---\nname: local-unmanaged\ndescription: Unmanaged\n---\n# Local\n",
+      "utf8",
+    );
+
+    // Seed an uninitialized Notion Source (no pinnedCommit and no skills)
+    seedFakeSource({
+      name: "uninit-src",
+      repoUrl: "https://github.com/example/uninit-src.git",
+      ref: "main",
+      pinnedCommit: "",
+      policy: "track",
+    });
+
+    await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+    // Open an unpushed edit workdir so localPending.openWorkdirs is non-empty
+    const work = await runWithFake(editOrPullSkillCommand({ name: "dry-disc" }));
+    expect(work.workdir).toBeTruthy();
+
+    // Seed 4 historical store versions for dry-keep so the oldest (>14d) qualifies for plannedPrunes
+    const paths = resolveStorePaths({ homeDir, configPath });
+    const lib8 = TEST_LIBRARY_ID.replace(/-/g, "").slice(0, 8);
+    const oldStoreBase = nodePath.join(paths.storeRoot, lib8, sKeep.id);
+    const oldRevDir = nodePath.join(oldStoreBase, "0000000000000000oldrev1");
+    await fsp.mkdir(oldRevDir, { recursive: true });
+    const veryOldIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
+    await fsp.writeFile(
+      nodePath.join(oldRevDir, ".ntn-manifest.json"),
+      JSON.stringify({
+        effectiveRev: "0000000000000000oldrev1",
+        publishedAt: veryOldIso,
+        files: [],
+      }),
+      "utf8",
+    );
+    for (const extraIdx of [2, 3, 4]) {
+      const rdir = nodePath.join(oldStoreBase, `0000000000000000oldrev${extraIdx}`);
+      await fsp.mkdir(rdir, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(rdir, ".ntn-manifest.json"),
+        JSON.stringify({
+          effectiveRev: `0000000000000000oldrev${extraIdx}`,
+          publishedAt: new Date(Date.now() - extraIdx * 3_600_000).toISOString(),
+          files: [],
+        }),
+        "utf8",
+      );
+    }
+
+    // Mutate remote Notion state AFTER baseline sync: add 1, update 1, disable 1
+    fakeNotion.clockMs = Date.now() + 180_000;
+    seedFakeSkill({
+      name: "dry-added",
+      description: "Brand new remote skill",
+      visibility: "always",
+      markdownBody: "# Added\n",
+    });
+    mutateFakeSkill(sKeep.id, {
+      markdownBody: "# Keep v2 updated remotely\n",
+      revision: "rev-v2",
+      lastEditedTime: new Date(Date.now() + 180_000).toISOString(),
+    });
+    mutateFakeSkill(sRetire.id, {
+      enabled: false,
+      lastEditedTime: new Date(Date.now() + 180_000).toISOString(),
+    });
+    expect(sDisc.id).toBeTruthy();
+    expect(sConflict.id).toBeTruthy();
+
+    // Snapshot every single file & mtime under homeDir and exportDir before sync --dry-run
+    const snapshotTree = async (root: string): Promise<Record<string, string>> => {
+      const out: Record<string, string> = {};
+      const walk = async (cur: string, rel: string) => {
+        const entries = await fsp.readdir(cur).catch(() => [] as string[]);
+        for (const name of entries.sort()) {
+          const full = nodePath.join(cur, name);
+          const childRel = rel ? `${rel}/${name}` : name;
+          const lst = await fsp.lstat(full);
+          if (lst.isSymbolicLink()) {
+            out[childRel] = `L:${await fsp.readlink(full)}:${lst.mtimeMs}`;
+          } else if (lst.isDirectory()) {
+            out[childRel] = `D:${lst.mtimeMs}`;
+            await walk(full, childRel);
+          } else {
+            const bytes = await fsp.readFile(full);
+            out[childRel] = `F:${sha256Hex(bytes)}:${lst.mtimeMs}`;
+          }
+        }
+      };
+      await walk(root, "");
+      return out;
+    };
+
+    const beforeHome = await snapshotTree(homeDir);
+    const beforeExport = await snapshotTree(exportDir);
+
+    const dryRep = await runWithFake(syncCommand({ dryRun: true, dedupeWindowMs: 0 }));
+
+    const afterHome = await snapshotTree(homeDir);
+    const afterExport = await snapshotTree(exportDir);
+
+    // Hard invariant: strictly ZERO disk mutations (catalog, manifest, store, by-name, locks, exports untouched!)
+    expect(afterHome).toEqual(beforeHome);
+    expect(afterExport).toEqual(beforeExport);
+
+    // Accurate dry-run report assertions
+    expect(dryRep.dryRun).toBe(true);
+    expect(dryRep.materializedCount).toBe(0);
+    expect(dryRep.exportedCount).toBe(0);
+    expect(dryRep.prunedCount).toBe(0);
+    expect(dryRep.pulled.added).toEqual(["dry-added"]);
+    expect(dryRep.pulled.updated).toEqual(["dry-keep"]);
+    expect(dryRep.pulled.removed).toEqual(["dry-retire"]);
+    expect(dryRep.catalogCount).toBe(4);
+    expect(dryRep.visibilityCounts).toEqual({ always: 3, discoverable: 1, manual: 0 });
+    expect(dryRep.plannedMaterializations).toContain("dry-added");
+    expect(dryRep.plannedMaterializations).toContain("dry-keep");
+    expect(dryRep.plannedPrunes?.some((p) => p.endsWith("0000000000000000oldrev1"))).toBe(true);
+    expect(dryRep.plannedExports?.length).toBe(1);
+
+    const expPlan = dryRep.plannedExports![0]!;
+    expect(expPlan.dest).toBe(exportDir);
+    expect(expPlan.mode).toBe("symlink");
+    expect(expPlan.wouldWrite).toContain("dry-added");
+    expect(expPlan.wouldWrite).toContain("dry-keep");
+    expect(expPlan.wouldRemove).toEqual(["dry-retire"]);
+    expect(
+      expPlan.wouldSkipConflicts.some(
+        (c) => c.name === "dry-conflict" && c.kind === "foreign_directory",
+      ),
+    ).toBe(true);
+    expect(expPlan.routerIncluded).toBe(true);
+    expect(expPlan.totalSkills).toBe(3); // dry-added, dry-keep, skill-catalog (dry-conflict skipped)
+
+    expect(dryRep.localPending.openWorkdirs.map((w) => w.skillName)).toEqual(["dry-disc"]);
+    expect(dryRep.localPending.unmanagedLocalSkills.map((u) => u.name)).toContain(
+      "local-unmanaged",
+    );
+    expect(dryRep.localPending.uninitializedSources).toEqual(["uninit-src"]);
+    expect(dryRep.warnings.some((w) => w.includes("dry-conflict"))).toBe(true);
+  });
+
+  test("29. export --dry-run proves strictly zero disk writes for new targets, existing targets with removals/conflicts, and strict-mode conflict errors", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    seedFakeSkill({
+      name: "exp-alpha",
+      description: "Alpha always skill",
+      visibility: "always",
+      markdownBody: "# Alpha\n",
+    });
+    seedFakeSkill({
+      name: "exp-beta",
+      description: "Beta always skill",
+      visibility: "always",
+      markdownBody: "# Beta\n",
+    });
+    seedFakeSkill({
+      name: "exp-manual",
+      description: "Manual skill not yet materialized",
+      visibility: "manual",
+      markdownBody: "# Manual\n",
+    });
+
+    await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+    const paths = resolveStorePaths({ homeDir, configPath });
+    const beforeCatalogBytes = await fsp.readFile(paths.catalogPath, "utf8");
+    const beforeManifestBytes = await fsp.readFile(paths.manifestPath, "utf8");
+
+    // 1) Ad-hoc export --dry-run to a brand-new directory MUST NOT create the directory or touch catalog/manifest
+    const brandNewTarget = nodePath.join(tmpRoot, "brand-new-dry-export");
+    const adhocPlan = await runWithFake(
+      exportCommand({
+        toDir: brandNewTarget,
+        skills: ["exp-alpha", "exp-manual"],
+        dryRun: true,
+      }),
+    );
+    expect(adhocPlan.dryRun).toBe(true);
+    expect(adhocPlan.exportedDirs).toEqual([]);
+    expect(await fsp.stat(brandNewTarget).catch(() => null)).toBeNull();
+    expect(await fsp.readFile(paths.catalogPath, "utf8")).toBe(beforeCatalogBytes);
+    expect(await fsp.readFile(paths.manifestPath, "utf8")).toBe(beforeManifestBytes);
+    expect(adhocPlan.targets.length).toBe(1);
+    expect(adhocPlan.targets[0]!.wouldWrite).toEqual(["exp-alpha", "exp-manual"]);
+    expect(adhocPlan.targets[0]!.wouldRemove).toEqual([]);
+    expect(adhocPlan.targets[0]!.routerIncluded).toBe(false);
+    expect(adhocPlan.targets[0]!.exportedCount).toBe(2);
+
+    // 2) Existing target with 1 up-to-date skill (exp-alpha), 1 stale managed skill to remove (exp-beta), and 1 foreign conflict (exp-manual)
+    const partialTarget = nodePath.join(tmpRoot, "existing-dry-export");
+    await runWithFake(
+      exportCommand({
+        toDir: partialTarget,
+        skills: ["exp-alpha", "exp-beta"],
+        mode: "symlink",
+      }),
+    );
+    const conflictEntry = nodePath.join(partialTarget, "exp-manual");
+    await fsp.mkdir(conflictEntry, { recursive: true });
+    await fsp.writeFile(nodePath.join(conflictEntry, "SKILL.md"), "# Foreign manual\n", "utf8");
+
+    const beforePartialEntries = (await fsp.readdir(partialTarget)).sort();
+
+    // 2a) Strict mode (default onConflict="error") still fails with ConflictError without modifying disk
+    let strictErr: unknown = null;
+    try {
+      await runWithFake(
+        exportCommand({
+          toDir: partialTarget,
+          skills: ["exp-alpha", "exp-manual"],
+          dryRun: true,
+        }),
+      );
+    } catch (e) {
+      strictErr = e;
+    }
+    expect(strictErr).not.toBeNull();
+    expect((strictErr as ConflictError).kind).toBe("foreign_target");
+    expect((await fsp.readdir(partialTarget)).sort()).toEqual(beforePartialEntries);
+
+    // 2b) onConflict="skip" reports wouldWrite, wouldRemove, wouldSkipConflicts without touching disk
+    const skipPlan = await runWithFake(
+      exportCommand({
+        toDir: partialTarget,
+        skills: ["exp-alpha", "exp-manual"],
+        onConflict: "skip",
+        dryRun: true,
+      }),
+    );
+    expect(skipPlan.dryRun).toBe(true);
+    expect(skipPlan.targets[0]!.wouldWrite).toEqual([]); // exp-alpha up to date, exp-manual conflicted
+    expect(skipPlan.targets[0]!.wouldRemove).toEqual(["exp-beta"]);
+    expect(skipPlan.targets[0]!.wouldSkipConflicts?.map((c) => c.name)).toEqual(["exp-manual"]);
+    expect((await fsp.readdir(partialTarget)).sort()).toEqual(beforePartialEntries);
+
+    // 3) No --to / --spec global export --dry-run delegates to sync --dry-run with zero writes
+    const globalPlan = await runWithFake(exportCommand({ dryRun: true }));
+    expect(globalPlan.dryRun).toBe(true);
+    expect(globalPlan.targets.length).toBe(1);
+    expect(globalPlan.targets[0]!.dir).toBe(exportDir);
+    expect(await fsp.readFile(paths.catalogPath, "utf8")).toBe(beforeCatalogBytes);
+  });
+
+  test("30. sensitive file scanner + batch new (<dir1> <dir2>, --pending, --exclude, --include-symlinks, --dry-run, adopt-before-sync order, per-item fault isolation)", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+    fakeNotion.clockMs = Date.now();
+    seedFakeSkill({
+      name: "already-in-notion",
+      description: "Existing remote skill",
+      visibility: "discoverable",
+      markdownBody: "# Remote\n",
+    });
+    await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+    // A) Unit-verify sensitive file classification & symlink escape detection
+    expect(classifySensitiveFile(".env")).not.toBeNull();
+    expect(classifySensitiveFile("sub/.env.local")).not.toBeNull();
+    expect(classifySensitiveFile(".env.production")).not.toBeNull();
+    expect(classifySensitiveFile(".env.example")).toBeNull();
+    expect(classifySensitiveFile(".env.sample")).toBeNull();
+    expect(classifySensitiveFile(".env.template")).toBeNull();
+    expect(classifySensitiveFile(".env.dist")).toBeNull();
+    expect(classifySensitiveFile("certs/private.key")).not.toBeNull();
+    expect(classifySensitiveFile("tls.pem")).not.toBeNull();
+    expect(classifySensitiveFile("keys/id_rsa")).not.toBeNull();
+    expect(classifySensitiveFile("keys/id_ed25519")).not.toBeNull();
+    expect(classifySensitiveFile("keys/id_rsa.pub")).toBeNull();
+    expect(classifySensitiveFile("google_credentials.json")).not.toBeNull();
+    expect(classifySensitiveFile("app_secret.json")).not.toBeNull();
+    expect(classifySensitiveFile("token.json")).not.toBeNull();
+    expect(classifySensitiveFile("secrets.yaml")).not.toBeNull();
+    expect(classifySensitiveFile(".netrc")).not.toBeNull();
+    expect(
+      classifySensitiveFile(
+        ".npmrc",
+        new TextEncoder().encode("registry=https://registry.npmjs.org/\n"),
+      ),
+    ).toBeNull();
+    expect(
+      classifySensitiveFile(
+        ".npmrc",
+        new TextEncoder().encode("//registry.npmjs.org/:_authToken=npm_SUPER_SECRET_123\n"),
+      ),
+    ).not.toBeNull();
+
+    // Symlink escape detection
+    const escapeSkillDir = nodePath.join(tmpRoot, "escape-skill");
+    const outsideFile = nodePath.join(tmpRoot, "outside-secret.txt");
+    await fsp.mkdir(escapeSkillDir, { recursive: true });
+    await fsp.writeFile(outsideFile, "OUTSIDE_SECRET_DO_NOT_LEAK", "utf8");
+    await fsp.writeFile(
+      nodePath.join(escapeSkillDir, "SKILL.md"),
+      "---\nname: escape-skill\ndescription: Escape\n---\n# Escape\n",
+      "utf8",
+    );
+    await fsp.symlink(outsideFile, nodePath.join(escapeSkillDir, "leak.txt"));
+    const escapeScan = await scanLocalSkillDirectory(escapeSkillDir);
+    expect(escapeScan.blockedFiles.length).toBe(1);
+    expect(escapeScan.blockedFiles[0]!.path).toBe("leak.txt");
+    expect(escapeScan.blockedFiles[0]!.reason).toContain("escapes");
+
+    // B) Validation errors for batch new
+    let errNoArgs: unknown = null;
+    try {
+      await runWithFake(createNewSkillsBatchCommand({}));
+    } catch (e) {
+      errNoArgs = e;
+    }
+    expect((errNoArgs as ConfigError)._tag).toBe("ConfigError");
+
+    let errPendingNoVis: unknown = null;
+    try {
+      await runWithFake(createNewSkillsBatchCommand({ pending: true }));
+    } catch (e) {
+      errPendingNoVis = e;
+    }
+    expect((errPendingNoVis as ConfigError)._tag).toBe("ConfigError");
+    expect(String(errPendingNoVis)).toContain("--pending");
+
+    let errMultiName: unknown = null;
+    try {
+      await runWithFake(
+        createNewSkillsBatchCommand({ pending: true, visibility: "always", name: "custom" }),
+      );
+    } catch (e) {
+      errMultiName = e;
+    }
+    expect((errMultiName as ConfigError)._tag).toBe("ConfigError");
+
+    // C) Populate exportDir with rich pending scenarios
+    const healthyA = nodePath.join(exportDir, "pending-alpha");
+    await fsp.mkdir(healthyA, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(healthyA, "SKILL.md"),
+      "---\nname: pending-alpha\ndescription: Healthy skill A\n---\n# Alpha\n",
+      "utf8",
+    );
+    // .env.example MUST be allowed through!
+    await fsp.writeFile(nodePath.join(healthyA, ".env.example"), "API_KEY=replace-me\n", "utf8");
+
+    const healthyB = nodePath.join(exportDir, "pending-beta");
+    await fsp.mkdir(healthyB, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(healthyB, "SKILL.md"),
+      "---\nname: pending-beta\ndescription: Healthy skill B\n---\n# Beta\n",
+      "utf8",
+    );
+
+    const excludedDir = nodePath.join(exportDir, "pending-skip-me");
+    await fsp.mkdir(excludedDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(excludedDir, "SKILL.md"),
+      "---\nname: Pending Skip Me\ndescription: Excluded\n---\n# Skip\n",
+      "utf8",
+    );
+
+    const noSkillMdDir = nodePath.join(exportDir, "not-a-skill-folder");
+    await fsp.mkdir(noSkillMdDir, { recursive: true });
+    await fsp.writeFile(nodePath.join(noSkillMdDir, "README.md"), "# Random\n", "utf8");
+
+    // Plain file inside export root (ignored silently)
+    await fsp.writeFile(nodePath.join(exportDir, "random-note.txt"), "hello", "utf8");
+
+    const sensitiveDir = nodePath.join(exportDir, "pending-leaky");
+    await fsp.mkdir(sensitiveDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(sensitiveDir, "SKILL.md"),
+      "---\nname: pending-leaky\ndescription: Has secret\n---\n# Leaky\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(sensitiveDir, ".env"),
+      "SECRET_TOKEN=NEVER_PRINT_ME\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(sensitiveDir, "server.key"),
+      "PRIVATE_KEY_NEVER_PRINT\n",
+      "utf8",
+    );
+
+    const dupDir = nodePath.join(exportDir, "already-in-notion");
+    await fsp.mkdir(dupDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(dupDir, "SKILL.md"),
+      "---\nname: already-in-notion\ndescription: Conflict\n---\n# Dup\n",
+      "utf8",
+    );
+
+    const externalTarget = nodePath.join(tmpRoot, "ext-linked-skill-src");
+    await fsp.mkdir(externalTarget, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(externalTarget, "SKILL.md"),
+      "---\nname: ext-linked-skill\ndescription: Linked externally\n---\n# External\n",
+      "utf8",
+    );
+    const externalSymlink = nodePath.join(exportDir, "ext-linked-skill");
+    await fsp.symlink(externalTarget, externalSymlink);
+
+    // D) Run `new --pending --always --dry-run` -> strictly zero Notion writes and zero trash
+    const beforeSkillCount = fakeNotion.skills.size;
+    const dryBatch = await runWithFake(
+      createNewSkillsBatchCommand({
+        dirs: [healthyA], // Duplicate with --pending should deduplicate cleanly
+        pending: true,
+        visibility: "always",
+        exclude: ["pending-skip-me"],
+        dryRun: true,
+      }),
+    );
+    expect(dryBatch.dryRun).toBe(true);
+    expect(dryBatch.synced).toBe(false);
+    expect(fakeNotion.skills.size).toBe(beforeSkillCount);
+    expect((await fsp.lstat(healthyA)).isDirectory()).toBe(true);
+    expect((await fsp.lstat(healthyA)).isSymbolicLink()).toBe(false);
+
+    expect(dryBatch.created.map((c) => c.name).sort()).toEqual(["pending-alpha", "pending-beta"]);
+    const dryAlpha = dryBatch.created.find((c) => c.name === "pending-alpha")!;
+    expect(dryAlpha.fileCount).toBe(2); // SKILL.md + .env.example
+    expect(dryAlpha.totalBytes).toBeGreaterThan(0);
+    expect(dryAlpha.willAdopt).toBe(true);
+    expect(dryAlpha.willExportAtSourcePath).toBe(true);
+
+    expect(
+      dryBatch.skipped.some(
+        (s) =>
+          s.name === "ext-linked-skill" &&
+          s.reason === "external_symlink" &&
+          s.target === externalTarget,
+      ),
+    ).toBe(true);
+    expect(
+      dryBatch.skipped.some(
+        (s) => s.name === "not-a-skill-folder" && s.reason === "missing_skill_md",
+      ),
+    ).toBe(true);
+    expect(dryBatch.skipped.some((s) => s.reason === "excluded")).toBe(true);
+
+    const dryBlocked = dryBatch.failed.find((f) => f.name === "pending-leaky")!;
+    expect(dryBlocked.blocked).toBe(true);
+    expect(dryBlocked.blockedFiles.map((b) => b.path)).toEqual([".env", "server.key"]);
+    expect(dryBlocked.error).not.toContain("NEVER_PRINT_ME");
+    expect(dryBlocked.error).not.toContain("PRIVATE_KEY_NEVER_PRINT");
+
+    const dryConflict = dryBatch.failed.find((f) => f.name === "already-in-notion")!;
+    expect(dryConflict.conflict).toBe(true);
+    expect(dryConflict.error).toContain("--overwrite");
+
+    // E) Run LIVE `new --pending --always` -> healthy skills upload, adopt -> trash BEFORE single sync -> recreated as managed symlinks!
+    const liveBatch = await runWithFake(
+      createNewSkillsBatchCommand({
+        pending: true,
+        visibility: "always",
+        exclude: ["pending-skip-me"],
+      }),
+    );
+    expect(liveBatch.dryRun).toBe(false);
+    expect(liveBatch.synced).toBe(true);
+    expect(liveBatch.created.map((c) => c.name).sort()).toEqual(["pending-alpha", "pending-beta"]);
+    for (const item of liveBatch.created) {
+      expect(item.adoptedSourceDir).toBe(true);
+      expect(item.adoptedFromExportRoot).toBe(true);
+      expect(item.exportedAtSourcePath).toBe(true);
+      expect((await fsp.lstat(item.dir)).isSymbolicLink()).toBe(true);
+    }
+    // Verify .env.example was actually uploaded & materialized into the store!
+    const alphaEnvExample = await fsp.readFile(nodePath.join(healthyA, ".env.example"), "utf8");
+    expect(alphaEnvExample).toBe("API_KEY=replace-me\n");
+
+    // Verify failed items were isolated and NOT trashed
+    expect(liveBatch.failed.map((f) => f.name).sort()).toEqual([
+      "already-in-notion",
+      "pending-leaky",
+    ]);
+    expect((await fsp.lstat(sensitiveDir)).isDirectory()).toBe(true);
+    expect((await fsp.lstat(dupDir)).isDirectory()).toBe(true);
+
+    // F) Explicit `--include-symlinks` picks up ext-linked-skill
+    const withSym = await runWithFake(
+      createNewSkillsBatchCommand({
+        pending: true,
+        visibility: "discoverable",
+        includeSymlinks: true,
+        exclude: ["pending-skip-me", "pending-leaky", "already-in-notion"],
+      }),
+    );
+    expect(withSym.created.map((c) => c.name)).toEqual(["ext-linked-skill"]);
+    expect(withSym.failed).toEqual([]);
+
+    // G) Explicit multi-dir `<dir1> <dir2>` outside export root
+    const ext1 = nodePath.join(tmpRoot, "batch-dir-1");
+    const ext2 = nodePath.join(tmpRoot, "batch-dir-2");
+    await fsp.mkdir(ext1, { recursive: true });
+    await fsp.mkdir(ext2, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(ext1, "SKILL.md"),
+      "---\nname: batch-dir-1\ndescription: Explicit 1\n---\n# 1\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(ext2, "SKILL.md"),
+      "---\nname: batch-dir-2\ndescription: Explicit 2\n---\n# 2\n",
+      "utf8",
+    );
+    const explicitBatch = await runWithFake(
+      createNewSkillsBatchCommand({ dirs: [ext1, ext2], visibility: "discoverable" }),
+    );
+    expect(explicitBatch.created.map((c) => c.name).sort()).toEqual(["batch-dir-1", "batch-dir-2"]);
+    expect(explicitBatch.failed).toEqual([]);
+    expect(explicitBatch.synced).toBe(true);
+  });
+
+  test("31. push --pending batches multiple workdirs, isolates baseline drift failures, respects --exclude, and coalesces sync", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const skA = seedFakeSkill({
+      name: "work-alpha",
+      description: "Alpha desc",
+      visibility: "always",
+      markdownBody: "# Alpha v1\n",
+    });
+    const skB = seedFakeSkill({
+      name: "work-beta",
+      description: "Beta desc",
+      visibility: "always",
+      markdownBody: "# Beta v1\n",
+    });
+    seedFakeSkill({
+      name: "work-gamma",
+      description: "Gamma desc",
+      visibility: "always",
+      markdownBody: "# Gamma v1\n",
+    });
+    await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+    const wA = await runWithFake(editOrPullSkillCommand({ name: "work-alpha" }));
+    const wB = await runWithFake(editOrPullSkillCommand({ name: "work-beta" }));
+    const wC = await runWithFake(editOrPullSkillCommand({ name: "work-gamma" }));
+
+    await fsp.writeFile(
+      nodePath.join(wA.workdir, "SKILL.md"),
+      "---\nname: work-alpha\ndescription: Alpha desc v2\n---\n# Alpha v2\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(wB.workdir, "SKILL.md"),
+      "---\nname: work-beta\ndescription: Beta desc\n---\n# Beta local edit\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(wC.workdir, "SKILL.md"),
+      "---\nname: work-gamma\ndescription: Gamma desc\n---\n# Gamma local edit\n",
+      "utf8",
+    );
+
+    // Induce remote baseline drift on work-beta
+    mutateFakeSkill(skB.id, {
+      markdownBody: "# Beta concurrent remote web edit\n",
+      revision: "rev-remote-drift",
+      lastEditedTime: new Date(Date.now() + 180_000).toISOString(),
+    });
+
+    // 1) Dry-run preview does not push or trash anything
+    const dryPush = await runWithFake(
+      pushWorkdirsBatchCommand({ pending: true, exclude: ["work-gamma"], dryRun: true }),
+    );
+    expect(dryPush.dryRun).toBe(true);
+    expect(dryPush.pushed.map((p) => p.skillName).sort()).toEqual(["work-alpha", "work-beta"]);
+    expect(dryPush.skipped.map((s) => s.skillName)).toEqual(["work-gamma"]);
+    expect(dryPush.synced).toBe(false);
+    expect((await fsp.stat(wA.workdir)).isDirectory()).toBe(true);
+
+    // 2) Live push --pending: work-alpha succeeds & is trashed; work-beta fails drift & is preserved; work-gamma skipped & preserved
+    const livePush = await runWithFake(
+      pushWorkdirsBatchCommand({ pending: true, exclude: ["work-gamma"] }),
+    );
+    expect(livePush.dryRun).toBe(false);
+    expect(livePush.synced).toBe(true);
+    expect(livePush.pushed.map((p) => p.skillName)).toEqual(["work-alpha"]);
+    expect(livePush.pushed[0]!.workdirCleaned).toBe(true);
+    expect(livePush.skipped.map((s) => s.skillName)).toEqual(["work-gamma"]);
+    expect(livePush.failed.length).toBe(1);
+    expect(livePush.failed[0]!.skillName).toBe("work-beta");
+    expect(livePush.failed[0]!.code).toBe("baseline_drift");
+
+    // Verify workA trashed, workB & workC preserved, and remote/local store updated for work-alpha
+    expect(await fsp.stat(wA.workdir).catch(() => null)).toBeNull();
+    expect((await fsp.stat(wB.workdir)).isDirectory()).toBe(true);
+    expect((await fsp.stat(wC.workdir)).isDirectory()).toBe(true);
+    expect(fakeNotion.skills.get(skA.id)!.description).toBe("Alpha desc v2");
+    const exportedAlpha = await fsp.readFile(
+      nodePath.join(exportDir, "work-alpha", "SKILL.md"),
+      "utf8",
+    );
+    expect(exportedAlpha).toContain("# Alpha v2");
+  });
+
+  test("32. push plain local directory: fails without --overwrite/--to, previews exact diff in --dry-run, blocks sensitive files, overwrites both native & upstream skills, and preserves source directory", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    // Seed native skill with 2 supporting files (keep-mod.md and old-del.md)
+    const nativeSk = seedFakeSkill({
+      name: "native-target",
+      description: "Original native desc",
+      visibility: "always",
+      markdownBody: "# Native v1\n",
+    });
+    seedFakeFile({
+      skillId: nativeSk.id,
+      path: "references/keep-mod.md",
+      status: "override",
+      content: "old reference v1\n",
+    });
+    const oldFileRec = seedFakeFile({
+      skillId: nativeSk.id,
+      path: "references/old-del.md",
+      status: "override",
+      content: "to be deleted\n",
+    });
+
+    // Seed upstream Git-backed skill (Custom Main=false) with 2 upstream supporting files
+    const upCommit = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+    const upRepo = "https://github.com/example/upstream-ow.git";
+    fakeUpstream.setRepo(upRepo, "main", upCommit, [
+      {
+        path: "skills/up-target/SKILL.md",
+        bytes: new TextEncoder().encode(
+          "---\nname: up-target\ndescription: Upstream original desc\n---\n# Upstream v1\n",
+        ),
+        executable: false,
+      },
+      {
+        path: "skills/up-target/scripts/keep.sh",
+        bytes: new TextEncoder().encode("#!/bin/sh\necho v1\n"),
+        executable: true,
+      },
+      {
+        path: "skills/up-target/docs/remove-me.md",
+        bytes: new TextEncoder().encode("# Remove me\n"),
+        executable: false,
+      },
+    ]);
+    await runWithFake(
+      addSourceCommand({
+        repoUrl: upRepo,
+        name: "up-ow-src",
+        visibility: "always",
+      }),
+    );
+    await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+    // A) Plain directory WITHOUT .ntn-skill.json -> pushWorkdirCommand fails with ConfigError guiding to --overwrite/--to
+    const plainNativeDir = nodePath.join(tmpRoot, "plain-native-src");
+    await fsp.mkdir(nodePath.join(plainNativeDir, "references"), { recursive: true });
+    await fsp.mkdir(nodePath.join(plainNativeDir, "scripts"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(plainNativeDir, "SKILL.md"),
+      "---\nname: native-target\ndescription: Overwritten native desc\n---\n# Native v2 overwritten\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(plainNativeDir, "references/keep-mod.md"),
+      "updated reference v2\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(plainNativeDir, "scripts/new.sh"),
+      "#!/bin/sh\necho hello\n",
+      "utf8",
+    );
+
+    let plainPushErr: unknown = null;
+    try {
+      await runWithFake(pushWorkdirCommand({ workdir: plainNativeDir }));
+    } catch (e) {
+      plainPushErr = e;
+    }
+    expect((plainPushErr as ConfigError)._tag).toBe("ConfigError");
+    expect(String(plainPushErr)).toContain("--overwrite");
+
+    // B) Workdir with .ntn-skill.json + mismatched --to fails with ConfigError guard
+    const realWork = await runWithFake(editOrPullSkillCommand({ name: "native-target" }));
+    let mismatchErr: unknown = null;
+    try {
+      await runWithFake(
+        pushOverwriteDirectoryCommand({ dir: realWork.workdir, toSkillName: "up-target" }),
+      );
+    } catch (e) {
+      mismatchErr = e;
+    }
+    expect((mismatchErr as ConfigError)._tag).toBe("ConfigError");
+
+    // C) Sensitive file guard on overwrite (--dry-run reports blocked, live throws ConflictError)
+    await fsp.writeFile(
+      nodePath.join(plainNativeDir, ".env"),
+      "API_KEY=DO_NOT_LEAK_OVERWRITE\n",
+      "utf8",
+    );
+    const blockedDry = await runWithFake(
+      pushOverwriteDirectoryCommand({ dir: plainNativeDir, dryRun: true }),
+    );
+    expect(blockedDry.blocked).toBe(true);
+    expect(blockedDry.blockedFiles.map((b) => b.path)).toEqual([".env"]);
+
+    let blockedLive: unknown = null;
+    try {
+      await runWithFake(pushOverwriteDirectoryCommand({ dir: plainNativeDir }));
+    } catch (e) {
+      blockedLive = e;
+    }
+    expect((blockedLive as ConflictError).kind).toBe("sensitive_files");
+    expect(String(blockedLive)).not.toContain("DO_NOT_LEAK_OVERWRITE");
+    await fsp.unlink(nodePath.join(plainNativeDir, ".env"));
+
+    // D) Native skill overwrite --dry-run (0 remote writes, exact per-file diff)
+    const beforeNativeRev = fakeNotion.skills.get(nativeSk.id)!.revision;
+    const nativeDry = await runWithFake(
+      pushOverwriteDirectoryCommand({ dir: plainNativeDir, dryRun: true }),
+    );
+    expect(nativeDry.overwrite).toBe(true);
+    expect(nativeDry.dryRun).toBe(true);
+    expect(nativeDry.targetSkillId).toBe(nativeSk.id);
+    expect(nativeDry.targetSkillName).toBe("native-target");
+    expect(nativeDry.descriptionChanged).toEqual({
+      from: "Original native desc",
+      to: "Overwritten native desc",
+    });
+    expect(nativeDry.willSetCustomMain).toBe(false);
+    expect(nativeDry.updatedMain).toBe(true);
+    expect(nativeDry.updatedFiles).toBe(3);
+    expect(nativeDry.sourceDirPreserved).toBe(true);
+    expect(nativeDry.items.map((i) => `${i.change}:${i.path}:${i.plannedAction}`)).toEqual([
+      "modified:SKILL.md:update_skill_main",
+      "modified:references/keep-mod.md:upsert_file_override",
+      "deleted:references/old-del.md:archive_native_file",
+      "added:scripts/new.sh:upsert_file_override",
+    ]);
+    expect(fakeNotion.skills.get(nativeSk.id)!.revision).toBe(beforeNativeRev);
+
+    // E) Native skill LIVE overwrite (via explicit --to slug) -> updates remote + syncs store + PRESERVES source dir!
+    const nativeLive = await runWithFake(
+      pushOverwriteDirectoryCommand({ dir: plainNativeDir, toSkillName: "native-target" }),
+    );
+    expect(nativeLive.dryRun).toBe(false);
+    expect(nativeLive.updatedMain).toBe(true);
+    expect(nativeLive.updatedFiles).toBe(3);
+    expect(nativeLive.workdirCleaned).toBe(false);
+    expect(nativeLive.sourceDirPreserved).toBe(true);
+
+    // Source directory MUST still exist completely untouched
+    expect((await fsp.stat(plainNativeDir)).isDirectory()).toBe(true);
+    expect(await fsp.readFile(nodePath.join(plainNativeDir, "scripts/new.sh"), "utf8")).toContain(
+      "echo hello",
+    );
+
+    // Remote and exported store must reflect add / modify / archive
+    expect(fakeNotion.files.has(oldFileRec.id)).toBe(false);
+    expect(
+      await fsp.readFile(nodePath.join(exportDir, "native-target/SKILL.md"), "utf8"),
+    ).toContain("# Native v2 overwritten");
+    expect(
+      await fsp.readFile(nodePath.join(exportDir, "native-target/references/keep-mod.md"), "utf8"),
+    ).toBe("updated reference v2\n");
+    expect(
+      await fsp.readFile(nodePath.join(exportDir, "native-target/scripts/new.sh"), "utf8"),
+    ).toContain("echo hello");
+    expect(
+      await fsp
+        .stat(nodePath.join(exportDir, "native-target/references/old-del.md"))
+        .catch(() => null),
+    ).toBeNull();
+
+    // F) Upstream Git-backed skill direct overwrite (Custom Main=true + override + delete tombstone + source preserved)
+    const plainUpDir = nodePath.join(tmpRoot, "plain-up-src");
+    await fsp.mkdir(nodePath.join(plainUpDir, "scripts"), { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(plainUpDir, "SKILL.md"),
+      "---\nname: up-target\ndescription: Upstream customized desc\n---\n# Upstream Custom Main v2\n",
+      "utf8",
+    );
+    await fsp.writeFile(
+      nodePath.join(plainUpDir, "scripts/keep.sh"),
+      "#!/bin/sh\necho customized-v2\n",
+      "utf8",
+    );
+    await fsp.writeFile(nodePath.join(plainUpDir, "extra.md"), "# Extra overlay\n", "utf8");
+    // Notice docs/remove-me.md is absent -> must generate upstream delete tombstone!
+
+    const upDry = await runWithFake(
+      pushOverwriteDirectoryCommand({ dir: plainUpDir, dryRun: true }),
+    );
+    expect(upDry.willSetCustomMain).toBe(true);
+    expect(upDry.items.map((i) => `${i.change}:${i.path}:${i.plannedAction}`)).toEqual([
+      "modified:SKILL.md:update_skill_main",
+      "deleted:docs/remove-me.md:upsert_file_delete_overlay",
+      "added:extra.md:upsert_file_override",
+      "modified:scripts/keep.sh:upsert_file_override",
+    ]);
+
+    const upLive = await runWithFake(pushOverwriteDirectoryCommand({ dir: plainUpDir }));
+    expect(upLive.dryRun).toBe(false);
+    expect(upLive.willSetCustomMain).toBe(true);
+    expect(upLive.workdirCleaned).toBe(false);
+    expect(upLive.sourceDirPreserved).toBe(true);
+    expect((await fsp.stat(plainUpDir)).isDirectory()).toBe(true);
+
+    const updatedUpRecord = fakeNotion.skills.get(upLive.targetSkillId)!;
+    expect(updatedUpRecord.customMain).toBe(true);
+    expect(updatedUpRecord.description).toBe("Upstream customized desc");
+
+    const upFiles = [...fakeNotion.files.values()].filter(
+      (f) => f.skillId === upLive.targetSkillId,
+    );
+    expect(upFiles.some((f) => f.path === "docs/remove-me.md" && f.status === "delete")).toBe(true);
+    expect(upFiles.some((f) => f.path === "extra.md" && f.status === "override")).toBe(true);
+    expect(upFiles.some((f) => f.path === "scripts/keep.sh" && f.status === "override")).toBe(true);
+
+    expect(await fsp.readFile(nodePath.join(exportDir, "up-target/SKILL.md"), "utf8")).toContain(
+      "# Upstream Custom Main v2",
+    );
+    expect(await fsp.readFile(nodePath.join(exportDir, "up-target/extra.md"), "utf8")).toBe(
+      "# Extra overlay\n",
+    );
+    expect(
+      await fsp.stat(nodePath.join(exportDir, "up-target/docs/remove-me.md")).catch(() => null),
+    ).toBeNull();
   });
 });

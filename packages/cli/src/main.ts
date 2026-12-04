@@ -20,6 +20,7 @@ import {
   classifyErrorExitCode,
   cleanWorkdirsCommand,
   createNewSkillCommand,
+  createNewSkillsBatchCommand,
   detachSkillCommand,
   diffWorkdirCommand,
   doctorCommand,
@@ -33,7 +34,9 @@ import {
   listWorkdirsCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
+  pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
+  pushWorkdirsBatchCommand,
   removeSkillCommand,
   resetOverlayCommand,
   runScheduledJobCommand,
@@ -298,6 +301,12 @@ const syncCmd = Command.make(
       Flag.withDescription("Run full reconciliation instead of overlap-window delta"),
       Flag.withDefault(false),
     ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription(
+        "Preview remote changes, planned materializations, export diffs, and store GC without modifying any local files",
+      ),
+      Flag.withDefault(false),
+    ),
     coalesce: Flag.Boolean("coalesce").pipe(
       Flag.withDescription("Coalesce if synced within the last 5s (for background cron/hooks)"),
       Flag.withDefault(false),
@@ -311,7 +320,8 @@ const syncCmd = Command.make(
       const res = yield* syncCommand({
         ...(libOpt ? { libraryId: libOpt } : {}),
         full: cfg.full,
-        dedupeWindowMs: cfg.full || !cfg.coalesce ? 0 : 5_000,
+        dryRun: cfg.dryRun,
+        dedupeWindowMs: cfg.dryRun || cfg.full || !cfg.coalesce ? 0 : 5_000,
       });
       const fmtList = (items: ReadonlyArray<string>, max = 6) =>
         items.length <= max
@@ -336,20 +346,22 @@ const syncCmd = Command.make(
           diffParts.length === 0 ? "up to date (0 skill changes)" : diffParts.join("; ");
 
         const vc = r.visibilityCounts;
-        const catalogLine = `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · exported=${r.exportedCount}, materialized=${r.materializedCount}, pruned=${r.prunedCount}`;
+        const catalogLine = r.dryRun
+          ? `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · plannedMaterializations=${r.plannedMaterializations?.length ?? 0}, plannedPrunes=${r.plannedPrunes?.length ?? 0}`
+          : `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · exported=${r.exportedCount}, materialized=${r.materializedCount}, pruned=${r.prunedCount}`;
 
         const lp = r.localPending;
         const pendingLines: string[] = [];
         if (lp.openWorkdirs.length > 0) {
           const wList = lp.openWorkdirs.map((w) => `${w.skillName} (${w.workdir})`).join(", ");
           pendingLines.push(
-            `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push <workdir>' or 'abort'`,
+            `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push --pending' (or 'push <workdir>' / 'abort')`,
           );
         }
         if (lp.unmanagedLocalSkills.length > 0) {
           const uList = lp.unmanagedLocalSkills.map((u) => `${u.name} (${u.path})`).join(", ");
           pendingLines.push(
-            `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new <path> --always' (keep exported) or 'ntn-skills new <path> --discoverable' (index in skill-catalog)`,
+            `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new --pending --always' (or '--discoverable', preview with '--dry-run')`,
           );
         }
         if (lp.uninitializedSources.length > 0) {
@@ -358,14 +370,32 @@ const syncCmd = Command.make(
           );
         }
 
-        const lines = [
-          `Synced ${r.libraryId} (${r.full ? "full" : "incremental"})`,
-          `  Pulled:        ${pulledLine}`,
-          `  Catalog:       ${catalogLine}`,
+        const header = r.dryRun
+          ? `[dry-run] Sync preview for ${r.libraryId} (${r.full ? "full" : "incremental"}) — no local files were modified`
+          : `Synced ${r.libraryId} (${r.full ? "full" : "incremental"})`;
+
+        const lines = [header, `  Pulled:        ${pulledLine}`, `  Catalog:       ${catalogLine}`];
+        if (r.dryRun && r.plannedMaterializations && r.plannedMaterializations.length > 0) {
+          lines.push(`  Materialize:   ${fmtList(r.plannedMaterializations, 10)}`);
+        }
+        if (r.dryRun && r.plannedExports && r.plannedExports.length > 0) {
+          lines.push("  Planned Exports:");
+          for (const pe of r.plannedExports) {
+            const parts = [
+              `total=${pe.totalSkills}`,
+              `write=${pe.wouldWrite.length}${pe.wouldWrite.length > 0 ? ` (${fmtList(pe.wouldWrite)})` : ""}`,
+              `remove=${pe.wouldRemove.length}${pe.wouldRemove.length > 0 ? ` (${fmtList(pe.wouldRemove)})` : ""}`,
+              `conflicts=${pe.wouldSkipConflicts.length}`,
+              `router=${pe.routerIncluded ? (pe.routerSkill ?? "skill-catalog") : "none"}`,
+            ];
+            lines.push(`    - ${pe.dest} [${pe.mode}]: ${parts.join(", ")}`);
+          }
+        }
+        lines.push(
           pendingLines.length === 0
             ? "  Local Pending: clean (0 unpushed workdirs, 0 unmanaged local skills)"
             : `  Local Pending:\n${pendingLines.join("\n")}`,
-        ];
+        );
         if (r.warnings.length > 0) {
           lines.push(`  Warnings:\n${r.warnings.map((w) => `  - ${w}`).join("\n")}`);
         }
@@ -607,6 +637,12 @@ const exportCmd = Command.make(
     scene: Flag.String("scene").pipe(Flag.optional),
     mode: Flag.Literals("mode", ["symlink", "copy"]).pipe(Flag.optional),
     includeNonDefault: Flag.Boolean("include-non-default").pipe(Flag.withDefault(false)),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription(
+        "Preview planned exports, removals, and conflicts without touching disk",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -639,12 +675,23 @@ const exportCmd = Command.make(
         ...(sc ? { scene: sc } : {}),
         ...(md ? { mode: md } : {}),
         ...(cfg.includeNonDefault ? { includeNonDefault: true } : {}),
+        ...(cfg.dryRun ? { dryRun: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      const lines = [
-        `Exported ${res.exportedDirs.length} skill(s):`,
-        ...res.exportedDirs.map((d) => `  ${d}`),
-      ];
+      const lines: string[] = res.dryRun
+        ? [
+            `[dry-run] Export preview across ${res.targets.length} target(s) — no local files were modified:`,
+            ...res.targets.map((t) => {
+              const ww = t.wouldWrite ?? [];
+              const wr = t.wouldRemove ?? [];
+              const wc = t.wouldSkipConflicts ?? [];
+              return `  - ${t.dir} [${t.mode}]: total=${t.exportedCount ?? 0}, write=${ww.length}${ww.length > 0 ? ` (${ww.join(", ")})` : ""}, remove=${wr.length}${wr.length > 0 ? ` (${wr.join(", ")})` : ""}, conflicts=${wc.length}, router=${t.routerIncluded ? (t.routerSkill ?? "skill-catalog") : "none"}`;
+            }),
+          ]
+        : [
+            `Exported ${res.exportedDirs.length} skill(s):`,
+            ...res.exportedDirs.map((d) => `  ${d}`),
+          ];
       if (res.warnings.length > 0) {
         lines.push("Warnings:");
         for (const w of res.warnings) {
@@ -759,29 +806,145 @@ const diffCmd = Command.make(
 const pushCmd = Command.make(
   "push",
   {
-    workdir: Argument.String("workdir"),
+    dirs: Argument.String("dir").pipe(Argument.atLeast(0)),
+    pending: Flag.Boolean("pending").pipe(
+      Flag.withDescription("Push all open edit workdirs belonging to the target library"),
+      Flag.withDefault(false),
+    ),
+    exclude: Flag.String("exclude").pipe(
+      Flag.withDescription("Workdirs or skill names to exclude (comma-separated or repeatable)"),
+      Flag.atLeast(0),
+    ),
+    to: Flag.String("to").pipe(
+      Flag.withDescription(
+        "Target existing Notion skill name when directly overwriting from a plain local directory",
+      ),
+      Flag.optional,
+    ),
+    overwrite: Flag.Boolean("overwrite").pipe(
+      Flag.withDescription(
+        "Overwrite an existing Notion skill directly from a plain local directory without .ntn-skill.json (preserves source dir)",
+      ),
+      Flag.withDefault(false),
+    ),
     dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
     force: Flag.Boolean("force").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
-      const res = yield* pushWorkdirCommand({
-        workdir: cfg.workdir,
+      const toOpt = Option.getOrUndefined(cfg.to)?.trim() || undefined;
+      const libOpt = Option.getOrUndefined(cfg.library);
+      const excludeList = splitMulti(cfg.exclude);
+      const isOverwriteMode = Boolean(cfg.overwrite || toOpt);
+
+      if (isOverwriteMode) {
+        if (cfg.pending || cfg.dirs.length !== 1) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message:
+                "--overwrite / --to accepts exactly one explicit local directory <dir> and cannot be combined with --pending or multiple directories.",
+            }),
+          );
+        }
+        if (excludeList.length > 0) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: "Cannot combine --exclude with --overwrite / --to.",
+            }),
+          );
+        }
+        const res = yield* pushOverwriteDirectoryCommand({
+          dir: cfg.dirs[0]!,
+          ...(toOpt ? { toSkillName: toOpt } : {}),
+          dryRun: cfg.dryRun,
+          ...(libOpt ? { libraryId: libOpt } : {}),
+        });
+        const lines: string[] = [];
+        if (res.blocked) {
+          lines.push(
+            `[dry-run] BLOCKED overwrite push for '${res.targetSkillName}' (${res.dir}): sensitive or unsafe file(s) detected:`,
+          );
+          for (const bf of res.blockedFiles) {
+            lines.push(`  - ${bf.path} (${bf.reason})`);
+          }
+        } else if (res.dryRun) {
+          lines.push(
+            `[dry-run] Overwrite preview for '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir}: updatedMain=${res.updatedMain}, updatedFiles=${res.updatedFiles}, willSetCustomMain=${res.willSetCustomMain} (source directory preserved)`,
+          );
+          if (res.descriptionChanged) {
+            lines.push(
+              `  Description: '${res.descriptionChanged.from}' -> '${res.descriptionChanged.to}'`,
+            );
+          }
+          for (const it of res.items) {
+            lines.push(`  [${it.change}] ${it.path} -> ${it.plannedAction}`);
+          }
+          if (res.items.length === 0 && !res.descriptionChanged) {
+            lines.push("  (no differences against remote skill)");
+          }
+        } else {
+          lines.push(
+            `Overwrote '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir} (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, sourceDirPreserved=true)`,
+          );
+        }
+        yield* printOut(cfg.json, res, lines.join("\n"));
+        if (res.blocked) {
+          process.exitCode = 2;
+        }
+        return;
+      }
+
+      // Single-workdir fast path: preserve 100% backward-compatible single JSON object
+      if (!cfg.pending && cfg.dirs.length === 1 && excludeList.length === 0) {
+        const res = yield* pushWorkdirCommand({
+          workdir: cfg.dirs[0]!,
+          dryRun: cfg.dryRun,
+          force: cfg.force,
+        });
+        yield* printOut(
+          cfg.json,
+          res,
+          res.dryRun
+            ? `[dry-run] Skill '${res.skillName}': updatedFiles=${res.updatedFiles}, updatedMain=${res.updatedMain} (workdir retained)`
+            : `Pushed '${res.skillName}' (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, workdirCleaned=${res.workdirCleaned})`,
+        );
+        return;
+      }
+
+      const res = yield* pushWorkdirsBatchCommand({
+        dirs: cfg.dirs,
+        pending: cfg.pending,
+        exclude: excludeList,
         dryRun: cfg.dryRun,
         force: cfg.force,
+        ...(libOpt ? { libraryId: libOpt } : {}),
       });
-      yield* printOut(
-        cfg.json,
-        res,
+      const lines: string[] = [
         res.dryRun
-          ? `[dry-run] Skill '${res.skillName}': updatedFiles=${res.updatedFiles}, updatedMain=${res.updatedMain} (workdir retained)`
-          : `Pushed '${res.skillName}' (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, workdirCleaned=${res.workdirCleaned})`,
-      );
+          ? `[dry-run] Batch push preview: pushed=${res.pushed.length}, skipped=${res.skipped.length}, failed=${res.failed.length}`
+          : `Batch push complete: pushed=${res.pushed.length}, skipped=${res.skipped.length}, failed=${res.failed.length}, synced=${res.synced}`,
+      ];
+      for (const item of res.pushed) {
+        lines.push(
+          `  [ok] ${item.skillName}: files=${item.updatedFiles}, main=${item.updatedMain}, rev=${item.newRevision ?? "none"}, cleaned=${item.workdirCleaned}`,
+        );
+      }
+      for (const sk of res.skipped) {
+        lines.push(`  [skip] ${sk.skillName ?? sk.workdir}: ${sk.reason}`);
+      }
+      for (const fl of res.failed) {
+        lines.push(`  [fail] ${fl.skillName ?? fl.workdir} (${fl.code}): ${fl.error}`);
+      }
+      yield* printOut(cfg.json, res, lines.join("\n"));
+      if (res.failed.length > 0) {
+        process.exitCode = 2;
+      }
     }),
 ).pipe(
   Command.withDescription(
-    "Check baseline, push Files then SKILL.md to Notion, sync local store, and trash workdir",
+    "Push one or more edit workdirs (--pending supported), or directly overwrite an existing Notion skill from a plain directory (--overwrite / --to)",
   ),
 );
 
@@ -840,7 +1003,21 @@ const workCmd = Command.make("work").pipe(
 const newCmd = Command.make(
   "new",
   {
-    dir: Argument.String("dir"),
+    dirs: Argument.String("dir").pipe(Argument.atLeast(0)),
+    pending: Flag.Boolean("pending").pipe(
+      Flag.withDescription(
+        "Discover unmanaged local skill directories inside configured export roots (requires explicit visibility flag)",
+      ),
+      Flag.withDefault(false),
+    ),
+    exclude: Flag.String("exclude").pipe(
+      Flag.withDescription("Skill or directory names to exclude (comma-separated or repeatable)"),
+      Flag.atLeast(0),
+    ),
+    includeSymlinks: Flag.Boolean("include-symlinks").pipe(
+      Flag.withDescription("Include external non-managed symlinks when scanning with --pending"),
+      Flag.withDefault(false),
+    ),
     name: Flag.String("name").pipe(Flag.optional),
     profiles: Flag.String("profiles").pipe(Flag.atLeast(0)),
     scenes: Flag.String("scenes").pipe(Flag.atLeast(0)),
@@ -873,14 +1050,20 @@ const newCmd = Command.make(
     adopt: Flag.Boolean("adopt").pipe(
       Flag.withDefault(false),
       Flag.withDescription(
-        "Move the local source directory to OS Trash after Notion upload succeeds (automatic when <dir> is inside a configured export root like ~/.agents/skills/<name>)",
+        "Move local source directory to OS Trash after Notion upload succeeds (automatic when <dir> is inside a configured export root like ~/.agents/skills/<name>)",
       ),
     ),
     noAdopt: Flag.Boolean("no-adopt").pipe(
       Flag.withDefault(false),
       Flag.withDescription(
-        "Keep the local source directory untouched even when <dir> is inside a configured export root",
+        "Keep local source directory untouched even when <dir> is inside a configured export root",
       ),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription(
+        "Validate candidate directories, check sensitive files & remote conflicts, and preview adopt/export without writing",
+      ),
+      Flag.withDefault(false),
     ),
     library: libraryFlag,
     json: jsonFlag,
@@ -896,6 +1079,7 @@ const newCmd = Command.make(
       const visOpt = Option.getOrUndefined(cfg.visibility);
       const kindOpt = Option.getOrUndefined(cfg.kind);
       const lib = Option.getOrUndefined(cfg.library);
+      const excludeList = splitMulti(cfg.exclude);
       const chosenVis = new Set<SkillVisibility>();
       if (visOpt) chosenVis.add(visOpt);
       if (cfg.always || cfg.default) chosenVis.add("always");
@@ -910,30 +1094,84 @@ const newCmd = Command.make(
       }
       const visibility: SkillVisibility | undefined = Array.from(chosenVis)[0];
       const adoptOpt: boolean | undefined = cfg.adopt ? true : cfg.noAdopt ? false : undefined;
-      const res = yield* createNewSkillCommand({
-        dir: cfg.dir,
+
+      // Single-dir non-pending live path: preserve 100% backward-compatible single JSON object
+      if (!cfg.pending && cfg.dirs.length === 1 && !cfg.dryRun && excludeList.length === 0) {
+        const res = yield* createNewSkillCommand({
+          dir: cfg.dirs[0]!,
+          ...(nm ? { name: nm } : {}),
+          profiles: splitMulti(cfg.profiles),
+          scenes: splitMulti(cfg.scenes),
+          ...(visibility ? { visibility } : {}),
+          ...(kindOpt ? { kind: kindOpt } : {}),
+          ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        const adoptNote = res.adoptedSourceDir
+          ? res.adoptedFromExportRoot
+            ? res.exportedAtSourcePath
+              ? " [adopted local directory -> Trash; replaced with managed export]"
+              : ` [adopted local directory -> Trash; visibility=${res.visibility} is not exported directly into this export root — run 'ntn-skills set "${res.name}" --always' to keep it exported directly]`
+            : " [adopted local directory -> Trash]"
+          : "";
+        yield* printOut(
+          cfg.json,
+          res,
+          `Created native skill '${res.name}' (${res.skillId}, visibility=${res.visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
+        );
+        return;
+      }
+
+      const res = yield* createNewSkillsBatchCommand({
+        dirs: cfg.dirs,
+        pending: cfg.pending,
+        exclude: excludeList,
+        includeSymlinks: cfg.includeSymlinks,
         ...(nm ? { name: nm } : {}),
         profiles: splitMulti(cfg.profiles),
         scenes: splitMulti(cfg.scenes),
         ...(visibility ? { visibility } : {}),
         ...(kindOpt ? { kind: kindOpt } : {}),
         ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
+        dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
-      const adoptNote = res.adoptedSourceDir
-        ? res.adoptedFromExportRoot
-          ? res.exportedAtSourcePath
-            ? " [adopted local directory -> Trash; replaced with managed export]"
-            : ` [adopted local directory -> Trash; visibility=${res.visibility} is not exported directly into this export root — run 'ntn-skills set "${res.name}" --always' to keep it exported directly]`
-          : " [adopted local directory -> Trash]"
-        : "";
-      yield* printOut(
-        cfg.json,
-        res,
-        `Created native skill '${res.name}' (${res.skillId}, visibility=${res.visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
-      );
+
+      const lines: string[] = [
+        res.dryRun
+          ? `[dry-run] New skill preview: ready=${res.created.length}, skipped=${res.skipped.length}, blocked/failed=${res.failed.length} (no Notion or local changes)`
+          : `Batch new complete: created=${res.created.length}, skipped=${res.skipped.length}, failed=${res.failed.length}, synced=${res.synced}`,
+      ];
+      for (const item of res.created) {
+        const adoptSummary = res.dryRun
+          ? item.willAdopt
+            ? `, willAdopt=true, willExportAtSourcePath=${item.willExportAtSourcePath}`
+            : ", willAdopt=false"
+          : item.adoptedSourceDir
+            ? `, adopted=true, exportedAtSourcePath=${item.exportedAtSourcePath}`
+            : "";
+        lines.push(
+          `  [${res.dryRun ? "plan" : "ok"}] ${item.name} (${item.visibility}, files=${item.fileCount}, bytes=${item.totalBytes}${adoptSummary}) <- ${item.dir}`,
+        );
+      }
+      for (const sk of res.skipped) {
+        const tgt = sk.target ? ` -> ${sk.target}` : "";
+        lines.push(`  [skip] ${sk.name} (${sk.reason}${tgt}) <- ${sk.dir}`);
+      }
+      for (const fl of res.failed) {
+        const tag = fl.blocked ? "blocked" : fl.conflict ? "conflict" : "fail";
+        lines.push(`  [${tag}] ${fl.name ?? fl.dir}: ${fl.error}`);
+      }
+      yield* printOut(cfg.json, res, lines.join("\n"));
+      if (res.failed.length > 0) {
+        process.exitCode = 2;
+      }
     }),
-).pipe(Command.withDescription("Create a brand-new native skill in Notion from a local directory"));
+).pipe(
+  Command.withDescription(
+    "Create one or more brand-new native skills in Notion from local directories (supports --pending and --dry-run)",
+  ),
+);
 
 // 12. set
 const setCmd = Command.make(

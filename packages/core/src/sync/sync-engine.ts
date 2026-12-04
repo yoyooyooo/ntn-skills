@@ -71,6 +71,7 @@ export interface ReadYourWritesHint {
 export interface SyncOptions {
   readonly libraryId?: string;
   readonly full?: boolean;
+  readonly dryRun?: boolean;
   readonly dedupeWindowMs?: number;
   readonly readYourWrites?: ReadYourWritesHint;
   readonly nowMs?: number;
@@ -88,8 +89,21 @@ export interface SyncLocalPendingSummary {
   readonly uninitializedSources: ReadonlyArray<string>;
 }
 
+export interface PlannedExportTargetReport {
+  readonly dest: string;
+  readonly mode: ExportMode;
+  readonly wouldWrite: ReadonlyArray<string>;
+  readonly wouldRemove: ReadonlyArray<string>;
+  readonly wouldSkipConflicts: ReadonlyArray<ExportSkippedConflict>;
+  readonly routerIncluded: boolean;
+  readonly routerSkill: string | null;
+  readonly totalSkills: number;
+  readonly warnings: ReadonlyArray<string>;
+}
+
 export interface SyncReport {
   readonly libraryId: string;
+  readonly dryRun?: boolean;
   readonly coalesced: boolean;
   readonly full: boolean;
   readonly catalogCount: number;
@@ -101,6 +115,9 @@ export interface SyncReport {
   readonly materializedCount: number;
   readonly exportedCount: number;
   readonly prunedCount: number;
+  readonly plannedMaterializations?: ReadonlyArray<string>;
+  readonly plannedPrunes?: ReadonlyArray<string>;
+  readonly plannedExports?: ReadonlyArray<PlannedExportTargetReport>;
   readonly pulled: SyncPulledSummary;
   readonly localPending: SyncLocalPendingSummary;
   readonly warnings: ReadonlyArray<string>;
@@ -974,6 +991,247 @@ export interface ExportSkippedConflict {
 }
 
 /**
+ * Read-only planner mirroring `publishExportTarget` with strictly zero filesystem writes.
+ * Never creates directories, symlinks, copies, or trash entries.
+ */
+export function planExportTarget(args: {
+  readonly target: ExportTarget;
+  readonly selectedEntries: ReadonlyArray<CatalogEntry>;
+  readonly storeRoot: string;
+  readonly onConflict?: ExportConflictPolicy;
+  readonly routerSkill?: string | null;
+}): Effect.Effect<PlannedExportTargetReport, ConflictError | StoreError> {
+  return Effect.gen(function* () {
+    const onConflict: ExportConflictPolicy = args.onConflict ?? "error";
+    const destRoot = resolveHomePath(args.target.dir);
+    const wouldSkipConflicts: ExportSkippedConflict[] = [];
+    const warnings: string[] = [];
+
+    const seenNames = new Map<string, CatalogEntry>();
+    const duplicateNames = new Map<string, Set<string>>();
+    for (const entry of args.selectedEntries) {
+      const prev = seenNames.get(entry.name);
+      if (prev && prev.skillId !== entry.skillId) {
+        if (onConflict === "error") {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "duplicate_name",
+              message: `Duplicate active skill name '${entry.name}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
+              details: [prev.skillId, entry.skillId],
+            }),
+          );
+        }
+        const ids = duplicateNames.get(entry.name) ?? new Set<string>([prev.skillId]);
+        ids.add(entry.skillId);
+        duplicateNames.set(entry.name, ids);
+        continue;
+      }
+      seenNames.set(entry.name, entry);
+    }
+
+    for (const [dupName, ids] of duplicateNames) {
+      seenNames.delete(dupName);
+      const idList = [...ids].sort().join(", ");
+      const entryPath = nodePath.join(destRoot, dupName);
+      const reason = `Duplicate active skill name '${dupName}' in Notion (${idList}); refusing export.`;
+      wouldSkipConflicts.push({
+        name: dupName,
+        path: entryPath,
+        kind: "duplicate_name",
+        reason,
+      });
+      warnings.push(
+        `Skipped exporting '${dupName}' to '${entryPath}': duplicate active skill name in Notion (${idList}); resolve duplicate names in Notion and re-sync.`,
+      );
+    }
+
+    const storeRootResolved = nodePath.resolve(args.storeRoot);
+    const storeRootReal = yield* Effect.promise(() =>
+      fsp.realpath(storeRootResolved).catch(() => storeRootResolved),
+    );
+
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const destExists = await fsp
+          .stat(destRoot)
+          .then((s) => s.isDirectory())
+          .catch(() => false);
+        const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateNames.keys()]);
+        const wouldWrite: string[] = [];
+        const wouldRemove: string[] = [];
+        let publishableCount = 0;
+
+        const isManagedStoreLink = (linkTargetAbs: string, linkTargetReal?: string): boolean => {
+          const prefixes = [
+            `${storeRootResolved}${nodePath.sep}`,
+            `${storeRootReal}${nodePath.sep}`,
+          ];
+          return prefixes.some(
+            (pref) => linkTargetAbs.startsWith(pref) || Boolean(linkTargetReal?.startsWith(pref)),
+          );
+        };
+
+        const isManagedCopyDir = async (dirPath: string): Promise<boolean> =>
+          fsp
+            .stat(nodePath.join(dirPath, ".ntn-managed-copy.json"))
+            .then((s) => s.isFile())
+            .catch(() => false);
+
+        for (const [skillName, entry] of seenNames) {
+          const storePath = entry.materializedPath;
+          if (!storePath) {
+            throw new Error(
+              `Skill '${skillName}' has no planned or materialized store path ready for export.`,
+            );
+          }
+          const storePathResolved = nodePath.resolve(storePath);
+          const storePathReal = await fsp
+            .realpath(storePathResolved)
+            .catch(() => storePathResolved);
+
+          if (!destExists) {
+            publishableCount++;
+            wouldWrite.push(skillName);
+            continue;
+          }
+
+          const entryPath = nodePath.join(destRoot, skillName);
+          const lst = await fsp.lstat(entryPath).catch(() => null);
+          if (!lst) {
+            publishableCount++;
+            wouldWrite.push(skillName);
+            continue;
+          }
+
+          if (lst.isSymbolicLink()) {
+            const rawLink = await fsp.readlink(entryPath);
+            const resolvedLink = nodePath.resolve(nodePath.dirname(entryPath), rawLink);
+            const realResolvedLink = await fsp.realpath(resolvedLink).catch(() => resolvedLink);
+            if (!isManagedStoreLink(resolvedLink, realResolvedLink)) {
+              const reason = `Refusing to overwrite non-managed symlink '${entryPath}' -> '${rawLink}'.`;
+              if (onConflict === "error") {
+                throw new ConflictError({ kind: "foreign_target", message: reason });
+              }
+              wouldSkipConflicts.push({
+                name: skillName,
+                path: entryPath,
+                kind: "foreign_symlink",
+                linkTarget: rawLink,
+                reason,
+              });
+              warnings.push(
+                `Skipped exporting '${skillName}' to '${entryPath}': non-managed symlink -> '${rawLink}' exists (left untouched; remove/relocate it or run 'ntn-skills doctor' to inspect).`,
+              );
+              continue;
+            }
+            publishableCount++;
+            if (args.target.mode === "symlink") {
+              if (resolvedLink !== storePathResolved && realResolvedLink !== storePathReal) {
+                wouldWrite.push(skillName);
+              }
+            } else {
+              wouldWrite.push(skillName);
+            }
+          } else if (lst.isDirectory()) {
+            if (!(await isManagedCopyDir(entryPath))) {
+              const reason = `Refusing to overwrite non-managed foreign directory '${entryPath}'.`;
+              if (onConflict === "error") {
+                throw new ConflictError({ kind: "foreign_target", message: reason });
+              }
+              wouldSkipConflicts.push({
+                name: skillName,
+                path: entryPath,
+                kind: "foreign_directory",
+                reason,
+              });
+              warnings.push(
+                `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory exists without .ntn-managed-copy.json (left untouched; migrate via 'ntn-skills new' or remove it, and run 'ntn-skills doctor' to inspect).`,
+              );
+              continue;
+            }
+            publishableCount++;
+            if (args.target.mode === "symlink") {
+              wouldWrite.push(skillName);
+            } else {
+              const markerFile = nodePath.join(entryPath, ".ntn-managed-copy.json");
+              const existingMarker = await fsp
+                .readFile(markerFile, "utf8")
+                .then((r) => JSON.parse(r) as { effectiveRev?: string })
+                .catch(() => null);
+              if (existingMarker?.effectiveRev !== entry.effectiveRev) {
+                wouldWrite.push(skillName);
+              }
+            }
+          } else {
+            const reason = `Refusing to overwrite non-managed file '${entryPath}'.`;
+            if (onConflict === "error") {
+              throw new ConflictError({ kind: "foreign_target", message: reason });
+            }
+            wouldSkipConflicts.push({
+              name: skillName,
+              path: entryPath,
+              kind: "foreign_file",
+              reason,
+            });
+            warnings.push(
+              `Skipped exporting '${skillName}' to '${entryPath}': non-managed file exists (left untouched; remove/relocate it or run 'ntn-skills doctor' to inspect).`,
+            );
+          }
+        }
+
+        if (destExists) {
+          const existingEntries = await fsp.readdir(destRoot);
+          for (const name of existingEntries) {
+            if (name.startsWith(".") || desiredNames.has(name)) continue;
+            const full = nodePath.join(destRoot, name);
+            const lst = await fsp.lstat(full).catch(() => null);
+            if (!lst) continue;
+            if (lst.isSymbolicLink()) {
+              const rawLink = await fsp.readlink(full);
+              const resolvedLink = nodePath.resolve(nodePath.dirname(full), rawLink);
+              const realResolvedLink = await fsp.realpath(resolvedLink).catch(() => resolvedLink);
+              if (isManagedStoreLink(resolvedLink, realResolvedLink)) {
+                if (resolvedLink.includes(`${nodePath.sep}_bundled${nodePath.sep}`)) {
+                  continue;
+                }
+                wouldRemove.push(name);
+              }
+            } else if (lst.isDirectory() && (await isManagedCopyDir(full))) {
+              const marker = await fsp
+                .readFile(nodePath.join(full, ".ntn-managed-copy.json"), "utf8")
+                .then((raw) => JSON.parse(raw))
+                .catch(() => null);
+              if (marker?.bundled === true) continue;
+              wouldRemove.push(name);
+            }
+          }
+        }
+
+        const routerName = args.routerSkill ?? null;
+        const routerSkipped = Boolean(
+          routerName && wouldSkipConflicts.some((c) => c.name === routerName),
+        );
+        return {
+          dest: destRoot,
+          mode: args.target.mode,
+          wouldWrite: wouldWrite.sort(),
+          wouldRemove: wouldRemove.sort(),
+          wouldSkipConflicts,
+          routerIncluded: Boolean(routerName && !routerSkipped),
+          routerSkill: routerName && !routerSkipped ? routerName : null,
+          totalSkills: publishableCount,
+          warnings,
+        };
+      },
+      catch: (err) =>
+        err instanceof ConflictError
+          ? err
+          : new StoreError({ path: destRoot, message: String(err) }),
+    });
+  });
+}
+
+/**
  * Idempotently publish a set of materialized skills into a host target directory (`symlink` or `copy`).
  * Never overwrites non-managed foreign entries: throws ConflictError when `onConflict` is `"error"` (default),
  * or isolates & skips conflicting entries with structured warnings when `onConflict` is `"skip"`.
@@ -1392,846 +1650,882 @@ export function syncCommand(
     const upstream = yield* UpstreamPort;
     const { config, libraryId, binding } = yield* loadResolvedLibrary(options.libraryId);
     const dedupeWindowMs = options.dedupeWindowMs ?? 5_000;
+    const isDryRun = Boolean(options.dryRun);
 
-    return yield* store.withExclusiveLock(
-      `sync-${libraryId.slice(0, 8)}`,
-      Effect.gen(function* () {
-        // Re-read catalog AFTER acquiring flock so queued sync processes coalesce with 0 HTTP requests
-        const currentCatalog = yield* store.readCatalog();
-        const prevLib: LibrarySnapshotState = currentCatalog.libraries[libraryId] ?? {
-          watermark: null,
-          lastSyncedAt: null,
-          sources: {},
-          skills: {},
-          files: {},
-          mainHashCache: {},
-          fileBodyCache: {},
-        };
+    const runSync = Effect.gen(function* () {
+      // Re-read catalog AFTER acquiring flock so queued sync processes coalesce with 0 HTTP requests
+      const currentCatalog = yield* store.readCatalog();
+      const prevLib: LibrarySnapshotState = currentCatalog.libraries[libraryId] ?? {
+        watermark: null,
+        lastSyncedAt: null,
+        sources: {},
+        skills: {},
+        files: {},
+        mainHashCache: {},
+        fileBodyCache: {},
+      };
 
-        const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
-        const allExportTargets = resolvedExports.targets.map((r) => r.target);
+      const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+      const allExportTargets = resolvedExports.targets.map((r) => r.target);
 
-        if (!options.full && prevLib.lastSyncedAt && dedupeWindowMs > 0) {
-          const age = Date.now() - Date.parse(prevLib.lastSyncedAt);
-          if (age >= 0 && age < dedupeWindowMs) {
-            const libEntries = currentCatalog.entries.filter((e) => e.libraryId === libraryId);
-            const pending = yield* Effect.tryPromise(() =>
-              inspectLocalPendingState({
-                libraryId,
-                workRoot: store.paths.workRoot,
-                storeRoot: store.paths.storeRoot,
-                exports: allExportTargets,
-                sources: prevLib.sources,
-                skills: prevLib.skills,
-              }),
-            ).pipe(
-              Effect.catch(() =>
-                Effect.succeed({
-                  openWorkdirs: [],
-                  unmanagedLocalSkills: [],
-                  uninitializedSources: [],
-                } as SyncLocalPendingSummary),
-              ),
-            );
-            return {
+      if (!isDryRun && !options.full && prevLib.lastSyncedAt && dedupeWindowMs > 0) {
+        const age = Date.now() - Date.parse(prevLib.lastSyncedAt);
+        if (age >= 0 && age < dedupeWindowMs) {
+          const libEntries = currentCatalog.entries.filter((e) => e.libraryId === libraryId);
+          const pending = yield* Effect.tryPromise(() =>
+            inspectLocalPendingState({
               libraryId,
-              coalesced: true,
-              full: false,
-              catalogCount: libEntries.length,
-              visibilityCounts: {
-                always: libEntries.filter((e) => e.visibility === "always").length,
-                discoverable: libEntries.filter((e) => e.visibility === "discoverable").length,
-                manual: libEntries.filter((e) => e.visibility === "manual").length,
-              },
-              materializedCount: 0,
-              exportedCount: 0,
-              prunedCount: 0,
-              pulled: { added: [], updated: [], removed: [] },
-              localPending: pending,
-              warnings: resolvedExports.warnings,
-            };
+              workRoot: store.paths.workRoot,
+              storeRoot: store.paths.storeRoot,
+              exports: allExportTargets,
+              sources: prevLib.sources,
+              skills: prevLib.skills,
+            }),
+          ).pipe(
+            Effect.catch(() =>
+              Effect.succeed({
+                openWorkdirs: [],
+                unmanagedLocalSkills: [],
+                uninitializedSources: [],
+              } as SyncLocalPendingSummary),
+            ),
+          );
+          return {
+            libraryId,
+            coalesced: true,
+            full: false,
+            catalogCount: libEntries.length,
+            visibilityCounts: {
+              always: libEntries.filter((e) => e.visibility === "always").length,
+              discoverable: libEntries.filter((e) => e.visibility === "discoverable").length,
+              manual: libEntries.filter((e) => e.visibility === "manual").length,
+            },
+            materializedCount: 0,
+            exportedCount: 0,
+            prunedCount: 0,
+            pulled: { added: [], updated: [], removed: [] },
+            localPending: pending,
+            warnings: resolvedExports.warnings,
+          };
+        }
+      }
+
+      const isFull = Boolean(options.full || !prevLib.watermark);
+      const syncStartIso = new Date().toISOString();
+      const delta = yield* notion.queryDelta({
+        libraryId,
+        binding,
+        watermarkIso: isFull ? null : prevLib.watermark,
+      });
+
+      const mergedSources: Record<string, SourceRecord> = isFull ? {} : { ...prevLib.sources };
+      for (const s of delta.sources) mergedSources[s.id] = s;
+
+      const mergedSkills: Record<string, SkillRecord> = isFull ? {} : { ...prevLib.skills };
+      for (const sk of delta.skills) mergedSkills[sk.id] = sk;
+
+      const mergedFiles: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
+      for (const f of delta.files) mergedFiles[f.id] = f;
+
+      // Primary-key strong readback (`GET /v1/pages/{id}`) for Read-Your-Own-Writes immunity against Notion query index lag!
+      const ryw = options.readYourWrites;
+      const rywSkillSet = new Set<string>();
+      const rywFileSet = new Set<string>();
+      if (ryw) {
+        for (const srcId of ryw.sourceIds ?? []) {
+          const liveSrc = yield* notion.getSourceRecord(srcId);
+          if (liveSrc) mergedSources[liveSrc.id] = liveSrc;
+        }
+        for (const skId of ryw.skillIds ?? []) {
+          const liveSk = yield* notion.getSkillRecord(skId);
+          if (liveSk) {
+            mergedSkills[liveSk.id] = liveSk;
+            rywSkillSet.add(liveSk.id);
           }
         }
-
-        const isFull = Boolean(options.full || !prevLib.watermark);
-        const syncStartIso = new Date().toISOString();
-        const delta = yield* notion.queryDelta({
-          libraryId,
-          binding,
-          watermarkIso: isFull ? null : prevLib.watermark,
-        });
-
-        const mergedSources: Record<string, SourceRecord> = isFull ? {} : { ...prevLib.sources };
-        for (const s of delta.sources) mergedSources[s.id] = s;
-
-        const mergedSkills: Record<string, SkillRecord> = isFull ? {} : { ...prevLib.skills };
-        for (const sk of delta.skills) mergedSkills[sk.id] = sk;
-
-        const mergedFiles: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
-        for (const f of delta.files) mergedFiles[f.id] = f;
-
-        // Primary-key strong readback (`GET /v1/pages/{id}`) for Read-Your-Own-Writes immunity against Notion query index lag!
-        const ryw = options.readYourWrites;
-        const rywSkillSet = new Set<string>();
-        const rywFileSet = new Set<string>();
-        if (ryw) {
-          for (const srcId of ryw.sourceIds ?? []) {
-            const liveSrc = yield* notion.getSourceRecord(srcId);
-            if (liveSrc) mergedSources[liveSrc.id] = liveSrc;
-          }
-          for (const skId of ryw.skillIds ?? []) {
-            const liveSk = yield* notion.getSkillRecord(skId);
-            if (liveSk) {
-              mergedSkills[liveSk.id] = liveSk;
-              rywSkillSet.add(liveSk.id);
-            }
-          }
-          for (const fId of ryw.fileIds ?? []) {
-            const liveFile = yield* notion.getFileRecord(fId);
-            if (liveFile) {
-              mergedFiles[liveFile.id] = liveFile;
-              rywFileSet.add(liveFile.id);
-            }
-          }
-          for (const afId of ryw.archivedFileIds ?? []) {
-            delete mergedFiles[normalizeUuid(afId)];
+        for (const fId of ryw.fileIds ?? []) {
+          const liveFile = yield* notion.getFileRecord(fId);
+          if (liveFile) {
+            mergedFiles[liveFile.id] = liveFile;
+            rywFileSet.add(liveFile.id);
           }
         }
-
-        // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
-        // reconcile its exact active Files set so trashed File rows are evicted immediately across machines!
-        if (!isFull) {
-          for (const sk of delta.skills) {
-            const prevSk = prevLib.skills[sk.id];
-            if (prevSk && prevSk.revision !== sk.revision) {
-              const liveSkillFiles = yield* notion.getSkillFiles({
-                filesDs: binding.files_ds,
-                skillId: sk.id,
-              });
-              for (const [fid, fRec] of Object.entries(mergedFiles)) {
-                if (fRec.skillId === sk.id) delete mergedFiles[fid];
-              }
-              for (const lf of liveSkillFiles) mergedFiles[lf.id] = lf;
-            }
-          }
+        for (const afId of ryw.archivedFileIds ?? []) {
+          delete mergedFiles[normalizeUuid(afId)];
         }
+      }
 
-        // Derive watermark strictly from Notion server-side `lastEditedTime` coordinates (eliminates client clock skew!)
-        let maxServerMs = prevLib.watermark ? Date.parse(prevLib.watermark) : 0;
-        if (isFull) maxServerMs = 0;
-        for (const item of [
-          ...Object.values(mergedSources),
-          ...Object.values(mergedSkills),
-          ...Object.values(mergedFiles),
-        ]) {
-          const t = Date.parse(item.lastEditedTime);
-          if (!Number.isNaN(t) && t > maxServerMs) maxServerMs = t;
-        }
-        const nextWatermark = maxServerMs > 0 ? new Date(maxServerMs).toISOString() : null;
-
-        const nextFileBodyCache = { ...prevLib.fileBodyCache };
-        for (const fId of rywFileSet) delete nextFileBodyCache[fId];
-        const nextMainHashCache = { ...prevLib.mainHashCache };
-        for (const skId of rywSkillSet) delete nextMainHashCache[skId];
-
-        let workingLibState: LibrarySnapshotState = {
-          watermark: nextWatermark,
-          lastSyncedAt: syncStartIso,
-          sources: mergedSources,
-          skills: mergedSkills,
-          files: mergedFiles,
-          mainHashCache: nextMainHashCache,
-          fileBodyCache: nextFileBodyCache,
-        };
-
-        const sourcesById = new Map(Object.entries(mergedSources));
-        const effectiveSkills = filterEffectiveSkills(Object.values(mergedSkills), sourcesById);
-        const effectiveById = new Map(effectiveSkills.map((s) => [s.id, s]));
-        const catalogSkills = filterCatalogSkills(effectiveSkills, config.profiles);
-
-        const filesBySkillId = new Map<string, FileRecord[]>();
-        for (const f of Object.values(mergedFiles)) {
-          const arr = filesBySkillId.get(f.skillId) ?? [];
-          arr.push(f);
-          filesBySkillId.set(f.skillId, arr);
-        }
-
-        // Refresh Notion main body cache for native / CustomMain=true skills whose lastEditedTime changed
-        // OR whose minute-bucket was not yet settled (`settled !== true` while still in overlap delta),
-        // closing the same-minute double-web-edit window without steady-state polling overhead!
-        const warnings: string[] = [...resolvedExports.warnings];
-        const exportSelections = resolvedExports.targets.map((resolved) => ({
-          resolved,
-          selection: resolveExportSelection({
-            allEffectiveSkills: effectiveSkills,
-            catalogSkills,
-            target: resolved.target,
-            bundles: resolved.bundles,
-          }),
-        }));
-
-        const exportSeedIds = new Set<string>();
-        for (const { resolved, selection } of exportSelections) {
-          if (selection.missingBundles.length > 0) {
-            warnings.push(
-              `Export target '${resolved.target.dir}' references unknown bundle(s): ${selection.missingBundles.join(", ")}.`,
-            );
-          }
-          if (selection.missingSkills.length > 0) {
-            warnings.push(
-              `Export target '${resolved.target.dir}' references unknown or disabled skill(s): ${selection.missingSkills.join(", ")}.`,
-            );
-          }
-          // Always materialize every explicitly or declaratively selected export skill (including manual / cross-profile skills)
-          for (const sk of selection.selected) exportSeedIds.add(sk.id);
-        }
-
-        if (config.prefetch === "all-profiles") {
-          for (const sk of catalogSkills) exportSeedIds.add(sk.id);
-        } else if (config.prefetch === "discoverable") {
-          for (const { selection } of exportSelections) {
-            for (const sk of selection.discoverable) exportSeedIds.add(sk.id);
-          }
-          for (const sk of catalogSkills) {
-            if (sk.visibility === "always" || sk.visibility === "discoverable") {
-              exportSeedIds.add(sk.id);
-            }
-          }
-        }
-        const { closureIds, missingOrDisabled } = computeRequiresClosure(
-          exportSeedIds,
-          effectiveById,
-        );
-        const previouslyMaterializedIds = new Set(
-          currentCatalog.entries
-            .filter((e) => e.libraryId === libraryId && e.materializedPath)
-            .map((e) => e.skillId),
-        );
-
-        const deltaSkillIds = new Set([...delta.skills.map((s) => s.id), ...rywSkillSet]);
-        const skillWarnings = new Map<string, string[]>();
-        for (const [sid, badReqs] of missingOrDisabled) {
-          const skName = effectiveById.get(sid)?.name ?? sid;
-          const w = `Skill '${skName}' has disabled or missing Requires (${badReqs.join(", ")}); skipped without resurrecting.`;
-          warnings.push(w);
-          skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), w]);
-        }
-
-        const emitSyncProgress = (msg: string): void => {
-          if (process.env.NTN_SKILLS_TEST_ONLY === "1" || process.env.NTN_SKILLS_QUIET === "1") {
-            return;
-          }
-          process.stderr.write(`[ntn-skills] ${msg}\n`);
-        };
-
-        // Persist intermediate caches while keeping the previous watermark intact so an interrupted cold sync
-        // resumes instantly with 0 duplicate Notion body fetches on the next run.
-        const saveIntermediateCheckpoint = (
-          mainCacheSnapshot: LibrarySnapshotState["mainHashCache"],
-          fileCacheSnapshot: LibrarySnapshotState["fileBodyCache"],
-        ) =>
-          store
-            .writeCatalog({
-              version: 2,
-              updatedAt: currentCatalog.updatedAt || syncStartIso,
-              libraries: {
-                ...currentCatalog.libraries,
-                [libraryId]: {
-                  ...workingLibState,
-                  watermark: prevLib.watermark,
-                  lastSyncedAt: prevLib.lastSyncedAt,
-                  mainHashCache: { ...mainCacheSnapshot },
-                  fileBodyCache: { ...fileCacheSnapshot },
-                },
-              },
-              entries: currentCatalog.entries,
-            })
-            .pipe(Effect.catch(() => Effect.void));
-
-        const currentNowMs = options.nowMs ?? Date.now();
-        const hasPriorWatermark = Boolean(prevLib.watermark);
-        const bodyCheckTasks: Array<{ readonly sk: SkillRecord; readonly settled: boolean }> = [];
-        const staleMainCacheIds = new Set<string>();
-
-        for (const cachedSkillId of Object.keys(workingLibState.mainHashCache)) {
-          if (!effectiveById.has(cachedSkillId) && !mergedSkills[cachedSkillId]) {
-            staleMainCacheIds.add(cachedSkillId);
-          }
-        }
-
-        for (const sk of effectiveSkills) {
-          const cached = workingLibState.mainHashCache[sk.id];
-          const inCurrentDelta = deltaSkillIds.has(sk.id);
-          const isMinuteSettled =
-            maxServerMs - Date.parse(sk.lastEditedTime) >= 120_000 ||
-            currentNowMs - Date.parse(sk.lastEditedTime) >= 120_000;
-          const needsSettleRecheck = Boolean(cached && cached.settled !== true && isMinuteSettled);
-          const staleOrUnsettled =
-            !cached ||
-            cached.lastEditedTime !== sk.lastEditedTime ||
-            ((inCurrentDelta || isMinuteSettled) && cached.settled !== true);
-          const isHotOrDefault =
-            closureIds.has(sk.id) ||
-            sk.visibility === "always" ||
-            previouslyMaterializedIds.has(sk.id);
-
+      // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
+      // reconcile its exact active Files set so trashed File rows are evicted immediately across machines!
+      if (!isFull) {
+        for (const sk of delta.skills) {
           const prevSk = prevLib.skills[sk.id];
-          const metaUnchanged = Boolean(
+          if (prevSk && prevSk.revision !== sk.revision) {
+            const liveSkillFiles = yield* notion.getSkillFiles({
+              filesDs: binding.files_ds,
+              skillId: sk.id,
+            });
+            for (const [fid, fRec] of Object.entries(mergedFiles)) {
+              if (fRec.skillId === sk.id) delete mergedFiles[fid];
+            }
+            for (const lf of liveSkillFiles) mergedFiles[lf.id] = lf;
+          }
+        }
+      }
+
+      // Derive watermark strictly from Notion server-side `lastEditedTime` coordinates (eliminates client clock skew!)
+      let maxServerMs = prevLib.watermark ? Date.parse(prevLib.watermark) : 0;
+      if (isFull) maxServerMs = 0;
+      for (const item of [
+        ...Object.values(mergedSources),
+        ...Object.values(mergedSkills),
+        ...Object.values(mergedFiles),
+      ]) {
+        const t = Date.parse(item.lastEditedTime);
+        if (!Number.isNaN(t) && t > maxServerMs) maxServerMs = t;
+      }
+      const nextWatermark = maxServerMs > 0 ? new Date(maxServerMs).toISOString() : null;
+
+      const nextFileBodyCache = { ...prevLib.fileBodyCache };
+      for (const fId of rywFileSet) delete nextFileBodyCache[fId];
+      const nextMainHashCache = { ...prevLib.mainHashCache };
+      for (const skId of rywSkillSet) delete nextMainHashCache[skId];
+
+      let workingLibState: LibrarySnapshotState = {
+        watermark: nextWatermark,
+        lastSyncedAt: syncStartIso,
+        sources: mergedSources,
+        skills: mergedSkills,
+        files: mergedFiles,
+        mainHashCache: nextMainHashCache,
+        fileBodyCache: nextFileBodyCache,
+      };
+
+      const sourcesById = new Map(Object.entries(mergedSources));
+      const effectiveSkills = filterEffectiveSkills(Object.values(mergedSkills), sourcesById);
+      const effectiveById = new Map(effectiveSkills.map((s) => [s.id, s]));
+      const catalogSkills = filterCatalogSkills(effectiveSkills, config.profiles);
+
+      const filesBySkillId = new Map<string, FileRecord[]>();
+      for (const f of Object.values(mergedFiles)) {
+        const arr = filesBySkillId.get(f.skillId) ?? [];
+        arr.push(f);
+        filesBySkillId.set(f.skillId, arr);
+      }
+
+      // Refresh Notion main body cache for native / CustomMain=true skills whose lastEditedTime changed
+      // OR whose minute-bucket was not yet settled (`settled !== true` while still in overlap delta),
+      // closing the same-minute double-web-edit window without steady-state polling overhead!
+      const warnings: string[] = [...resolvedExports.warnings];
+      const exportSelections = resolvedExports.targets.map((resolved) => ({
+        resolved,
+        selection: resolveExportSelection({
+          allEffectiveSkills: effectiveSkills,
+          catalogSkills,
+          target: resolved.target,
+          bundles: resolved.bundles,
+        }),
+      }));
+
+      const exportSeedIds = new Set<string>();
+      for (const { resolved, selection } of exportSelections) {
+        if (selection.missingBundles.length > 0) {
+          warnings.push(
+            `Export target '${resolved.target.dir}' references unknown bundle(s): ${selection.missingBundles.join(", ")}.`,
+          );
+        }
+        if (selection.missingSkills.length > 0) {
+          warnings.push(
+            `Export target '${resolved.target.dir}' references unknown or disabled skill(s): ${selection.missingSkills.join(", ")}.`,
+          );
+        }
+        // Always materialize every explicitly or declaratively selected export skill (including manual / cross-profile skills)
+        for (const sk of selection.selected) exportSeedIds.add(sk.id);
+      }
+
+      if (config.prefetch === "all-profiles") {
+        for (const sk of catalogSkills) exportSeedIds.add(sk.id);
+      } else if (config.prefetch === "discoverable") {
+        for (const { selection } of exportSelections) {
+          for (const sk of selection.discoverable) exportSeedIds.add(sk.id);
+        }
+        for (const sk of catalogSkills) {
+          if (sk.visibility === "always" || sk.visibility === "discoverable") {
+            exportSeedIds.add(sk.id);
+          }
+        }
+      }
+      const { closureIds, missingOrDisabled } = computeRequiresClosure(
+        exportSeedIds,
+        effectiveById,
+      );
+      const previouslyMaterializedIds = new Set(
+        currentCatalog.entries
+          .filter((e) => e.libraryId === libraryId && e.materializedPath)
+          .map((e) => e.skillId),
+      );
+
+      const deltaSkillIds = new Set([...delta.skills.map((s) => s.id), ...rywSkillSet]);
+      const skillWarnings = new Map<string, string[]>();
+      for (const [sid, badReqs] of missingOrDisabled) {
+        const skName = effectiveById.get(sid)?.name ?? sid;
+        const w = `Skill '${skName}' has disabled or missing Requires (${badReqs.join(", ")}); skipped without resurrecting.`;
+        warnings.push(w);
+        skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), w]);
+      }
+
+      const emitSyncProgress = (msg: string): void => {
+        if (process.env.NTN_SKILLS_TEST_ONLY === "1" || process.env.NTN_SKILLS_QUIET === "1") {
+          return;
+        }
+        process.stderr.write(`[ntn-skills] ${msg}\n`);
+      };
+
+      // Persist intermediate caches while keeping the previous watermark intact so an interrupted cold sync
+      // resumes instantly with 0 duplicate Notion body fetches on the next run.
+      const saveIntermediateCheckpoint = (
+        mainCacheSnapshot: LibrarySnapshotState["mainHashCache"],
+        fileCacheSnapshot: LibrarySnapshotState["fileBodyCache"],
+      ) =>
+        isDryRun
+          ? Effect.void
+          : store
+              .writeCatalog({
+                version: 2,
+                updatedAt: currentCatalog.updatedAt || syncStartIso,
+                libraries: {
+                  ...currentCatalog.libraries,
+                  [libraryId]: {
+                    ...workingLibState,
+                    watermark: prevLib.watermark,
+                    lastSyncedAt: prevLib.lastSyncedAt,
+                    mainHashCache: { ...mainCacheSnapshot },
+                    fileBodyCache: { ...fileCacheSnapshot },
+                  },
+                },
+                entries: currentCatalog.entries,
+              })
+              .pipe(Effect.catch(() => Effect.void));
+
+      const currentNowMs = options.nowMs ?? Date.now();
+      const hasPriorWatermark = Boolean(prevLib.watermark);
+      const bodyCheckTasks: Array<{ readonly sk: SkillRecord; readonly settled: boolean }> = [];
+      const staleMainCacheIds = new Set<string>();
+
+      for (const cachedSkillId of Object.keys(workingLibState.mainHashCache)) {
+        if (!effectiveById.has(cachedSkillId) && !mergedSkills[cachedSkillId]) {
+          staleMainCacheIds.add(cachedSkillId);
+        }
+      }
+
+      for (const sk of effectiveSkills) {
+        const cached = workingLibState.mainHashCache[sk.id];
+        const inCurrentDelta = deltaSkillIds.has(sk.id);
+        const isMinuteSettled =
+          maxServerMs - Date.parse(sk.lastEditedTime) >= 120_000 ||
+          currentNowMs - Date.parse(sk.lastEditedTime) >= 120_000;
+        const needsSettleRecheck = Boolean(cached && cached.settled !== true && isMinuteSettled);
+        const staleOrUnsettled =
+          !cached ||
+          cached.lastEditedTime !== sk.lastEditedTime ||
+          ((inCurrentDelta || isMinuteSettled) && cached.settled !== true);
+        const isHotOrDefault =
+          closureIds.has(sk.id) ||
+          sk.visibility === "always" ||
+          previouslyMaterializedIds.has(sk.id);
+
+        const prevSk = prevLib.skills[sk.id];
+        const metaUnchanged = Boolean(
+          prevSk &&
+            prevSk.name === sk.name &&
+            prevSk.description === sk.description &&
+            prevSk.enabled === sk.enabled &&
+            prevSk.visibility === sk.visibility &&
+            prevSk.kind === sk.kind &&
+            prevSk.customMain === sk.customMain &&
+            prevSk.revision === sk.revision &&
+            prevSk.previewHash === sk.previewHash &&
+            prevSk.profiles.join("\u0000") === sk.profiles.join("\u0000") &&
+            prevSk.scenes.join("\u0000") === sk.scenes.join("\u0000") &&
+            prevSk.requiresIds.join("\u0000") === sk.requiresIds.join("\u0000"),
+        );
+        const suspectedWebEdit = Boolean(
+          metaUnchanged &&
             prevSk &&
-              prevSk.name === sk.name &&
-              prevSk.description === sk.description &&
-              prevSk.enabled === sk.enabled &&
-              prevSk.visibility === sk.visibility &&
-              prevSk.kind === sk.kind &&
-              prevSk.customMain === sk.customMain &&
-              prevSk.revision === sk.revision &&
-              prevSk.previewHash === sk.previewHash &&
-              prevSk.profiles.join("\u0000") === sk.profiles.join("\u0000") &&
-              prevSk.scenes.join("\u0000") === sk.scenes.join("\u0000") &&
-              prevSk.requiresIds.join("\u0000") === sk.requiresIds.join("\u0000"),
-          );
-          const suspectedWebEdit = Boolean(
-            metaUnchanged &&
-              prevSk &&
-              (prevSk.lastEditedTime !== sk.lastEditedTime || !isMinuteSettled),
-          );
-
-          if (!sk.originSourceId || sk.customMain) {
-            const needsBodyCheck =
-              staleOrUnsettled &&
-              (isHotOrDefault ||
-                needsSettleRecheck ||
-                (!isFull && hasPriorWatermark && inCurrentDelta));
-            if (needsBodyCheck) {
-              bodyCheckTasks.push({ sk, settled: isMinuteSettled });
-            }
-            continue;
-          }
-
-          // Upstream-backed preview skill (originSourceId != null && customMain === false):
-          // mainHashCache only exists to detect and track unconsumed web preview edits.
-          const previewContractChanged = Boolean(
-            prevSk &&
-              (prevSk.previewHash !== sk.previewHash || prevSk.customMain !== sk.customMain),
-          );
-          const cachedTimestampStale = Boolean(
-            cached && cached.lastEditedTime !== sk.lastEditedTime,
-          );
-          const cachedHadDrift = Boolean(
-            cached && sk.previewHash && cached.rawBodySha256 !== sk.previewHash,
-          );
-
-          if (!sk.previewHash) {
-            if (cached) staleMainCacheIds.add(sk.id);
-            continue;
-          }
-
-          if (previewContractChanged) {
-            // Programmatic update (upstream apply / reset-overlay / reattach) updated Preview Hash or Custom Main:
-            // evict stale cached body hash immediately instead of comparing an obsolete body against the new Preview Hash.
-            if (cached) staleMainCacheIds.add(sk.id);
-            continue;
-          }
-
-          const shouldRecheckExistingDrift = Boolean(
-            cachedHadDrift && (cachedTimestampStale || isFull),
-          );
-          const shouldDetectWebEdit = Boolean(
-            !isFull && hasPriorWatermark && inCurrentDelta && staleOrUnsettled && suspectedWebEdit,
-          );
-
-          if (shouldRecheckExistingDrift || needsSettleRecheck || shouldDetectWebEdit) {
-            bodyCheckTasks.push({ sk, settled: isMinuteSettled });
-          } else if (cachedTimestampStale) {
-            staleMainCacheIds.add(sk.id);
-          }
-        }
-
-        const mutableMainCache: Record<string, LibrarySnapshotState["mainHashCache"][string]> = {
-          ...workingLibState.mainHashCache,
-        };
-        const mutableFileBodyCache: Record<string, LibrarySnapshotState["fileBodyCache"][string]> =
-          { ...workingLibState.fileBodyCache };
-
-        let mainCacheEvicted = false;
-        for (const staleId of staleMainCacheIds) {
-          if (staleId in mutableMainCache) {
-            delete mutableMainCache[staleId];
-            mainCacheEvicted = true;
-          }
-        }
-        if (mainCacheEvicted) {
-          workingLibState = {
-            ...workingLibState,
-            mainHashCache: { ...mutableMainCache },
-          };
-        }
-
-        if (bodyCheckTasks.length > 0) {
-          if (bodyCheckTasks.length >= 20) {
-            emitSyncProgress(`Fetching ${bodyCheckTasks.length} Notion skill page(s)...`);
-          }
-          let fetchedBodies = 0;
-          yield* Effect.forEach(
-            bodyCheckTasks,
-            ({ sk, settled }) =>
-              Effect.gen(function* () {
-                const body = yield* notion.readSkillBody(sk.id, { skipPageMeta: true });
-                const rawHash = sha256Hex(body.rawMarkdown);
-                mutableMainCache[sk.id] = {
-                  lastEditedTime: sk.lastEditedTime,
-                  settled,
-                  rawBody: body.rawMarkdown,
-                  rawBodySha256: rawHash,
-                  upstreamFilesPageId: body.upstreamFilesPageId,
-                };
-                fetchedBodies++;
-                if (fetchedBodies % 30 === 0) {
-                  if (bodyCheckTasks.length >= 20) {
-                    emitSyncProgress(
-                      `Fetched ${fetchedBodies}/${bodyCheckTasks.length} Notion skill page(s)...`,
-                    );
-                  }
-                  yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
-                }
-              }),
-            { concurrency: 4 },
-          );
-          workingLibState = {
-            ...workingLibState,
-            mainHashCache: { ...mutableMainCache },
-          };
-          yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
-        }
-
-        for (const sk of effectiveSkills) {
-          if (sk.originSourceId && !sk.customMain && sk.previewHash) {
-            const cachedBody = workingLibState.mainHashCache[sk.id];
-            if (
-              cachedBody &&
-              cachedBody.lastEditedTime === sk.lastEditedTime &&
-              cachedBody.rawBodySha256 &&
-              cachedBody.rawBodySha256 !== sk.previewHash
-            ) {
-              const msg = `Skill '${sk.name}': 网页预览存在未进入消费的修改（Custom Main=false）；若要丢弃网页误改请执行 'ntn-skills reset-overlay "${sk.name}" SKILL.md'，若要正式接管请执行 'ntn-skills edit "${sk.name}"' 并 'push'（自动勾选 Custom Main=true）。`;
-              warnings.push(msg);
-              skillWarnings.set(sk.id, [...(skillWarnings.get(sk.id) ?? []), msg]);
-            }
-          }
-        }
-
-        // Resolve upstream head commits for sources missing pinnedCommit (reuse cached 40-hex commit on incremental sync unless full or source changed)
-        const deltaSourceIds = new Set([
-          ...delta.sources.map((s) => s.id),
-          ...(ryw?.sourceIds ?? []).map(normalizeUuid),
-        ]);
-        const cachedSourceCommits = new Map<string, string>();
-        if (!isFull) {
-          for (const ce of currentCatalog.entries) {
-            if (
-              ce.libraryId === libraryId &&
-              ce.originSourceId &&
-              ce.originPinnedCommit &&
-              /^[0-9a-f]{40}$/i.test(ce.originPinnedCommit) &&
-              !deltaSourceIds.has(ce.originSourceId)
-            ) {
-              cachedSourceCommits.set(ce.originSourceId, ce.originPinnedCommit);
-            }
-          }
-        }
-
-        const resolvedCommits = new Map<string, string>();
-        const failedSourceHeadErrors = new Map<string, string>();
-        for (const sk of effectiveSkills) {
-          if (!sk.originSourceId) continue;
-          const src = sourcesById.get(sk.originSourceId);
-          if (!src) continue;
-          if (src.pinnedCommit) {
-            resolvedCommits.set(src.id, src.pinnedCommit);
-          } else if (cachedSourceCommits.has(src.id)) {
-            resolvedCommits.set(src.id, cachedSourceCommits.get(src.id)!);
-          } else if (!resolvedCommits.has(src.id) && !failedSourceHeadErrors.has(src.id)) {
-            if (
-              closureIds.has(sk.id) ||
-              sk.visibility === "always" ||
-              (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
-              config.prefetch === "all-profiles"
-            ) {
-              const shaOrErr = yield* upstream
-                .resolveHeadCommit(src.repoUrl, src.ref)
-                .pipe(Effect.result);
-              if (shaOrErr._tag === "Success") {
-                resolvedCommits.set(src.id, shaOrErr.success);
-              } else {
-                failedSourceHeadErrors.set(src.id, shaOrErr.failure.message);
-                resolvedCommits.set(src.id, `ref:${src.ref}`);
-              }
-            } else {
-              resolvedCommits.set(src.id, `ref:${src.ref}`);
-            }
-          }
-        }
-
-        // Compute deterministic effectiveRev (memoized with cycle guard over Requires)
-        const revMemo = new Map<string, string>();
-        const visiting = new Set<string>();
-        const getEffectiveRevFor = (skillId: string): string => {
-          if (revMemo.has(skillId)) return revMemo.get(skillId)!;
-          const sk = effectiveById.get(skillId);
-          if (!sk || visiting.has(skillId)) return sha256Hex(`missing-or-cycle:${skillId}`);
-          visiting.add(skillId);
-
-          const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
-          const commitId = src
-            ? (resolvedCommits.get(src.id) ?? (src.pinnedCommit || `ref:${src.ref}`))
-            : null;
-          const subDigest = src ? extractSubtreeDigestFromRevision(sk.revision) : null;
-          const baseIdentity = src ? (subDigest ? `sub:${subDigest}` : commitId) : null;
-          const mainIdentity =
-            !src || sk.customMain
-              ? (workingLibState.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
-              : `upstream:${baseIdentity}:${sk.sourcePath}`;
-
-          const overlays = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
-            path: ov.path,
-            status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
-            contentIdentity: ov.sha256 || ov.externalUrl || ov.lastEditedTime,
-            executable: ov.executable,
-          }));
-
-          const reqRevs = sk.requiresIds
-            .filter((rid) => effectiveById.has(rid))
-            .map((rid) => ({ skillId: rid, effectiveRev: getEffectiveRevFor(rid) }));
-
-          visiting.delete(skillId);
-          const rev = computeEffectiveRev({
-            originPinnedCommit: baseIdentity,
-            sourcePath: sk.sourcePath,
-            customMain: sk.customMain,
-            name: sk.name,
-            description: sk.description,
-            mainContentIdentity: mainIdentity,
-            overlays,
-            requiresRevs: reqRevs,
-          });
-          revMemo.set(skillId, rev);
-          return rev;
-        };
-
-        const prevEntryById = new Map(
-          currentCatalog.entries
-            .filter((e) => e.libraryId === libraryId)
-            .map((e) => [e.skillId, e]),
+            (prevSk.lastEditedTime !== sk.lastEditedTime || !isMinuteSettled),
         );
 
-        const materializedPaths = new Map<string, string>();
-        let materializedCount = 0;
-        const closureList = [...closureIds];
-        const coldCandidates = closureList.filter((sid) => {
-          const prev = prevEntryById.get(sid);
-          return !prev?.materializedPath || prev.effectiveRev !== getEffectiveRevFor(sid);
-        });
-        if (coldCandidates.length >= 5) {
-          emitSyncProgress(`Materializing ${coldCandidates.length} updated skill snapshot(s)...`);
+        if (!sk.originSourceId || sk.customMain) {
+          const needsBodyCheck =
+            staleOrUnsettled &&
+            (isHotOrDefault ||
+              needsSettleRecheck ||
+              (!isFull && hasPriorWatermark && inCurrentDelta));
+          if (needsBodyCheck) {
+            bodyCheckTasks.push({ sk, settled: isMinuteSettled });
+          }
+          continue;
         }
-        let finishedColdMat = 0;
 
+        // Upstream-backed preview skill (originSourceId != null && customMain === false):
+        // mainHashCache only exists to detect and track unconsumed web preview edits.
+        const previewContractChanged = Boolean(
+          prevSk && (prevSk.previewHash !== sk.previewHash || prevSk.customMain !== sk.customMain),
+        );
+        const cachedTimestampStale = Boolean(cached && cached.lastEditedTime !== sk.lastEditedTime);
+        const cachedHadDrift = Boolean(
+          cached && sk.previewHash && cached.rawBodySha256 !== sk.previewHash,
+        );
+
+        if (!sk.previewHash) {
+          if (cached) staleMainCacheIds.add(sk.id);
+          continue;
+        }
+
+        if (previewContractChanged) {
+          // Programmatic update (upstream apply / reset-overlay / reattach) updated Preview Hash or Custom Main:
+          // evict stale cached body hash immediately instead of comparing an obsolete body against the new Preview Hash.
+          if (cached) staleMainCacheIds.add(sk.id);
+          continue;
+        }
+
+        const shouldRecheckExistingDrift = Boolean(
+          cachedHadDrift && (cachedTimestampStale || isFull),
+        );
+        const shouldDetectWebEdit = Boolean(
+          !isFull && hasPriorWatermark && inCurrentDelta && staleOrUnsettled && suspectedWebEdit,
+        );
+
+        if (shouldRecheckExistingDrift || needsSettleRecheck || shouldDetectWebEdit) {
+          bodyCheckTasks.push({ sk, settled: isMinuteSettled });
+        } else if (cachedTimestampStale) {
+          staleMainCacheIds.add(sk.id);
+        }
+      }
+
+      const mutableMainCache: Record<string, LibrarySnapshotState["mainHashCache"][string]> = {
+        ...workingLibState.mainHashCache,
+      };
+      const mutableFileBodyCache: Record<string, LibrarySnapshotState["fileBodyCache"][string]> = {
+        ...workingLibState.fileBodyCache,
+      };
+
+      let mainCacheEvicted = false;
+      for (const staleId of staleMainCacheIds) {
+        if (staleId in mutableMainCache) {
+          delete mutableMainCache[staleId];
+          mainCacheEvicted = true;
+        }
+      }
+      if (mainCacheEvicted) {
+        workingLibState = {
+          ...workingLibState,
+          mainHashCache: { ...mutableMainCache },
+        };
+      }
+
+      if (bodyCheckTasks.length > 0) {
+        if (bodyCheckTasks.length >= 20) {
+          emitSyncProgress(`Fetching ${bodyCheckTasks.length} Notion skill page(s)...`);
+        }
+        let fetchedBodies = 0;
         yield* Effect.forEach(
-          closureList,
-          (sid) =>
+          bodyCheckTasks,
+          ({ sk, settled }) =>
             Effect.gen(function* () {
-              const sk = effectiveById.get(sid)!;
-              const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
-
-              if (src && failedSourceHeadErrors.has(src.id)) {
-                const errText = failedSourceHeadErrors.get(src.id)!;
-                const warnMsg = `Skill '${sk.name}' skipped materialization due to unreachable upstream '${src.name}': ${errText}`;
-                warnings.push(warnMsg);
-                skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
-                const fallbackPath = prevEntryById.get(sid)?.materializedPath;
-                if (fallbackPath) {
-                  const exists = yield* Effect.tryPromise(() =>
-                    fsp
-                      .stat(fallbackPath)
-                      .then((s) => s.isDirectory())
-                      .catch(() => false),
-                  ).pipe(Effect.catch(() => Effect.succeed(false)));
-                  if (exists) materializedPaths.set(sid, fallbackPath);
+              const body = yield* notion.readSkillBody(sk.id, { skipPageMeta: true });
+              const rawHash = sha256Hex(body.rawMarkdown);
+              mutableMainCache[sk.id] = {
+                lastEditedTime: sk.lastEditedTime,
+                settled,
+                rawBody: body.rawMarkdown,
+                rawBodySha256: rawHash,
+                upstreamFilesPageId: body.upstreamFilesPageId,
+              };
+              fetchedBodies++;
+              if (fetchedBodies % 30 === 0) {
+                if (bodyCheckTasks.length >= 20) {
+                  emitSyncProgress(
+                    `Fetched ${fetchedBodies}/${bodyCheckTasks.length} Notion skill page(s)...`,
+                  );
                 }
-                return;
-              }
-
-              if (
-                src &&
-                !src.pinnedCommit &&
-                (resolvedCommits.get(src.id) ?? "").startsWith("ref:")
-              ) {
-                const headRes = yield* upstream
-                  .resolveHeadCommit(src.repoUrl, src.ref)
-                  .pipe(Effect.result);
-                if (headRes._tag === "Failure") {
-                  const warnMsg = `Skill '${sk.name}' skipped materialization due to unreachable upstream '${src.name}': ${headRes.failure.message}`;
-                  warnings.push(warnMsg);
-                  skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
-                  return;
-                }
-                resolvedCommits.set(src.id, headRes.success);
-                revMemo.delete(sid);
-              }
-
-              const rev = getEffectiveRevFor(sid);
-              const matRes = yield* materializeOneSkill({
-                libraryId,
-                libState: workingLibState,
-                skill: sk,
-                source: src
-                  ? {
-                      ...src,
-                      pinnedCommit: src.pinnedCommit || (resolvedCommits.get(src.id) ?? ""),
-                    }
-                  : null,
-                overlayFiles: filesBySkillId.get(sid) ?? [],
-                effectiveRev: rev,
-              }).pipe(
-                Effect.map((ok) => ({ ok: true as const, value: ok })),
-                Effect.catchTag("UpstreamError", (err) =>
-                  Effect.succeed({ ok: false as const, err }),
-                ),
-              );
-
-              if (!matRes.ok) {
-                const warnMsg = `Skill '${sk.name}' skipped materialization due to upstream fetch error: ${matRes.err.message}`;
-                warnings.push(warnMsg);
-                skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
-                const fallbackPath = prevEntryById.get(sid)?.materializedPath;
-                if (fallbackPath) {
-                  const exists = yield* Effect.tryPromise(() =>
-                    fsp
-                      .stat(fallbackPath)
-                      .then((s) => s.isDirectory())
-                      .catch(() => false),
-                  ).pipe(Effect.catch(() => Effect.succeed(false)));
-                  if (exists) materializedPaths.set(sid, fallbackPath);
-                }
-                return;
-              }
-
-              const mat = matRes.value;
-              const mEntry = mat.updatedLibState.mainHashCache[sid];
-              if (mEntry) mutableMainCache[sid] = mEntry;
-              for (const ov of filesBySkillId.get(sid) ?? []) {
-                const fEntry = mat.updatedLibState.fileBodyCache[ov.id];
-                if (fEntry) mutableFileBodyCache[ov.id] = fEntry;
-              }
-              materializedPaths.set(sid, mat.storeDir);
-              materializedCount++;
-              if (!mat.hotHit) {
-                finishedColdMat++;
-                if (finishedColdMat % 25 === 0) {
-                  if (coldCandidates.length >= 5) {
-                    emitSyncProgress(
-                      `Materialized ${finishedColdMat}/${coldCandidates.length} updated skill snapshot(s)...`,
-                    );
-                  }
-                  yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
-                }
+                yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
               }
             }),
           { concurrency: 4 },
         );
-
         workingLibState = {
           ...workingLibState,
           mainHashCache: { ...mutableMainCache },
-          fileBodyCache: { ...mutableFileBodyCache },
         };
+        yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
+      }
 
-        const buildCatalogEntryForSkill = (sk: SkillRecord) =>
-          Effect.gen(function* () {
-            const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
-            const rev = getEffectiveRevFor(sk.id);
-            let matPath = materializedPaths.get(sk.id) ?? null;
-            if (!matPath) {
-              const prevEntry = prevEntryById.get(sk.id);
-              if (prevEntry?.effectiveRev === rev && prevEntry.materializedPath) {
-                const ok = yield* store.hasVerifiedStorePackage(libraryId, sk.id, rev);
-                if (ok) matPath = prevEntry.materializedPath;
-              }
-            }
-
-            return {
-              libraryId,
-              skillId: sk.id,
-              name: sk.name,
-              description: sk.description,
-              enabled: sk.enabled,
-              visibility: sk.visibility,
-              kind: sk.kind,
-              profiles: [...sk.profiles],
-              scenes: [...sk.scenes],
-              requiresIds: [...sk.requiresIds],
-              originSourceId: src?.id ?? null,
-              originRepoUrl: src?.repoUrl ?? null,
-              originRef: src?.ref ?? null,
-              originPinnedCommit: src
-                ? src.pinnedCommit || (resolvedCommits.get(src.id) ?? null)
-                : null,
-              sourcePath: sk.sourcePath,
-              customMain: sk.customMain,
-              revision: sk.revision,
-              previewHash: sk.previewHash,
-              effectiveRev: rev,
-              materializedPath: matPath,
-              warnings: skillWarnings.get(sk.id) ?? [],
-              overlays: normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
-                id: ov.id,
-                path: ov.path,
-                status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
-                externalUrl: ov.externalUrl,
-                sha256: ov.sha256,
-                executable: ov.executable,
-                lastEditedTime: ov.lastEditedTime,
-              })),
-              lastEditedTime: sk.lastEditedTime,
-            } satisfies CatalogEntry;
-          });
-
-        const nextLibEntries: CatalogEntry[] = [];
-        for (const sk of catalogSkills) {
-          nextLibEntries.push(yield* buildCatalogEntryForSkill(sk));
-        }
-        nextLibEntries.sort((a, b) => a.name.localeCompare(b.name));
-
-        // Publish configured exports (attribute-filtered targets and explicit whitelist/spec targets)
-        const entryMapById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
-        const exportEntryMapById = new Map(entryMapById);
-        for (const { selection } of exportSelections) {
-          for (const sk of selection.selected) {
-            if (!exportEntryMapById.has(sk.id)) {
-              exportEntryMapById.set(sk.id, yield* buildCatalogEntryForSkill(sk));
-            }
+      for (const sk of effectiveSkills) {
+        if (sk.originSourceId && !sk.customMain && sk.previewHash) {
+          const cachedBody = workingLibState.mainHashCache[sk.id];
+          if (
+            cachedBody &&
+            cachedBody.lastEditedTime === sk.lastEditedTime &&
+            cachedBody.rawBodySha256 &&
+            cachedBody.rawBodySha256 !== sk.previewHash
+          ) {
+            const msg = `Skill '${sk.name}': 网页预览存在未进入消费的修改（Custom Main=false）；若要丢弃网页误改请执行 'ntn-skills reset-overlay "${sk.name}" SKILL.md'，若要正式接管请执行 'ntn-skills edit "${sk.name}"' 并 'push'（自动勾选 Custom Main=true）。`;
+            warnings.push(msg);
+            skillWarnings.set(sk.id, [...(skillWarnings.get(sk.id) ?? []), msg]);
           }
         }
+      }
 
-        const protectedDirs = new Set<string>();
-        for (const e of exportEntryMapById.values()) {
-          if (e.materializedPath) protectedDirs.add(e.materializedPath);
+      // Resolve upstream head commits for sources missing pinnedCommit (reuse cached 40-hex commit on incremental sync unless full or source changed)
+      const deltaSourceIds = new Set([
+        ...delta.sources.map((s) => s.id),
+        ...(ryw?.sourceIds ?? []).map(normalizeUuid),
+      ]);
+      const cachedSourceCommits = new Map<string, string>();
+      if (!isFull) {
+        for (const ce of currentCatalog.entries) {
+          if (
+            ce.libraryId === libraryId &&
+            ce.originSourceId &&
+            ce.originPinnedCommit &&
+            /^[0-9a-f]{40}$/i.test(ce.originPinnedCommit) &&
+            !deltaSourceIds.has(ce.originSourceId)
+          ) {
+            cachedSourceCommits.set(ce.originSourceId, ce.originPinnedCommit);
+          }
         }
+      }
 
-        const manifestExports: Array<{
-          dir: string;
-          mode: ExportMode;
-          routerSkill: string | null;
-        }> = [];
-        const preparedExports: Array<{
-          readonly target: ExportTarget;
-          readonly finalExportEntries: ReadonlyArray<CatalogEntry>;
-        }> = [];
+      const resolvedCommits = new Map<string, string>();
+      const failedSourceHeadErrors = new Map<string, string>();
+      for (const sk of effectiveSkills) {
+        if (!sk.originSourceId) continue;
+        const src = sourcesById.get(sk.originSourceId);
+        if (!src) continue;
+        if (src.pinnedCommit) {
+          resolvedCommits.set(src.id, src.pinnedCommit);
+        } else if (cachedSourceCommits.has(src.id)) {
+          resolvedCommits.set(src.id, cachedSourceCommits.get(src.id)!);
+        } else if (!resolvedCommits.has(src.id) && !failedSourceHeadErrors.has(src.id)) {
+          if (
+            closureIds.has(sk.id) ||
+            sk.visibility === "always" ||
+            (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
+            config.prefetch === "all-profiles"
+          ) {
+            const shaOrErr = yield* upstream
+              .resolveHeadCommit(src.repoUrl, src.ref)
+              .pipe(Effect.result);
+            if (shaOrErr._tag === "Success") {
+              resolvedCommits.set(src.id, shaOrErr.success);
+            } else {
+              failedSourceHeadErrors.set(src.id, shaOrErr.failure.message);
+              resolvedCommits.set(src.id, `ref:${src.ref}`);
+            }
+          } else {
+            resolvedCommits.set(src.id, `ref:${src.ref}`);
+          }
+        }
+      }
 
-        for (const { resolved, selection } of exportSelections) {
-          const exp = resolved.target;
-          const selectedEntries = selection.selected
-            .map((s) => exportEntryMapById.get(s.id))
-            .filter((e): e is CatalogEntry => Boolean(e?.materializedPath));
+      // Compute deterministic effectiveRev (memoized with cycle guard over Requires)
+      const revMemo = new Map<string, string>();
+      const visiting = new Set<string>();
+      const getEffectiveRevFor = (skillId: string): string => {
+        if (revMemo.has(skillId)) return revMemo.get(skillId)!;
+        const sk = effectiveById.get(skillId);
+        if (!sk || visiting.has(skillId)) return sha256Hex(`missing-or-cycle:${skillId}`);
+        visiting.add(skillId);
 
-          const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
-          const discoverableEntries = selection.discoverable
-            .map((s) => exportEntryMapById.get(s.id))
-            .filter(
-              (e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()),
+        const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+        const commitId = src
+          ? (resolvedCommits.get(src.id) ?? (src.pinnedCommit || `ref:${src.ref}`))
+          : null;
+        const subDigest = src ? extractSubtreeDigestFromRevision(sk.revision) : null;
+        const baseIdentity = src ? (subDigest ? `sub:${subDigest}` : commitId) : null;
+        const mainIdentity =
+          !src || sk.customMain
+            ? (workingLibState.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
+            : `upstream:${baseIdentity}:${sk.sourcePath}`;
+
+        const overlays = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
+          path: ov.path,
+          status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+          contentIdentity: ov.sha256 || ov.externalUrl || ov.lastEditedTime,
+          executable: ov.executable,
+        }));
+
+        const reqRevs = sk.requiresIds
+          .filter((rid) => effectiveById.has(rid))
+          .map((rid) => ({ skillId: rid, effectiveRev: getEffectiveRevFor(rid) }));
+
+        visiting.delete(skillId);
+        const rev = computeEffectiveRev({
+          originPinnedCommit: baseIdentity,
+          sourcePath: sk.sourcePath,
+          customMain: sk.customMain,
+          name: sk.name,
+          description: sk.description,
+          mainContentIdentity: mainIdentity,
+          overlays,
+          requiresRevs: reqRevs,
+        });
+        revMemo.set(skillId, rev);
+        return rev;
+      };
+
+      const prevEntryById = new Map(
+        currentCatalog.entries.filter((e) => e.libraryId === libraryId).map((e) => [e.skillId, e]),
+      );
+
+      const materializedPaths = new Map<string, string>();
+      let materializedCount = 0;
+      const plannedMaterializations: string[] = [];
+      const closureList = [...closureIds];
+      const coldCandidates = closureList.filter((sid) => {
+        const prev = prevEntryById.get(sid);
+        return !prev?.materializedPath || prev.effectiveRev !== getEffectiveRevFor(sid);
+      });
+      if (!isDryRun && coldCandidates.length >= 5) {
+        emitSyncProgress(`Materializing ${coldCandidates.length} updated skill snapshot(s)...`);
+      }
+      let finishedColdMat = 0;
+
+      yield* Effect.forEach(
+        closureList,
+        (sid) =>
+          Effect.gen(function* () {
+            const sk = effectiveById.get(sid)!;
+            const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+
+            if (src && failedSourceHeadErrors.has(src.id)) {
+              const errText = failedSourceHeadErrors.get(src.id)!;
+              const warnMsg = `Skill '${sk.name}' skipped materialization due to unreachable upstream '${src.name}': ${errText}`;
+              warnings.push(warnMsg);
+              skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
+              const fallbackPath = prevEntryById.get(sid)?.materializedPath;
+              if (fallbackPath) {
+                const exists = yield* Effect.tryPromise(() =>
+                  fsp
+                    .stat(fallbackPath)
+                    .then((s) => s.isDirectory())
+                    .catch(() => false),
+                ).pipe(Effect.catch(() => Effect.succeed(false)));
+                if (exists) materializedPaths.set(sid, fallbackPath);
+              }
+              return;
+            }
+
+            if (
+              src &&
+              !src.pinnedCommit &&
+              (resolvedCommits.get(src.id) ?? "").startsWith("ref:")
+            ) {
+              const headRes = yield* upstream
+                .resolveHeadCommit(src.repoUrl, src.ref)
+                .pipe(Effect.result);
+              if (headRes._tag === "Failure") {
+                const warnMsg = `Skill '${sk.name}' skipped materialization due to unreachable upstream '${src.name}': ${headRes.failure.message}`;
+                warnings.push(warnMsg);
+                skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
+                return;
+              }
+              resolvedCommits.set(src.id, headRes.success);
+              revMemo.delete(sid);
+            }
+
+            const rev = getEffectiveRevFor(sid);
+            if (isDryRun) {
+              const alreadyReady = yield* store.hasVerifiedStorePackage(libraryId, sid, rev);
+              const expectedDir = store.getStoreSkillDir(libraryId, sid, rev);
+              if (alreadyReady) {
+                const real = yield* Effect.tryPromise(() =>
+                  fsp.realpath(expectedDir).catch(() => expectedDir),
+                ).pipe(Effect.catch(() => Effect.succeed(expectedDir)));
+                materializedPaths.set(sid, real);
+              } else {
+                plannedMaterializations.push(sk.name);
+                materializedPaths.set(sid, expectedDir);
+              }
+              return;
+            }
+
+            const matRes = yield* materializeOneSkill({
+              libraryId,
+              libState: workingLibState,
+              skill: sk,
+              source: src
+                ? {
+                    ...src,
+                    pinnedCommit: src.pinnedCommit || (resolvedCommits.get(src.id) ?? ""),
+                  }
+                : null,
+              overlayFiles: filesBySkillId.get(sid) ?? [],
+              effectiveRev: rev,
+            }).pipe(
+              Effect.map((ok) => ({ ok: true as const, value: ok })),
+              Effect.catchTag("UpstreamError", (err) =>
+                Effect.succeed({ ok: false as const, err }),
+              ),
             );
 
-          let routerEntry: CatalogEntry | null = null;
-          const routerName = (exp.router?.name ?? "skill-catalog").trim() || "skill-catalog";
-          if (
-            selection.resolvedRouterEnabled &&
-            discoverableEntries.length > 0 &&
-            !directNameSet.has(routerName.toLowerCase())
-          ) {
-            const synth = synthesizeSkillCatalogPackage({
-              routerName,
-              discoverableEntries,
-              allEntriesById: exportEntryMapById,
-              byNameRoot: store.paths.byNameRoot,
-            });
-            const routerSkillId = `_router-${routerName}`;
-            const routerStoreDir = yield* store.publishImmutablePackage({
-              libraryId,
-              skillId: routerSkillId,
-              effectiveRev: synth.effectiveRev,
-              files: synth.files,
-            });
-            protectedDirs.add(routerStoreDir);
-            routerEntry = {
-              libraryId,
-              skillId: routerSkillId,
-              name: routerName,
-              description: `Auto-generated local catalog of ${discoverableEntries.length} discoverable skills`,
-              enabled: true,
-              visibility: "always",
-              kind: "router",
-              profiles: exp.profiles ? [...exp.profiles] : ["default"],
-              scenes: [],
-              requiresIds: [],
-              originSourceId: null,
-              originRepoUrl: null,
-              originRef: null,
-              originPinnedCommit: null,
-              sourcePath: "",
-              customMain: false,
-              revision: synth.effectiveRev.slice(0, 12),
-              previewHash: "",
-              effectiveRev: synth.effectiveRev,
-              materializedPath: routerStoreDir,
-              warnings: [],
-              overlays: [],
-              lastEditedTime: syncStartIso,
-            };
+            if (!matRes.ok) {
+              const warnMsg = `Skill '${sk.name}' skipped materialization due to upstream fetch error: ${matRes.err.message}`;
+              warnings.push(warnMsg);
+              skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), warnMsg]);
+              const fallbackPath = prevEntryById.get(sid)?.materializedPath;
+              if (fallbackPath) {
+                const exists = yield* Effect.tryPromise(() =>
+                  fsp
+                    .stat(fallbackPath)
+                    .then((s) => s.isDirectory())
+                    .catch(() => false),
+                ).pipe(Effect.catch(() => Effect.succeed(false)));
+                if (exists) materializedPaths.set(sid, fallbackPath);
+              }
+              return;
+            }
+
+            const mat = matRes.value;
+            const mEntry = mat.updatedLibState.mainHashCache[sid];
+            if (mEntry) mutableMainCache[sid] = mEntry;
+            for (const ov of filesBySkillId.get(sid) ?? []) {
+              const fEntry = mat.updatedLibState.fileBodyCache[ov.id];
+              if (fEntry) mutableFileBodyCache[ov.id] = fEntry;
+            }
+            materializedPaths.set(sid, mat.storeDir);
+            materializedCount++;
+            if (!mat.hotHit) {
+              finishedColdMat++;
+              if (finishedColdMat % 25 === 0) {
+                if (coldCandidates.length >= 5) {
+                  emitSyncProgress(
+                    `Materialized ${finishedColdMat}/${coldCandidates.length} updated skill snapshot(s)...`,
+                  );
+                }
+                yield* saveIntermediateCheckpoint(mutableMainCache, mutableFileBodyCache);
+              }
+            }
+          }),
+        { concurrency: 4 },
+      );
+
+      workingLibState = {
+        ...workingLibState,
+        mainHashCache: { ...mutableMainCache },
+        fileBodyCache: { ...mutableFileBodyCache },
+      };
+
+      const buildCatalogEntryForSkill = (sk: SkillRecord) =>
+        Effect.gen(function* () {
+          const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+          const rev = getEffectiveRevFor(sk.id);
+          let matPath = materializedPaths.get(sk.id) ?? null;
+          if (!matPath) {
+            const prevEntry = prevEntryById.get(sk.id);
+            if (prevEntry?.effectiveRev === rev && prevEntry.materializedPath) {
+              const ok = yield* store.hasVerifiedStorePackage(libraryId, sk.id, rev);
+              if (ok) matPath = prevEntry.materializedPath;
+            }
           }
 
-          const finalExportEntries = routerEntry
-            ? [...selectedEntries, routerEntry]
-            : selectedEntries;
-          preparedExports.push({ target: exp, finalExportEntries });
-          manifestExports.push({
-            dir: exp.dir,
-            mode: exp.mode,
-            routerSkill: routerEntry ? routerName : null,
+          return {
+            libraryId,
+            skillId: sk.id,
+            name: sk.name,
+            description: sk.description,
+            enabled: sk.enabled,
+            visibility: sk.visibility,
+            kind: sk.kind,
+            profiles: [...sk.profiles],
+            scenes: [...sk.scenes],
+            requiresIds: [...sk.requiresIds],
+            originSourceId: src?.id ?? null,
+            originRepoUrl: src?.repoUrl ?? null,
+            originRef: src?.ref ?? null,
+            originPinnedCommit: src
+              ? src.pinnedCommit || (resolvedCommits.get(src.id) ?? null)
+              : null,
+            sourcePath: sk.sourcePath,
+            customMain: sk.customMain,
+            revision: sk.revision,
+            previewHash: sk.previewHash,
+            effectiveRev: rev,
+            materializedPath: matPath,
+            warnings: skillWarnings.get(sk.id) ?? [],
+            overlays: normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
+              id: ov.id,
+              path: ov.path,
+              status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+              externalUrl: ov.externalUrl,
+              sha256: ov.sha256,
+              executable: ov.executable,
+              lastEditedTime: ov.lastEditedTime,
+            })),
+            lastEditedTime: sk.lastEditedTime,
+          } satisfies CatalogEntry;
+        });
+
+      const nextLibEntries: CatalogEntry[] = [];
+      for (const sk of catalogSkills) {
+        nextLibEntries.push(yield* buildCatalogEntryForSkill(sk));
+      }
+      nextLibEntries.sort((a, b) => a.name.localeCompare(b.name));
+
+      // Publish configured exports (attribute-filtered targets and explicit whitelist/spec targets)
+      const entryMapById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
+      const exportEntryMapById = new Map(entryMapById);
+      for (const { selection } of exportSelections) {
+        for (const sk of selection.selected) {
+          if (!exportEntryMapById.has(sk.id)) {
+            exportEntryMapById.set(sk.id, yield* buildCatalogEntryForSkill(sk));
+          }
+        }
+      }
+
+      const protectedDirs = new Set<string>();
+      for (const e of exportEntryMapById.values()) {
+        if (e.materializedPath) protectedDirs.add(e.materializedPath);
+      }
+
+      const manifestExports: Array<{
+        dir: string;
+        mode: ExportMode;
+        routerSkill: string | null;
+      }> = [];
+      const preparedExports: Array<{
+        readonly target: ExportTarget;
+        readonly finalExportEntries: ReadonlyArray<CatalogEntry>;
+        readonly routerSkill: string | null;
+      }> = [];
+
+      for (const { resolved, selection } of exportSelections) {
+        const exp = resolved.target;
+        const selectedEntries = selection.selected
+          .map((s) => exportEntryMapById.get(s.id))
+          .filter((e): e is CatalogEntry => Boolean(e?.materializedPath));
+
+        const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
+        const discoverableEntries = selection.discoverable
+          .map((s) => exportEntryMapById.get(s.id))
+          .filter(
+            (e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()),
+          );
+
+        let routerEntry: CatalogEntry | null = null;
+        const routerName = (exp.router?.name ?? "skill-catalog").trim() || "skill-catalog";
+        if (
+          selection.resolvedRouterEnabled &&
+          discoverableEntries.length > 0 &&
+          !directNameSet.has(routerName.toLowerCase())
+        ) {
+          const synth = synthesizeSkillCatalogPackage({
+            routerName,
+            discoverableEntries,
+            allEntriesById: exportEntryMapById,
+            byNameRoot: store.paths.byNameRoot,
           });
+          const routerSkillId = `_router-${routerName}`;
+          const routerStoreDir = isDryRun
+            ? store.getStoreSkillDir(libraryId, routerSkillId, synth.effectiveRev)
+            : yield* store.publishImmutablePackage({
+                libraryId,
+                skillId: routerSkillId,
+                effectiveRev: synth.effectiveRev,
+                files: synth.files,
+              });
+          protectedDirs.add(routerStoreDir);
+          routerEntry = {
+            libraryId,
+            skillId: routerSkillId,
+            name: routerName,
+            description: `Auto-generated local catalog of ${discoverableEntries.length} discoverable skills`,
+            enabled: true,
+            visibility: "always",
+            kind: "router",
+            profiles: exp.profiles ? [...exp.profiles] : ["default"],
+            scenes: [],
+            requiresIds: [],
+            originSourceId: null,
+            originRepoUrl: null,
+            originRef: null,
+            originPinnedCommit: null,
+            sourcePath: "",
+            customMain: false,
+            revision: synth.effectiveRev.slice(0, 12),
+            previewHash: "",
+            effectiveRev: synth.effectiveRev,
+            materializedPath: routerStoreDir,
+            warnings: [],
+            overlays: [],
+            lastEditedTime: syncStartIso,
+          };
         }
 
-        // Commit core local state (manifest.json, catalog.json, by-name/) BEFORE publishing export targets
-        // so MCP skill_find/skill_load and Pi $skill stay fresh even if an export directory has conflicts or I/O errors!
-        const manifestDoc: SkillManifestDocument = {
-          schemaVersion: 2,
-          generatedAt: syncStartIso,
-          libraryId,
-          counts: {
-            total: nextLibEntries.length,
-            always: nextLibEntries.filter((e) => e.visibility === "always").length,
-            discoverable: nextLibEntries.filter((e) => e.visibility === "discoverable").length,
-            manual: nextLibEntries.filter((e) => e.visibility === "manual").length,
-            routers: nextLibEntries.filter((e) => e.kind === "router").length,
-          },
-          exports: manifestExports,
-          skills: nextLibEntries.map((e) => ({
-            id: e.skillId,
-            name: e.name,
-            description: e.description,
-            visibility: e.visibility,
-            kind: e.kind,
-            scenes: e.scenes,
-            profiles: e.profiles,
-            requires: e.requiresIds
-              .map((rid) => entryMapById.get(rid)?.name)
-              .filter((n): n is string => Boolean(n)),
-            effectiveRev: e.effectiveRev,
-            materializedPath: e.materializedPath,
-            originRepoUrl: e.originRepoUrl,
-            originCommit: e.originPinnedCommit,
-            sourcePath: e.sourcePath,
-          })),
-        };
+        const finalExportEntries = routerEntry
+          ? [...selectedEntries, routerEntry]
+          : selectedEntries;
+        preparedExports.push({
+          target: exp,
+          finalExportEntries,
+          routerSkill: routerEntry ? routerName : null,
+        });
+        manifestExports.push({
+          dir: exp.dir,
+          mode: exp.mode,
+          routerSkill: routerEntry ? routerName : null,
+        });
+      }
+
+      // Commit core local state (manifest.json, catalog.json, by-name/) BEFORE publishing export targets
+      // so MCP skill_find/skill_load and Pi $skill stay fresh even if an export directory has conflicts or I/O errors!
+      const manifestDoc: SkillManifestDocument = {
+        schemaVersion: 2,
+        generatedAt: syncStartIso,
+        libraryId,
+        counts: {
+          total: nextLibEntries.length,
+          always: nextLibEntries.filter((e) => e.visibility === "always").length,
+          discoverable: nextLibEntries.filter((e) => e.visibility === "discoverable").length,
+          manual: nextLibEntries.filter((e) => e.visibility === "manual").length,
+          routers: nextLibEntries.filter((e) => e.kind === "router").length,
+        },
+        exports: manifestExports,
+        skills: nextLibEntries.map((e) => ({
+          id: e.skillId,
+          name: e.name,
+          description: e.description,
+          visibility: e.visibility,
+          kind: e.kind,
+          scenes: e.scenes,
+          profiles: e.profiles,
+          requires: e.requiresIds
+            .map((rid) => entryMapById.get(rid)?.name)
+            .filter((n): n is string => Boolean(n)),
+          effectiveRev: e.effectiveRev,
+          materializedPath: e.materializedPath,
+          originRepoUrl: e.originRepoUrl,
+          originCommit: e.originPinnedCommit,
+          sourcePath: e.sourcePath,
+        })),
+      };
+
+      const otherLibEntries = currentCatalog.entries.filter((e) => e.libraryId !== libraryId);
+      for (const e of otherLibEntries) {
+        if (e.materializedPath) protectedDirs.add(e.materializedPath);
+      }
+      const nextCatalog: CatalogDocument = {
+        version: 2,
+        updatedAt: syncStartIso,
+        libraries: {
+          ...currentCatalog.libraries,
+          [libraryId]: workingLibState,
+        },
+        entries: [...otherLibEntries, ...nextLibEntries],
+      };
+
+      if (!isDryRun) {
         yield* Effect.tryPromise({
           try: () => atomicWriteJson(store.paths.manifestPath, manifestDoc),
           catch: (err) =>
@@ -2240,22 +2534,7 @@ export function syncCommand(
               message: `Failed writing manifest.json: ${String(err)}`,
             }),
         });
-
-        const otherLibEntries = currentCatalog.entries.filter((e) => e.libraryId !== libraryId);
-        for (const e of otherLibEntries) {
-          if (e.materializedPath) protectedDirs.add(e.materializedPath);
-        }
-        const nextCatalog: CatalogDocument = {
-          version: 2,
-          updatedAt: syncStartIso,
-          libraries: {
-            ...currentCatalog.libraries,
-            [libraryId]: workingLibState,
-          },
-          entries: [...otherLibEntries, ...nextLibEntries],
-        };
         yield* store.writeCatalog(nextCatalog);
-
         yield* Effect.tryPromise({
           try: () =>
             reconcileByNameDirectory({
@@ -2269,21 +2548,25 @@ export function syncCommand(
               message: `Failed reconciling by-name links: ${String(err)}`,
             }),
         });
+      }
 
-        // Publish each configured export target with per-entry conflict isolation and target-level fault isolation
-        let exportedCount = 0;
-        let allExportsScanned = true;
-        for (const { target: exp, finalExportEntries } of preparedExports) {
-          const pubResult = yield* publishExportTarget({
+      // Publish (or plan in dryRun) each configured export target with per-entry conflict isolation and target-level fault isolation
+      let exportedCount = 0;
+      let allExportsScanned = true;
+      const plannedExports: PlannedExportTargetReport[] = [];
+      for (const { target: exp, finalExportEntries, routerSkill } of preparedExports) {
+        if (isDryRun) {
+          const planRes = yield* planExportTarget({
             target: exp,
             selectedEntries: finalExportEntries,
             storeRoot: store.paths.storeRoot,
             onConflict: "skip",
+            routerSkill,
           }).pipe(Effect.result);
 
-          if (pubResult._tag === "Failure") {
+          if (planRes._tag === "Failure") {
             allExportsScanned = false;
-            const err = pubResult.failure;
+            const err = planRes.failure;
             const errMsg =
               err && typeof err === "object" && "message" in err
                 ? String(err.message)
@@ -2291,112 +2574,149 @@ export function syncCommand(
             warnings.push(`Export target '${exp.dir}' failed and was isolated: ${errMsg}`);
             continue;
           }
-
-          const pub = pubResult.success;
-          exportedCount += pub.exportedDirs.length;
-          for (const p of pub.activeStoreTargets) protectedDirs.add(p);
-          if (pub.warnings.length > 0) warnings.push(...pub.warnings);
+          const plan = planRes.success;
+          plannedExports.push(plan);
+          if (plan.warnings.length > 0) warnings.push(...plan.warnings);
+          continue;
         }
 
-        const activeRepoCommits: Array<{ repoUrl: string; commitSha: string }> = [];
-        for (const libSnapshot of Object.values(nextCatalog.libraries)) {
-          for (const src of Object.values(libSnapshot.sources)) {
-            if (src.enabled && src.repoUrl) {
-              activeRepoCommits.push({
-                repoUrl: src.repoUrl,
-                commitSha: src.pinnedCommit || "",
-              });
-            }
-          }
+        const pubResult = yield* publishExportTarget({
+          target: exp,
+          selectedEntries: finalExportEntries,
+          storeRoot: store.paths.storeRoot,
+          onConflict: "skip",
+        }).pipe(Effect.result);
+
+        if (pubResult._tag === "Failure") {
+          allExportsScanned = false;
+          const err = pubResult.failure;
+          const errMsg =
+            err && typeof err === "object" && "message" in err ? String(err.message) : String(err);
+          warnings.push(`Export target '${exp.dir}' failed and was isolated: ${errMsg}`);
+          continue;
         }
-        for (const ce of nextCatalog.entries) {
-          if (ce.originRepoUrl && ce.originPinnedCommit) {
+
+        const pub = pubResult.success;
+        exportedCount += pub.exportedDirs.length;
+        for (const p of pub.activeStoreTargets) protectedDirs.add(p);
+        if (pub.warnings.length > 0) warnings.push(...pub.warnings);
+      }
+
+      const activeRepoCommits: Array<{ repoUrl: string; commitSha: string }> = [];
+      for (const libSnapshot of Object.values(nextCatalog.libraries)) {
+        for (const src of Object.values(libSnapshot.sources)) {
+          if (src.enabled && src.repoUrl) {
             activeRepoCommits.push({
-              repoUrl: ce.originRepoUrl,
-              commitSha: ce.originPinnedCommit,
+              repoUrl: src.repoUrl,
+              commitSha: src.pinnedCommit || "",
             });
           }
         }
-
-        const pruned = allExportsScanned
-          ? yield* store.pruneStore({ protectedDirs, activeRepoCommits })
-          : [];
-        if (!allExportsScanned) {
-          warnings.push(
-            "Skipped store GC pruning during this sync because one or more export targets failed to scan.",
-          );
+      }
+      for (const ce of nextCatalog.entries) {
+        if (ce.originRepoUrl && ce.originPinnedCommit) {
+          activeRepoCommits.push({
+            repoUrl: ce.originRepoUrl,
+            commitSha: ce.originPinnedCommit,
+          });
         }
+      }
 
-        // Compute pulled diff against previous local catalog snapshot for this library
-        const nextEntryById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
-        const addedNames: string[] = [];
-        const updatedNames: string[] = [];
-        const removedNames: string[] = [];
-
-        for (const nextE of nextLibEntries) {
-          const prevE = prevEntryById.get(nextE.skillId);
-          if (!prevE) {
-            addedNames.push(nextE.name);
-          } else if (
-            prevE.effectiveRev !== nextE.effectiveRev ||
-            prevE.visibility !== nextE.visibility ||
-            prevE.kind !== nextE.kind ||
-            prevE.name !== nextE.name ||
-            prevE.description !== nextE.description ||
-            prevE.scenes.join("\u0000") !== nextE.scenes.join("\u0000") ||
-            prevE.profiles.join("\u0000") !== nextE.profiles.join("\u0000")
-          ) {
-            updatedNames.push(nextE.name);
-          }
-        }
-        for (const [oldId, prevE] of prevEntryById) {
-          if (!nextEntryById.has(oldId)) {
-            removedNames.push(prevE.name);
-          }
-        }
-
-        const localPending = yield* Effect.tryPromise(() =>
-          inspectLocalPendingState({
-            libraryId,
-            workRoot: store.paths.workRoot,
-            storeRoot: store.paths.storeRoot,
-            exports: allExportTargets,
-            sources: workingLibState.sources,
-            skills: workingLibState.skills,
-          }),
-        ).pipe(
-          Effect.catch(() =>
-            Effect.succeed({
-              openWorkdirs: [],
-              unmanagedLocalSkills: [],
-              uninitializedSources: [],
-            } as SyncLocalPendingSummary),
-          ),
+      const pruned = allExportsScanned
+        ? yield* store.pruneStore({
+            protectedDirs,
+            activeRepoCommits,
+            ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+            dryRun: isDryRun,
+          })
+        : [];
+      if (!allExportsScanned) {
+        warnings.push(
+          "Skipped store GC pruning during this sync because one or more export targets failed to scan.",
         );
+      }
 
-        return {
+      // Compute pulled diff against previous local catalog snapshot for this library
+      const nextEntryById = new Map(nextLibEntries.map((e) => [e.skillId, e]));
+      const addedNames: string[] = [];
+      const updatedNames: string[] = [];
+      const removedNames: string[] = [];
+
+      for (const nextE of nextLibEntries) {
+        const prevE = prevEntryById.get(nextE.skillId);
+        if (!prevE) {
+          addedNames.push(nextE.name);
+        } else if (
+          prevE.effectiveRev !== nextE.effectiveRev ||
+          prevE.visibility !== nextE.visibility ||
+          prevE.kind !== nextE.kind ||
+          prevE.name !== nextE.name ||
+          prevE.description !== nextE.description ||
+          prevE.scenes.join("\u0000") !== nextE.scenes.join("\u0000") ||
+          prevE.profiles.join("\u0000") !== nextE.profiles.join("\u0000")
+        ) {
+          updatedNames.push(nextE.name);
+        }
+      }
+      for (const [oldId, prevE] of prevEntryById) {
+        if (!nextEntryById.has(oldId)) {
+          removedNames.push(prevE.name);
+        }
+      }
+
+      const localPending = yield* Effect.tryPromise(() =>
+        inspectLocalPendingState({
           libraryId,
-          coalesced: false,
-          full: isFull,
-          catalogCount: nextLibEntries.length,
-          visibilityCounts: {
-            always: manifestDoc.counts.always,
-            discoverable: manifestDoc.counts.discoverable,
-            manual: manifestDoc.counts.manual,
-          },
-          materializedCount,
-          exportedCount,
-          prunedCount: pruned.length,
-          pulled: {
-            added: addedNames.sort(),
-            updated: updatedNames.sort(),
-            removed: removedNames.sort(),
-          },
-          localPending,
-          warnings,
-        };
-      }),
-    );
+          workRoot: store.paths.workRoot,
+          storeRoot: store.paths.storeRoot,
+          exports: allExportTargets,
+          sources: workingLibState.sources,
+          skills: workingLibState.skills,
+        }),
+      ).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            openWorkdirs: [],
+            unmanagedLocalSkills: [],
+            uninitializedSources: [],
+          } as SyncLocalPendingSummary),
+        ),
+      );
+
+      return {
+        libraryId,
+        ...(isDryRun ? { dryRun: true } : {}),
+        coalesced: false,
+        full: isFull,
+        catalogCount: nextLibEntries.length,
+        visibilityCounts: {
+          always: manifestDoc.counts.always,
+          discoverable: manifestDoc.counts.discoverable,
+          manual: manifestDoc.counts.manual,
+        },
+        materializedCount: isDryRun ? 0 : materializedCount,
+        exportedCount: isDryRun ? 0 : exportedCount,
+        prunedCount: isDryRun ? 0 : pruned.length,
+        ...(isDryRun
+          ? {
+              plannedMaterializations: [...new Set(plannedMaterializations)].sort(),
+              plannedPrunes: pruned,
+              plannedExports,
+            }
+          : {}),
+        pulled: {
+          added: addedNames.sort(),
+          updated: updatedNames.sort(),
+          removed: removedNames.sort(),
+        },
+        localPending,
+        warnings,
+      };
+    });
+
+    return isDryRun
+      ? yield* runSync
+      : yield* store.withExclusiveLock(`sync-${libraryId.slice(0, 8)}`, runSync);
   });
 }
 
@@ -2844,6 +3164,7 @@ export interface ExportCommandOptions {
   readonly mode?: ExportMode;
   readonly includeNonDefault?: boolean;
   readonly onConflict?: ExportConflictPolicy;
+  readonly dryRun?: boolean;
   readonly libraryId?: string;
 }
 
@@ -2851,11 +3172,17 @@ export interface ExportCommandTargetResult {
   readonly dir: string;
   readonly mode: ExportMode;
   readonly exportedDirs: ReadonlyArray<string>;
+  readonly exportedCount?: number;
   readonly routerSkill: string | null;
+  readonly routerIncluded?: boolean;
+  readonly wouldWrite?: ReadonlyArray<string>;
+  readonly wouldRemove?: ReadonlyArray<string>;
+  readonly wouldSkipConflicts?: ReadonlyArray<ExportSkippedConflict>;
   readonly warnings: ReadonlyArray<string>;
 }
 
 export interface ExportCommandResult {
+  readonly dryRun?: boolean;
   readonly exportedDirs: ReadonlyArray<string>;
   readonly targets: ReadonlyArray<ExportCommandTargetResult>;
   readonly warnings: ReadonlyArray<string>;
@@ -3038,6 +3365,8 @@ export function exportCommand(
         args.includeNonDefault,
     );
 
+    const isDryRun = Boolean(args.dryRun);
+
     if (!args.toDir && !args.specPath) {
       if (hasFilterFlags) {
         return yield* Effect.fail(
@@ -3046,6 +3375,29 @@ export function exportCommand(
               "Export filter flags (--skills, --exclude, --with-requires, --no-requires, --no-router, --profile, --scene) require --to <dir> or --spec <file>.",
           }),
         );
+      }
+      if (isDryRun) {
+        const syncRep = yield* syncCommand({ libraryId, dedupeWindowMs: 0, dryRun: true });
+        const targetResults: ExportCommandTargetResult[] = (syncRep.plannedExports ?? []).map(
+          (pe) => ({
+            dir: pe.dest,
+            mode: pe.mode,
+            exportedDirs: [],
+            exportedCount: pe.totalSkills,
+            routerSkill: pe.routerSkill,
+            routerIncluded: pe.routerIncluded,
+            wouldWrite: pe.wouldWrite,
+            wouldRemove: pe.wouldRemove,
+            wouldSkipConflicts: pe.wouldSkipConflicts,
+            warnings: pe.warnings,
+          }),
+        );
+        return {
+          dryRun: true,
+          exportedDirs: [],
+          targets: targetResults,
+          warnings: syncRep.warnings,
+        };
       }
       const syncRep = yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
       const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
@@ -3147,23 +3499,132 @@ export function exportCommand(
       ];
     }
 
+    const notion = yield* NotionPort;
+    const { binding } = yield* loadResolvedLibrary(args.libraryId);
     const catalog = yield* store.readCatalog();
+    let freshCat = catalog;
+    let freshLib: LibrarySnapshotState;
     if (!catalog.libraries[libraryId]) {
-      yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
+      if (isDryRun) {
+        const delta = yield* notion.queryDelta({
+          libraryId,
+          binding,
+          watermarkIso: null,
+        });
+        const sources: Record<string, SourceRecord> = {};
+        for (const s of delta.sources) sources[s.id] = s;
+        const skills: Record<string, SkillRecord> = {};
+        for (const sk of delta.skills) skills[sk.id] = sk;
+        const files: Record<string, FileRecord> = {};
+        for (const f of delta.files) files[f.id] = f;
+        freshLib = {
+          watermark: null,
+          lastSyncedAt: null,
+          sources,
+          skills,
+          files,
+          mainHashCache: {},
+          fileBodyCache: {},
+        };
+      } else {
+        yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
+        freshCat = yield* store.readCatalog();
+        freshLib = freshCat.libraries[libraryId]!;
+      }
+    } else {
+      freshLib = freshCat.libraries[libraryId]!;
     }
-    let freshCat = yield* store.readCatalog();
-    const freshLib = freshCat.libraries[libraryId]!;
     const sourcesById = new Map(Object.entries(freshLib.sources));
     const effective = filterEffectiveSkills(Object.values(freshLib.skills), sourcesById);
     const effectiveById = new Map(effective.map((s) => [s.id, s]));
     const catalogSkills = filterCatalogSkills(effective, config.profiles);
+    const filesBySkillId = new Map<string, FileRecord[]>();
+    for (const f of Object.values(freshLib.files)) {
+      const arr = filesBySkillId.get(f.skillId) ?? [];
+      arr.push(f);
+      filesBySkillId.set(f.skillId, arr);
+    }
 
     const entryCacheById = new Map<string, CatalogEntry>(
       freshCat.entries.filter((e) => e.libraryId === libraryId).map((e) => [e.skillId, e]),
     );
 
+    const buildDryRunPlannedEntry = (sk: SkillRecord): CatalogEntry => {
+      const cached = entryCacheById.get(sk.id);
+      if (cached) {
+        return {
+          ...cached,
+          materializedPath:
+            cached.materializedPath ??
+            store.getStoreSkillDir(libraryId, sk.id, cached.effectiveRev),
+        };
+      }
+      const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+      const overlayFiles = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []);
+      const subDigest = src ? extractSubtreeDigestFromRevision(sk.revision) : null;
+      const commitId = src ? src.pinnedCommit || `ref:${src.ref}` : null;
+      const baseIdentity = src ? (subDigest ? `sub:${subDigest}` : commitId) : null;
+      const mainIdentity =
+        !src || sk.customMain
+          ? (freshLib.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
+          : `upstream:${baseIdentity}:${sk.sourcePath}`;
+      const effectiveRev = computeEffectiveRev({
+        originPinnedCommit: baseIdentity,
+        sourcePath: sk.sourcePath,
+        customMain: sk.customMain,
+        name: sk.name,
+        description: sk.description,
+        mainContentIdentity: mainIdentity,
+        overlays: overlayFiles.map((ov) => ({
+          path: ov.path,
+          status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+          contentIdentity: ov.sha256 || ov.externalUrl || ov.lastEditedTime,
+          executable: ov.executable,
+        })),
+        requiresRevs: [],
+      });
+      return {
+        libraryId,
+        skillId: sk.id,
+        name: sk.name,
+        description: sk.description,
+        enabled: sk.enabled,
+        visibility: sk.visibility,
+        kind: sk.kind,
+        profiles: [...sk.profiles],
+        scenes: [...sk.scenes],
+        requiresIds: [...sk.requiresIds],
+        originSourceId: src?.id ?? null,
+        originRepoUrl: src?.repoUrl ?? null,
+        originRef: src?.ref ?? null,
+        originPinnedCommit: commitId,
+        sourcePath: sk.sourcePath,
+        customMain: sk.customMain,
+        revision: sk.revision,
+        previewHash: sk.previewHash,
+        effectiveRev,
+        materializedPath: store.getStoreSkillDir(libraryId, sk.id, effectiveRev),
+        warnings: [],
+        overlays: overlayFiles.map((ov) => ({
+          id: ov.id,
+          path: ov.path,
+          status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+          externalUrl: ov.externalUrl,
+          sha256: ov.sha256,
+          executable: ov.executable,
+          lastEditedTime: ov.lastEditedTime,
+        })),
+        lastEditedTime: sk.lastEditedTime,
+      };
+    };
+
     const ensureMaterializedEntry = (sk: SkillRecord) =>
       Effect.gen(function* () {
+        if (isDryRun) {
+          const planned = buildDryRunPlannedEntry(sk);
+          entryCacheById.set(sk.id, planned);
+          return planned;
+        }
         const cached = entryCacheById.get(sk.id);
         if (cached?.materializedPath && !cached.originPinnedCommit?.startsWith("ref:")) {
           const verified = yield* store.hasVerifiedStorePackage(
@@ -3237,7 +3698,7 @@ export function exportCommand(
 
       const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
       const discoverableEntries = selection.discoverable
-        .map((s) => entryCacheById.get(s.id))
+        .map((s) => entryCacheById.get(s.id) ?? (isDryRun ? buildDryRunPlannedEntry(s) : undefined))
         .filter((e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()));
 
       let routerEntry: CatalogEntry | null = null;
@@ -3254,12 +3715,14 @@ export function exportCommand(
           byNameRoot: store.paths.byNameRoot,
         });
         const routerSkillId = `_router-${routerName}`;
-        const routerStoreDir = yield* store.publishImmutablePackage({
-          libraryId,
-          skillId: routerSkillId,
-          effectiveRev: synth.effectiveRev,
-          files: synth.files,
-        });
+        const routerStoreDir = isDryRun
+          ? store.getStoreSkillDir(libraryId, routerSkillId, synth.effectiveRev)
+          : yield* store.publishImmutablePackage({
+              libraryId,
+              skillId: routerSkillId,
+              effectiveRev: synth.effectiveRev,
+              files: synth.files,
+            });
         routerEntry = {
           libraryId,
           skillId: routerSkillId,
@@ -3288,6 +3751,33 @@ export function exportCommand(
       }
 
       const finalExportEntries = routerEntry ? [...selectedEntries, routerEntry] : selectedEntries;
+      if (isDryRun) {
+        const plan = yield* planExportTarget({
+          target,
+          selectedEntries: finalExportEntries,
+          storeRoot: store.paths.storeRoot,
+          ...(args.onConflict ? { onConflict: args.onConflict } : {}),
+          routerSkill: routerEntry ? routerName : null,
+        });
+        if (plan.warnings.length > 0) {
+          targetWarnings.push(...plan.warnings);
+        }
+        allWarnings.push(...targetWarnings);
+        targetResults.push({
+          dir: plan.dest,
+          mode: plan.mode,
+          exportedDirs: [],
+          exportedCount: plan.totalSkills,
+          routerSkill: plan.routerSkill,
+          routerIncluded: plan.routerIncluded,
+          wouldWrite: plan.wouldWrite,
+          wouldRemove: plan.wouldRemove,
+          wouldSkipConflicts: plan.wouldSkipConflicts,
+          warnings: targetWarnings,
+        });
+        continue;
+      }
+
       const pub = yield* publishExportTarget({
         target,
         selectedEntries: finalExportEntries,
@@ -3304,12 +3794,15 @@ export function exportCommand(
         dir: resolveHomePath(target.dir),
         mode: target.mode,
         exportedDirs: pub.exportedDirs,
+        exportedCount: pub.exportedDirs.length,
         routerSkill: routerEntry ? routerName : null,
+        routerIncluded: Boolean(routerEntry),
         warnings: targetWarnings,
       });
     }
 
     return {
+      ...(isDryRun ? { dryRun: true } : {}),
       exportedDirs: allExportedDirs,
       targets: targetResults,
       warnings: allWarnings,

@@ -175,7 +175,7 @@ ntn-skills init [--root <notion-page-url>] [--export ~/.agents/skills] [--export
 ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall]
 ntn-skills doctor [--json]
 ntn-skills status [--days 30] [--json]
-ntn-skills sync [--full] [--coalesce] [--json]
+ntn-skills sync [--full] [--dry-run] [--coalesce] [--json]
 ntn-skills find [关键词] [--scene <场景>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json]
 ntn-skills info <name> [--json]
 ntn-skills load <name> [--refresh] [--path-only]
@@ -184,14 +184,14 @@ ntn-skills load <name> [--refresh] [--path-only]
 ### 精确白名单与声明式投影导出
 ```bash
 # 对账同步配置中的全部导出目标（包含 config.json 的 `include_exports`）
-ntn-skills export [--json]
+ntn-skills export [--dry-run] [--json]
 
 # 按精确技能白名单投影（支持正本名或 slug，可选中 manual 技能并自动按需物化，默认展开 Requires 闭包且不生成 skill-catalog）
-ntn-skills export --to <dir> --skills skill-a,skill-b [--exclude noisy-dep] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--json]
+ntn-skills export --to <dir> --skills skill-a,skill-b [--exclude noisy-dep] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--dry-run] [--json]
 
 # 按独立 JSON 声明文件批量投影（支持 `{ bundles?, exports }`、`ExportTarget[]` 或单个 `ExportTarget`）
 # spec 文件中的相对 `dir` 相对该 spec 文件所在目录解析；`copy` 模式仅接管含 `.ntn-managed-copy.json` 的目录，与原有非受管目录安全共存
-ntn-skills export --spec ./exports.spec.json [--json]
+ntn-skills export --spec ./exports.spec.json [--dry-run] [--json]
 ```
 
 在 `~/.config/ntn-skills/config.json` 中还可声明顶层复用的 `bundles`（`Record<string, string[]>`）以及外部清单文件 `include_exports`（`string[]`，支持 `~` 与 `${HOME}` 展开）。每个导出目标均可配置 `skills`、`bundles`、`exclude` 与 `include_requires`，与既有 `profiles`、`scenes`、`router`、`mode` 完全兼容。
@@ -202,10 +202,12 @@ ntn-skills export --spec ./exports.spec.json [--json]
 WORKDIR=$(ntn-skills edit "<name>")
 ntn-skills diff "$WORKDIR" --remote
 ntn-skills push "$WORKDIR" [--dry-run]
+ntn-skills push [<workdir...>] [--pending] [--exclude <name,...>] [--dry-run] [--force] [--json]
+ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--dry-run] [--json]   # 普通本地目录直推覆盖（保留源目录）
 ntn-skills abort "$WORKDIR"
 
-# 新建/原地收编纯 Notion 草稿技能 & 单个/按源批量修改元数据
-ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual] [--profiles default] [--scenes ops] [--no-adopt]
+# 单个或批量新建/原地收编纯 Notion 技能（--pending 须显式指定可见性；--dry-run 零写入预览冲突与敏感文件拦截）
+ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name...>] [--source <source-name>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
   [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--add-scene <s>] [--require <dep>]
@@ -319,7 +321,7 @@ magpie library mcp router ntn-skills direct
 ## 安全与数据边界
 
 - **日常消费零网络请求**：日常会话仅读取 `$XDG_DATA_HOME/ntn-skills/store/`（默认 `~/.local/share/ntn-skills/store/`）下的只读不可变快照（`0444/0555`）；仅在显式运行同步/维护 CLI 或系统定时任务时访问 `api.notion.com` 与用户配置的 Git 远端。
-- **本地凭据保护与零第三方遥测**：`credentials.env` 存放在 `$XDG_CONFIG_HOME/ntn-skills/`（默认 `~/.config/ntn-skills/credentials.env`），`doctor` 强制校验 `0600` 权限；工作区自动剥离 `.env` 等敏感文件；调用统计（`telemetry/usage.jsonl`）与同步日志（`2 MiB` 上限轮转）100% 留在本机，绝不外发。
+- **本地凭据保护、上传前置敏感文件拦截与零第三方遥测**：`credentials.env` 存放在 `$XDG_CONFIG_HOME/ntn-skills/`（默认 `~/.config/ntn-skills/credentials.env`），`doctor` 强制校验 `0600` 权限；`new` 与 `push` 上传前执行 Fail-Closed 安全扫描，自动阻断越界符号链接及高危敏感文件（`.env`/`.env.*`（豁免 `.env.example`/`.sample`/`.template`/`.dist`）、私钥证书、`*credentials*.json`/`*secret*.json`/`token.json`/`secrets.yaml`/`.netrc` 及含 `_authToken` 的 `.npmrc`）且绝不打印文件内容；调用统计（`telemetry/usage.jsonl`）与同步日志（`2 MiB` 上限轮转）100% 留在本机，绝不外发。
 - **非受管目录保护与零永久删除**：`export` 绝不覆盖宿主目录中已有的非受管文件或软链；工作区和过期缓存回收统一移入系统废纸篓；Notion 技能下线走软标记 `Status = retired`。
 - **形式化验证**：核心并发锁、重叠窗口增量同步与原子快照切换不变量配有 TLA+ 规约（见 [`verification/`](./verification)）。
 
@@ -328,7 +330,7 @@ magpie library mcp router ntn-skills direct
 ## 适用范围与非目标
 
 - **聚焦 Agent Skills 生命周期**：`ntn-skills` 专注管理基于 `SKILL.md` 与附属脚本/参考文档的技能资产；不承担 MCP Server 托管代理、通用密钥管理或宿主系统初始化编排。
-- **刻意保持单向同步边界**：`ntn-skills sync` 仅从 Notion/Git 向本机单向拉取并在 `Local Pending` 提示本地未入库增量，绝不静默将本地临时试验推上云端；所有写回均须显式经过 `new` 或 `edit -> diff --remote -> push`。
+- **刻意保持单向三通道边界**：`ntn-skills sync` 仅从 Notion/Git 向本机单向拉取（支持 `--dry-run` 零磁盘写入预演）并在 `Local Pending` 提示本地未入库增量，绝不静默将本地临时试验推上云端；新建与批量收编走 `new`（含 `--pending` 与 `--dry-run`），修改已有技能走 `edit -> diff --remote -> push`（含批量 `push --pending`）或显式单目录 `push <dir> --overwrite | --to <name>`。
 
 ---
 

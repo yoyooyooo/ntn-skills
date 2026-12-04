@@ -56,6 +56,7 @@ export {
   type ExportSkippedConflict,
   type LoadedExportSpecFile,
   type LoadedSkillResult,
+  type PlannedExportTargetReport,
   type ResolvedConfiguredExports,
   type ResolvedExportTarget,
   type SyncOptions,
@@ -73,6 +74,7 @@ export {
   loadExportSpecFile,
   loadResolvedLibrary,
   loadSkillCommand,
+  planExportTarget,
   publishExportTarget,
   resolveConfiguredExports,
   resolveLibraryContext,
@@ -108,6 +110,31 @@ export {
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
 } from "./edit/edit-engine.ts";
+export {
+  type BlockedSkillFile,
+  IGNORED_SKILL_DIR_NAMES,
+  type SkillDirectoryScanResult,
+  assertNoBlockedSkillFiles,
+  classifySensitiveFile,
+  formatBlockedFilesMessage,
+  scanLocalSkillDirectory,
+} from "./edit/skill-dir-scan.ts";
+export {
+  type CreateNewSkillsBatchOptions,
+  type CreateNewSkillsBatchReport,
+  type NewSkillBatchCreatedItem,
+  type NewSkillBatchFailedItem,
+  type NewSkillBatchSkippedItem,
+  type PushBatchFailedItem,
+  type PushBatchSkippedItem,
+  type PushOverwriteDirectoryOptions,
+  type PushOverwriteReport,
+  type PushWorkdirsBatchOptions,
+  type PushWorkdirsBatchReport,
+  createNewSkillsBatchCommand,
+  pushOverwriteDirectoryCommand,
+  pushWorkdirsBatchCommand,
+} from "./edit/batch-commands.ts";
 export { type LiveRuntimeOptions, makeCoreLiveLayer } from "./runtime/runtime.ts";
 export {
   type CredentialsInspection,
