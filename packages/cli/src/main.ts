@@ -349,7 +349,7 @@ const syncCmd = Command.make(
         if (lp.unmanagedLocalSkills.length > 0) {
           const uList = lp.unmanagedLocalSkills.map((u) => `${u.name} (${u.path})`).join(", ");
           pendingLines.push(
-            `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new <path>' to save`,
+            `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new <path> --always' (keep exported) or 'ntn-skills new <path> --discoverable' (index in skill-catalog)`,
           );
         }
         if (lp.uninitializedSources.length > 0) {
@@ -858,6 +858,14 @@ const newCmd = Command.make(
       Flag.withDescription("Shorthand for --visibility always"),
       Flag.withDefault(false),
     ),
+    discoverable: Flag.Boolean("discoverable").pipe(
+      Flag.withDescription("Shorthand for --visibility discoverable"),
+      Flag.withDefault(false),
+    ),
+    manual: Flag.Boolean("manual").pipe(
+      Flag.withDescription("Shorthand for --visibility manual"),
+      Flag.withDefault(false),
+    ),
     default: Flag.Boolean("default").pipe(
       Flag.withDescription("Alias for --always"),
       Flag.withDefault(false),
@@ -868,17 +876,40 @@ const newCmd = Command.make(
         "Move the local source directory to OS Trash after Notion upload succeeds (automatic when <dir> is inside a configured export root like ~/.agents/skills/<name>)",
       ),
     ),
+    noAdopt: Flag.Boolean("no-adopt").pipe(
+      Flag.withDefault(false),
+      Flag.withDescription(
+        "Keep the local source directory untouched even when <dir> is inside a configured export root",
+      ),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
+      if (cfg.adopt && cfg.noAdopt) {
+        return yield* Effect.fail(
+          new ConfigError({ message: "Cannot pass both --adopt and --no-adopt." }),
+        );
+      }
       const nm = Option.getOrUndefined(cfg.name);
       const visOpt = Option.getOrUndefined(cfg.visibility);
       const kindOpt = Option.getOrUndefined(cfg.kind);
       const lib = Option.getOrUndefined(cfg.library);
-      const visibility: SkillVisibility | undefined =
-        visOpt ?? (cfg.always || cfg.default ? "always" : undefined);
+      const chosenVis = new Set<SkillVisibility>();
+      if (visOpt) chosenVis.add(visOpt);
+      if (cfg.always || cfg.default) chosenVis.add("always");
+      if (cfg.discoverable) chosenVis.add("discoverable");
+      if (cfg.manual) chosenVis.add("manual");
+      if (chosenVis.size > 1) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Conflicting visibility flags specified (${Array.from(chosenVis).join(", ")}). Pick one.`,
+          }),
+        );
+      }
+      const visibility: SkillVisibility | undefined = Array.from(chosenVis)[0];
+      const adoptOpt: boolean | undefined = cfg.adopt ? true : cfg.noAdopt ? false : undefined;
       const res = yield* createNewSkillCommand({
         dir: cfg.dir,
         ...(nm ? { name: nm } : {}),
@@ -886,10 +917,16 @@ const newCmd = Command.make(
         scenes: splitMulti(cfg.scenes),
         ...(visibility ? { visibility } : {}),
         ...(kindOpt ? { kind: kindOpt } : {}),
-        adopt: cfg.adopt,
+        ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      const adoptNote = res.adoptedSourceDir ? " [adopted local directory -> Trash]" : "";
+      const adoptNote = res.adoptedSourceDir
+        ? res.adoptedFromExportRoot
+          ? res.exportedAtSourcePath
+            ? " [adopted local directory -> Trash; replaced with managed export]"
+            : ` [adopted local directory -> Trash; visibility=${res.visibility} is not exported directly into this export root — run 'ntn-skills set "${res.name}" --always' to keep it exported directly]`
+          : " [adopted local directory -> Trash]"
+        : "";
       yield* printOut(
         cfg.json,
         res,

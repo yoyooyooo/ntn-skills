@@ -1651,6 +1651,13 @@ export function syncCommand(
         const currentNowMs = options.nowMs ?? Date.now();
         const hasPriorWatermark = Boolean(prevLib.watermark);
         const bodyCheckTasks: Array<{ readonly sk: SkillRecord; readonly settled: boolean }> = [];
+        const staleMainCacheIds = new Set<string>();
+
+        for (const cachedSkillId of Object.keys(workingLibState.mainHashCache)) {
+          if (!effectiveById.has(cachedSkillId) && !mergedSkills[cachedSkillId]) {
+            staleMainCacheIds.add(cachedSkillId);
+          }
+        }
 
         for (const sk of effectiveSkills) {
           const cached = workingLibState.mainHashCache[sk.id];
@@ -1658,10 +1665,11 @@ export function syncCommand(
           const isMinuteSettled =
             maxServerMs - Date.parse(sk.lastEditedTime) >= 120_000 ||
             currentNowMs - Date.parse(sk.lastEditedTime) >= 120_000;
+          const needsSettleRecheck = Boolean(cached && cached.settled !== true && isMinuteSettled);
           const staleOrUnsettled =
             !cached ||
             cached.lastEditedTime !== sk.lastEditedTime ||
-            (inCurrentDelta && cached.settled !== true);
+            ((inCurrentDelta || isMinuteSettled) && cached.settled !== true);
           const isHotOrDefault =
             closureIds.has(sk.id) ||
             sk.visibility === "always" ||
@@ -1687,21 +1695,55 @@ export function syncCommand(
               prevSk &&
               (prevSk.lastEditedTime !== sk.lastEditedTime || !isMinuteSettled),
           );
-          const needsBodyCheck =
-            !sk.originSourceId || sk.customMain
-              ? staleOrUnsettled &&
-                (isHotOrDefault || (!isFull && hasPriorWatermark && inCurrentDelta))
-              : Boolean(
-                  sk.previewHash &&
-                    !isFull &&
-                    hasPriorWatermark &&
-                    inCurrentDelta &&
-                    staleOrUnsettled &&
-                    suspectedWebEdit,
-                );
 
-          if (needsBodyCheck) {
+          if (!sk.originSourceId || sk.customMain) {
+            const needsBodyCheck =
+              staleOrUnsettled &&
+              (isHotOrDefault ||
+                needsSettleRecheck ||
+                (!isFull && hasPriorWatermark && inCurrentDelta));
+            if (needsBodyCheck) {
+              bodyCheckTasks.push({ sk, settled: isMinuteSettled });
+            }
+            continue;
+          }
+
+          // Upstream-backed preview skill (originSourceId != null && customMain === false):
+          // mainHashCache only exists to detect and track unconsumed web preview edits.
+          const previewContractChanged = Boolean(
+            prevSk &&
+              (prevSk.previewHash !== sk.previewHash || prevSk.customMain !== sk.customMain),
+          );
+          const cachedTimestampStale = Boolean(
+            cached && cached.lastEditedTime !== sk.lastEditedTime,
+          );
+          const cachedHadDrift = Boolean(
+            cached && sk.previewHash && cached.rawBodySha256 !== sk.previewHash,
+          );
+
+          if (!sk.previewHash) {
+            if (cached) staleMainCacheIds.add(sk.id);
+            continue;
+          }
+
+          if (previewContractChanged) {
+            // Programmatic update (upstream apply / reset-overlay / reattach) updated Preview Hash or Custom Main:
+            // evict stale cached body hash immediately instead of comparing an obsolete body against the new Preview Hash.
+            if (cached) staleMainCacheIds.add(sk.id);
+            continue;
+          }
+
+          const shouldRecheckExistingDrift = Boolean(
+            cachedHadDrift && (cachedTimestampStale || isFull),
+          );
+          const shouldDetectWebEdit = Boolean(
+            !isFull && hasPriorWatermark && inCurrentDelta && staleOrUnsettled && suspectedWebEdit,
+          );
+
+          if (shouldRecheckExistingDrift || needsSettleRecheck || shouldDetectWebEdit) {
             bodyCheckTasks.push({ sk, settled: isMinuteSettled });
+          } else if (cachedTimestampStale) {
+            staleMainCacheIds.add(sk.id);
           }
         }
 
@@ -1710,6 +1752,20 @@ export function syncCommand(
         };
         const mutableFileBodyCache: Record<string, LibrarySnapshotState["fileBodyCache"][string]> =
           { ...workingLibState.fileBodyCache };
+
+        let mainCacheEvicted = false;
+        for (const staleId of staleMainCacheIds) {
+          if (staleId in mutableMainCache) {
+            delete mutableMainCache[staleId];
+            mainCacheEvicted = true;
+          }
+        }
+        if (mainCacheEvicted) {
+          workingLibState = {
+            ...workingLibState,
+            mainHashCache: { ...mutableMainCache },
+          };
+        }
 
         if (bodyCheckTasks.length > 0) {
           if (bodyCheckTasks.length >= 20) {
@@ -1750,8 +1806,13 @@ export function syncCommand(
 
         for (const sk of effectiveSkills) {
           if (sk.originSourceId && !sk.customMain && sk.previewHash) {
-            const latestBodyHash = workingLibState.mainHashCache[sk.id]?.rawBodySha256;
-            if (latestBodyHash && latestBodyHash !== sk.previewHash) {
+            const cachedBody = workingLibState.mainHashCache[sk.id];
+            if (
+              cachedBody &&
+              cachedBody.lastEditedTime === sk.lastEditedTime &&
+              cachedBody.rawBodySha256 &&
+              cachedBody.rawBodySha256 !== sk.previewHash
+            ) {
               const msg = `Skill '${sk.name}': 网页预览存在未进入消费的修改（Custom Main=false）；若要丢弃网页误改请执行 'ntn-skills reset-overlay "${sk.name}" SKILL.md'，若要正式接管请执行 'ntn-skills edit "${sk.name}"' 并 'push'（自动勾选 Custom Main=true）。`;
               warnings.push(msg);
               skillWarnings.set(sk.id, [...(skillWarnings.get(sk.id) ?? []), msg]);

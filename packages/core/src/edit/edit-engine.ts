@@ -38,7 +38,9 @@ import {
 import {
   decodeSupportingFilePayload,
   encodeSupportingFilePayload,
+  markdownToBlocks,
   prepareSkillMarkdownForNotionBody,
+  renderBlocksToMarkdown,
 } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, atomicWriteJson, moveToSystemTrash, resolveHomePath } from "../store/store.ts";
@@ -952,6 +954,8 @@ export function createNewSkillCommand(args: {
     readonly visibility: SkillVisibility;
     readonly uploadedFiles: number;
     readonly adoptedSourceDir: boolean;
+    readonly adoptedFromExportRoot: boolean;
+    readonly exportedAtSourcePath: boolean;
   },
   | ConfigError
   | NotFoundError
@@ -1085,8 +1089,9 @@ export function createNewSkillCommand(args: {
       return false;
     }).pipe(Effect.catch(() => Effect.succeed(false)));
 
+    const shouldAdopt = args.adopt === undefined ? isInExportRoot : args.adopt;
     let adoptedSourceDir = false;
-    if (isInExportRoot || args.adopt === true) {
+    if (shouldAdopt) {
       yield* trashPathEffect(absDir);
       adoptedSourceDir = true;
     }
@@ -1096,12 +1101,31 @@ export function createNewSkillCommand(args: {
       dedupeWindowMs: 0,
       readYourWrites: { skillIds: [created.id], fileIds: createdFileIds },
     });
+
+    const exportedAtSourcePath =
+      adoptedSourceDir && isInExportRoot
+        ? yield* Effect.tryPromise(async () => {
+            const lst = await fsp.lstat(absDir).catch(() => null);
+            if (!lst) return false;
+            if (lst.isSymbolicLink()) return true;
+            if (lst.isDirectory()) {
+              const marker = await fsp
+                .stat(nodePath.join(absDir, ".ntn-managed-copy.json"))
+                .catch(() => null);
+              return Boolean(marker?.isFile());
+            }
+            return false;
+          }).pipe(Effect.catch(() => Effect.succeed(false)))
+        : false;
+
     return {
       skillId: created.id,
       name: skillName,
       visibility: resolvedVisibility,
       uploadedFiles: createdFileIds.length,
       adoptedSourceDir,
+      adoptedFromExportRoot: adoptedSourceDir && isInExportRoot,
+      exportedAtSourcePath,
     };
   });
 }
@@ -2438,14 +2462,30 @@ export function upstreamCheckOrApplyCommand(
                   let nextDesc: string | undefined;
                   if (!sk.customMain) {
                     const currentBody = yield* notion.readSkillBody(sk.id);
+                    const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
+                    const rawMainText = upstreamMain
+                      ? new TextDecoder().decode(upstreamMain.bytes)
+                      : null;
                     if (sk.previewHash && sha256Hex(currentBody.rawMarkdown) !== sk.previewHash) {
-                      previewDriftWarnings.push(
-                        `Skill '${sk.name}': 网页预览已被修改但未勾选 Custom Main（修改尚未进入消费），已拒绝静默覆盖预览正文。`,
-                      );
-                    } else {
-                      const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
-                      if (upstreamMain) {
-                        const rawMainText = new TextDecoder().decode(upstreamMain.bytes);
+                      // Self-heal partial crash recovery: if a previous upstream apply wrote the new target
+                      // body blocks and crashed before updateSkillProps could persist the matching previewHash,
+                      // recognize the exact target upstream roundtrip and finalize previewHash instead of misreporting drift.
+                      let matchesTargetUpstream = false;
+                      if (rawMainText !== null) {
+                        const preparedTarget =
+                          prepareSkillMarkdownForNotionBody(rawMainText).cleanNotionMarkdown;
+                        const renderedTarget = yield* Effect.tryPromise(() =>
+                          renderBlocksToMarkdown(markdownToBlocks(preparedTarget), async () => []),
+                        ).pipe(Effect.catch(() => Effect.succeed("")));
+                        const trimmedLive = currentBody.rawMarkdown.trim();
+                        if (
+                          trimmedLive === preparedTarget.trim() ||
+                          (renderedTarget.length > 0 && trimmedLive === renderedTarget.trim())
+                        ) {
+                          matchesTargetUpstream = true;
+                        }
+                      }
+                      if (matchesTargetUpstream && rawMainText !== null) {
                         const parsedMain = parseSkillFrontmatter(rawMainText);
                         if (
                           parsedMain.description !== undefined &&
@@ -2453,15 +2493,28 @@ export function upstreamCheckOrApplyCommand(
                         ) {
                           nextDesc = parsedMain.description;
                         }
-                        yield* notion.writeSkillBody({
-                          libraryId,
-                          skillId: sk.id,
-                          markdownBody: rawMainText,
-                          preserveUpstreamChild: true,
-                        });
-                        const afterBody = yield* notion.readSkillBody(sk.id);
-                        nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+                        nextPreviewHash = sha256Hex(currentBody.rawMarkdown);
+                      } else {
+                        previewDriftWarnings.push(
+                          `Skill '${sk.name}': 网页预览已被修改但未勾选 Custom Main（修改尚未进入消费），已拒绝静默覆盖预览正文。`,
+                        );
                       }
+                    } else if (rawMainText !== null) {
+                      const parsedMain = parseSkillFrontmatter(rawMainText);
+                      if (
+                        parsedMain.description !== undefined &&
+                        parsedMain.description !== sk.description
+                      ) {
+                        nextDesc = parsedMain.description;
+                      }
+                      yield* notion.writeSkillBody({
+                        libraryId,
+                        skillId: sk.id,
+                        markdownBody: rawMainText,
+                        preserveUpstreamChild: true,
+                      });
+                      const afterBody = yield* notion.readSkillBody(sk.id);
+                      nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
                     }
                   }
 
