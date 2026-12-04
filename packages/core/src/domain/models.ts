@@ -69,6 +69,9 @@ export const ExportRouterConfigSchema = Schema.Struct({
 });
 export type ExportRouterConfig = typeof ExportRouterConfigSchema.Type;
 
+export const SkillBundlesSchema = Schema.Record(Schema.String, Schema.Array(Schema.String));
+export type SkillBundles = typeof SkillBundlesSchema.Type;
+
 export const ExportTargetSchema = Schema.Struct({
   dir: Schema.String,
   profiles: Schema.optional(Schema.Array(Schema.String)),
@@ -76,10 +79,43 @@ export const ExportTargetSchema = Schema.Struct({
   default_only: Schema.optional(Schema.Boolean),
   include_non_default: Schema.optional(Schema.Boolean),
   include_all: Schema.optional(Schema.Boolean),
+  skills: Schema.optional(Schema.Array(Schema.String)),
+  bundles: Schema.optional(Schema.Array(Schema.String)),
+  exclude: Schema.optional(Schema.Array(Schema.String)),
+  include_requires: Schema.optional(Schema.Boolean),
   router: Schema.optional(ExportRouterConfigSchema),
   mode: Schema.Literals(["symlink", "copy"]),
 });
 export type ExportTarget = typeof ExportTargetSchema.Type;
+
+export const ExportSpecTargetSchema = Schema.Struct({
+  dir: Schema.String,
+  profiles: Schema.optional(Schema.Array(Schema.String)),
+  scenes: Schema.optional(Schema.Array(Schema.String)),
+  default_only: Schema.optional(Schema.Boolean),
+  include_non_default: Schema.optional(Schema.Boolean),
+  include_all: Schema.optional(Schema.Boolean),
+  skills: Schema.optional(Schema.Array(Schema.String)),
+  bundles: Schema.optional(Schema.Array(Schema.String)),
+  exclude: Schema.optional(Schema.Array(Schema.String)),
+  include_requires: Schema.optional(Schema.Boolean),
+  router: Schema.optional(ExportRouterConfigSchema),
+  mode: Schema.optional(Schema.Literals(["symlink", "copy"])),
+});
+export type ExportSpecTarget = typeof ExportSpecTargetSchema.Type;
+
+export const ExportSpecObjectSchema = Schema.Struct({
+  bundles: Schema.optional(SkillBundlesSchema),
+  exports: Schema.Array(ExportSpecTargetSchema),
+});
+export type ExportSpecObject = typeof ExportSpecObjectSchema.Type;
+
+export const ExportSpecFileSchema = Schema.Union([
+  ExportSpecObjectSchema,
+  Schema.Array(ExportSpecTargetSchema),
+  ExportSpecTargetSchema,
+]);
+export type ExportSpecFile = typeof ExportSpecFileSchema.Type;
 
 export const ConfigFileSchema = Schema.Struct({
   version: Schema.Literal(2),
@@ -87,6 +123,8 @@ export const ConfigFileSchema = Schema.Struct({
   libraries: Schema.Record(Schema.String, LibraryBindingSchema),
   profiles: Schema.optional(Schema.Array(Schema.String)),
   prefetch: Schema.optional(Schema.Literals(["exports-only", "discoverable", "all-profiles"])),
+  bundles: Schema.optional(SkillBundlesSchema),
+  include_exports: Schema.optional(Schema.Array(Schema.String)),
   exports: Schema.Array(ExportTargetSchema),
 });
 export type ConfigFile = typeof ConfigFileSchema.Type;

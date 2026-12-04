@@ -566,7 +566,40 @@ const statusCmd = Command.make(
 const exportCmd = Command.make(
   "export",
   {
-    to: Flag.String("to").pipe(Flag.optional),
+    to: Flag.String("to").pipe(
+      Flag.withDescription("Target host directory for ad-hoc export"),
+      Flag.optional,
+    ),
+    spec: Flag.String("spec").pipe(
+      Flag.withDescription(
+        "Declarative export spec JSON file (supports { bundles?, exports }, ExportTarget[], or single ExportTarget)",
+      ),
+      Flag.optional,
+    ),
+    skills: Flag.String("skills").pipe(
+      Flag.withDescription(
+        "Exact skill allowlist (comma-separated or repeatable; matches canonical name or slug)",
+      ),
+      Flag.atLeast(0),
+    ),
+    exclude: Flag.String("exclude").pipe(
+      Flag.withDescription(
+        "Skills to exclude from the final export set (comma-separated or repeatable)",
+      ),
+      Flag.atLeast(0),
+    ),
+    withRequires: Flag.Boolean("with-requires").pipe(
+      Flag.withDescription("Recursively expand transitive Requires dependencies"),
+      Flag.withDefault(false),
+    ),
+    noRequires: Flag.Boolean("no-requires").pipe(
+      Flag.withDescription("Disable automatic Requires dependency closure in exact --skills mode"),
+      Flag.withDefault(false),
+    ),
+    noRouter: Flag.Boolean("no-router").pipe(
+      Flag.withDescription("Disable auto-generated skill-catalog router skill"),
+      Flag.withDefault(false),
+    ),
     profile: Flag.String("profile").pipe(Flag.optional),
     scene: Flag.String("scene").pipe(Flag.optional),
     mode: Flag.Literals("mode", ["symlink", "copy"]).pipe(Flag.optional),
@@ -576,28 +609,50 @@ const exportCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
+      if (cfg.withRequires && cfg.noRequires) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine --with-requires and --no-requires.",
+          }),
+        );
+      }
       const toDir = Option.getOrUndefined(cfg.to);
+      const specPath = Option.getOrUndefined(cfg.spec);
       const prof = Option.getOrUndefined(cfg.profile);
       const sc = Option.getOrUndefined(cfg.scene);
       const md = Option.getOrUndefined(cfg.mode);
       const lib = Option.getOrUndefined(cfg.library);
+      const skillList = splitMulti(cfg.skills);
+      const excludeList = splitMulti(cfg.exclude);
+      const includeRequires = cfg.withRequires ? true : cfg.noRequires ? false : undefined;
       const res = yield* exportCommand({
         ...(toDir ? { toDir } : {}),
+        ...(specPath ? { specPath } : {}),
+        ...(skillList.length > 0 ? { skills: skillList } : {}),
+        ...(excludeList.length > 0 ? { exclude: excludeList } : {}),
+        ...(includeRequires !== undefined ? { includeRequires } : {}),
+        ...(cfg.noRouter ? { noRouter: true } : {}),
         ...(prof ? { profile: prof } : {}),
         ...(sc ? { scene: sc } : {}),
         ...(md ? { mode: md } : {}),
-        includeNonDefault: cfg.includeNonDefault,
+        ...(cfg.includeNonDefault ? { includeNonDefault: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(
-        cfg.json,
-        res,
-        `Exported ${res.exportedDirs.length} skill(s):\n${res.exportedDirs.map((d) => `  ${d}`).join("\n")}`,
-      );
+      const lines = [
+        `Exported ${res.exportedDirs.length} skill(s):`,
+        ...res.exportedDirs.map((d) => `  ${d}`),
+      ];
+      if (res.warnings.length > 0) {
+        lines.push("Warnings:");
+        for (const w of res.warnings) {
+          lines.push(`  - ${w}`);
+        }
+      }
+      yield* printOut(cfg.json, res, lines.join("\n"));
     }),
 ).pipe(
   Command.withDescription(
-    "Idempotently publish store skills to host directories via symlink or copy",
+    "Idempotently publish store skills to host directories via symlink, copy, allowlist, or declarative spec",
   ),
 );
 

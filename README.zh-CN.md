@@ -180,6 +180,21 @@ ntn-skills info <name> [--json]
 ntn-skills load <name> [--refresh] [--path-only]
 ```
 
+### 精确白名单与声明式投影导出
+```bash
+# 对账同步配置中的全部导出目标（包含 config.json 的 `include_exports`）
+ntn-skills export [--json]
+
+# 按精确技能白名单投影（支持正本名或 slug，可选中 manual 技能并自动按需物化，默认展开 Requires 闭包且不生成 skill-catalog）
+ntn-skills export --to <dir> --skills skill-a,skill-b [--exclude noisy-dep] [--with-requires | --no-requires] [--no-router] [--mode symlink|copy] [--json]
+
+# 按独立 JSON 声明文件批量投影（支持 `{ bundles?, exports }`、`ExportTarget[]` 或单个 `ExportTarget`）
+# spec 文件中的相对 `dir` 相对该 spec 文件所在目录解析；`copy` 模式仅接管含 `.ntn-managed-copy.json` 的目录，与原有非受管目录安全共存
+ntn-skills export --spec ./exports.spec.json [--json]
+```
+
+在 `~/.config/ntn-skills/config.json` 中还可声明顶层复用的 `bundles`（`Record<string, string[]>`）以及外部清单文件 `include_exports`（`string[]`，支持 `~` 与 `${HOME}` 展开）。每个导出目标均可配置 `skills`、`bundles`、`exclude` 与 `include_requires`，与既有 `profiles`、`scenes`、`router`、`mode` 完全兼容。
+
 ### 草稿创建、批量元数据、Overlay 调优与入仓毕业
 ```bash
 # 隔离工作区编辑闭环（严禁直接修改只读 store/）

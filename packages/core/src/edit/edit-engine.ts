@@ -43,7 +43,12 @@ import {
 import { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, atomicWriteJson, moveToSystemTrash, resolveHomePath } from "../store/store.ts";
 import { appendSkillUsageEvent } from "../store/telemetry.ts";
-import { loadResolvedLibrary, resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
+import {
+  loadResolvedLibrary,
+  resolveConfiguredExports,
+  resolveOverlayBytes,
+  syncCommand,
+} from "../sync/sync-engine.ts";
 import { UpstreamPort } from "../upstream/upstream.ts";
 
 const WORK_META_FILE = ".ntn-skill.json";
@@ -1063,13 +1068,14 @@ export function createNewSkillCommand(args: {
     // If the incubated directory lives directly inside a configured export root (e.g. ~/.agents/skills/<name>)
     // or caller explicitly passed --adopt, move the local unmanaged directory to OS Trash AFTER Notion upload succeeds
     // and BEFORE syncCommand reconciles symlinks / skill-catalog!
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
     const isInExportRoot = yield* Effect.tryPromise(async () => {
       const lst = await fsp.lstat(absDir).catch(() => null);
       if (!lst || lst.isSymbolicLink()) return false;
       const realAbsParent = await fsp
         .realpath(nodePath.dirname(absDir))
         .catch(() => nodePath.dirname(absDir));
-      for (const exp of config.exports) {
+      for (const { target: exp } of resolvedExports.targets) {
         const expRoot = resolveHomePath(exp.dir);
         const realExpRoot = await fsp.realpath(expRoot).catch(() => expRoot);
         if (nodePath.dirname(absDir) === expRoot || realAbsParent === realExpRoot) {
