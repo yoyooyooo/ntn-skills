@@ -6,6 +6,7 @@
 <p align="center">
   <a href="#quick-start">Quick Start</a> ·
   <a href="#how-it-works">How It Works</a> ·
+  <a href="#how-it-compares">How It Compares</a> ·
   <a href="#cli-reference">CLI Reference</a> ·
   <a href="#security-privacy--data-boundaries">Security</a> ·
   <a href="./INSTALL.md">Agent Setup (<code>INSTALL.md</code>)</a> ·
@@ -269,6 +270,48 @@ Use `"args": ["mcp", "--scenes", "ops,coding"]` to scope a host or profile to sp
 Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/extensions/ntn-skills`) to unlock:
 - **Inline `$skill-name` triggers**: Type `$my-long-tail-skill` in any prompt — even if its `Visibility` is `discoverable` or `manual` — and Pi automatically materializes it into the immutable local store and injects its path into the turn;
 - **`skill_find` & `skill_load` tools**: Search the local catalog by keyword, `scene`, `visibility`, or `kind` (0 network requests), load long-tail skills on demand, and record `Hot Loads` usage counts.
+
+---
+
+## How It Compares
+
+Different setups manage Agent Skills at different scales and along different layers of the stack. Rather than competing with local dotfiles or multi-agent control planes, `ntn-skills` focuses specifically on the **large-scale skill knowledge, upstream tracking, and tiered local distribution layer**.
+
+Three common paradigms:
+
+1. **Plain local / Git symlinks** (e.g. dotfiles, `skills.sh`, manual symlinks): Fastest to start, zero external dependencies, and full Git/editor transparency.
+2. **Multi-agent control planes / gateways** (e.g. [Magpie](https://usemagpie.ai)): All-in-one control planes for model routing/fallbacks, local gateways and budgets, shared MCP servers (including an MCP router), global instructions, and local skill distribution/routing (`magpie-skills`) — offline-first, zero external SaaS required, out-of-the-box setup (with optional end-to-end encrypted WebDAV, S3, or GitHub sync).
+3. **`ntn-skills`**: A Notion 3-table skill control plane (`Sources`, `Skills`, `Files`) paired with upstream Git tracking and non-destructive overlay hot-patching, 3-tier visibility (`always` / `discoverable` / `manual`) over zero-hash `by-name/` links, exact allowlist / `Requires` dependency-closed multi-target exports, and on-demand local materialization via the Pi extension or `ntn-skills mcp`.
+
+| Dimension | Plain local / Git symlinks | Multi-agent control planes (e.g. [Magpie](https://usemagpie.ai)) | `ntn-skills` |
+| :--- | :--- | :--- | :--- |
+| **Source of truth & authoring UX** | Local folders and Git commits; full editor/PR control, manual cross-machine sync | Local library folder + config (`library.json`), desktop/TUI/web UI and CLI; optional encrypted WebDAV/S3/GitHub sync | Notion 3-table database + Git upstreams; visual web/mobile metadata & draft editing, pulled one-way into immutable local snapshots (`0444/0555`) |
+| **Scale & multi-view governance** | Transparent for a flat list; lacks structured filtering, usage visibility, or lifecycle states at scale | Per-agent toggles, per-machine `off-here`, per-project assignment, and optional single-skill router (`routed` / `direct`); filesystem-centric rather than relational views | Built for 50–1,000+ skills; filter and group in Notion by `Scenes`, `Profiles`, `Visibility`, `Kind`, `Origin`, and `Status`, backed by local 30-day `Hot Loads`, `Overlays`, and `Draft Buffer` reports |
+| **Upstream tracking & hot-patching** | Git submodules, forks, or re-running installers; customizing upstream skills usually requires maintaining forks | Built-in GitHub/git skill updates and optional `auto-update`; locally edited skills are preserved (skipped unless overwritten with `--replace-edits`) rather than overlay-merged | Multi-skill repo tracking (`track` / `pinned` / `manual`) with subtree-hash pruning; non-destructive Notion overlays (`Custom Main` + `Files` diffs) merged over upstream Git, one-command `reset-overlay`, and clean graduation back to Git |
+| **Context budget & multi-target slicing** | Linked skills sit at the top level unless split manually; dependency closure and per-runtime slicing are DIY | Per-agent & per-project assignment (`link` / `copy`) plus `magpie-skills` router (`routed` / `direct`) to keep prompts compact | 3-tier visibility, zero-hash `by-name/` symlinks with compact `skill-catalog`, declarative multi-directory slicing (`--skills`, `bundles`, `--spec`, `symlink` / `copy`) with automatic `Requires` closure, plus `ntn-skills mcp` and Pi `$skill` on-demand loading |
+| **External dependencies & best fit** | Filesystem + Git only; ideal for `< 20` stable skills or single-repo teams | Offline-first, zero SaaS dependency, out-of-the-box; ideal when you want one tool for models, routing, MCPs, global instructions, and a lightweight-to-moderate skill library | **Trade-off**: requires a Notion account/token and periodic sync; heavier than needed for `< 20` skills. Best for curating 50–1,000+ skills across multiple upstreams, machines, and hosts with zero consumer-time network calls |
+
+### Honest Trade-Offs
+
+- **Requires Notion & periodic sync**: `ntn-skills` relies on a Notion Integration token for its control plane, and web edits propagate on the next background sync (or manual `ntn-skills sync`) rather than instantaneously offline.
+- **Heavier than needed below ~20 skills**: If you only maintain a small set of stable skills, plain local/Git symlinks or a control plane like Magpie is lighter and simpler to operate.
+- **Single-responsibility by design**: `ntn-skills` intentionally leaves model routing, API gateways, shared global instructions, and general MCP proxying to dedicated control planes.
+
+### Recommended Combination
+
+`ntn-skills` and multi-agent control planes such as [Magpie](https://usemagpie.ai) complement each other cleanly at different layers:
+
+- **Use Magpie for the runtime & gateway layer**: model subscriptions and API keys, routing groups and fallbacks, local gateway budgets, shared global instructions, and distributing MCP servers to every local agent.
+- **Use `ntn-skills` for the large-scale skill knowledge layer**: visual Notion evolution across hundreds to thousands of skills, upstream Git tracking with reversible overlays, and tiered local materialization (`~/.agents/skills`, `:copy` sandboxes, and allowlist/`Requires` slices).
+- **Wiring them together**: register `ntn-skills mcp` in Magpie with `--local` (kept to this machine so cross-machine sync never overwrites machine-local paths) and, if Magpie's MCP Router is enabled, mark it `direct` so each agent connects directly to the local stdio server — while `ntn-skills export` remains the single writer for skill directories:
+
+```bash
+# Distribute `ntn-skills mcp` locally via Magpie (never synced to other machines)
+magpie library mcp add ntn-skills ntn-skills mcp agents=claude,codex --local
+
+# If Magpie MCP Router is enabled, keep `ntn-skills` as a direct per-agent stdio entry
+magpie library mcp router ntn-skills direct
+```
 
 ---
 
