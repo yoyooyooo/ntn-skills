@@ -6,6 +6,7 @@
 <p align="center">
   <a href="#快速开始">快速开始</a> ·
   <a href="#双视角工作流">双视角工作流</a> ·
+  <a href="#生态位与方案对比">生态位与方案对比</a> ·
   <a href="#命令速查">命令速查</a> ·
   <a href="#安全与数据边界">安全与数据边界</a> ·
   <a href="./INSTALL.md">Agent 安装协议 (<code>INSTALL.md</code>)</a> ·
@@ -270,6 +271,48 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 安装时追加 `--with-pi`（或将 `packages/pi-extension` 软链至 `~/.pi/agent/extensions/ntn-skills`），即可在 Pi 中获得：
 - **`$skill-name` 内联自动物化**：即使技能处于 `discoverable` 或 `manual` 档位，在提示词中直接写 `$技能名` 即可从本地只读存储按需注入本轮上下文；
 - **`skill_find` 与 `skill_load` 原生工具**：支持按关键词、`scene`、`visibility`、`kind` 零网络检索本地全量目录并按需加载长尾技能，自动计入 `Hot Loads` 热度榜。
+
+---
+
+## 生态位与方案对比
+
+不同规模的技能库与不同层级的 Agent 基础设施，适合不同的管理范式。`ntn-skills` 并不试图取代本地软链或多 Agent 控制面，而是专注解决**大规模 Skill 资产的可视化治理、上游演进与分层物化**。
+
+常见的三类方案各有清晰定位：
+
+1. **纯本地 / Git 软链**（dotfiles、`skills.sh`、手工软链）：启动最快、零外部依赖，所有变更完全透明地留在本地文件与 Git 历史中。
+2. **多 Agent 控制面 / 网关**（如 [Magpie](https://usemagpie.ai)）：一体化管理多 Agent 模型路由与回退、本地 Gateway 与配额预算、共享 MCP 服务器（含 MCP Router）、全局指令以及本地 Skill 分发与路由（`magpie-skills`）；离线优先、零外部知识库服务依赖、开箱即用，并支持可选的端到端加密 WebDAV / S3 / GitHub 跨机同步。
+3. **`ntn-skills`**：以 Notion 3 表（`Sources`、`Skills`、`Files`）作为可视化知识中台，结合上游 Git 追踪与非破坏性 Overlay 热补丁、三层可见性（`always` / `discoverable` / `manual`）与零哈希 `by-name/` 稳定目录、精确白名单与 `Requires` 依赖自动闭合的多目录切片导出，以及 Pi 扩展与内置 `ntn-skills mcp` 按需物化。
+
+| 对比维度 | 纯本地 / Git 软链 | 多 Agent 控制面（如 [Magpie](https://usemagpie.ai)） | `ntn-skills` |
+| :--- | :--- | :--- | :--- |
+| **真相源与编辑体验** | 本地目录与 Git 提交；完全受控于编辑器与 PR，但跨机同步需自行维护 | 本地 Library 目录与配置（`library.json`），支持桌面 / TUI / Web 与 CLI 管理，以及可选的加密 WebDAV / S3 / GitHub 同步 | Notion 3 表数据库 + Git 上游源；支持网页与手机端随时编辑元数据与草稿，单向同步至本机不可变快照（`0444/0555`） |
+| **规模与多视图治理** | 扁平清单直观透明；规模扩大后缺少结构化筛选、使用热度与生命周期视图 | 支持按 Agent 勾选、单机禁用（`off-here`）、按项目挂载与单一 Skill 路由（`routed` / `direct`）；偏文件系统清单视角，无关系型多视图 | 面向 50–1,000+ 技能；可在 Notion 按 `Scenes`、`Profiles`、`Visibility`、`Kind`、`Origin`、`Status` 多维筛选分组，配合本机 30 天 `Hot Loads`、`Overlays` 与 `Draft Buffer` 治理报表 |
+| **上游追踪与热补丁** | 依赖 Git submodule、Fork 或重跑安装脚本；微调上游技能通常需要维护 Fork | 内置从 GitHub / Git 更新技能与可选 `auto-update`；检测到本地改动时会保留本地版本并跳过更新（除非显式 `--replace-edits` 覆盖），不提供结构化补丁层 | 支持 `track` / `pinned` / `manual` 策略与子树哈希剪枝；可在不 Fork 的前提下用 Notion Overlay（`Custom Main` + `Files` 差异层）叠加上游实测，一键 `reset-overlay` 或干净导出回仓 |
+| **上下文与多目录切片** | 链接的技能默认全部落在顶层；按目录切片与依赖闭合需手工维护 | 支持按 Agent / 项目以软链或副本分发，并可用 `magpie-skills` 路由（`routed` / `direct`）收口提示词开销 | 三层可见性、零哈希 `by-name/` 软链与极简 `skill-catalog`、声明式多目录切片（`--skills`、`bundles`、`--spec`、`symlink` / `copy`）且自动展开 `Requires` 闭包，外加 `ntn-skills mcp` 与 Pi `$skill` 按需加载 |
+| **外部依赖与适用场景** | 仅依赖本地文件系统与 Git；适合 `< 20` 个稳定技能或单仓小团队 | 离线优先、零外部 SaaS 依赖、开箱即用；适合希望用一个工具同时管模型、路由、MCP、全局指令与中小规模技能库 | **代价**：需要 Notion 账号/令牌与后台同步；技能 `< 20` 个时纯本地或 Magpie 更轻量。适合跨多上游源、多机器与多宿主沉淀 50–1,000+ 技能且追求日常消费零网络请求 |
+
+### 坦诚的边界与取舍
+
+- **引入 Notion 与同步链路**：`ntn-skills` 需要 Notion 账号和 Integration Token 作为控制面，网页端修改需等待后台定时同步（或手动执行 `ntn-skills sync`）才在本机生效，并非纯离线零外部账户方案。
+- **小规模场景不必过重**：如果你的活跃技能不到 20 个且很少跨多个上游大仓做二次定制，纯本地 / Git 软链或 Magpie 内置的 Library 往往更轻便、维护面更小。
+- **刻意保持单一职责**：`ntn-skills` 不负责模型路由、API Gateway、全局共享指令或通用 MCP 代理，这些能力交给专业控制面更合适。
+
+### 推荐互补组合
+
+`ntn-skills` 与 [Magpie](https://usemagpie.ai) 这类多 Agent 控制面天然处于不同层级，搭配使用可以各取所长：
+
+- **Magpie 负责运行底座与统一分发**：集中管理模型订阅与 API 密钥、路由组与回退策略、本地 Gateway 与预算、全局共享指令，以及向本机各 Agent 统一分发 MCP 服务器。
+- **`ntn-skills` 负责百级至千级 Skill 知识中台**：在 Notion 中可视化整理、演进与追踪多上游技能并打可回退热补丁，再按三层可见性与精确白名单 / `Requires` 闭包物化到 `~/.agents/skills`、`:copy` 沙盒或项目专属目录。
+- **推荐衔接方式**：用 Magpie 以 `local` 模式将 `ntn-skills mcp` 注册并分发给本机各 Agent（仅留在本机，不随跨机同步覆盖其他机器路径）；若已开启 Magpie 的 MCP Router，将其设为 `direct` 模式保持各 Agent 直连本地 stdio；同时让 `ntn-skills export` 单独接管本地 Skill 目录，避免两端重复管理同一目录：
+
+```bash
+# 通过 Magpie 向本机指定 Agent 分发 `ntn-skills mcp`（`--local` 使其仅留在本机，不参与跨机同步）
+magpie library mcp add ntn-skills ntn-skills mcp agents=claude,codex --local
+
+# 若已开启 Magpie MCP Router，将 `ntn-skills` 设为直连模式，由各 Agent 直接拉起本地 stdio
+magpie library mcp router ntn-skills direct
+```
 
 ---
 
