@@ -103,7 +103,7 @@ ntn-skills push "$WORKDIR" </dev/null
 # 注：new / set / push / attach / detach / reset-overlay / rm / source add / upstream apply 成功后均会自动同步本地 catalog.json 并刷新已配置的 exports 软链，无需额外手动跑 sync 或 export！
 # 注：未显式指定单技能可见性时默认 discoverable，含 disable-model-invocation: true 的技能会自动归入 manual
 # 若 <dir> 直接位于导出目录内（如先在 ~/.agents/skills/<name> 本地孵化试跑），上传成功后会自动将该本地目录移入废纸篓并原地接管为受管软链或编入 skill-catalog；其他临时目录可加 --adopt 自动回收
-ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt] </dev/null
+ntn-skills new <dir> [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] </dev/null
 
 # 声明式修改单个或批量技能元数据（支持多个 <name...> 或 --source <源名> 批量修改，无需 edit/push）
 ntn-skills set [<name...>] [--source <source-name-or-id>] \

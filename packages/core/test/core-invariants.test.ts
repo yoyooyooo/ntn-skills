@@ -2837,4 +2837,367 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(skippedResult.warnings).toHaveLength(2);
     expect(skippedResult.exportedDirs).toEqual([nodePath.join(exportDir, "healthy-always")]);
   });
+
+  test("25. stale mainHashCache eviction after remote previewHash/revision update, settled=false finalization outside delta window, and real web-edit preservation across metadata edits", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const repoUrl = "https://github.com/acme/cache-state-skills";
+    const commit1 = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+    const skillMd1 = [
+      "---",
+      "name: alpha-preview",
+      "description: Alpha upstream preview skill",
+      "---",
+      "",
+      "# Alpha v1",
+    ].join("\n");
+    const otherSkillMd = [
+      "---",
+      "name: beta-preview",
+      "description: Beta upstream preview skill",
+      "---",
+      "",
+      "# Beta v1",
+    ].join("\n");
+    const enc = (t: string) => new TextEncoder().encode(t);
+    fakeUpstream.setRepo(repoUrl, "main", commit1, [
+      { path: "skills/alpha-preview/SKILL.md", bytes: enc(skillMd1), executable: false },
+      { path: "skills/beta-preview/SKILL.md", bytes: enc(otherSkillMd), executable: false },
+    ]);
+
+    await runWithFake(addSourceCommand({ repoUrl, name: "CacheStateRepo" }));
+    await runWithFake(syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }));
+
+    const alphaId = [...fakeNotion.skills.values()].find((s) => s.name === "alpha-preview")!.id;
+    const betaId = [...fakeNotion.skills.values()].find((s) => s.name === "beta-preview")!.id;
+
+    // 1) Simulate a web edit caught in the same minute (settled=false) -> drift warning emitted
+    fakeNotion.clockMs += 180_000;
+    const editTs1 = fakeNotion.minuteTruncatedIso();
+    const prevAlphaBody = fakeNotion.skillBodies.get(alphaId)!;
+    fakeNotion.skillBodies.set(alphaId, {
+      ...prevAlphaBody,
+      rawMarkdown: "# Unconsumed Web Edit v1",
+      lastEditedTime: editTs1,
+    });
+    fakeNotion.skills.set(alphaId, {
+      ...fakeNotion.skills.get(alphaId)!,
+      lastEditedTime: editTs1,
+    });
+
+    const warnSync1 = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }),
+    );
+    expect(warnSync1.warnings.some((w) => w.includes("alpha-preview"))).toBe(true);
+    const store = makeStoreService(resolveStorePaths({ homeDir, configPath }));
+    const catAfterWarn1 = await Effect.runPromise(store.readCatalog());
+    expect(catAfterWarn1.libraries[TEST_LIBRARY_ID]!.mainHashCache[alphaId]?.settled).toBe(false);
+
+    // 2) While drift still exists in Notion body, someone edits only Scenes metadata (metaUnchanged=false, previewHash unchanged):
+    //    sync must recheck body and KEEP reporting genuine web drift!
+    fakeNotion.clockMs += 180_000;
+    const editTs2 = fakeNotion.minuteTruncatedIso();
+    fakeNotion.skills.set(alphaId, {
+      ...fakeNotion.skills.get(alphaId)!,
+      scenes: ["ops"],
+      lastEditedTime: editTs2,
+    });
+    const warnSync2 = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }),
+    );
+    expect(warnSync2.warnings.some((w) => w.includes("alpha-preview"))).toBe(true);
+
+    // 3) Another machine runs reset-overlay / upstream apply updating body + previewHash + revision (metaUnchanged=false):
+    //    local incremental sync MUST evict stale mainHashCache and report 0 false warnings (and 0 extra body fetches)!
+    fakeNotion.clockMs += 180_000;
+    const editTs3 = fakeNotion.minuteTruncatedIso();
+    const cleanBodyV2 = "# Alpha v2 Clean";
+    const cleanHashV2 = sha256Hex(cleanBodyV2);
+    fakeNotion.skillBodies.set(alphaId, {
+      ...prevAlphaBody,
+      rawMarkdown: cleanBodyV2,
+      lastEditedTime: editTs3,
+    });
+    fakeNotion.skills.set(alphaId, {
+      ...fakeNotion.skills.get(alphaId)!,
+      previewHash: cleanHashV2,
+      revision: "rev-remote-reset-v2",
+      lastEditedTime: editTs3,
+    });
+
+    fakeNotion.readSkillBodyCalls.length = 0;
+    const cleanSync = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }),
+    );
+    expect(cleanSync.warnings).toEqual([]);
+    expect(fakeNotion.readSkillBodyCalls.some((c) => c.skillPageId === alphaId)).toBe(false);
+    const catClean = await Effect.runPromise(store.readCatalog());
+    expect(catClean.libraries[TEST_LIBRARY_ID]!.mainHashCache[alphaId]).toBeUndefined();
+
+    // 4) Legacy pre-existing catalog with stale mainHashCache (older lastEditedTime != sk.lastEditedTime, mismatched hash)
+    //    when remote body already matches sk.previewHash -> both incremental and --full self-heal to 0 warnings!
+    const poisonedCat = await Effect.runPromise(store.readCatalog());
+    const poisonedLib = poisonedCat.libraries[TEST_LIBRARY_ID]!;
+    await Effect.runPromise(
+      store.writeCatalog({
+        ...poisonedCat,
+        libraries: {
+          ...poisonedCat.libraries,
+          [TEST_LIBRARY_ID]: {
+            ...poisonedLib,
+            mainHashCache: {
+              ...poisonedLib.mainHashCache,
+              [alphaId]: {
+                lastEditedTime: editTs1,
+                settled: false,
+                rawBody: "# Stale Old Cached Body",
+                rawBodySha256: sha256Hex("# Stale Old Cached Body"),
+                upstreamFilesPageId: null,
+              },
+            },
+          },
+        },
+      }),
+    );
+
+    const healedSync = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs + 180_000 }),
+    );
+    expect(healedSync.warnings).toEqual([]);
+    const catHealed = await Effect.runPromise(store.readCatalog());
+    expect(catHealed.libraries[TEST_LIBRARY_ID]!.mainHashCache[alphaId]?.lastEditedTime).toBe(
+      editTs3,
+    );
+    expect(catHealed.libraries[TEST_LIBRARY_ID]!.mainHashCache[alphaId]?.settled).toBe(true);
+
+    // 5) settled=false entry that ages out of watermark overlap window still finalizes once isMinuteSettled=true
+    //    and catches a same-minute second edit!
+    fakeNotion.clockMs += 180_000;
+    const betaMinuteTs = fakeNotion.minuteTruncatedIso();
+    const prevBetaBody = fakeNotion.skillBodies.get(betaId)!;
+    // First edit inside betaMinuteTs happens to match previewHash (e.g. partial/noop touch) -> cached with settled=false
+    fakeNotion.skills.set(betaId, {
+      ...fakeNotion.skills.get(betaId)!,
+      lastEditedTime: betaMinuteTs,
+    });
+    const betaSyncUnsettled = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }),
+    );
+    expect(betaSyncUnsettled.warnings).toEqual([]);
+    const catBetaUnsettled = await Effect.runPromise(store.readCatalog());
+    expect(catBetaUnsettled.libraries[TEST_LIBRARY_ID]!.mainHashCache[betaId]?.settled).toBe(false);
+
+    // Second edit in the SAME minute mutates beta's body (same minute-truncated lastEditedTime)
+    fakeNotion.skillBodies.set(betaId, {
+      ...prevBetaBody,
+      rawMarkdown: "# Same-Minute Second Web Edit On Beta",
+      lastEditedTime: betaMinuteTs,
+    });
+
+    // Advance clock by 10 minutes and touch alpha so watermark advances past beta's overlap window (beta NOT in delta!)
+    fakeNotion.clockMs += 600_000;
+    const farLaterTs = fakeNotion.minuteTruncatedIso();
+    fakeNotion.skills.set(alphaId, {
+      ...fakeNotion.skills.get(alphaId)!,
+      scenes: ["ops", "coding"],
+      lastEditedTime: farLaterTs,
+    });
+    const settledSync = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }),
+    );
+    expect(settledSync.warnings.some((w) => w.includes("beta-preview"))).toBe(true);
+    const catBetaSettled = await Effect.runPromise(store.readCatalog());
+    expect(catBetaSettled.libraries[TEST_LIBRARY_ID]!.mainHashCache[betaId]?.settled).toBe(true);
+
+    // Steady-state sync after settling makes 0 body reads for beta
+    fakeNotion.readSkillBodyCalls.length = 0;
+    const steadyAfterSettle = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs + 60_000 }),
+    );
+    expect(steadyAfterSettle.warnings.some((w) => w.includes("beta-preview"))).toBe(true);
+    expect(fakeNotion.readSkillBodyCalls.some((c) => c.skillPageId === betaId)).toBe(false);
+
+    // Resetting overlay on beta clears drift cleanly on the spot
+    await runWithFake(resetOverlayCommand({ name: "beta-preview", path: "SKILL.md" }));
+    const afterReset = await runWithFake(
+      syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs + 120_000 }),
+    );
+    expect(afterReset.warnings).toEqual([]);
+  });
+
+  test("26. upstream apply self-heals interrupted writeSkillBody-before-updateSkillProps partial state while still blocking genuine web preview drift", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const repoUrl = "https://github.com/acme/partial-apply-skills";
+    const commit1 = "b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1";
+    const commit2 = "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2";
+    const skillA_v1 = "---\nname: heal-me\ndescription: Heal v1\n---\n\n# Heal v1\n";
+    const skillA_v2 =
+      "---\nname: heal-me\ndescription: Heal v2\n---\n\n# Heal v2\n\n- parent\n  - nested child\n";
+    const skillB_v1 = "---\nname: drifted-me\ndescription: Drift v1\n---\n\n# Drift v1\n";
+    const skillB_v2 = "---\nname: drifted-me\ndescription: Drift v2\n---\n\n# Drift v2\n";
+
+    const enc = (t: string) => new TextEncoder().encode(t);
+    fakeUpstream.setRepo(repoUrl, "main", commit1, [
+      { path: "skills/heal-me/SKILL.md", bytes: enc(skillA_v1), executable: false },
+      { path: "skills/drifted-me/SKILL.md", bytes: enc(skillB_v1), executable: false },
+    ]);
+
+    await runWithFake(addSourceCommand({ repoUrl, name: "PartialApplyRepo" }));
+    await runWithFake(syncCommand({ dedupeWindowMs: 0, nowMs: fakeNotion.clockMs }));
+
+    const healId = [...fakeNotion.skills.values()].find((s) => s.name === "heal-me")!.id;
+    const driftId = [...fakeNotion.skills.values()].find((s) => s.name === "drifted-me")!.id;
+
+    // Advance upstream to commit2
+    fakeUpstream.setRepo(repoUrl, "main", commit2, [
+      { path: "skills/heal-me/SKILL.md", bytes: enc(skillA_v2), executable: false },
+      { path: "skills/drifted-me/SKILL.md", bytes: enc(skillB_v2), executable: false },
+    ]);
+
+    // Simulate interrupted first upstream apply on `heal-me`:
+    // body blocks were already written as commit2's rendered Notion markdown,
+    // while `Preview Hash` & `Revision` properties were NOT yet updated!
+    fakeNotion.clockMs += 120_000;
+    const renderedTargetA = await renderBlocksToMarkdown(
+      markdownToBlocks("# Heal v2\n\n- parent\n  - nested child"),
+      async () => [],
+    );
+    fakeNotion.skillBodies.set(healId, {
+      ...fakeNotion.skillBodies.get(healId)!,
+      rawMarkdown: renderedTargetA,
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    // Meanwhile `drifted-me` has a genuine human web edit that does NOT match commit2!
+    fakeNotion.skillBodies.set(driftId, {
+      ...fakeNotion.skillBodies.get(driftId)!,
+      rawMarkdown: "# Genuine Human Web Edit",
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+
+    const applyRes = await runWithFake(
+      upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "PartialApplyRepo" }),
+    );
+    const repoRes = applyRes.sources.find((r) => r.sourceName === "PartialApplyRepo")!;
+    // `heal-me` self-healed cleanly with matching previewHash & updated description, 0 drift warning!
+    expect(repoRes.previewDriftWarnings.some((w) => w.includes("heal-me"))).toBe(false);
+    expect(fakeNotion.skills.get(healId)!.previewHash).toBe(sha256Hex(renderedTargetA));
+    expect(fakeNotion.skills.get(healId)!.description).toBe("Heal v2");
+
+    // `drifted-me` still blocked silent overwrite and emitted a previewDriftWarning!
+    expect(repoRes.previewDriftWarnings.some((w) => w.includes("drifted-me"))).toBe(true);
+    expect(fakeNotion.skillBodies.get(driftId)!.rawMarkdown).toBe("# Genuine Human Web Edit");
+  });
+
+  test("27. createNewSkillCommand preserves nested YAML metadata & HTML comments roundtrip, honors explicit adopt=false (--no-adopt), and reports export-root placement", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const rexSkillMd = [
+      "---",
+      "name: rex-test",
+      "description: Use the rex CLI to manage Rex sessions, open tabs, arrange panes, run commands, inspect terminal output, and control connected Rex apps.",
+      "metadata:",
+      '  rex-stub: "2"',
+      "---",
+      '<!-- Installed by "rex skill setup". Remove it with "rex skill remove". -->',
+      "",
+      "Run `rex __internal skill --feature-session-naming=false` and follow the guide it prints. The guide comes from",
+      "the installed Rex CLI, so it describes the commands available in that version.",
+      "",
+      "If the command fails, the installed Rex version predates the guide. Start with",
+      "`rex whoami --json`, then use `rex --help` and `rex COMMAND --help`.",
+      "",
+    ].join("\n");
+
+    // 1) Pure Notion block roundtrip preserves nested YAML metadata and HTML comment verbatim
+    const parsedRex = parseSkillFrontmatter(rexSkillMd);
+    expect(parsedRex.extraLines).toEqual(["metadata:", '  rex-stub: "2"']);
+    const blocks = markdownToBlocks(
+      `---\n${parsedRex.extraLines.join("\n")}\n---\n\n${parsedRex.body.trim()}`,
+    );
+    const renderedFromNotion = await renderBlocksToMarkdown(blocks, async () => []);
+    const materializedRex = applyAuthoritativeFrontmatter(
+      renderedFromNotion,
+      parsedRex.name!,
+      parsedRex.description!,
+    );
+    expect(materializedRex).toContain('metadata:\n  rex-stub: "2"');
+    expect(materializedRex).toContain(
+      '<!-- Installed by "rex skill setup". Remove it with "rex skill remove". -->',
+    );
+    expect(materializedRex).toContain("`rex __internal skill --feature-session-naming=false`");
+    expect(materializedRex).toContain("`rex whoami --json`");
+
+    // 2) Export-root adopt with visibility=always replaces with managed symlink and sets exportedAtSourcePath=true
+    const rexDir = nodePath.join(exportDir, "rex-test");
+    await fsp.mkdir(rexDir, { recursive: true });
+    await fsp.writeFile(nodePath.join(rexDir, "SKILL.md"), rexSkillMd, "utf8");
+    const createdAlways = await runWithFake(
+      createNewSkillCommand({
+        dir: rexDir,
+        visibility: "always",
+        scenes: ["ops", "coding"],
+      }),
+    );
+    expect(createdAlways.adoptedSourceDir).toBe(true);
+    expect(createdAlways.adoptedFromExportRoot).toBe(true);
+    expect(createdAlways.exportedAtSourcePath).toBe(true);
+    expect((await fsp.lstat(rexDir)).isSymbolicLink()).toBe(true);
+    const exportedContent = await fsp.readFile(nodePath.join(rexDir, "SKILL.md"), "utf8");
+    expect(exportedContent).toContain('metadata:\n  rex-stub: "2"');
+    expect(exportedContent).toContain(
+      '<!-- Installed by "rex skill setup". Remove it with "rex skill remove". -->',
+    );
+
+    // 3) Export-root adopt with default visibility (discoverable) reports exportedAtSourcePath=false
+    const discDir = nodePath.join(exportDir, "local-disc-default");
+    await fsp.mkdir(discDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(discDir, "SKILL.md"),
+      "---\nname: local-disc-default\ndescription: Default discoverable inside export root\n---\n\n# Body\n",
+      "utf8",
+    );
+    const createdDisc = await runWithFake(createNewSkillCommand({ dir: discDir }));
+    expect(createdDisc.visibility).toBe("discoverable");
+    expect(createdDisc.adoptedSourceDir).toBe(true);
+    expect(createdDisc.adoptedFromExportRoot).toBe(true);
+    expect(createdDisc.exportedAtSourcePath).toBe(false);
+    expect(await fsp.lstat(discDir).catch(() => null)).toBeNull();
+
+    // 4) Explicit adopt=false (--no-adopt) inside export root keeps the local source directory untouched
+    const keepDir = nodePath.join(exportDir, "local-no-adopt");
+    await fsp.mkdir(keepDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(keepDir, "SKILL.md"),
+      "---\nname: local-no-adopt\ndescription: Kept local with --no-adopt\n---\n\n# Keep\n",
+      "utf8",
+    );
+    const createdNoAdopt = await runWithFake(
+      createNewSkillCommand({
+        dir: keepDir,
+        visibility: "discoverable",
+        adopt: false,
+      }),
+    );
+    expect(createdNoAdopt.adoptedSourceDir).toBe(false);
+    expect(createdNoAdopt.adoptedFromExportRoot).toBe(false);
+    expect(createdNoAdopt.exportedAtSourcePath).toBe(false);
+    expect((await fsp.lstat(keepDir)).isDirectory()).toBe(true);
+    expect((await fsp.lstat(keepDir)).isSymbolicLink()).toBe(false);
+  });
 });
