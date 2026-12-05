@@ -49,6 +49,7 @@ import {
   syncSourceSkillsCommand,
   uninstallScheduleCommand,
   upstreamCheckOrApplyCommand,
+  validateLocalPatchSyntax,
 } from "@ntn-skills/core";
 import { Console, Effect, Layer, Option } from "effect";
 import { Argument, Command, Flag } from "effect/cli";
@@ -530,7 +531,14 @@ const infoCmd = Command.make(
         `Local Patch:    ${exact.localPatch?.trim() ? `active (${exact.localPatch.trim().split("\n").length} line(s))` : "none"}`,
         `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
         `Store Path:     ${exact.materializedPath ?? "(not materialized yet)"}`,
-        ...(exact.warnings.length > 0 ? [`Warnings:       ${exact.warnings.join("; ")}`] : []),
+        ...(() => {
+          const allWarns = [...exact.warnings];
+          for (const iss of validateLocalPatchSyntax(exact.localPatch)) {
+            const msg = `Local Patch syntax issue on '${exact.name}': ${iss.message}`;
+            if (!allWarns.includes(msg)) allWarns.push(msg);
+          }
+          return allWarns.length > 0 ? [`Warnings:       ${allWarns.join("; ")}`] : [];
+        })(),
       ].join("\n");
       yield* printOut(cfg.json, exact, text);
     }),
@@ -829,6 +837,12 @@ const pushCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    forceDescription: Flag.Boolean("force-description").pipe(
+      Flag.withDescription(
+        "Overwrite Skills.Description even when Custom Description is locked (with --overwrite / --to)",
+      ),
+      Flag.withDefault(false),
+    ),
     dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
     force: Flag.Boolean("force").pipe(Flag.withDefault(false)),
     library: libraryFlag,
@@ -861,9 +875,13 @@ const pushCmd = Command.make(
           dir: cfg.dirs[0]!,
           ...(toOpt ? { toSkillName: toOpt } : {}),
           dryRun: cfg.dryRun,
+          ...(cfg.forceDescription ? { forceDescription: true } : {}),
           ...(libOpt ? { libraryId: libOpt } : {}),
         });
         const lines: string[] = [];
+        const lockSuffix = res.descriptionSkippedLocked
+          ? " [Custom Description locked — preserved Notion description]"
+          : "";
         if (res.blocked) {
           lines.push(
             `[dry-run] BLOCKED overwrite push for '${res.targetSkillName}' (${res.dir}): sensitive or unsafe file(s) detected:`,
@@ -873,7 +891,7 @@ const pushCmd = Command.make(
           }
         } else if (res.dryRun) {
           lines.push(
-            `[dry-run] Overwrite preview for '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir}: updatedMain=${res.updatedMain}, updatedFiles=${res.updatedFiles}, willSetCustomMain=${res.willSetCustomMain} (source directory preserved)`,
+            `[dry-run] Overwrite preview for '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir}: updatedMain=${res.updatedMain}, updatedFiles=${res.updatedFiles}, willSetCustomMain=${res.willSetCustomMain} (source directory preserved)${lockSuffix}`,
           );
           if (res.descriptionChanged) {
             lines.push(
@@ -888,7 +906,7 @@ const pushCmd = Command.make(
           }
         } else {
           lines.push(
-            `Overwrote '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir} (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, sourceDirPreserved=true)`,
+            `Overwrote '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir} (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, sourceDirPreserved=true)${lockSuffix}`,
           );
         }
         yield* printOut(cfg.json, res, lines.join("\n"));
@@ -1277,10 +1295,14 @@ const setCmd = Command.make(
         ...(cfg.clearPatch ? { clearPatch: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
+      const warnSuffix =
+        res.warnings && res.warnings.length > 0
+          ? `\nWarnings:\n${res.warnings.map((w) => `  - ${w}`).join("\n")}`
+          : "";
       yield* printOut(
         cfg.json,
         res,
-        `Updated metadata for ${res.updatedSkills.length} skill(s): ${res.updatedSkills.join(", ")}`,
+        `Updated metadata for ${res.updatedSkills.length} skill(s): ${res.updatedSkills.join(", ")}${warnSuffix}`,
       );
     }),
 ).pipe(

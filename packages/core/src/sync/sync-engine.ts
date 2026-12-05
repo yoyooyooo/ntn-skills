@@ -32,7 +32,9 @@ import {
   type SourceRecord,
 } from "../domain/models.ts";
 import {
+  type LocalPatchIssue,
   applyAuthoritativeFrontmatter,
+  applyAuthoritativeFrontmatterWithDiagnostics,
   computeEffectiveRev,
   computeRequiresClosure,
   extractSubtreeDigestFromRevision,
@@ -42,9 +44,11 @@ import {
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
+  parseSkillFrontmatter,
   resolveExportSelection,
   sha256Hex,
   synthesizeSkillCatalogPackage,
+  validateLocalPatchSyntax,
 } from "../domain/policy.ts";
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
@@ -713,6 +717,42 @@ export function doctorCommand(args: {
         hint: "Check or fix invalid file paths declared in config.json include_exports.",
       });
     }
+    const enabledLocalUpstreams = (cfg.local_upstreams ?? []).filter((u) => u.enabled !== false);
+    if (enabledLocalUpstreams.length > 0) {
+      const luProblems = yield* Effect.tryPromise(async () => {
+        const probs: string[] = [];
+        for (const lu of enabledLocalUpstreams) {
+          const abs = resolveHomePath(lu.dir);
+          const mdPath = nodePath.join(abs, "SKILL.md");
+          const raw = await fsp.readFile(mdPath, "utf8").catch(() => null);
+          if (raw === null) {
+            probs.push(`'${lu.dir}' missing SKILL.md`);
+            continue;
+          }
+          const parsed = parseSkillFrontmatter(raw);
+          const target = (lu.to?.trim() || parsed.name?.trim() || "").trim();
+          if (!target) {
+            probs.push(`'${lu.dir}' missing frontmatter name and 'to' field`);
+          }
+        }
+        return probs;
+      }).pipe(Effect.catch(() => Effect.succeed([] as string[])));
+
+      if (luProblems.length > 0) {
+        checks.push({
+          name: "local_upstreams",
+          status: "warn",
+          detail: `${luProblems.length} local_upstreams issue(s): ${luProblems.join("; ")}.`,
+          hint: "Verify local directory paths and SKILL.md files in config.json local_upstreams.",
+        });
+      } else {
+        checks.push({
+          name: "local_upstreams",
+          status: "pass",
+          detail: `${enabledLocalUpstreams.length} local_upstreams directory source(s) verified.`,
+        });
+      }
+    }
 
     // 3. Notion connectivity & 3-table binding check
     if (hasNotionToken && libraryId) {
@@ -782,6 +822,45 @@ export function doctorCommand(args: {
           name: "skill_names",
           status: "pass",
           detail: `All ${activeSkills} active skill name(s) conform to lowercase hyphenated slug format.`,
+        });
+      }
+
+      const activeSkillList = Object.values(libState.skills).filter((s) => s.enabled);
+      const patchedSkills = activeSkillList.filter((s) => Boolean(s.localPatch?.trim()));
+      const patchProblems: string[] = [];
+      const catalogEntryById = new Map(
+        (catalog?.entries ?? [])
+          .filter((e) => e.libraryId === libraryId)
+          .map((e) => [e.skillId, e]),
+      );
+      for (const s of patchedSkills) {
+        for (const issue of validateLocalPatchSyntax(s.localPatch)) {
+          patchProblems.push(`${s.name}: ${issue.message}`);
+        }
+        const ce = catalogEntryById.get(s.id);
+        for (const w of ce?.warnings ?? []) {
+          if (w.startsWith("Local Patch no-match")) {
+            patchProblems.push(w);
+          }
+        }
+      }
+      if (patchProblems.length > 0) {
+        const sample = patchProblems.slice(0, 4).join(" | ");
+        const more = patchProblems.length > 4 ? ` (+${patchProblems.length - 4} more)` : "";
+        checks.push({
+          name: "local_patches",
+          status: "warn",
+          detail: `${patchProblems.length} Local Patch issue(s): ${sample}${more}`,
+          hint: "Inspect with 'ntn-skills info <name>' and fix with 'ntn-skills set <name> --patch ...' or '--clear-patch'.",
+        });
+      } else {
+        checks.push({
+          name: "local_patches",
+          status: "pass",
+          detail:
+            patchedSkills.length > 0
+              ? `All ${patchedSkills.length} active Local Patch definition(s) valid.`
+              : "0 active skills use Local Patch.",
         });
       }
     }
@@ -888,6 +967,7 @@ export function materializeOneSkill(args: {
     readonly storeDir: string;
     readonly updatedLibState: LibrarySnapshotState;
     readonly hotHit: boolean;
+    readonly patchIssues: ReadonlyArray<LocalPatchIssue>;
   },
   NotionApiError | AuthError | UpstreamError | StoreError,
   NotionPort | StorePort | UpstreamPort
@@ -909,7 +989,12 @@ export function materializeOneSkill(args: {
             fsp.realpath(store.getStoreSkillDir(args.libraryId, args.skill.id, args.effectiveRev)),
           catch: (e) => new StoreError({ message: String(e) }),
         });
-        return { storeDir: real, updatedLibState: args.libState, hotHit: true };
+        return {
+          storeDir: real,
+          updatedLibState: args.libState,
+          hotHit: true,
+          patchIssues: [] as ReadonlyArray<LocalPatchIssue>,
+        };
       }
     }
 
@@ -960,7 +1045,7 @@ export function materializeOneSkill(args: {
       }
     }
 
-    const authoritativeSkillMd = applyAuthoritativeFrontmatter(
+    const synthesized = applyAuthoritativeFrontmatterWithDiagnostics(
       rawMainMarkdown,
       args.skill.name,
       args.skill.description,
@@ -969,7 +1054,7 @@ export function materializeOneSkill(args: {
     );
     fileMap.set("SKILL.md", {
       path: "SKILL.md",
-      bytes: new TextEncoder().encode(authoritativeSkillMd),
+      bytes: new TextEncoder().encode(synthesized.markdown),
       executable: false,
     });
 
@@ -1025,6 +1110,7 @@ export function materializeOneSkill(args: {
         fileBodyCache: nextFileBodyCache,
       },
       hotHit: false,
+      patchIssues: synthesized.patchIssues,
     };
   });
 }
@@ -2125,6 +2211,13 @@ export function syncCommand(
       }
 
       for (const sk of effectiveSkills) {
+        if (sk.localPatch?.trim()) {
+          for (const issue of validateLocalPatchSyntax(sk.localPatch)) {
+            const msg = `Local Patch syntax issue on '${sk.name}': ${issue.message}`;
+            warnings.push(msg);
+            skillWarnings.set(sk.id, [...(skillWarnings.get(sk.id) ?? []), msg]);
+          }
+        }
         if (sk.originSourceId && !sk.customMain && sk.previewHash) {
           const cachedBody = workingLibState.mainHashCache[sk.id];
           if (
@@ -2364,6 +2457,23 @@ export function syncCommand(
             }
 
             const mat = matRes.value;
+            if (mat.hotHit) {
+              const prevWarns = (prevEntryById.get(sid)?.warnings ?? []).filter((w) =>
+                w.startsWith("Local Patch no-match"),
+              );
+              if (prevWarns.length > 0) {
+                warnings.push(...prevWarns);
+                skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), ...prevWarns]);
+              }
+            } else {
+              for (const issue of mat.patchIssues) {
+                if (issue.kind === "no_match") {
+                  const msg = `Local Patch no-match on '${sk.name}': ${issue.message}`;
+                  warnings.push(msg);
+                  skillWarnings.set(sid, [...(skillWarnings.get(sid) ?? []), msg]);
+                }
+              }
+            }
             const mEntry = mat.updatedLibState.mainHashCache[sid];
             if (mEntry) mutableMainCache[sid] = mEntry;
             for (const ov of filesBySkillId.get(sid) ?? []) {

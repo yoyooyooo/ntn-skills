@@ -92,8 +92,8 @@ ntn-skills push "$WORKDIR" </dev/null
 # 6) 批量推送多个工作区或全部未推送工作区（--pending 扫描 work/；单条基线漂移失败隔离，末尾合并执行 1 次本地同步）
 ntn-skills push [<workdir...>] [--pending] [--exclude <name,...>] [--dry-run] [--force] [--library <uuid>] [--json] </dev/null
 
-# 7) 普通本地目录直推覆盖已有 Notion 技能（无 .ntn-skill.json 时必须显式传 --overwrite 或 --to <name>，强烈建议先 --dry-run 预览逐文件 diff；绝不删除源本地目录）
-ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--dry-run] [--library <uuid>] [--json] </dev/null
+# 7) 普通本地目录直推覆盖已有 Notion 技能（无 .ntn-skill.json 时必须显式传 --overwrite 或 --to <name>，默认保护已锁定的 Custom Description，传 --force-description 才强制覆盖描述；绝不删除源本地目录）
+ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--force-description] [--dry-run] [--library <uuid>] [--json] </dev/null
 ```
 
 - **单向三通道边界**：`sync` 永远只读单向拉取 Notion；新建与批量收编走 `new`；修改已有技能走 `edit -> diff --remote -> push`（或显式单目录 `push <dir> --overwrite | --to <name>`）。
@@ -149,7 +149,8 @@ ntn-skills rm <name> </dev/null
 ### 4.2 三层演进工作流（草稿孵化 -> Overlay 在线调优 -> 沉淀入自有 Git 仓）
 - **阶段 ① 孵化草稿**：临时想法无需建 Git 分支，直接 `ntn-skills new <dir>` 放入 Notion 缓冲池，通过 `edit -> push` 跨机器快速迭代试跑。
 - **阶段 ② 在线打补丁调优（无分叉定制 + Overlay）**：
-  - **无分叉上游矫正（首选，保持 `Custom Main = false` 持续自动跟进上游正文更新）**：用 `ntn-skills set <name> --description "..."` 开启 `Custom Description` 锁死本地选路触发边界（不被 `upstream apply` 覆盖）；用 `--patch`（或 Notion `Local Patch` 列）声明物化规则：`@replace "from" => "to"`（默认自动跳过代码块与行内反引号命令，全局替换用 `@replace-all`）、`@prepend`（置顶本机红线）、`@append`（追加联动说明）。
+  - **无分叉上游矫正（首选，保持 `Custom Main = false` 持续自动跟进上游正文更新）**：用 `ntn-skills set <name> --description "..."` 开启 `Custom Description` 锁死本地选路触发边界（不被 `upstream apply` 或 `push --overwrite` 覆盖）；用 `--patch`（或 Notion `Local Patch` 列）声明物化规则：`@replace "from" => "to"`（默认自动跳过代码块与行内反引号命令，全局替换用 `@replace-all`）、`@prepend`（置顶本机红线）、`@append`（追加联动说明）。`set --patch` 会前置拦截语法错误，Notion 手改拼写错误或 0 次命中规则会由 `sync`、`doctor`（`local_patches`）与 `info` 自动检出告警。
+  - **本机桌面 App 自带技能目录跟随**：首次运行 `ntn-skills new <app-skill-dir> --no-adopt` 保源入库，并在该机 `~/.config/ntn-skills/config.json` 配置 `"local_upstreams": [{ "dir": "<app-skill-dir>", "to": "<skill-name>" }]`，`upstream check | apply` 即按本地文件哈希自动增量同步。
   - **文件级覆盖 / 全文接管**：对附属脚本跑 `edit -> 修改/新增/删除 -> push`（写入 `Files` 表 `override | delete`）；仅当需整篇接管 `SKILL.md` 时修改主文置 `Custom Main = true`，不理想用 `reset-overlay` 秒退。
 - **阶段 ③ 定稿沉淀入 Git 仓**：
   1. 执行 `ntn-skills pull <name> <repo/skills/name> --clean </dev/null` 导出干净源码树到私有 Git 仓库，审查 `git diff` 后 `commit & push`；

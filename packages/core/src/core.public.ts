@@ -135,6 +135,10 @@ export {
   pushOverwriteDirectoryCommand,
   pushWorkdirsBatchCommand,
 } from "./edit/batch-commands.ts";
+export {
+  matchesLocalUpstreamQuery,
+  reconcileLocalUpstreamsCommand,
+} from "./edit/local-upstreams.ts";
 export { type LiveRuntimeOptions, makeCoreLiveLayer } from "./runtime/runtime.ts";
 export {
   type CredentialsInspection,

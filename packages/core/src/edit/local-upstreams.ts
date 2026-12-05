@@ -1,0 +1,463 @@
+import * as fsp from "node:fs/promises";
+import * as nodePath from "node:path";
+import { Effect, Option } from "effect";
+import type {
+  AuthError,
+  ConflictError,
+  NotionApiError,
+  StoreError,
+  UpstreamError,
+} from "../domain/errors.ts";
+import type { LibrarySnapshotState, LocalUpstreamConfig, SkillRecord } from "../domain/models.ts";
+import { normalizeSkillSlug, parseSkillFrontmatter, sha256Hex } from "../domain/policy.ts";
+import type { NotionPort } from "../notion/notion-client.ts";
+import { StorePort, atomicWriteJson, resolveHomePath } from "../store/store.ts";
+import type { UpstreamPort } from "../upstream/upstream.ts";
+import { pushOverwriteDirectoryCommand } from "./batch-commands.ts";
+import type { UpstreamSourceCheckItem } from "./edit-engine.ts";
+import { formatBlockedFilesMessage, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
+
+interface LocalUpstreamCacheEntry {
+  readonly dirDigest: string;
+  readonly skillId: string;
+  readonly skillRevision: string;
+  readonly updatedAt: string;
+}
+
+type LocalUpstreamCacheMap = Record<string, LocalUpstreamCacheEntry>;
+
+const LOCAL_UPSTREAMS_CACHE_FILE = "local-upstreams-state.json";
+
+async function readLocalUpstreamCache(homeDir: string): Promise<LocalUpstreamCacheMap> {
+  const filePath = nodePath.join(homeDir, LOCAL_UPSTREAMS_CACHE_FILE);
+  try {
+    const raw = await fsp.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as LocalUpstreamCacheMap;
+    }
+    return {};
+  } catch {
+    return {};
+  }
+}
+
+async function writeLocalUpstreamCache(
+  homeDir: string,
+  cache: LocalUpstreamCacheMap,
+): Promise<void> {
+  const filePath = nodePath.join(homeDir, LOCAL_UPSTREAMS_CACHE_FILE);
+  await atomicWriteJson(filePath, cache);
+}
+
+function computeLocalDirDigest(
+  files: ReadonlyMap<string, { readonly bytes: Uint8Array; readonly executable: boolean }>,
+): string {
+  const entries = [...files.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([relPath, f]) => ({
+      path: relPath,
+      sha256: sha256Hex(f.bytes),
+      executable: f.executable,
+    }));
+  return sha256Hex(JSON.stringify(entries));
+}
+
+export function matchesLocalUpstreamQuery(
+  lu: LocalUpstreamConfig,
+  rawQuery: string | undefined,
+): boolean {
+  if (!rawQuery?.trim()) return true;
+  const q = rawQuery.trim().toLowerCase();
+  const qStripped = q.startsWith("local:") ? q.slice(6).trim() : q;
+  const qSlug = normalizeSkillSlug(qStripped);
+  const absDir = resolveHomePath(lu.dir);
+  const baseName = nodePath.basename(absDir).toLowerCase();
+  const toVal = (lu.to ?? "").trim().toLowerCase();
+  const toSlug = toVal ? normalizeSkillSlug(toVal) : "";
+  return (
+    toVal === qStripped ||
+    (Boolean(qSlug) && (toSlug === qSlug || normalizeSkillSlug(baseName) === qSlug)) ||
+    baseName === qStripped ||
+    absDir.toLowerCase() === qStripped
+  );
+}
+
+function resolveTargetSkillInState(
+  libState: LibrarySnapshotState,
+  targetQuery: string,
+): SkillRecord | undefined {
+  const active = Object.values(libState.skills).filter((s) => s.enabled);
+  const lower = targetQuery.toLowerCase();
+  const exact = active.find((s) => s.name.toLowerCase() === lower);
+  if (exact) return exact;
+  const slug = normalizeSkillSlug(targetQuery);
+  if (!slug) return undefined;
+  const matches = active.filter((s) => normalizeSkillSlug(s.name) === slug);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+export function reconcileLocalUpstreamsCommand(args: {
+  readonly libraryId: string;
+  readonly libState: LibrarySnapshotState;
+  readonly candidates: ReadonlyArray<LocalUpstreamConfig>;
+  readonly apply: boolean;
+  readonly dryRun?: boolean;
+  readonly maxSources?: number;
+  readonly initialProcessedUpdates: number;
+  readonly deadlineMs?: number;
+  readonly timeoutSec?: number;
+}): Effect.Effect<
+  ReadonlyArray<UpstreamSourceCheckItem>,
+  AuthError | ConflictError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    if (args.candidates.length === 0) return [];
+    const store = yield* StorePort;
+    const cache = yield* Effect.tryPromise(() => readLocalUpstreamCache(store.paths.homeDir)).pipe(
+      Effect.catch(() => Effect.succeed({} as LocalUpstreamCacheMap)),
+    );
+    let cacheDirty = false;
+    let processedUpdates = args.initialProcessedUpdates;
+    const out: UpstreamSourceCheckItem[] = [];
+
+    for (const lu of args.candidates) {
+      const absDir = resolveHomePath(lu.dir);
+      const fallbackLabel = `local:${lu.to?.trim() || nodePath.basename(absDir)}`;
+
+      if (args.deadlineMs !== undefined && Date.now() >= args.deadlineMs) {
+        out.push({
+          sourceId: fallbackLabel,
+          sourceName: fallbackLabel,
+          repoUrl: absDir,
+          ref: "local",
+          status: "skipped_deadline",
+          currentCommit: "",
+          latestCommit: "",
+          hasUpdate: false,
+          updatedSkills: [],
+          previewDriftWarnings: [],
+          error: `Skipped because batch timeout (${args.timeoutSec}s) was reached.`,
+          retryable: true,
+        });
+        continue;
+      }
+
+      const singleEffect: Effect.Effect<
+        UpstreamSourceCheckItem,
+        AuthError | ConflictError | NotionApiError | UpstreamError | StoreError,
+        NotionPort | StorePort | UpstreamPort
+      > = Effect.gen(function* () {
+        const scanRes = yield* Effect.tryPromise(() => scanLocalSkillDirectory(absDir)).pipe(
+          Effect.result,
+        );
+        if (scanRes._tag === "Failure") {
+          return {
+            sourceId: fallbackLabel,
+            sourceName: fallbackLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Local upstream directory unreadable (${absDir}): ${String(scanRes.failure)}`,
+            retryable: false,
+          };
+        }
+
+        const scan = scanRes.success;
+        if (scan.blockedFiles.length > 0) {
+          return {
+            sourceId: fallbackLabel,
+            sourceName: fallbackLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: formatBlockedFilesMessage(absDir, scan.blockedFiles),
+            retryable: false,
+          };
+        }
+
+        const mainFile = scan.files.get("SKILL.md");
+        if (!mainFile) {
+          return {
+            sourceId: fallbackLabel,
+            sourceName: fallbackLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Missing SKILL.md in local upstream directory ${absDir}.`,
+            retryable: false,
+          };
+        }
+
+        const parsedMain = parseSkillFrontmatter(new TextDecoder().decode(mainFile.bytes));
+        const targetQuery = (lu.to?.trim() || parsedMain.name?.trim() || "").trim();
+        if (!targetQuery) {
+          return {
+            sourceId: fallbackLabel,
+            sourceName: fallbackLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Cannot determine target Notion skill for ${absDir} (missing frontmatter name and 'to' field).`,
+            retryable: false,
+          };
+        }
+
+        const targetSkill = resolveTargetSkillInState(args.libState, targetQuery);
+        if (!targetSkill) {
+          return {
+            sourceId: `local:${targetQuery}`,
+            sourceName: `local:${targetQuery}`,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Target active skill '${targetQuery}' not found in Notion. Run 'ntn-skills new "${absDir}" --no-adopt' first.`,
+            retryable: false,
+          };
+        }
+
+        const sourceLabel = `local:${targetSkill.name}`;
+        const dirDigest = computeLocalDirDigest(scan.files);
+        const cacheKey = `${args.libraryId}::${absDir}::${targetSkill.id}`;
+        const cached = cache[cacheKey];
+
+        if (
+          cached &&
+          cached.dirDigest === dirDigest &&
+          cached.skillRevision === targetSkill.revision
+        ) {
+          return {
+            sourceId: sourceLabel,
+            sourceName: sourceLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "up_to_date" as const,
+            currentCommit: cached.dirDigest,
+            latestCommit: dirDigest,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+          };
+        }
+
+        // Cache miss or changed local files: run read-only diff via pushOverwriteDirectoryCommand(dryRun=true)
+        const dryRes = yield* pushOverwriteDirectoryCommand({
+          dir: absDir,
+          toSkillName: targetSkill.name,
+          dryRun: true,
+          libraryId: args.libraryId,
+        }).pipe(
+          Effect.catchTag("ConfigError", (err) =>
+            Effect.fail(Object.assign(err, { _localPermanentMessage: err.message }) as never),
+          ),
+          Effect.catchTag("NotFoundError", (err) =>
+            Effect.fail(Object.assign(err, { _localPermanentMessage: err.message }) as never),
+          ),
+        );
+
+        const hasDiff = dryRes.items.length > 0 || dryRes.descriptionChanged !== null;
+        if (!hasDiff) {
+          cache[cacheKey] = {
+            dirDigest,
+            skillId: targetSkill.id,
+            skillRevision: targetSkill.revision,
+            updatedAt: new Date().toISOString(),
+          };
+          cacheDirty = true;
+          return {
+            sourceId: sourceLabel,
+            sourceName: sourceLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "up_to_date" as const,
+            currentCommit: dirDigest,
+            latestCommit: dirDigest,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+          };
+        }
+
+        const prevDigest = cached?.dirDigest ?? "";
+        if (!args.apply) {
+          return {
+            sourceId: sourceLabel,
+            sourceName: sourceLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "update_available" as const,
+            currentCommit: prevDigest,
+            latestCommit: dirDigest,
+            hasUpdate: true,
+            updatedSkills: [targetSkill.name],
+            previewDriftWarnings: [],
+          };
+        }
+
+        if (args.maxSources !== undefined && processedUpdates >= args.maxSources) {
+          return {
+            sourceId: sourceLabel,
+            sourceName: sourceLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "skipped_limit" as const,
+            currentCommit: prevDigest,
+            latestCommit: dirDigest,
+            hasUpdate: true,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+          };
+        }
+
+        if (args.dryRun) {
+          processedUpdates++;
+          return {
+            sourceId: sourceLabel,
+            sourceName: sourceLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "dry_run" as const,
+            currentCommit: prevDigest,
+            latestCommit: dirDigest,
+            hasUpdate: true,
+            updatedSkills: [targetSkill.name],
+            previewDriftWarnings: [],
+          };
+        }
+
+        const appliedRes = yield* pushOverwriteDirectoryCommand({
+          dir: absDir,
+          toSkillName: targetSkill.name,
+          dryRun: false,
+          libraryId: args.libraryId,
+        }).pipe(
+          Effect.catchTag("ConfigError", (err) =>
+            Effect.fail(Object.assign(err, { _localPermanentMessage: err.message }) as never),
+          ),
+          Effect.catchTag("NotFoundError", (err) =>
+            Effect.fail(Object.assign(err, { _localPermanentMessage: err.message }) as never),
+          ),
+        );
+
+        processedUpdates++;
+        cache[cacheKey] = {
+          dirDigest,
+          skillId: targetSkill.id,
+          skillRevision: appliedRes.newRevision ?? targetSkill.revision,
+          updatedAt: new Date().toISOString(),
+        };
+        cacheDirty = true;
+        return {
+          sourceId: sourceLabel,
+          sourceName: sourceLabel,
+          repoUrl: absDir,
+          ref: "local",
+          status: "applied" as const,
+          currentCommit: prevDigest,
+          latestCommit: dirDigest,
+          hasUpdate: true,
+          updatedSkills: [targetSkill.name],
+          previewDriftWarnings: [],
+        };
+      });
+
+      const isolatedEffect = (
+        args.deadlineMs !== undefined
+          ? singleEffect.pipe(
+              Effect.timeoutOption(Math.max(500, args.deadlineMs - Date.now())),
+              Effect.map(
+                (opt): UpstreamSourceCheckItem =>
+                  Option.isSome(opt)
+                    ? opt.value
+                    : {
+                        sourceId: fallbackLabel,
+                        sourceName: fallbackLabel,
+                        repoUrl: absDir,
+                        ref: "local",
+                        status: "failed",
+                        currentCommit: "",
+                        latestCommit: "",
+                        hasUpdate: false,
+                        updatedSkills: [],
+                        previewDriftWarnings: [],
+                        error: `Local upstream timed out before batch deadline (${args.timeoutSec}s).`,
+                        retryable: true,
+                      },
+              ),
+            )
+          : singleEffect
+      ).pipe(
+        Effect.catch(
+          (err: unknown): Effect.Effect<UpstreamSourceCheckItem, AuthError | ConflictError> => {
+            const tagged = err as {
+              _tag?: string;
+              provider?: string;
+              kind?: string;
+              retryable?: boolean;
+              message?: string;
+            };
+            if (tagged._tag === "AuthError" && tagged.provider === "notion") {
+              return Effect.fail(err as AuthError);
+            }
+            if (tagged._tag === "ConflictError" && tagged.kind === "production_guard") {
+              return Effect.fail(err as ConflictError);
+            }
+            const isRetryable =
+              tagged._tag === "NotionApiError" ? Boolean(tagged.retryable) : false;
+            return Effect.succeed({
+              sourceId: fallbackLabel,
+              sourceName: fallbackLabel,
+              repoUrl: absDir,
+              ref: "local",
+              status: "failed",
+              currentCommit: "",
+              latestCommit: "",
+              hasUpdate: false,
+              updatedSkills: [],
+              previewDriftWarnings: [],
+              error: tagged.message ?? String(err),
+              retryable: isRetryable,
+            });
+          },
+        ),
+      );
+
+      const item = yield* isolatedEffect;
+      out.push(item);
+    }
+
+    if (cacheDirty && !args.dryRun) {
+      yield* Effect.tryPromise(() => writeLocalUpstreamCache(store.paths.homeDir, cache)).pipe(
+        Effect.catch(() => Effect.void),
+      );
+    }
+
+    return out;
+  });
+}
