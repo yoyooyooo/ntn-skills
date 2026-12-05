@@ -4905,5 +4905,66 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     );
     expect(claimRes.attached.map((a) => a.skillName)).toEqual(["helper-dep"]);
     expect(fakeNotion.skills.get(depCreated.skillId)?.originSourceId).toBe(claimRes.sourceId);
+
+    // 7. Multi-machine --push preflight: stale clean clone auto fast-forwards via git pull --ff-only
+    const workA2 = nodePath.join(tmpRoot, "work-a-machine2");
+    gitExec(tmpRoot, ["clone", bareA, workA2]);
+    gitExec(workA2, ["config", "user.email", "test@example.com"]);
+    gitExec(workA2, ["config", "user.name", "Test User"]);
+
+    // Machine 1 advances Repo A on remote while Machine 2 stays behind
+    await fsp.writeFile(nodePath.join(workA, "MACHINE1.md"), "machine 1 update\n", "utf8");
+    gitExec(workA, ["add", "MACHINE1.md"]);
+    gitExec(workA, ["commit", "-m", "chore: machine 1 advance"]);
+    gitExec(workA, ["push", "origin", "main"]);
+
+    // Machine 2 (stale but clean) graduates alpha-flow with --push -> auto pulls --ff-only and succeeds!
+    const ffRes = await runLiveGit(
+      migrateSkillsCommand({
+        names: ["alpha-flow"],
+        toRepoDir: workA2,
+        push: true,
+      }),
+    );
+    expect(ffRes.committedAndPushed).toBe(true);
+    expect(
+      await fsp
+        .stat(nodePath.join(workA2, "MACHINE1.md"))
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(true);
+
+    // 8. Diverged local branch aborts cleanly BEFORE writing files or mutating Notion
+    await fsp.writeFile(nodePath.join(workA, "DIVERGE.md"), "local diverged commit\n", "utf8");
+    gitExec(workA, ["add", "DIVERGE.md"]);
+    gitExec(workA, ["commit", "-m", "chore: local diverged commit on machine 1"]);
+    const divDir = nodePath.join(tmpRoot, "diverge-check");
+    await fsp.mkdir(divDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(divDir, "SKILL.md"),
+      "---\nname: diverge-check\ndescription: Diverged repo preflight guard test.\n---\n\n# diverge-check\n",
+      "utf8",
+    );
+    const divSkill = await runLiveGit(createNewSkillCommand({ dir: divDir, visibility: "manual" }));
+    let divergeErr: unknown = null;
+    try {
+      await runLiveGit(
+        migrateSkillsCommand({
+          names: ["diverge-check"],
+          toRepoDir: workA,
+          push: true,
+        }),
+      );
+    } catch (e) {
+      divergeErr = e;
+    }
+    expect(String(divergeErr)).toContain("pull --ff-only");
+    expect(
+      await fsp
+        .stat(nodePath.join(workA, "skills/diverge-check"))
+        .then(() => true)
+        .catch(() => false),
+    ).toBe(false);
+    expect(fakeNotion.skills.get(divSkill.skillId)?.originSourceId).toBeNull();
   });
 });

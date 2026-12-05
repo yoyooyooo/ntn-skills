@@ -91,7 +91,7 @@ ntn-skills skill                # 直接打印随当前二进制内置的权威 
    - **效果**：Agent 自动拉起隔离工作区改好推回 Notion（自动置 `Custom Main = true` 并在 `Files` 表记录 `override / delete` 差异层），你的所有机器立刻消费「Git 上游基线 + Notion 热补丁」的合成版本。
    - **两个收口方向**：
      - 实测不满意：对 Agent 说 *“撤掉 `dagu` 的本地覆盖恢复原版”*（`reset-overlay`），一秒还原干净跟随上游；
-     - 实测成熟想正式入仓（或跨仓库搬家）：直接跑 `ntn-skills migrate dagu --to-repo ~/Documents/code/personal/my-skills --push`（别名 `graduate`），一键把补丁烘焙写入本地 Git 仓、提交推送并原地原子改绑/复位，Notion 里的临时覆盖行、`Local Patch` 与同值描述锁全部**自动清零**，且 `Skill ID` 与 `Requires` 依赖关系 100% 不断链。
+     - 实测成熟想正式入仓（或跨仓库搬家）：直接跑 `ntn-skills migrate dagu --to-repo ~/Documents/code/personal/my-skills --push`（别名 `graduate`），`--push` 写入前会自动对工作区干净的本地仓执行 `git pull --ff-only`（防多机落后冲突），再一键把补丁烘焙写入本地 Git 仓、提交推送并原地原子改绑/复位，Notion 里的临时覆盖行、`Local Patch` 与同值描述锁全部**自动清零**，且 `Skill ID` 与 `Requires` 依赖关系 100% 不断链。
 
 4. **先在本机孵化试跑一个临时技能，确认好用后再存进 Notion**
    - **怎么做**：先让 Agent 在 `~/.agents/skills/<新技能名>/` 下直接写一个普通本地技能目录，不用碰 Notion，直接在本地反复改、反复试跑（后台定时同步绝不触碰非受管的本地目录，且 `sync` 会在 `Local Pending` 中清晰提示未入库的本地技能）。
