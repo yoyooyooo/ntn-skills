@@ -1217,6 +1217,10 @@ export function setSkillMetaCommand(args: {
   readonly addScenes?: ReadonlyArray<string>;
   readonly rmScenes?: ReadonlyArray<string>;
   readonly requireNames?: ReadonlyArray<string>;
+  readonly description?: string;
+  readonly resetDescription?: boolean;
+  readonly localPatch?: string;
+  readonly clearPatch?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
   { readonly updatedSkills: ReadonlyArray<string> },
@@ -1231,7 +1235,23 @@ export function setSkillMetaCommand(args: {
 > {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
+    const upstream = yield* UpstreamPort;
     const { libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
+
+    if (args.description !== undefined && args.resetDescription) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --description with --reset-description.",
+        }),
+      );
+    }
+    if (args.localPatch !== undefined && args.clearPatch) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --patch with --clear-patch.",
+        }),
+      );
+    }
 
     const requestedNames = [...(args.name ? [args.name] : []), ...(args.names ?? [])]
       .map((n) => n.trim())
@@ -1294,6 +1314,41 @@ export function setSkillMetaCommand(args: {
           for (const s of args.addScenes ?? []) nextScenes.add(s);
           for (const s of args.rmScenes ?? []) nextScenes.delete(s);
 
+          let nextDescPatch: { description?: string; customDescription?: boolean } = {};
+          if (args.description !== undefined) {
+            nextDescPatch = { description: args.description, customDescription: true };
+          } else if (args.resetDescription) {
+            let restoredDesc: string | undefined;
+            const src = targetSkill.originSourceId
+              ? libState.sources[targetSkill.originSourceId]
+              : undefined;
+            if (src && !targetSkill.customMain) {
+              const commitSha =
+                src.pinnedCommit || (yield* upstream.resolveHeadCommit(src.repoUrl, src.ref));
+              const subtree = yield* upstream
+                .fetchSubtree({
+                  repoUrl: src.repoUrl,
+                  commitSha,
+                  sourcePath: targetSkill.sourcePath || ".",
+                })
+                .pipe(Effect.catch(() => Effect.succeed(null)));
+              const upMain = subtree?.find((f) => f.path === "SKILL.md");
+              if (upMain) {
+                const parsedUp = parseSkillFrontmatter(new TextDecoder().decode(upMain.bytes));
+                if (parsedUp.description !== undefined) {
+                  restoredDesc = parsedUp.description;
+                }
+              }
+            }
+            nextDescPatch = {
+              customDescription: false,
+              ...(restoredDesc !== undefined ? { description: restoredDesc } : {}),
+            };
+          }
+
+          const nextLocalPatch =
+            args.localPatch !== undefined ? args.localPatch : args.clearPatch ? "" : undefined;
+
           yield* notion.updateSkillProps({
             libraryId,
             skillId: targetSkill.id,
@@ -1311,6 +1366,8 @@ export function setSkillMetaCommand(args: {
               : {}),
             ...(args.addScenes?.length || args.rmScenes?.length ? { scenes: [...nextScenes] } : {}),
             ...(nextRequires !== undefined ? { requiresIds: nextRequires } : {}),
+            ...nextDescPatch,
+            ...(nextLocalPatch !== undefined ? { localPatch: nextLocalPatch } : {}),
             revision: makeRevisionStamp(extractSubtreeDigestFromRevision(targetSkill.revision)),
           });
         }),
@@ -2562,6 +2619,7 @@ export function upstreamCheckOrApplyCommand(
                       if (matchesTargetUpstream && rawMainText !== null) {
                         const parsedMain = parseSkillFrontmatter(rawMainText);
                         if (
+                          !sk.customDescription &&
                           parsedMain.description !== undefined &&
                           parsedMain.description !== sk.description
                         ) {
@@ -2576,6 +2634,7 @@ export function upstreamCheckOrApplyCommand(
                     } else if (rawMainText !== null) {
                       const parsedMain = parseSkillFrontmatter(rawMainText);
                       if (
+                        !sk.customDescription &&
                         parsedMain.description !== undefined &&
                         parsedMain.description !== sk.description
                       ) {

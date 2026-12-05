@@ -180,6 +180,115 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
   };
 }
 
+export interface ReplacePatchRule {
+  readonly from: string;
+  readonly to: string;
+  readonly codeSafe: boolean;
+}
+
+export interface ParsedLocalPatch {
+  readonly replaces: ReadonlyArray<ReplacePatchRule>;
+  readonly prepends: ReadonlyArray<string>;
+  readonly appends: ReadonlyArray<string>;
+}
+
+function parseReplaceSpec(spec: string): { readonly from: string; readonly to: string } | null {
+  const quotedMatch = spec.match(
+    /^(?:"((?:\\.|[^"\\])*)"|'((?:''|[^'])*)')\s*=>\s*(?:"((?:\\.|[^"\\])*)"|'((?:''|[^'])*)')$/,
+  );
+  if (quotedMatch) {
+    const from =
+      quotedMatch[1] !== undefined
+        ? unquoteYamlScalar(`"${quotedMatch[1]}"`)
+        : unquoteYamlScalar(`'${quotedMatch[2] ?? ""}'`);
+    const to =
+      quotedMatch[3] !== undefined
+        ? unquoteYamlScalar(`"${quotedMatch[3]}"`)
+        : unquoteYamlScalar(`'${quotedMatch[4] ?? ""}'`);
+    return from.length > 0 ? { from, to } : null;
+  }
+  const arrowIdx = spec.indexOf("=>");
+  if (arrowIdx <= 0) return null;
+  const from = unquoteYamlScalar(spec.slice(0, arrowIdx).trim());
+  const to = unquoteYamlScalar(spec.slice(arrowIdx + 2).trim());
+  return from.length > 0 ? { from, to } : null;
+}
+
+export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
+  const normalized = (rawPatch ?? "").replace(/\r\n/g, "\n").trim();
+  if (!normalized) return { replaces: [], prepends: [], appends: [] };
+
+  const replaces: ReplacePatchRule[] = [];
+  const prepends: string[] = [];
+  const appends: string[] = [];
+  let section: "prepend" | "append" = "prepend";
+  let buffer: string[] = [];
+
+  const flushBuffer = () => {
+    const text = buffer.join("\n").trim();
+    if (text.length > 0) {
+      if (section === "prepend") prepends.push(text);
+      else appends.push(text);
+    }
+    buffer = [];
+  };
+
+  for (const line of normalized.split("\n")) {
+    const trimmed = line.trim();
+    if (buffer.length === 0 && trimmed.startsWith("//")) continue;
+    if (/^@prepend\s*$/i.test(trimmed)) {
+      flushBuffer();
+      section = "prepend";
+      continue;
+    }
+    if (/^@append\s*$/i.test(trimmed)) {
+      flushBuffer();
+      section = "append";
+      continue;
+    }
+    const repAll = trimmed.match(/^@replace-all\s+(.+)$/i);
+    if (repAll) {
+      flushBuffer();
+      const parsed = parseReplaceSpec(repAll[1]!.trim());
+      if (parsed) replaces.push({ ...parsed, codeSafe: false });
+      continue;
+    }
+    const repSafe = trimmed.match(/^@replace\s+(.+)$/i);
+    if (repSafe) {
+      flushBuffer();
+      const parsed = parseReplaceSpec(repSafe[1]!.trim());
+      if (parsed) replaces.push({ ...parsed, codeSafe: true });
+      continue;
+    }
+    buffer.push(line);
+  }
+  flushBuffer();
+
+  return { replaces, prepends, appends };
+}
+
+function replaceOutsideCodeSpans(text: string, from: string, to: string): string {
+  const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
+  return parts.map((part, idx) => (idx % 2 === 0 ? part.split(from).join(to) : part)).join("");
+}
+
+export function applyLocalPatch(markdownBody: string, rawPatch?: string): string {
+  const parsed = parseLocalPatch(rawPatch);
+  if (parsed.replaces.length === 0 && parsed.prepends.length === 0 && parsed.appends.length === 0) {
+    return markdownBody;
+  }
+  let out = markdownBody;
+  for (const r of parsed.replaces) {
+    out = r.codeSafe ? replaceOutsideCodeSpans(out, r.from, r.to) : out.split(r.from).join(r.to);
+  }
+  const blocks: string[] = [];
+  if (parsed.prepends.length > 0) blocks.push(parsed.prepends.join("\n\n"));
+  const cleanCore = out.replace(/^\n+/, "").replace(/\s+$/, "");
+  if (cleanCore.length > 0) blocks.push(cleanCore);
+  if (parsed.appends.length > 0) blocks.push(parsed.appends.join("\n\n"));
+  return blocks.join("\n\n");
+}
+
 /**
  * Authoritative SKILL.md synthesizer:
  * Overwrites `name` and `description` from Notion `Skills` properties while preserving all other valid frontmatter fields.
@@ -189,6 +298,7 @@ export function applyAuthoritativeFrontmatter(
   authoritativeName: string,
   authoritativeDescription: string,
   requiresPaths?: Readonly<Record<string, string>>,
+  localPatch?: string,
 ): string {
   const parsed = parseSkillFrontmatter(rawMarkdown);
   const canonicalName = normalizeSkillSlug(authoritativeName) || authoritativeName.trim();
@@ -203,7 +313,8 @@ export function applyAuthoritativeFrontmatter(
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`);
   const reqLine = reqPairs.length > 0 ? `\nRequires: ${reqPairs.join(", ")}\n` : "";
-  const cleanBody = parsed.body.replace(/^\n+/, "").replace(/\s+$/, "");
+  const patchedBody = applyLocalPatch(parsed.body, localPatch);
+  const cleanBody = patchedBody.replace(/^\n+/, "").replace(/\s+$/, "");
   return cleanBody.length > 0
     ? `${headerLines.join("\n")}${reqLine}\n${cleanBody}\n`
     : `${headerLines.join("\n")}${reqLine}\n`;
@@ -220,6 +331,7 @@ export interface EffectiveRevInput {
   readonly customMain: boolean;
   readonly name: string;
   readonly description: string;
+  readonly localPatch?: string;
   readonly mainContentIdentity: string;
   readonly overlays: ReadonlyArray<{
     readonly path: string;
@@ -236,6 +348,7 @@ export interface EffectiveRevInput {
 export function computeEffectiveRev(input: EffectiveRevInput): string {
   const sortedOverlays = [...input.overlays].sort((a, b) => a.path.localeCompare(b.path));
   const sortedRequires = [...input.requiresRevs].sort((a, b) => a.skillId.localeCompare(b.skillId));
+  const trimmedPatch = (input.localPatch ?? "").trim();
   const canonical = JSON.stringify({
     v: 2,
     commit: input.originPinnedCommit ?? null,
@@ -243,6 +356,7 @@ export function computeEffectiveRev(input: EffectiveRevInput): string {
     customMain: input.customMain,
     name: input.name,
     description: input.description,
+    ...(trimmedPatch ? { localPatch: trimmedPatch } : {}),
     main: input.mainContentIdentity,
     overlays: sortedOverlays,
     requires: sortedRequires,

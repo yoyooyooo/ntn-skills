@@ -123,7 +123,9 @@ ntn-skills set [<name...>] [--source <source-name-or-id>] \
   [--enable | --disable] \
   [--add-profile <p>] [--rm-profile <p>] \
   [--add-scene <s>] [--rm-scene <s>] \
-  [--require <dep1,dep2>] </dev/null
+  [--require <dep1,dep2>] \
+  [--description <text> | --reset-description] \
+  [--patch <rules> | --clear-patch] </dev/null
 
 # 将当前合成后的干净技能源码树（不含 .ntn-skill.json 元数据，自动清理已被删除/改名的旧文件）导出到指定 Git 仓库目录
 ntn-skills pull <name> <git-repo-skill-dir> --clean </dev/null
@@ -146,7 +148,9 @@ ntn-skills rm <name> </dev/null
 
 ### 4.2 三层演进工作流（草稿孵化 -> Overlay 在线调优 -> 沉淀入自有 Git 仓）
 - **阶段 ① 孵化草稿**：临时想法无需建 Git 分支，直接 `ntn-skills new <dir>` 放入 Notion 缓冲池，通过 `edit -> push` 跨机器快速迭代试跑。
-- **阶段 ② 在线打补丁调优（Overlay）**：对任意上游/自有 Git 正式技能跑 `edit -> 修改/新增/删除/重命名附属文件 -> push`（重命名自动表达为旧路径 `delete` + 新路径 `override`；在 Notion 修改 `Skills.Name` / `Description` 可无损定制别名与触发描述）。新开会话即可让 Agent 实测合成态；不理想用 `reset-overlay` 秒退。
+- **阶段 ② 在线打补丁调优（无分叉定制 + Overlay）**：
+  - **无分叉上游矫正（首选，保持 `Custom Main = false` 持续自动跟进上游正文更新）**：用 `ntn-skills set <name> --description "..."` 开启 `Custom Description` 锁死本地选路触发边界（不被 `upstream apply` 覆盖）；用 `--patch`（或 Notion `Local Patch` 列）声明物化规则：`@replace "from" => "to"`（默认自动跳过代码块与行内反引号命令，全局替换用 `@replace-all`）、`@prepend`（置顶本机红线）、`@append`（追加联动说明）。
+  - **文件级覆盖 / 全文接管**：对附属脚本跑 `edit -> 修改/新增/删除 -> push`（写入 `Files` 表 `override | delete`）；仅当需整篇接管 `SKILL.md` 时修改主文置 `Custom Main = true`，不理想用 `reset-overlay` 秒退。
 - **阶段 ③ 定稿沉淀入 Git 仓**：
   1. 执行 `ntn-skills pull <name> <repo/skills/name> --clean </dev/null` 导出干净源码树到私有 Git 仓库，审查 `git diff` 后 `commit & push`；
   2. 若原为纯 Notion 草稿：执行 `ntn-skills attach <name> --source <my-repo> </dev/null` 完成无损挂源并清空冗余 `Files` 行；

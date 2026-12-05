@@ -275,6 +275,10 @@ export class FakeNotionBackend {
               : {}),
             ...(input.sourcePath !== undefined ? { sourcePath: input.sourcePath } : {}),
             ...(input.customMain !== undefined ? { customMain: input.customMain } : {}),
+            ...(input.customDescription !== undefined
+              ? { customDescription: input.customDescription }
+              : {}),
+            ...(input.localPatch !== undefined ? { localPatch: input.localPatch } : {}),
             ...(input.revision !== undefined ? { revision: input.revision } : {}),
             ...(input.previewHash !== undefined ? { previewHash: input.previewHash } : {}),
             ...(input.status === "retired" ? { enabled: false } : {}),
@@ -300,6 +304,8 @@ export class FakeNotionBackend {
             originSourceId: input.originSourceId ? normalizeUuid(input.originSourceId) : null,
             sourcePath: input.sourcePath,
             customMain: input.customMain,
+            customDescription: input.customDescription ?? false,
+            localPatch: input.localPatch ?? "",
             revision: input.revision,
             previewHash: input.previewHash,
             kind: input.kind ?? "skill",

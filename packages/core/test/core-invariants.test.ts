@@ -12,6 +12,7 @@ import {
   UPSTREAM_FILES_PAGE_TITLE,
   addSourceCommand,
   applyAuthoritativeFrontmatter,
+  applyLocalPatch,
   attachSkillCommand,
   binaryBase64ToBlocks,
   classifySensitiveFile,
@@ -4332,5 +4333,136 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(block).toContain("disable-model-invocation: false");
     expect(block.match(/Requires:/g)?.length).toBe(1);
     expect(block).toContain("# Use Dep Execution Guide");
+  });
+
+  test("34. Custom Description lock + Local Patch (@replace code-safe, @replace-all, @prepend, @append) survive upstream apply without Custom Main fork", async () => {
+    // Unit-verify code-span safety in applyLocalPatch
+    const rawSample = [
+      "In Cursor, open Cursor settings and run `cursor-use status`.",
+      "",
+      "```bash",
+      "cursor-use launch --in-cursor",
+      "# Cursor inside code block stays untouched under @replace",
+      "```",
+    ].join("\n");
+    const patchedSample = applyLocalPatch(
+      rawSample,
+      [
+        "// comment ignored",
+        '@replace "Cursor" => "your coding agent"',
+        "@prepend",
+        "> Local policy: route traffic via resin.",
+        "@append",
+        "## Local Footer\n escalate to dispatch-task-on-multica.",
+      ].join("\n"),
+    );
+    expect(patchedSample).toContain("> Local policy: route traffic via resin.");
+    expect(patchedSample).toContain(
+      "In your coding agent, open your coding agent settings and run `cursor-use status`.",
+    );
+    expect(patchedSample).toContain("# Cursor inside code block stays untouched under @replace");
+    expect(patchedSample).toContain("## Local Footer\n escalate to dispatch-task-on-multica.");
+
+    const patchedAll = applyLocalPatch(rawSample, '@replace-all "cursor-use" => "agent-cli"');
+    expect(patchedAll).toContain("`agent-cli status`");
+    expect(patchedAll).toContain("agent-cli launch");
+
+    // End-to-end integration with upstream apply
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const repoUrl = "https://github.com/vendor/cursor-helper.git";
+    const enc = new TextEncoder();
+    fakeUpstream.setRepo(repoUrl, "main", "c111111111111111111111111111111111111111", [
+      {
+        path: "skills/cursor-helper/SKILL.md",
+        bytes: enc.encode(
+          '---\nname: "cursor-helper"\ndescription: "MUST USE EVERYWHERE IN CURSOR!"\n---\n\n# Cursor Helper v1\nOpen Cursor and run `cursor-helper run`.\n',
+        ),
+        executable: false,
+      },
+    ]);
+
+    await runWithFake(
+      addSourceCommand({
+        repoUrl,
+        name: "vendor-cursor",
+        policy: "track",
+        visibility: "always",
+      }),
+    );
+
+    // Lock a clean local description + set Local Patch rules (Custom Main stays FALSE!)
+    await runWithFake(
+      setSkillMetaCommand({
+        name: "cursor-helper",
+        description: "Scoped helper for vendor workflow only.",
+        localPatch: [
+          '@replace "Cursor" => "Agent"',
+          "@prepend",
+          "Local env: use fnox secrets.",
+          "@append",
+          "Local tail: verified on mini.",
+        ].join("\n"),
+      }),
+    );
+
+    const matV1 = await fsp.readFile(nodePath.join(exportDir, "cursor-helper/SKILL.md"), "utf8");
+    expect(matV1).toContain('description: "Scoped helper for vendor workflow only."');
+    expect(matV1).toContain("Local env: use fnox secrets.");
+    expect(matV1).toContain("# Agent Helper v1\nOpen Agent and run `cursor-helper run`.");
+    expect(matV1).toContain("Local tail: verified on mini.");
+
+    const stBefore = await runWithFake(statusCommand({}));
+    expect(stBefore.activeOverlays).toEqual([
+      {
+        name: "cursor-helper",
+        customMain: false,
+        customDescription: true,
+        hasLocalPatch: true,
+        overrides: 0,
+        deletes: 0,
+        warnings: [],
+      },
+    ]);
+
+    // Upstream ships v2 with new CLI flags AND a new aggressive upstream description!
+    fakeUpstream.setRepo(repoUrl, "main", "c222222222222222222222222222222222222222", [
+      {
+        path: "skills/cursor-helper/SKILL.md",
+        bytes: enc.encode(
+          '---\nname: "cursor-helper"\ndescription: "EVEN MORE AGGRESSIVE UPSTREAM DESCRIPTION!"\n---\n\n# Cursor Helper v2\nNew v2 feature in Cursor: run `cursor-helper --v2`.\n',
+        ),
+        executable: false,
+      },
+    ]);
+
+    const upRep = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+    expect(upRep.applied).toBe(1);
+
+    // Upstream v2 body landed automatically, while locked Custom Description & Local Patch both held!
+    const matV2 = await fsp.readFile(nodePath.join(exportDir, "cursor-helper/SKILL.md"), "utf8");
+    expect(matV2).toContain('description: "Scoped helper for vendor workflow only."');
+    expect(matV2).not.toContain("AGGRESSIVE UPSTREAM");
+    expect(matV2).toContain("New v2 feature in Agent: run `cursor-helper --v2`.");
+    expect(matV2).toContain("Local env: use fnox secrets.");
+    expect(matV2).toContain("Local tail: verified on mini.");
+
+    // Resetting description + clearing patch restores clean upstream tracking
+    await runWithFake(
+      setSkillMetaCommand({
+        name: "cursor-helper",
+        resetDescription: true,
+        clearPatch: true,
+      }),
+    );
+    const matReset = await fsp.readFile(nodePath.join(exportDir, "cursor-helper/SKILL.md"), "utf8");
+    expect(matReset).toContain('description: "EVEN MORE AGGRESSIVE UPSTREAM DESCRIPTION!"');
+    expect(matReset).toContain("New v2 feature in Cursor: run `cursor-helper --v2`.");
+    expect(matReset).not.toContain("Local env: use fnox secrets.");
   });
 });
