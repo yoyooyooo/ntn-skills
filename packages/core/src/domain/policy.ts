@@ -184,15 +184,40 @@ export interface ReplacePatchRule {
   readonly from: string;
   readonly to: string;
   readonly codeSafe: boolean;
+  readonly line: number;
+}
+
+export interface LocalPatchIssue {
+  readonly kind: "syntax" | "no_match";
+  readonly line: number;
+  readonly message: string;
 }
 
 export interface ParsedLocalPatch {
   readonly replaces: ReadonlyArray<ReplacePatchRule>;
   readonly prepends: ReadonlyArray<string>;
   readonly appends: ReadonlyArray<string>;
+  readonly issues: ReadonlyArray<LocalPatchIssue>;
 }
 
-function parseReplaceSpec(spec: string): { readonly from: string; readonly to: string } | null {
+function hasUnbalancedOuterQuote(token: string): boolean {
+  if (token.startsWith('"')) {
+    return !/^"(?:\\.|[^"\\])*"$/.test(token);
+  }
+  if (token.startsWith("'")) {
+    return !/^'(?:''|[^'])*'$/.test(token);
+  }
+  return false;
+}
+
+function parseReplaceSpecWithDiag(
+  spec: string,
+  line: number,
+  directive: "@replace" | "@replace-all",
+): {
+  readonly rule: { readonly from: string; readonly to: string } | null;
+  readonly error: string | null;
+} {
   const quotedMatch = spec.match(
     /^(?:"((?:\\.|[^"\\])*)"|'((?:''|[^'])*)')\s*=>\s*(?:"((?:\\.|[^"\\])*)"|'((?:''|[^'])*)')$/,
   );
@@ -205,24 +230,45 @@ function parseReplaceSpec(spec: string): { readonly from: string; readonly to: s
       quotedMatch[3] !== undefined
         ? unquoteYamlScalar(`"${quotedMatch[3]}"`)
         : unquoteYamlScalar(`'${quotedMatch[4] ?? ""}'`);
-    return from.length > 0 ? { from, to } : null;
+    if (from.length === 0) {
+      return { rule: null, error: `Line ${line}: '${directive}' match pattern cannot be empty.` };
+    }
+    return { rule: { from, to }, error: null };
   }
   const arrowIdx = spec.indexOf("=>");
-  if (arrowIdx <= 0) return null;
-  const from = unquoteYamlScalar(spec.slice(0, arrowIdx).trim());
-  const to = unquoteYamlScalar(spec.slice(arrowIdx + 2).trim());
-  return from.length > 0 ? { from, to } : null;
+  if (arrowIdx < 0) {
+    return {
+      rule: null,
+      error: `Line ${line}: '${directive}' is missing '=>' (expected '${directive} "from" => "to"').`,
+    };
+  }
+  const rawLeft = spec.slice(0, arrowIdx).trim();
+  const rawRight = spec.slice(arrowIdx + 2).trim();
+  if (hasUnbalancedOuterQuote(rawLeft) || hasUnbalancedOuterQuote(rawRight)) {
+    return {
+      rule: null,
+      error: `Line ${line}: '${directive}' has unbalanced quotes in '${spec}'.`,
+    };
+  }
+  const from = unquoteYamlScalar(rawLeft);
+  const to = unquoteYamlScalar(rawRight);
+  if (from.length === 0) {
+    return { rule: null, error: `Line ${line}: '${directive}' match pattern cannot be empty.` };
+  }
+  return { rule: { from, to }, error: null };
 }
 
 export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
-  const normalized = (rawPatch ?? "").replace(/\r\n/g, "\n").trim();
-  if (!normalized) return { replaces: [], prepends: [], appends: [] };
+  const rawNormalized = (rawPatch ?? "").replace(/\r\n/g, "\n");
+  if (!rawNormalized.trim()) return { replaces: [], prepends: [], appends: [], issues: [] };
 
   const replaces: ReplacePatchRule[] = [];
   const prepends: string[] = [];
   const appends: string[] = [];
+  const issues: LocalPatchIssue[] = [];
   let section: "prepend" | "append" = "prepend";
   let buffer: string[] = [];
+  let inCodeFence = false;
 
   const flushBuffer = () => {
     const text = buffer.join("\n").trim();
@@ -233,73 +279,171 @@ export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
     buffer = [];
   };
 
-  for (const line of normalized.split("\n")) {
+  const lines = rawNormalized.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]!;
+    const lineNo = i + 1;
     const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+      buffer.push(line);
+      continue;
+    }
+    if (inCodeFence) {
+      buffer.push(line);
+      continue;
+    }
     if (buffer.length === 0 && trimmed.startsWith("//")) continue;
-    if (/^@prepend\s*$/i.test(trimmed)) {
+    if (trimmed.startsWith("\\@")) {
+      buffer.push(line.replace(/^(\s*)\\@/, "$1@"));
+      continue;
+    }
+    const prepMatch = trimmed.match(/^@prepend(?:\s+(.*))?$/i);
+    if (prepMatch) {
       flushBuffer();
       section = "prepend";
+      if (prepMatch[1]?.trim()) buffer.push(prepMatch[1]);
       continue;
     }
-    if (/^@append\s*$/i.test(trimmed)) {
+    const appMatch = trimmed.match(/^@append(?:\s+(.*))?$/i);
+    if (appMatch) {
       flushBuffer();
       section = "append";
+      if (appMatch[1]?.trim()) buffer.push(appMatch[1]);
       continue;
     }
-    const repAll = trimmed.match(/^@replace-all\s+(.+)$/i);
+    const repAll = trimmed.match(/^@replace-all(?:\s+(.*))?$/i);
     if (repAll) {
       flushBuffer();
-      const parsed = parseReplaceSpec(repAll[1]!.trim());
-      if (parsed) replaces.push({ ...parsed, codeSafe: false });
+      const arg = (repAll[1] ?? "").trim();
+      if (!arg) {
+        issues.push({
+          kind: "syntax",
+          line: lineNo,
+          message: `Line ${lineNo}: '@replace-all' is missing '"from" => "to"' arguments.`,
+        });
+        continue;
+      }
+      const specRes = parseReplaceSpecWithDiag(arg, lineNo, "@replace-all");
+      if (specRes.error) {
+        issues.push({ kind: "syntax", line: lineNo, message: specRes.error });
+      } else if (specRes.rule) {
+        replaces.push({ ...specRes.rule, codeSafe: false, line: lineNo });
+      }
       continue;
     }
-    const repSafe = trimmed.match(/^@replace\s+(.+)$/i);
+    const repSafe = trimmed.match(/^@replace(?:\s+(.*))?$/i);
     if (repSafe) {
       flushBuffer();
-      const parsed = parseReplaceSpec(repSafe[1]!.trim());
-      if (parsed) replaces.push({ ...parsed, codeSafe: true });
+      const arg = (repSafe[1] ?? "").trim();
+      if (!arg) {
+        issues.push({
+          kind: "syntax",
+          line: lineNo,
+          message: `Line ${lineNo}: '@replace' is missing '"from" => "to"' arguments.`,
+        });
+        continue;
+      }
+      const specRes = parseReplaceSpecWithDiag(arg, lineNo, "@replace");
+      if (specRes.error) {
+        issues.push({ kind: "syntax", line: lineNo, message: specRes.error });
+      } else if (specRes.rule) {
+        replaces.push({ ...specRes.rule, codeSafe: true, line: lineNo });
+      }
+      continue;
+    }
+    const unknownDirective = trimmed.match(/^@([a-zA-Z][a-zA-Z0-9_-]*)(?:\s|$)/);
+    if (unknownDirective) {
+      flushBuffer();
+      issues.push({
+        kind: "syntax",
+        line: lineNo,
+        message: `Line ${lineNo}: unknown Local Patch directive '@${unknownDirective[1]}' (supported: @replace, @replace-all, @prepend, @append; escape literal '@' with '\\@').`,
+      });
       continue;
     }
     buffer.push(line);
   }
   flushBuffer();
 
-  return { replaces, prepends, appends };
+  return { replaces, prepends, appends, issues };
 }
 
-function replaceOutsideCodeSpans(text: string, from: string, to: string): string {
+export function validateLocalPatchSyntax(rawPatch?: string): ReadonlyArray<LocalPatchIssue> {
+  return parseLocalPatch(rawPatch).issues;
+}
+
+function replaceOutsideCodeSpansWithCount(
+  text: string,
+  from: string,
+  to: string,
+): { readonly output: string; readonly matches: number } {
   const parts = text.split(/(```[\s\S]*?```|`[^`\n]+`)/g);
-  return parts.map((part, idx) => (idx % 2 === 0 ? part.split(from).join(to) : part)).join("");
+  let matches = 0;
+  const output = parts
+    .map((part, idx) => {
+      if (idx % 2 !== 0) return part;
+      const split = part.split(from);
+      matches += split.length - 1;
+      return split.join(to);
+    })
+    .join("");
+  return { output, matches };
 }
 
-export function applyLocalPatch(markdownBody: string, rawPatch?: string): string {
+export function applyLocalPatchWithDiagnostics(
+  markdownBody: string,
+  rawPatch?: string,
+): { readonly body: string; readonly issues: ReadonlyArray<LocalPatchIssue> } {
   const parsed = parseLocalPatch(rawPatch);
+  const issues: LocalPatchIssue[] = [...parsed.issues];
   if (parsed.replaces.length === 0 && parsed.prepends.length === 0 && parsed.appends.length === 0) {
-    return markdownBody;
+    return { body: markdownBody, issues };
   }
   let out = markdownBody;
   for (const r of parsed.replaces) {
-    out = r.codeSafe ? replaceOutsideCodeSpans(out, r.from, r.to) : out.split(r.from).join(r.to);
+    let matches = 0;
+    if (r.codeSafe) {
+      const rep = replaceOutsideCodeSpansWithCount(out, r.from, r.to);
+      out = rep.output;
+      matches = rep.matches;
+    } else {
+      const split = out.split(r.from);
+      matches = split.length - 1;
+      out = split.join(r.to);
+    }
+    if (matches === 0) {
+      const preview = r.from.length > 48 ? `${r.from.slice(0, 45)}...` : r.from;
+      issues.push({
+        kind: "no_match",
+        line: r.line,
+        message: `Line ${r.line}: ${r.codeSafe ? "@replace" : "@replace-all"} matched 0 occurrences of ${JSON.stringify(preview)}.`,
+      });
+    }
   }
   const blocks: string[] = [];
   if (parsed.prepends.length > 0) blocks.push(parsed.prepends.join("\n\n"));
   const cleanCore = out.replace(/^\n+/, "").replace(/\s+$/, "");
   if (cleanCore.length > 0) blocks.push(cleanCore);
   if (parsed.appends.length > 0) blocks.push(parsed.appends.join("\n\n"));
-  return blocks.join("\n\n");
+  return { body: blocks.join("\n\n"), issues };
+}
+
+export function applyLocalPatch(markdownBody: string, rawPatch?: string): string {
+  return applyLocalPatchWithDiagnostics(markdownBody, rawPatch).body;
 }
 
 /**
  * Authoritative SKILL.md synthesizer:
  * Overwrites `name` and `description` from Notion `Skills` properties while preserving all other valid frontmatter fields.
  */
-export function applyAuthoritativeFrontmatter(
+export function applyAuthoritativeFrontmatterWithDiagnostics(
   rawMarkdown: string,
   authoritativeName: string,
   authoritativeDescription: string,
   requiresPaths?: Readonly<Record<string, string>>,
   localPatch?: string,
-): string {
+): { readonly markdown: string; readonly patchIssues: ReadonlyArray<LocalPatchIssue> } {
   const parsed = parseSkillFrontmatter(rawMarkdown);
   const canonicalName = normalizeSkillSlug(authoritativeName) || authoritativeName.trim();
   const headerLines = [
@@ -313,11 +457,29 @@ export function applyAuthoritativeFrontmatter(
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${k}=${v}`);
   const reqLine = reqPairs.length > 0 ? `\nRequires: ${reqPairs.join(", ")}\n` : "";
-  const patchedBody = applyLocalPatch(parsed.body, localPatch);
-  const cleanBody = patchedBody.replace(/^\n+/, "").replace(/\s+$/, "");
-  return cleanBody.length > 0
-    ? `${headerLines.join("\n")}${reqLine}\n${cleanBody}\n`
-    : `${headerLines.join("\n")}${reqLine}\n`;
+  const patched = applyLocalPatchWithDiagnostics(parsed.body, localPatch);
+  const cleanBody = patched.body.replace(/^\n+/, "").replace(/\s+$/, "");
+  const markdown =
+    cleanBody.length > 0
+      ? `${headerLines.join("\n")}${reqLine}\n${cleanBody}\n`
+      : `${headerLines.join("\n")}${reqLine}\n`;
+  return { markdown, patchIssues: patched.issues };
+}
+
+export function applyAuthoritativeFrontmatter(
+  rawMarkdown: string,
+  authoritativeName: string,
+  authoritativeDescription: string,
+  requiresPaths?: Readonly<Record<string, string>>,
+  localPatch?: string,
+): string {
+  return applyAuthoritativeFrontmatterWithDiagnostics(
+    rawMarkdown,
+    authoritativeName,
+    authoritativeDescription,
+    requiresPaths,
+    localPatch,
+  ).markdown;
 }
 
 export function stripFrontmatterOnly(rawMarkdown: string): string {

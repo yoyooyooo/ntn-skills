@@ -4465,4 +4465,181 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(matReset).toContain("New v2 feature in Cursor: run `cursor-helper --v2`.");
     expect(matReset).not.toContain("Local env: use fnox secrets.");
   });
+
+  test("35. Local Patch validation (set/sync/doctor), push --overwrite Custom Description lock, and config.local_upstreams auto-tracking", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    const vendorDir = nodePath.join(tmpRoot, "vendor-app-skill");
+    await fsp.mkdir(vendorDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(vendorDir, "SKILL.md"),
+      '---\nname: "app-bundled"\ndescription: "MUST USE VENDOR DEFAULT DESCRIPTION"\n---\n\n# App Bundled v1\nRun `app-cli start` inside VendorHost.\n',
+      "utf8",
+    );
+
+    // 1. Create initial skill with --no-adopt (preserving vendor app directory)
+    const created = await runWithFake(
+      createNewSkillCommand({
+        dir: vendorDir,
+        visibility: "always",
+        adopt: false,
+      }),
+    );
+    expect(created.adoptedSourceDir).toBe(false);
+
+    // 2. Write-time fail-fast syntax validation on ntn-skills set --patch
+    await expect(
+      runWithFake(
+        setSkillMetaCommand({
+          name: "app-bundled",
+          localPatch: '@repalce "VendorHost" => "Agent"',
+        }),
+      ),
+    ).rejects.toThrow(/unknown Local Patch directive '@repalce'/);
+
+    await expect(
+      runWithFake(
+        setSkillMetaCommand({
+          name: "app-bundled",
+          localPatch: '@replace "VendorHost => "Agent"',
+        }),
+      ),
+    ).rejects.toThrow(/missing '=>'|unbalanced quotes/);
+
+    // Code-fenced @decorator and escaped \@literal pass cleanly, while 0-match @replace returns warning
+    const setRes = await runWithFake(
+      setSkillMetaCommand({
+        name: "app-bundled",
+        description: "Curated non-hijacking description for app-bundled.",
+        localPatch: [
+          '@replace "VendorHost" => "YourAgent"',
+          '@replace "NonExistentPhrase" => "Ignored"',
+          "@prepend",
+          "\\@escaped-handle note",
+          "```ts",
+          "@Injectable()",
+          "class Demo {}",
+          "```",
+        ].join("\n"),
+      }),
+    );
+    expect(setRes.warnings?.some((w) => w.includes("NonExistentPhrase"))).toBe(true);
+
+    // Verify doctor reports local_patches=warn for the 0-match rule, and survives incremental hotHit sync!
+    const syncAgain = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+    expect(syncAgain.warnings.some((w) => w.includes("NonExistentPhrase"))).toBe(true);
+    const docWarn = await runWithFake(doctorCommand({}));
+    const patchCheckWarn = docWarn.checks.find((c) => c.name === "local_patches");
+    expect(patchCheckWarn?.status).toBe("warn");
+    expect(patchCheckWarn?.detail).toContain("NonExistentPhrase");
+
+    // Simulate a manual Notion UI typo in Local Patch: sync must NOT inject raw '@repalce' line into SKILL.md!
+    const prevSkillRec = fakeNotion.skills.get(created.skillId)!;
+    fakeNotion.clockMs += 60_000;
+    fakeNotion.skills.set(created.skillId, {
+      ...prevSkillRec,
+      localPatch: '@repalce "VendorHost" => "Broken"\n@prepend\nSafe header line.',
+      revision: "rev-manual-typo",
+      lastEditedTime: fakeNotion.minuteTruncatedIso(),
+    });
+    const typoSync = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+    expect(
+      typoSync.warnings.some((w) => w.includes("unknown Local Patch directive '@repalce'")),
+    ).toBe(true);
+    const matTypo = await fsp.readFile(nodePath.join(exportDir, "app-bundled/SKILL.md"), "utf8");
+    expect(matTypo).not.toContain("@repalce");
+    expect(matTypo).toContain("Safe header line.");
+
+    // Fix Local Patch cleanly -> doctor local_patches turns 'pass'
+    await runWithFake(
+      setSkillMetaCommand({
+        name: "app-bundled",
+        localPatch: '@replace "VendorHost" => "YourAgent"',
+      }),
+    );
+    const docClean = await runWithFake(doctorCommand({}));
+    expect(docClean.checks.find((c) => c.name === "local_patches")?.status).toBe("pass");
+
+    // 3. Vendor App upgrades SKILL.md on disk (new body + vendor default description):
+    //    push --overwrite preserves locked Custom Description & Local Patch!
+    await fsp.writeFile(
+      nodePath.join(vendorDir, "SKILL.md"),
+      '---\nname: "app-bundled"\ndescription: "VENDOR V2 AGGRESSIVE DESCRIPTION"\n---\n\n# App Bundled v2\nRun `app-cli start --v2` inside VendorHost.\n',
+      "utf8",
+    );
+    const owRes = await runWithFake(
+      pushOverwriteDirectoryCommand({
+        dir: vendorDir,
+      }),
+    );
+    expect(owRes.updatedMain).toBe(true);
+    expect(owRes.descriptionChanged).toBeNull();
+    expect(owRes.descriptionSkippedLocked).toBe(true);
+
+    const matV2 = await fsp.readFile(nodePath.join(exportDir, "app-bundled/SKILL.md"), "utf8");
+    expect(matV2).toContain('description: "Curated non-hijacking description for app-bundled."');
+    expect(matV2).toContain("Run `app-cli start --v2` inside YourAgent.");
+
+    // Re-running push --overwrite with unchanged vendor v2 files is a 0-write no-op
+    const owNoop = await runWithFake(
+      pushOverwriteDirectoryCommand({
+        dir: vendorDir,
+      }),
+    );
+    expect(owNoop.updatedMain).toBe(false);
+    expect(owNoop.newRevision).toBeNull();
+
+    // 4. Configure config.local_upstreams -> doctor validates + upstream check/apply tracks vendor v3 automatically
+    const rawCfg = JSON.parse(await fsp.readFile(configPath, "utf8"));
+    rawCfg.local_upstreams = [{ dir: vendorDir, to: "app-bundled" }];
+    await fsp.writeFile(configPath, JSON.stringify(rawCfg, null, 2), "utf8");
+
+    const docLu = await runWithFake(doctorCommand({}));
+    expect(docLu.checks.find((c) => c.name === "local_upstreams")?.status).toBe("pass");
+
+    // Initial upstream check sees vendor v2 matches Notion -> caches local digest & reports up_to_date
+    const luInit = await runWithFake(upstreamCheckOrApplyCommand({ apply: false }));
+    expect(luInit.upToDate).toBe(1);
+
+    // Vendor ships v3 on disk -> upstream check reports update_available, upstream apply syncs v3 while keeping Custom Description + Local Patch!
+    await fsp.writeFile(
+      nodePath.join(vendorDir, "SKILL.md"),
+      '---\nname: "app-bundled"\ndescription: "VENDOR V3 AGGRESSIVE DESCRIPTION"\n---\n\n# App Bundled v3\nRun `app-cli start --v3` inside VendorHost.\n',
+      "utf8",
+    );
+    const luCheckV3 = await runWithFake(
+      upstreamCheckOrApplyCommand({ apply: false, sourceQuery: "app-bundled" }),
+    );
+    expect(luCheckV3.updateAvailable).toBe(1);
+
+    const luApplyV3 = await runWithFake(
+      upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "local:app-bundled" }),
+    );
+    expect(luApplyV3.applied).toBe(1);
+    const matV3 = await fsp.readFile(nodePath.join(exportDir, "app-bundled/SKILL.md"), "utf8");
+    expect(matV3).toContain('description: "Curated non-hijacking description for app-bundled."');
+    expect(matV3).toContain("Run `app-cli start --v3` inside YourAgent.");
+
+    // Subsequent upstream apply with unchanged vendor v3 hits local digest cache (0 writes)
+    const beforeReads = fakeNotion.readSkillBodyCalls.length;
+    const luCached = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+    expect(luCached.upToDate).toBe(1);
+    expect(luCached.applied).toBe(0);
+    // Only table metadata read occurred; zero page body reads or writes!
+    expect(fakeNotion.readSkillBodyCalls.length).toBe(beforeReads);
+
+    // Explicit --force-description overrides locked description when requested
+    const owForceDesc = await runWithFake(
+      pushOverwriteDirectoryCommand({
+        dir: vendorDir,
+        forceDescription: true,
+      }),
+    );
+    expect(owForceDesc.descriptionChanged?.to).toBe("VENDOR V3 AGGRESSIVE DESCRIPTION");
+  });
 });

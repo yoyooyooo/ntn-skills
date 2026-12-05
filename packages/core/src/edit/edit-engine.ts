@@ -27,6 +27,7 @@ import {
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
+  applyLocalPatchWithDiagnostics,
   computeSubtreeDigest,
   extractSubtreeDigestFromRevision,
   isValidSkillSlug,
@@ -34,9 +35,11 @@ import {
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
+  parseLocalPatch,
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
   sha256Hex,
+  validateLocalPatchSyntax,
 } from "../domain/policy.ts";
 import {
   decodeSupportingFilePayload,
@@ -55,6 +58,7 @@ import {
   syncCommand,
 } from "../sync/sync-engine.ts";
 import { UpstreamPort } from "../upstream/upstream.ts";
+import { matchesLocalUpstreamQuery, reconcileLocalUpstreamsCommand } from "./local-upstreams.ts";
 import { assertNoBlockedSkillFiles, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
 
 const WORK_META_FILE = ".ntn-skill.json";
@@ -1223,7 +1227,10 @@ export function setSkillMetaCommand(args: {
   readonly clearPatch?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
-  { readonly updatedSkills: ReadonlyArray<string> },
+  {
+    readonly updatedSkills: ReadonlyArray<string>;
+    readonly warnings?: ReadonlyArray<string>;
+  },
   | ConfigError
   | NotFoundError
   | ConflictError
@@ -1235,6 +1242,7 @@ export function setSkillMetaCommand(args: {
 > {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
+    const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
     const { libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
 
@@ -1251,6 +1259,16 @@ export function setSkillMetaCommand(args: {
           message: "Cannot combine --patch with --clear-patch.",
         }),
       );
+    }
+    if (args.localPatch !== undefined && args.localPatch.trim().length > 0) {
+      const syntaxIssues = validateLocalPatchSyntax(args.localPatch);
+      if (syntaxIssues.length > 0) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Invalid Local Patch syntax:\n${syntaxIssues.map((i) => `  - ${i.message}`).join("\n")}`,
+          }),
+        );
+      }
     }
 
     const requestedNames = [...(args.name ? [args.name] : []), ...(args.names ?? [])]
@@ -1374,13 +1392,76 @@ export function setSkillMetaCommand(args: {
       { concurrency: UPSTREAM_SKILL_CONCURRENCY },
     );
 
-    yield* syncCommand({
+    const syncRep = yield* syncCommand({
       libraryId,
       dedupeWindowMs: 0,
       readYourWrites: { skillIds: targetList.map((s) => s.id) },
     });
 
-    return { updatedSkills: targetList.map((s) => s.name) };
+    const patchWarnings: string[] = [];
+    if (args.localPatch !== undefined && args.localPatch.trim().length > 0) {
+      const parsedPatch = parseLocalPatch(args.localPatch);
+      const targetIds = new Set(targetList.map((s) => s.id));
+      const freshCat = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+      const seenSkillIds = new Set<string>();
+      for (const ce of freshCat?.entries ?? []) {
+        if (ce.libraryId === libraryId && targetIds.has(ce.skillId) && ce.materializedPath) {
+          seenSkillIds.add(ce.skillId);
+          for (const w of ce.warnings) {
+            if (w.startsWith("Local Patch")) patchWarnings.push(w);
+          }
+        }
+      }
+      if (parsedPatch.replaces.length > 0) {
+        for (const sk of targetList) {
+          if (seenSkillIds.has(sk.id)) continue;
+          const src = sk.originSourceId ? libState.sources[sk.originSourceId] : undefined;
+          let rawMd: string | null = null;
+          if (src && !sk.customMain) {
+            const sha =
+              src.pinnedCommit ||
+              (yield* upstream
+                .resolveHeadCommit(src.repoUrl, src.ref)
+                .pipe(Effect.catch(() => Effect.succeed(""))));
+            if (sha) {
+              const sub = yield* upstream
+                .fetchSubtree({
+                  repoUrl: src.repoUrl,
+                  commitSha: sha,
+                  sourcePath: sk.sourcePath || ".",
+                })
+                .pipe(Effect.catch(() => Effect.succeed(null)));
+              const upMain = sub?.find((f) => f.path === "SKILL.md");
+              if (upMain) rawMd = new TextDecoder().decode(upMain.bytes);
+            }
+          } else {
+            const rb = yield* notion
+              .readSkillBody(sk.id, { skipPageMeta: true })
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            if (rb) rawMd = rb.rawMarkdown;
+          }
+          if (rawMd !== null) {
+            const bodyOnly = parseSkillFrontmatter(rawMd).body;
+            const diag = applyLocalPatchWithDiagnostics(bodyOnly, args.localPatch);
+            for (const iss of diag.issues) {
+              if (iss.kind === "no_match") {
+                patchWarnings.push(`Local Patch no-match on '${sk.name}': ${iss.message}`);
+              }
+            }
+          }
+        }
+      }
+      for (const w of syncRep.warnings) {
+        if (w.startsWith("Local Patch") && !patchWarnings.includes(w)) {
+          patchWarnings.push(w);
+        }
+      }
+    }
+
+    return {
+      updatedSkills: targetList.map((s) => s.name),
+      ...(patchWarnings.length > 0 ? { warnings: patchWarnings } : {}),
+    };
   });
 }
 
@@ -2212,7 +2293,9 @@ export function upstreamCheckOrApplyCommand(
       args.timeoutSec !== undefined ? startedMs + Math.round(args.timeoutSec * 1000) : undefined;
 
     const runCore = Effect.gen(function* () {
-      const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
+      const { config, libraryId, binding, libState } = yield* loadTableMetadataLibrary(
+        args.libraryId,
+      );
       const filesBySkillId = new Map<string, FileRecord[]>();
       for (const f of Object.values(libState.files)) {
         const arr = filesBySkillId.get(f.skillId) ?? [];
@@ -2235,7 +2318,15 @@ export function upstreamCheckOrApplyCommand(
         })
         .sort((a, b) => a.name.localeCompare(b.name));
 
-      if (args.sourceQuery && candidateSources.length === 0) {
+      const candidateLocalUpstreams = (config.local_upstreams ?? []).filter(
+        (lu) => lu.enabled !== false && matchesLocalUpstreamQuery(lu, args.sourceQuery),
+      );
+
+      if (
+        args.sourceQuery &&
+        candidateSources.length === 0 &&
+        candidateLocalUpstreams.length === 0
+      ) {
         return yield* Effect.fail(
           new NotFoundError({
             entity: "source",
@@ -2887,6 +2978,58 @@ export function upstreamCheckOrApplyCommand(
         });
       }
 
+      if (candidateLocalUpstreams.length > 0) {
+        const localItems = yield* reconcileLocalUpstreamsCommand({
+          libraryId,
+          libState,
+          candidates: candidateLocalUpstreams,
+          apply: args.apply,
+          ...(args.dryRun !== undefined ? { dryRun: args.dryRun } : {}),
+          ...(args.maxSources !== undefined ? { maxSources: args.maxSources } : {}),
+          initialProcessedUpdates: processedUpdates,
+          ...(deadlineMs !== undefined ? { deadlineMs } : {}),
+          ...(args.timeoutSec !== undefined ? { timeoutSec: args.timeoutSec } : {}),
+        });
+        for (const item of localItems) {
+          sourcesOut.push(item);
+          driftWarningsCount += item.previewDriftWarnings.length;
+          switch (item.status) {
+            case "up_to_date":
+              checked++;
+              upToDate++;
+              break;
+            case "update_available":
+              checked++;
+              updateAvailable++;
+              break;
+            case "applied":
+              checked++;
+              updateAvailable++;
+              applied++;
+              processedUpdates++;
+              break;
+            case "dry_run":
+              checked++;
+              updateAvailable++;
+              processedUpdates++;
+              break;
+            case "skipped_limit":
+              checked++;
+              updateAvailable++;
+              skippedLimit++;
+              break;
+            case "skipped_deadline":
+              skippedDeadline++;
+              retryableFailures++;
+              break;
+            case "failed":
+              failed++;
+              if (item.retryable) retryableFailures++;
+              break;
+          }
+        }
+      }
+
       const finishedMs = Date.now();
       const permanentFailures = failed - retryableFailures;
       const recommendedExitCode: 0 | 2 | 3 | 75 =
@@ -2904,7 +3047,7 @@ export function upstreamCheckOrApplyCommand(
         startedAt,
         finishedAt: new Date(finishedMs).toISOString(),
         durationMs: Math.max(0, finishedMs - startedMs),
-        totalCandidates: candidateSources.length,
+        totalCandidates: candidateSources.length + candidateLocalUpstreams.length,
         checked,
         upToDate,
         updateAvailable,

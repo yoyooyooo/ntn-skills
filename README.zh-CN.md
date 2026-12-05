@@ -180,8 +180,12 @@ Notion 控制面只声明**「逻辑属性」**，每台机器的 `~/.config/ntn
    - **阶梯 ② 轻量物化钩子（`Local Patch`）**：无需勾选 `Custom Main` 硬分叉全文，直接在 Notion 的 `Local Patch` 文本列（或 `--patch`）填写声明式物化指令，每次本地合成 `SKILL.md` 时自动套用（纳入 `effectiveRev`）：
      - `@replace "Cursor" => "your coding agent"`：替换说明文本中的宿主绑定词（**默认自动跳过代码块与行内反引号命令**，防止误伤真实 CLI 命令名；需连同代码块替换时用 `@replace-all`）；
      - `@prepend` / `@append`：在正文顶部置入本机凭据/代理红线，或在底部追加联动说明（未写 `@` 指令的纯文本默认按 `@prepend` 置顶）。
+     - **全链路防误改校验**：`ntn-skills set --patch` 在写入前强校验指令拼写与引号配对；若在 Notion 网页手改填错指令或上游改版导致 `@replace` 0 次命中，`sync`（自动跳过坏指令行，绝不污染 `SKILL.md`）、`doctor`（`local_patches` 检查项）与 `info` 会同步给出精准告警。
    - **阶梯 ③ 文件级覆盖与全文接管（`Files` Overlay / `Custom Main`）**：需替换/屏蔽附属脚本时走 `edit -> push` 写入 `Files` 表 `override | delete`；仅当需彻底重写整篇 `SKILL.md` 时才启用 `Custom Main = true`。
-3. **停用与软归档（`Enabled` vs `Status = retired`）**
+3. **桌面客户端自带本地目录源无感跟随（`local_upstreams`）**
+   - 对于随本机桌面 App 安装包释放、无公开 Git 仓库的自带技能目录（如 `/Applications/SomeApp.app/.../skills/<name>`），首次运行 `ntn-skills new <dir> --no-adopt` 保源入库，再将该机器 `~/.config/ntn-skills/config.json` 配入 `"local_upstreams": [{ "dir": "...", "to": "<name>" }]`。
+   - 本机跑 `upstream check | apply`（及后台定时任务）时自动比对目录文件哈希：App 未升级时 **0 次 Notion 读写**；升级变更后自动触发遵守 `Custom Description` 与 `Local Patch` 的覆盖同步（手动运行 `push <dir> --overwrite` 同样默认保护 `Custom Description`，仅传 `--force-description` 时才覆盖锁定描述）。
+4. **停用与软归档（`Enabled` vs `Status = retired`）**
    - 临时调试停用仅取消勾选 `Enabled`；早期不再使用的历史技能运行 `ntn-skills rm <name>`（自动置 `Enabled = false`、`Visibility = manual`、`Status = retired` 并撤回全机软链），Notion 页面完整保留备查，网页主视图过滤 `Status != retired` 即可保持清爽。
 
 ---
@@ -223,7 +227,7 @@ WORKDIR=$(ntn-skills edit "<name>")
 ntn-skills diff "$WORKDIR" --remote
 ntn-skills push "$WORKDIR" [--dry-run]
 ntn-skills push [<workdir...>] [--pending] [--exclude <name,...>] [--dry-run] [--force] [--json]
-ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--dry-run] [--json]   # 普通本地目录直推覆盖（保留源目录）
+ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--force-description] [--dry-run] [--json]   # 普通本地目录直推覆盖（保留源目录并默认遵守 Custom Description）
 ntn-skills abort "$WORKDIR"
 
 # 单个或批量新建/原地收编纯 Notion 技能（--pending 须显式指定可见性；--dry-run 零写入预览冲突与敏感文件拦截）

@@ -179,8 +179,12 @@ Notion owns **logical intent**, while each machine's `~/.config/ntn-skills/confi
    - **Tier ② Declarative materialization hooks (`Local Patch`)**: Adapt upstream `SKILL.md` content during local materialization without setting `Custom Main = true` (included in `effectiveRev`):
      - `@replace "Cursor" => "your coding agent"`: Replaces prose terms while **automatically skipping fenced code blocks and inline backticks** so real CLI binary names stay intact (use `@replace-all` to include code spans);
      - `@prepend` / `@append`: Inject local credential/proxy rules at the top or workflow notes at the bottom (plain text without `@` directives defaults to `@prepend`).
+     - **Built-in validation**: `ntn-skills set --patch` rejects malformed directives/quotes up front; if a manual Notion edit introduces a typo or an upstream update leaves a `@replace` rule with `0` matches, `sync` (safely skipping broken directive lines without polluting `SKILL.md`), `doctor` (`local_patches`), and `info` surface actionable warnings.
    - **Tier ③ File overlays & full body takeover (`Files` Overlay / `Custom Main`)**: Use `edit -> push` for supporting-file `override | delete` rows, reserving `Custom Main = true` only when replacing the entire `SKILL.md`.
-3. **Pausing vs. Soft Archiving (`Enabled` vs. `Status = retired`)**
+3. **Tracking Desktop App-Bundled Local Skill Folders (`local_upstreams`)**
+   - When a closed-source desktop app ships skills locally on disk (e.g. `/Applications/SomeApp.app/.../skills/<name>`) with no Git repo, import once with `ntn-skills new <dir> --no-adopt` and add `"local_upstreams": [{ "dir": "...", "to": "<name>" }]` to that machine's `~/.config/ntn-skills/config.json`.
+   - `upstream check | apply` (and scheduled background runs) hash the local directory tree: **0 Notion body reads/writes** while the app is unchanged, and automatic `Custom Description`-safe + `Local Patch`-preserving sync whenever the app updates (manual `push <dir> --overwrite` likewise honors `Custom Description` unless `--force-description` is passed).
+4. **Pausing vs. Soft Archiving (`Enabled` vs. `Status = retired`)**
    - Uncheck `Enabled` to pause temporarily; run `ntn-skills rm <name>` (`Enabled = false`, `Visibility = manual`, `Status = retired`) to soft-archive obsolete skills—withdrawing local links across all machines while preserving Notion history (filter Notion views by `Status != retired`).
 
 ---
@@ -222,7 +226,7 @@ WORKDIR=$(ntn-skills edit "<name>")
 ntn-skills diff "$WORKDIR" --remote
 ntn-skills push "$WORKDIR" [--dry-run]
 ntn-skills push [<workdir...>] [--pending] [--exclude <name,...>] [--dry-run] [--force] [--json]
-ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--dry-run] [--json]   # Direct overwrite (preserves source dir)
+ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--force-description] [--dry-run] [--json]   # Direct overwrite (preserves source dir & locked Custom Description)
 ntn-skills abort "$WORKDIR"
 
 # Create/adopt single or batch Notion-native skills (--pending requires explicit visibility; --dry-run previews conflicts & sensitive files)

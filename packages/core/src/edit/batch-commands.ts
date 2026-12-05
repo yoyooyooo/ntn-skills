@@ -982,6 +982,7 @@ export interface PushOverwriteReport {
   readonly overwrite: true;
   readonly dryRun: boolean;
   readonly descriptionChanged: { readonly from: string; readonly to: string } | null;
+  readonly descriptionSkippedLocked?: boolean;
   readonly willSetCustomMain: boolean;
   readonly updatedMain: boolean;
   readonly updatedFiles: number;
@@ -997,6 +998,7 @@ export interface PushOverwriteDirectoryOptions {
   readonly dir: string;
   readonly toSkillName?: string;
   readonly dryRun?: boolean;
+  readonly forceDescription?: boolean;
   readonly libraryId?: string;
 }
 
@@ -1232,10 +1234,20 @@ export function pushOverwriteDirectoryCommand(
         liveSkill.description,
       );
 
-      const nextDescription =
-        parsedLocal.description !== undefined ? parsedLocal.description : liveSkill.description;
+      const descriptionLocked = Boolean(liveSkill.customDescription) && !args.forceDescription;
+      const descriptionSkippedLocked =
+        descriptionLocked &&
+        parsedLocal.description !== undefined &&
+        parsedLocal.description !== liveSkill.description;
+      const nextDescription = descriptionLocked
+        ? liveSkill.description
+        : parsedLocal.description !== undefined
+          ? parsedLocal.description
+          : liveSkill.description;
       const descriptionChanged =
-        parsedLocal.description !== undefined && parsedLocal.description !== liveSkill.description
+        !descriptionLocked &&
+        parsedLocal.description !== undefined &&
+        parsedLocal.description !== liveSkill.description
           ? { from: liveSkill.description, to: parsedLocal.description }
           : null;
 
@@ -1313,6 +1325,7 @@ export function pushOverwriteDirectoryCommand(
           overwrite: true as const,
           dryRun: true,
           descriptionChanged,
+          ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
           willSetCustomMain,
           updatedMain,
           updatedFiles: fileItemCount,
@@ -1333,6 +1346,7 @@ export function pushOverwriteDirectoryCommand(
           overwrite: true as const,
           dryRun: false,
           descriptionChanged: null,
+          ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
           willSetCustomMain: false,
           updatedMain: false,
           updatedFiles: 0,
@@ -1506,6 +1520,7 @@ export function pushOverwriteDirectoryCommand(
         overwrite: true as const,
         dryRun: false,
         descriptionChanged,
+        ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
         willSetCustomMain,
         updatedMain,
         updatedFiles: updatedFilesCount,

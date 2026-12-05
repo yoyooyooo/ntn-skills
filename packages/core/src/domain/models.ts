@@ -119,6 +119,13 @@ export const ExportSpecFileSchema = Schema.Union([
 ]);
 export type ExportSpecFile = typeof ExportSpecFileSchema.Type;
 
+export const LocalUpstreamConfigSchema = Schema.Struct({
+  dir: Schema.String,
+  to: Schema.optional(Schema.String),
+  enabled: Schema.optional(Schema.Boolean),
+});
+export type LocalUpstreamConfig = typeof LocalUpstreamConfigSchema.Type;
+
 export const ConfigFileSchema = Schema.Struct({
   version: Schema.Literal(2),
   default_library: Schema.String,
@@ -127,6 +134,7 @@ export const ConfigFileSchema = Schema.Struct({
   prefetch: Schema.optional(Schema.Literals(["exports-only", "discoverable", "all-profiles"])),
   bundles: Schema.optional(SkillBundlesSchema),
   include_exports: Schema.optional(Schema.Array(Schema.String)),
+  local_upstreams: Schema.optional(Schema.Array(LocalUpstreamConfigSchema)),
   exports: Schema.Array(ExportTargetSchema),
 });
 export type ConfigFile = typeof ConfigFileSchema.Type;
