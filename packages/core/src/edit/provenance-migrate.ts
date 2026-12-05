@@ -591,6 +591,10 @@ export function detachSkillsBatchCommand(args: {
     }
 
     const runDetach = Effect.gen(function* () {
+      if (!isDryRun && args.push && resolvedOldRepo) {
+        yield* preflightFastForwardPullIfClean(resolvedOldRepo);
+      }
+
       const itemsOut: DetachSkillItemResult[] = [];
       const touchedFileIds: string[] = [];
       const archivedFileIds: string[] = [];
@@ -803,6 +807,66 @@ export interface MigrateSkillsReport {
   readonly reboundInNotion: boolean;
   readonly pushedOldRepoCommit: string | null;
   readonly items: ReadonlyArray<MigrateSkillItemResult>;
+}
+
+function preflightFastForwardPullIfClean(
+  repoDir: string,
+): Effect.Effect<void, ConfigError | UpstreamError> {
+  return Effect.tryPromise({
+    try: async () => {
+      const originRes = await runGitCmd(["config", "--get", "remote.origin.url"], repoDir, true);
+      const originUrl = originRes.stdout.trim();
+      if (originRes.code !== 0 || !originUrl) {
+        throw new ConfigError({
+          path: repoDir,
+          message: `Git repository '${repoDir}' has no 'origin' remote configured; cannot --push.`,
+        });
+      }
+
+      // Only auto-pull when the working tree is completely clean
+      const dirtyRes = await runGitCmd(["status", "--porcelain"], repoDir, true);
+      if (dirtyRes.code !== 0 || dirtyRes.stdout.trim().length > 0) {
+        return;
+      }
+
+      const bypass = shouldBypassProxyForUrl(originUrl);
+      const upstreamRes = await runGitCmd(
+        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        repoDir,
+        true,
+      );
+      let pullArgs: string[] | null = null;
+      if (upstreamRes.code === 0 && upstreamRes.stdout.trim()) {
+        pullArgs = ["pull", "--ff-only"];
+      } else {
+        const branchRes = await runGitCmd(["rev-parse", "--abbrev-ref", "HEAD"], repoDir, true);
+        const branch = branchRes.code === 0 ? branchRes.stdout.trim() : "";
+        if (branch && branch !== "HEAD") {
+          const refCheck = await runGitCmd(
+            ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${branch}`],
+            repoDir,
+            true,
+          );
+          if (refCheck.code === 0) {
+            pullArgs = ["pull", "--ff-only", "origin", branch];
+          }
+        }
+      }
+      if (!pullArgs) return;
+
+      const pullRes = await runGitCmd(pullArgs, repoDir, bypass);
+      if (pullRes.code !== 0) {
+        throw new UpstreamError({
+          url: originUrl,
+          message: `git ${pullArgs.join(" ")} failed in '${repoDir}' before writing files (local branch may have diverged from remote). Run 'git -C "${repoDir}" pull --rebase' and retry. Details: ${pullRes.stderr.trim() || pullRes.stdout.trim()}`,
+        });
+      }
+    },
+    catch: (e) =>
+      e instanceof ConfigError || e instanceof UpstreamError
+        ? e
+        : new UpstreamError({ message: String(e) }),
+  });
 }
 
 function commitAndPushPathsInRepo(args: {
@@ -1092,6 +1156,17 @@ export function migrateSkillsCommand(args: {
       }
 
       // Step 1: Materialize clean baked skill trees into target Git repo working directory
+      if (args.push) {
+        yield* preflightFastForwardPullIfClean(repoGitMeta.gitRoot);
+        const needOldRepoCleanup =
+          fromRepoAbs &&
+          fromRepoAbs !== repoGitMeta.gitRoot &&
+          prepared.some((p) => Boolean(p.candidateOldRemoveDir));
+        if (needOldRepoCleanup) {
+          yield* preflightFastForwardPullIfClean(fromRepoAbs);
+        }
+      }
+
       for (const p of prepared) {
         yield* Effect.tryPromise(() => writeCleanSkillTreeToDir(p.destAbsDir, p.tree)).pipe(
           Effect.mapError((e) => new StoreError({ path: p.destAbsDir, message: String(e) })),

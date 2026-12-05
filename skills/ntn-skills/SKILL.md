@@ -154,7 +154,7 @@ ntn-skills rm <name> </dev/null
   - **本机桌面 App 自带技能目录跟随**：首次运行 `ntn-skills new <app-skill-dir> --no-adopt` 保源入库，并在该机 `~/.config/ntn-skills/config.json` 配置 `"local_upstreams": [{ "dir": "<app-skill-dir>", "to": "<skill-name>" }]`，`upstream check | apply` 即按本地文件哈希自动增量同步。
   - **文件级覆盖 / 全文接管**：对附属脚本跑 `edit -> 修改/新增/删除 -> push`（写入 `Files` 表 `override | delete`）；仅当需整篇接管 `SKILL.md` 时修改主文置 `Custom Main = true`，不理想用 `reset-overlay` 秒退。
 - **阶段 ③ 全向归属流转（入仓毕业 / 补丁回流 / 跨仓搬家 / 脱离回炉）**：
-  - **一键入仓或回流**：执行 `ntn-skills migrate <name...> --to-repo <repo-dir> --push </dev/null`（或 `graduate`），自动烘焙 `Local Patch` 与权威描述写入目标仓（已在同源的技能自动复用原 `sourcePath`）、提交推送、原地绑定/复位 Notion `Origin`，并将已吸收的 `Files` 行、`Custom Main`、`Local Patch` 与描述锁全部清零。
+  - **一键入仓或回流**：执行 `ntn-skills migrate <name...> --to-repo <repo-dir> --push </dev/null`（或 `graduate`）；带 `--push` 时会在写入前对工作区干净的本地仓自动执行 `git pull --ff-only`（若分支已分叉则直接中止不写盘不改 Notion），随后烘焙 `Local Patch` 与权威描述写入目标仓（已在同源的技能自动复用原 `sourcePath`）、提交推送、原地绑定/复位 Notion `Origin`，并将已吸收的 `Files` 行、`Custom Main`、`Local Patch` 与描述锁全部清零。
   - **跨仓无损搬家（`Repo A -> Repo B`）**：执行 `ntn-skills migrate <name...> --to-repo <repo-B> --source <source-B> --from-repo <repo-A> --push </dev/null`，严格按「推新仓 -> 改绑 Notion `Origin` -> 废纸篓清理老仓并提交」顺序执行，杜绝后台 `upstream apply` 误判删除退役。
   - **脱离回炉纯 Notion**：执行 `ntn-skills detach <name...> [--rm-from-repo <repo-dir> --push] </dev/null`。
 

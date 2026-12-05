@@ -90,7 +90,7 @@ You do **not** need to memorize CLI flags for daily use. `ntn-skills` separates 
    - **What happens**: Your agent runs an isolated `edit -> diff --remote -> push` cycle, setting `Custom Main = true` and recording `override / delete` entries in `Files`. Every machine immediately consumes the merged UnionFS snapshot (Upstream Git + Notion overlay).
    - **Two clean exits**:
      - Discard the experiment: say *"Revert local overlays on `dagu`"* (`reset-overlay`) to snap back to clean upstream in one second.
-     - Graduate into your personal Git repo (or move across repos): run `ntn-skills migrate dagu --to-repo ~/Documents/code/personal/my-skills --push` (alias `graduate`) to bake patches into Git, push, and rebind in place—archiving redundant Notion overlays and clearing baked patches/locks with zero `Skill ID` or `Requires` breakage.
+     - Graduate into your personal Git repo (or move across repos): run `ntn-skills migrate dagu --to-repo ~/Documents/code/personal/my-skills --push` (alias `graduate`) to auto fast-forward clean local repos (`git pull --ff-only`), bake patches into Git, push, and rebind in place—archiving redundant Notion overlays and clearing baked patches/locks with zero `Skill ID` or `Requires` breakage.
 
 4. **Incubating a Temporary Local Skill First, Then Saving It to Notion**
    - **Incubate locally**: Have your agent create a plain local skill folder right inside `~/.agents/skills/<temp-skill>/` and iterate across local sessions without touching Notion (background sync never touches unmanaged local folders, and `sync` reports unmanaged local candidates under `Local Pending`).
