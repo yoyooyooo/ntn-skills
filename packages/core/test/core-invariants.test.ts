@@ -28,6 +28,7 @@ import {
   extractSkillPageContent,
   extractSupportingFileContent,
   findSkillsCommand,
+  formatLoadedSkillBlock,
   initLibraryCommand,
   listSourcesCommand,
   loadExportSpecFile,
@@ -46,6 +47,7 @@ import {
   renderBlocksToMarkdown,
   repoGitCacheKey,
   resetOverlayCommand,
+  resolveCanonicalSkillName,
   resolveConfiguredExports,
   resolveExportSelection,
   resolveStorePaths,
@@ -1301,7 +1303,10 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       "utf8",
     );
     expect(catalogMain).toContain(
-      `On-demand index of 2 specialized skills by scene (collab); skill files live at ${byNameDir}/<name>/SKILL.md. Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.`,
+      `On-demand index of 2 specialized skills by scene; skill files live at ${byNameDir}/<name>/SKILL.md. Read ONLY when top-level skills do not cover a specialized workflow or tool; skip for routine coding/Q&A, or use skill_find directly if available.`,
+    );
+    expect(catalogMain).toContain(
+      "To search all skills (including manual skills) or materialize on demand, run `",
     );
     expect(catalogMain).toContain(
       `Open the matching scene file below, then read \`${byNameDir}/<name>/SKILL.md\`.`,
@@ -1409,9 +1414,9 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
         query: "npm OIDC Trusted Publishing GitHub Actions CI tag release TypeScript CLI",
       }),
     );
-    expect(multiHit[0]?.name).toBe("Github Cicd Bootstrap");
+    expect(multiHit[0]?.name).toBe("github-cicd-bootstrap");
     const slugLoaded = await runWithFake(loadSkillCommand({ name: "github-cicd-bootstrap" }));
-    expect(slugLoaded.entry.name).toBe("Github Cicd Bootstrap");
+    expect(slugLoaded.entry.name).toBe("github-cicd-bootstrap");
   });
 
   test("12. init defaults to prefetch=discoverable, source add supports --visibility/--scenes, and set supports multi-skill & --source batch updates", async () => {
@@ -2144,7 +2149,7 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
 
     // Focused target gets exact slug-matched discoverable + manual + cross-profile skills, NO always-global, NO skill-catalog
     const focusedEntries = (await fsp.readdir(focusedDir)).sort();
-    expect(focusedEntries).toEqual(["Fancy Tool Suite", "cross-profile-only", "manual-secret-ops"]);
+    expect(focusedEntries).toEqual(["cross-profile-only", "fancy-tool-suite", "manual-secret-ops"]);
     expect(
       await fsp.readFile(nodePath.join(focusedDir, "manual-secret-ops/SKILL.md"), "utf8"),
     ).toContain("# Manual Ops");
@@ -4223,5 +4228,109 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(
       await fsp.stat(nodePath.join(exportDir, "up-target/docs/remove-me.md")).catch(() => null),
     ).toBeNull();
+  });
+
+  test("33. slug canonicalization, doctor non-slug warning, materialized Requires hints, and compact formatLoadedSkillBlock", async () => {
+    expect(resolveCanonicalSkillName("Astra commit-range review", "fallback")).toBe(
+      "astra-commit-range-review",
+    );
+    expect(resolveCanonicalSkillName("得到大脑（Get笔记）", "getnote")).toBe("getnote");
+    expect(resolveCanonicalSkillName("纯中文标题", "纯中文目录")).toBe("");
+
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+
+    // Reject pure non-ASCII skill name without explicit English --name
+    const cnDir = nodePath.join(tmpRoot, "纯中文草稿");
+    await fsp.mkdir(cnDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(cnDir, "SKILL.md"),
+      '---\nname: "纯中文草稿"\ndescription: "测试纯中文拦截"\n---\n\n# 中文正文\n',
+    );
+    await expect(
+      runWithFake(createNewSkillCommand({ dir: cnDir, visibility: "discoverable", adopt: false })),
+    ).rejects.toThrow(/slug/i);
+
+    // Succeeds when explicit --name <slug> is given
+    const createdCn = await runWithFake(
+      createNewSkillCommand({
+        dir: cnDir,
+        name: "team-weekly-report",
+        visibility: "discoverable",
+        scenes: ["collab"],
+        adopt: false,
+      }),
+    );
+    expect(createdCn.name).toBe("team-weekly-report");
+
+    // Create dependency + consumer with long routing description, verify materialized SKILL.md & formatLoadedSkillBlock
+    const depDir = nodePath.join(tmpRoot, "dep-tool");
+    await fsp.mkdir(depDir, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(depDir, "SKILL.md"),
+      '---\nname: "dep-tool"\ndescription: "Base CLI helper"\n---\n\n# Dep Tool\n',
+    );
+    await runWithFake(createNewSkillCommand({ dir: depDir, visibility: "manual", adopt: false }));
+
+    const mainDir = nodePath.join(tmpRoot, "use-dep");
+    await fsp.mkdir(mainDir, { recursive: true });
+    const veryLongDesc = `${"Trigger on many keywords and long routing guidance. ".repeat(6)}Final sentence.`;
+    await fsp.writeFile(
+      nodePath.join(mainDir, "SKILL.md"),
+      `---\nname: "Use Dep"\ndescription: ${JSON.stringify(veryLongDesc)}\ndisable-model-invocation: false\n---\n\n# Use Dep Execution Guide\nRun dep-tool.\n`,
+    );
+    const createdMain = await runWithFake(
+      createNewSkillCommand({
+        dir: mainDir,
+        visibility: "always",
+        scenes: ["ops", "coding", "research", "design"],
+        adopt: false,
+      }),
+    );
+    expect(createdMain.name).toBe("use-dep");
+    await runWithFake(setSkillMetaCommand({ names: ["use-dep"], requireNames: ["dep-tool"] }));
+
+    // Simulate someone editing Skills.Name in Notion UI back to spaces/uppercase -> consumer export still uses safe slug & doctor warns!
+    const skRec = fakeNotion.skills.get(createdMain.skillId)!;
+    fakeNotion.skills.set(createdMain.skillId, {
+      ...skRec,
+      name: "Use Dep With Spaces",
+      lastEditedTime: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+    const exportedItems = (await fsp.readdir(exportDir)).sort();
+    expect(exportedItems).toContain("use-dep-with-spaces");
+    expect(exportedItems).not.toContain("Use Dep With Spaces");
+
+    const matMd = await fsp.readFile(
+      nodePath.join(exportDir, "use-dep-with-spaces", "SKILL.md"),
+      "utf8",
+    );
+    expect(matMd).toContain('name: "use-dep-with-spaces"');
+    expect(matMd).toContain("Requires: dep-tool=");
+
+    const docRep = await runWithFake(doctorCommand({}));
+    const nameCheck = docRep.checks.find((c) => c.name === "skill_names");
+    expect(nameCheck?.status).toBe("warn");
+    expect(nameCheck?.detail).toContain("Use Dep With Spaces");
+
+    // formatLoadedSkillBlock strips routing name/description frontmatter, deduplicates Requires, and omits duplicate location attribute
+    const block = formatLoadedSkillBlock({
+      name: "use-dep",
+      dir: "/store/use-dep",
+      markdown: matMd,
+      requiresPaths: { "dep-tool": "/store/dep-tool" },
+    });
+    expect(block).toContain('<skill name="use-dep" path="/store/use-dep">');
+    expect(block).not.toContain("location=");
+    expect(block).not.toContain("Trigger on many keywords");
+    expect(block).toContain("disable-model-invocation: false");
+    expect(block.match(/Requires:/g)?.length).toBe(1);
+    expect(block).toContain("# Use Dep Execution Guide");
   });
 });

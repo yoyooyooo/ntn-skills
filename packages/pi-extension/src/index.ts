@@ -332,6 +332,7 @@ async function resolveLocalDir(
   name: string,
   dir: string,
   active: Set<string>,
+  reqs?: Record<string, string>,
 ): Promise<ResolvedItem | null> {
   const md = await fsp.readFile(nodePath.join(dir, "SKILL.md"), "utf8").catch(() => null);
   if (md === null) return null;
@@ -343,7 +344,7 @@ async function resolveLocalDir(
     identity,
     name,
     filePath,
-    block: formatSkillBlock(name, real, md),
+    block: formatSkillBlock(name, real, md, reqs),
     alreadyLoaded: false,
   };
 }
@@ -637,7 +638,8 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
           });
           const line = lines[cursorLine] ?? "";
           const col = Math.max(0, cursorCol - prefix.length);
-          const rep = `$${item.value} `;
+          const canonicalToken = normalizeSkillSlug(item.value) || item.value;
+          const rep = `$${canonicalToken} `;
           const next = [...lines];
           next[cursorLine] = line.slice(0, col) + rep + line.slice(cursorCol);
           return { lines: next, cursorLine, cursorCol: col + rep.length };

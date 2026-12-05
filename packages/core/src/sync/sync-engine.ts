@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
+import * as os from "node:os";
 import * as nodePath from "node:path";
 import { Effect, Schema } from "effect";
 import {
@@ -37,6 +38,7 @@ import {
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
+  isValidSkillSlug,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
@@ -586,6 +588,29 @@ export function initLibraryCommand(
   });
 }
 
+async function resolveLocalCliCommandHint(homeDir: string): Promise<string> {
+  const isExec = async (p: string): Promise<boolean> =>
+    fsp
+      .access(p, fsp.constants.X_OK)
+      .then(() => true)
+      .catch(() => false);
+  for (const seg of (process.env.PATH ?? "").split(nodePath.delimiter)) {
+    const dir = seg.trim();
+    if (!dir) continue;
+    if (await isExec(nodePath.join(dir, "ntn-skills"))) {
+      return "ntn-skills";
+    }
+  }
+  const candidates = [
+    nodePath.join(process.env.HOME?.trim() || os.homedir(), ".local", "bin", "ntn-skills"),
+    nodePath.join(homeDir, "bin", "ntn-skills"),
+  ];
+  for (const c of candidates) {
+    if (await isExec(c)) return c;
+  }
+  return "ntn-skills";
+}
+
 export interface DoctorCheckItem {
   readonly name: string;
   readonly status: "pass" | "warn" | "fail";
@@ -738,6 +763,27 @@ export function doctorCommand(args: {
         status: "pass",
         detail: `Synced catalog: ${activeSources} source(s), ${activeSkills} active skill(s), ${activeFiles} file row(s) (lastSync=${libState.lastSyncedAt ?? libState.watermark ?? "unknown"}).`,
       });
+
+      const nonSlugSkills = Object.values(libState.skills)
+        .filter((s) => s.enabled && !isValidSkillSlug(s.name))
+        .map((s) => s.name)
+        .sort();
+      if (nonSlugSkills.length > 0) {
+        const sample = nonSlugSkills.slice(0, 6).join(", ");
+        const more = nonSlugSkills.length > 6 ? `, +${nonSlugSkills.length - 6} more` : "";
+        checks.push({
+          name: "skill_names",
+          status: "warn",
+          detail: `${nonSlugSkills.length} active skill(s) use non-slug names (${sample}${more}); local exports fall back to normalized lowercase slugs.`,
+          hint: "Rename Skills.Name in Notion to lowercase hyphenated slugs (a-z, 0-9, -) for clean cross-agent compatibility.",
+        });
+      } else {
+        checks.push({
+          name: "skill_names",
+          status: "pass",
+          detail: `All ${activeSkills} active skill name(s) conform to lowercase hyphenated slug format.`,
+        });
+      }
     }
 
     // 5. Export targets & foreign conflict inspection
@@ -836,6 +882,7 @@ export function materializeOneSkill(args: {
   readonly overlayFiles: ReadonlyArray<FileRecord>;
   readonly effectiveRev: string;
   readonly forceRefreshBodies?: boolean;
+  readonly requiresPaths?: Readonly<Record<string, string>>;
 }): Effect.Effect<
   {
     readonly storeDir: string;
@@ -917,6 +964,7 @@ export function materializeOneSkill(args: {
       rawMainMarkdown,
       args.skill.name,
       args.skill.description,
+      args.requiresPaths,
     );
     fileMap.set("SKILL.md", {
       path: "SKILL.md",
@@ -1010,23 +1058,24 @@ export function planExportTarget(args: {
     const seenNames = new Map<string, CatalogEntry>();
     const duplicateNames = new Map<string, Set<string>>();
     for (const entry of args.selectedEntries) {
-      const prev = seenNames.get(entry.name);
+      const exportName = normalizeSkillSlug(entry.name) || entry.name.trim();
+      const prev = seenNames.get(exportName);
       if (prev && prev.skillId !== entry.skillId) {
         if (onConflict === "error") {
           return yield* Effect.fail(
             new ConflictError({
               kind: "duplicate_name",
-              message: `Duplicate active skill name '${entry.name}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
+              message: `Duplicate active skill name '${exportName}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
               details: [prev.skillId, entry.skillId],
             }),
           );
         }
-        const ids = duplicateNames.get(entry.name) ?? new Set<string>([prev.skillId]);
+        const ids = duplicateNames.get(exportName) ?? new Set<string>([prev.skillId]);
         ids.add(entry.skillId);
-        duplicateNames.set(entry.name, ids);
+        duplicateNames.set(exportName, ids);
         continue;
       }
-      seenNames.set(entry.name, entry);
+      seenNames.set(exportName, entry);
     }
 
     for (const [dupName, ids] of duplicateNames) {
@@ -1260,23 +1309,24 @@ export function publishExportTarget(args: {
     const seenNames = new Map<string, CatalogEntry>();
     const duplicateNames = new Map<string, Set<string>>();
     for (const entry of args.selectedEntries) {
-      const prev = seenNames.get(entry.name);
+      const exportName = normalizeSkillSlug(entry.name) || entry.name.trim();
+      const prev = seenNames.get(exportName);
       if (prev && prev.skillId !== entry.skillId) {
         if (onConflict === "error") {
           return yield* Effect.fail(
             new ConflictError({
               kind: "duplicate_name",
-              message: `Duplicate active skill name '${entry.name}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
+              message: `Duplicate active skill name '${exportName}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
               details: [prev.skillId, entry.skillId],
             }),
           );
         }
-        const ids = duplicateNames.get(entry.name) ?? new Set<string>([prev.skillId]);
+        const ids = duplicateNames.get(exportName) ?? new Set<string>([prev.skillId]);
         ids.add(entry.skillId);
-        duplicateNames.set(entry.name, ids);
+        duplicateNames.set(exportName, ids);
         continue;
       }
-      seenNames.set(entry.name, entry);
+      seenNames.set(exportName, entry);
     }
 
     for (const [dupName, ids] of duplicateNames) {
@@ -1527,7 +1577,7 @@ async function upsertByNameSymlink(
   skillName: string,
   targetDir: string,
 ): Promise<void> {
-  const trimmed = skillName.trim();
+  const trimmed = normalizeSkillSlug(skillName) || skillName.trim();
   if (
     !trimmed ||
     trimmed === "." ||
@@ -1585,7 +1635,7 @@ async function reconcileByNameDirectory(args: {
   const desired = new Map<string, string>();
   for (const e of ordered) {
     if (!e.enabled || !e.materializedPath) continue;
-    const trimmed = e.name.trim();
+    const trimmed = normalizeSkillSlug(e.name) || e.name.trim();
     if (
       !trimmed ||
       trimmed === "." ||
@@ -2236,6 +2286,17 @@ export function syncCommand(
             }
 
             const rev = getEffectiveRevFor(sid);
+            const reqPathsForMat: Record<string, string> = {};
+            for (const reqId of sk.requiresIds) {
+              const reqSkill = effectiveById.get(reqId);
+              if (!reqSkill) continue;
+              const reqSlug = normalizeSkillSlug(reqSkill.name) || reqSkill.name.trim();
+              reqPathsForMat[reqSlug] = store.getStoreSkillDir(
+                libraryId,
+                reqId,
+                getEffectiveRevFor(reqId),
+              );
+            }
             if (isDryRun) {
               const alreadyReady = yield* store.hasVerifiedStorePackage(libraryId, sid, rev);
               const expectedDir = store.getStoreSkillDir(libraryId, sid, rev);
@@ -2263,6 +2324,7 @@ export function syncCommand(
                 : null,
               overlayFiles: filesBySkillId.get(sid) ?? [],
               effectiveRev: rev,
+              requiresPaths: reqPathsForMat,
             }).pipe(
               Effect.map((ok) => ({ ok: true as const, value: ok })),
               Effect.catchTag("UpstreamError", (err) =>
@@ -2400,6 +2462,9 @@ export function syncCommand(
         readonly routerSkill: string | null;
       }> = [];
 
+      const cliCommand = yield* Effect.promise(() =>
+        resolveLocalCliCommandHint(store.paths.homeDir),
+      );
       for (const { resolved, selection } of exportSelections) {
         const exp = resolved.target;
         const selectedEntries = selection.selected
@@ -2425,6 +2490,7 @@ export function syncCommand(
             discoverableEntries,
             allEntriesById: exportEntryMapById,
             byNameRoot: store.paths.byNameRoot,
+            cliCommand,
           });
           const routerSkillId = `_router-${routerName}`;
           const routerStoreDir = isDryRun
@@ -3069,6 +3135,16 @@ export function loadSkillCommand(args: {
             });
           }
 
+          const reqPathsForLoad: Record<string, string> = {};
+          for (const reqId of sk.requiresIds) {
+            const reqSkill = effectiveById.get(reqId);
+            if (!reqSkill) continue;
+            const reqSlug = normalizeSkillSlug(reqSkill.name) || reqSkill.name.trim();
+            const knownDir = matDirs.get(reqId);
+            if (knownDir) {
+              reqPathsForLoad[reqSlug] = knownDir;
+            }
+          }
           const mat = yield* materializeOneSkill({
             libraryId,
             libState: workingLib,
@@ -3077,6 +3153,7 @@ export function loadSkillCommand(args: {
             overlayFiles: filesBySkill.get(cid) ?? [],
             effectiveRev: targetRev,
             forceRefreshBodies: Boolean(args.refresh),
+            requiresPaths: reqPathsForLoad,
           });
           workingLib = mat.updatedLibState;
           matDirs.set(cid, mat.storeDir);
@@ -3708,11 +3785,15 @@ export function exportCommand(
         discoverableEntries.length > 0 &&
         !directNameSet.has(routerName.toLowerCase())
       ) {
+        const cliCommand = yield* Effect.promise(() =>
+          resolveLocalCliCommandHint(store.paths.homeDir),
+        );
         const synth = synthesizeSkillCatalogPackage({
           routerName,
           discoverableEntries,
           allEntriesById: entryCacheById,
           byNameRoot: store.paths.byNameRoot,
+          cliCommand,
         });
         const routerSkillId = `_router-${routerName}`;
         const routerStoreDir = isDryRun

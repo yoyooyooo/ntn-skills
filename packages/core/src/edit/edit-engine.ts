@@ -29,11 +29,13 @@ import {
   applyAuthoritativeFrontmatter,
   computeSubtreeDigest,
   extractSubtreeDigestFromRevision,
+  isValidSkillSlug,
   libShortHash,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
   parseSkillFrontmatter,
+  resolveCanonicalSkillName,
   sha256Hex,
 } from "../domain/policy.ts";
 import {
@@ -227,8 +229,13 @@ function findSkillOrFail(
   name: string,
 ): Effect.Effect<SkillRecord, NotFoundError> {
   const needle = name.trim().toLowerCase();
+  const needleSlug = normalizeSkillSlug(name);
   const candidates = Object.values(libState.skills)
-    .filter((s) => s.name.toLowerCase() === needle)
+    .filter(
+      (s) =>
+        s.name.toLowerCase() === needle ||
+        (needleSlug.length > 0 && normalizeSkillSlug(s.name) === needleSlug),
+    )
     .sort(
       (a, b) =>
         Number(b.enabled) - Number(a.enabled) || b.lastEditedTime.localeCompare(a.lastEditedTime),
@@ -285,8 +292,13 @@ export function editOrPullSkillCommand(args: {
     const upstream = yield* UpstreamPort;
     const { libraryId, binding, catalog, libState } = yield* loadSyncedLibrary(args.libraryId);
 
+    const targetLower = args.name.trim().toLowerCase();
+    const targetSlug = normalizeSkillSlug(args.name);
     const entry = catalog.entries.find(
-      (e) => e.libraryId === libraryId && e.name.toLowerCase() === args.name.trim().toLowerCase(),
+      (e) =>
+        e.libraryId === libraryId &&
+        (e.name.toLowerCase() === targetLower ||
+          (targetSlug.length > 0 && normalizeSkillSlug(e.name) === targetSlug)),
     );
     if (!entry) {
       return yield* Effect.fail(
@@ -1039,7 +1051,16 @@ export function createNewSkillCommand(args: {
 
     const rawMain = new TextDecoder().decode(mainFile.bytes);
     const parsed = parseSkillFrontmatter(rawMain);
-    const skillName = (args.name ?? parsed.name ?? nodePath.basename(absDir)).trim();
+    const skillName = args.name?.trim()
+      ? normalizeSkillSlug(args.name)
+      : resolveCanonicalSkillName(parsed.name, nodePath.basename(absDir));
+    if (!skillName || !isValidSkillSlug(skillName)) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Invalid skill name for ${absDir}: must form a lowercase hyphenated English slug (a-z, 0-9, -). Pass --name <slug>.`,
+        }),
+      );
+    }
     const duplicate = catalog.entries.find(
       (e) =>
         e.libraryId === libraryId &&

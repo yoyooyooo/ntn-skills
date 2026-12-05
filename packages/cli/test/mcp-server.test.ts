@@ -309,14 +309,14 @@ describe("ntn-skills stdio MCP server contracts", () => {
 
     // Scene-only call focuses on discoverable and hints omitted manual count
     const sceneText = textOf(res[1]!);
-    expect(sceneText).toContain("- Npm Publish:");
-    expect(sceneText).toContain("- Docker Build:");
+    expect(sceneText).toContain("- npm-publish:");
+    expect(sceneText).toContain("- docker-build:");
     expect(sceneText).not.toContain("Secret Manual Ops");
     expect(sceneText).toContain("2 manual skill(s) in scene 'ops' omitted");
 
     // Multi-word query matches Npm Publish, truncates description to <= 200 chars, no hash noise
     const queryText = textOf(res[2]!);
-    expect(queryText).toContain("- Npm Publish (ops,release):");
+    expect(queryText).toContain("- npm-publish (ops,release):");
     expect(queryText).toContain("...");
     expect(queryText).not.toContain("tail-marker");
 
@@ -379,8 +379,10 @@ describe("ntn-skills stdio MCP server contracts", () => {
     const loadOk = res[0]!.result as { content: Array<{ text: string }>; isError?: boolean };
     expect(loadOk.isError).toBeUndefined();
     const loadedText = loadOk.content[0]!.text;
-    expect(loadedText).toContain('<skill name="Secret Manual Ops"');
-    expect(loadedText).toContain("Requires: Base Helper=");
+    expect(loadedText).toContain('<skill name="secret-manual-ops"');
+    expect(loadedText).not.toContain("location=");
+    expect(loadedText).not.toContain("description:");
+    expect(loadedText).toContain("Requires: base-helper=");
     expect(loadedText).toContain("# Secret Manual Ops Body");
 
     const loadMissing = res[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
@@ -412,7 +414,7 @@ describe("ntn-skills stdio MCP server contracts", () => {
 
     const allowed = scopedRes[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
     expect(allowed.isError).toBeUndefined();
-    expect(allowed.content[0]!.text).toContain('<skill name="Design System"');
+    expect(allowed.content[0]!.text).toContain('<skill name="design-system"');
   });
 
   test("4. built Node CLI binary (dist/bin.js mcp) completes clean stdio handshake and exits 0 on EOF", async () => {
