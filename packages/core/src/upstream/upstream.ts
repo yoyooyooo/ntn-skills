@@ -100,6 +100,10 @@ function extractHostForProxyCheck(rawUrl: string): string | null {
 }
 
 export function shouldBypassProxyForUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (trimmed.startsWith("/") || /^file:\/\//i.test(trimmed)) {
+    return true;
+  }
   const host = extractHostForProxyCheck(rawUrl);
   if (!host) return false;
   if (

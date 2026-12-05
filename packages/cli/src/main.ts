@@ -17,11 +17,12 @@ import {
   abortWorkdirCommand,
   addSourceCommand,
   attachSkillCommand,
+  attachSkillsBatchCommand,
   classifyErrorExitCode,
   cleanWorkdirsCommand,
   createNewSkillCommand,
   createNewSkillsBatchCommand,
-  detachSkillCommand,
+  detachSkillsBatchCommand,
   diffWorkdirCommand,
   doctorCommand,
   editOrPullSkillCommand,
@@ -34,6 +35,7 @@ import {
   listWorkdirsCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
+  migrateSkillsCommand,
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
@@ -750,6 +752,12 @@ const pullCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    bakePatch: Flag.Boolean("bake-patch").pipe(
+      Flag.withDescription(
+        "Bake active Local Patch rules directly into exported SKILL.md (with --clean)",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -761,6 +769,7 @@ const pullCmd = Command.make(
         name: cfg.name,
         ...(targetDir ? { targetDir } : {}),
         ...(cfg.clean ? { clean: true } : {}),
+        ...(cfg.bakePatch ? { bakePatch: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       yield* printOut(cfg.json, res, res.workdir);
@@ -1311,19 +1320,31 @@ const setCmd = Command.make(
   ),
 );
 
-// 13. attach & detach
+// 13. attach, detach & migrate (graduate)
 const attachCmd = Command.make(
   "attach",
   {
-    name: Argument.String("name"),
+    names: Argument.String("name").pipe(Argument.atLeast(0)),
     source: Flag.String("source").pipe(
       Flag.withDescription("Target upstream Git Source name or Notion page UUID"),
     ),
     path: Flag.String("path").pipe(
       Flag.optional,
       Flag.withDescription(
-        "Skill directory path relative to Git repo root (e.g. skills/my-skill); omit to auto-discover by name under source Subdir",
+        "Skill directory path relative to Git repo root (single skill only); omit to auto-discover by name",
       ),
+    ),
+    allMatching: Flag.Boolean("all-matching").pipe(
+      Flag.withDescription(
+        "Claim and attach all unattached Notion-native drafts whose names match skills in --source",
+      ),
+      Flag.withDefault(false),
+    ),
+    clearPatches: Flag.Boolean("clear-patches").pipe(
+      Flag.withDescription(
+        "Clear Notion Files overlays, Local Patch, and Custom Description after attaching",
+      ),
+      Flag.withDefault(false),
     ),
     library: libraryFlag,
     json: jsonFlag,
@@ -1332,45 +1353,221 @@ const attachCmd = Command.make(
     Effect.gen(function* () {
       const sp = Option.getOrUndefined(cfg.path);
       const lib = Option.getOrUndefined(cfg.library);
-      const res = yield* attachSkillCommand({
-        name: cfg.name,
+      const nameList = splitMulti(cfg.names);
+      if (!cfg.allMatching && !cfg.clearPatches && nameList.length === 1) {
+        const res = yield* attachSkillCommand({
+          name: nameList[0]!,
+          sourceQuery: cfg.source,
+          ...(sp ? { sourcePath: sp } : {}),
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        yield* printOut(
+          cfg.json,
+          res,
+          `Attached '${res.skillName}' (${res.skillId}) -> ${res.sourceName}:${res.sourcePath} @ ${res.commitSha.slice(0, 12)} (archivedFiles=${res.archivedFiles}, remainingOverrides=${res.remainingOverrides}, customMain=${res.customMain}).`,
+        );
+        return;
+      }
+      const batchRes = yield* attachSkillsBatchCommand({
+        names: nameList,
         sourceQuery: cfg.source,
         ...(sp ? { sourcePath: sp } : {}),
+        allMatching: cfg.allMatching,
+        clearPatches: cfg.clearPatches,
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(
-        cfg.json,
-        res,
-        `Attached '${res.skillName}' (${res.skillId}) -> ${res.sourceName}:${res.sourcePath} @ ${res.commitSha.slice(0, 12)} (archivedFiles=${res.archivedFiles}, remainingOverrides=${res.remainingOverrides}, customMain=${res.customMain}).`,
-      );
+      const lines =
+        batchRes.attached.length === 0
+          ? [`No matching skills to attach for source '${batchRes.sourceName}'.`]
+          : [
+              `Attached ${batchRes.attached.length} skill(s) -> ${batchRes.sourceName} @ ${batchRes.commitSha.slice(0, 12)}:`,
+              ...batchRes.attached.map(
+                (r) =>
+                  `  [ok] ${r.skillName} -> ${r.sourcePath} (archivedFiles=${r.archivedFiles}, remainingOverrides=${r.remainingOverrides}, customMain=${r.customMain})`,
+              ),
+            ];
+      yield* printOut(cfg.json, batchRes, lines.join("\n"));
     }),
 ).pipe(
   Command.withDescription(
-    "Promote/bind a Notion-native draft skill onto an upstream Git Source while preserving its Skill ID and metadata",
+    "Promote/bind one or more Notion skills (--all-matching supported) onto an upstream Git Source without breaking Skill IDs",
   ),
 );
 
 const detachCmd = Command.make(
   "detach",
   {
-    name: Argument.String("name"),
+    names: Argument.String("name").pipe(Argument.atLeast(1)),
+    noBakePatch: Flag.Boolean("no-bake-patch").pipe(
+      Flag.withDescription("Do not bake Local Patch into detached Notion SKILL.md body"),
+      Flag.withDefault(false),
+    ),
+    rmFromRepo: Flag.String("rm-from-repo").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Move the skill's old subdirectory in this local Git checkout to OS Trash after Notion detach succeeds",
+      ),
+    ),
+    push: Flag.Boolean("push").pipe(
+      Flag.withDescription(
+        "Commit & push directory removal in --rm-from-repo and update Source commit",
+      ),
+      Flag.withDefault(false),
+    ),
+    message: Flag.String("message").pipe(
+      Flag.optional,
+      Flag.withDescription("Custom Git commit message when --push is used"),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
-      const res = yield* detachSkillCommand({
-        name: cfg.name,
+      const rmRepo = Option.getOrUndefined(cfg.rmFromRepo);
+      const msg = Option.getOrUndefined(cfg.message);
+      const nameList = splitMulti(cfg.names);
+      if (nameList.length === 1 && !cfg.noBakePatch && !rmRepo && !cfg.push && !cfg.dryRun) {
+        const res = yield* detachSkillsBatchCommand({
+          names: nameList,
+          bakePatch: true,
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        const one = res.detached[0]!;
+        const compat = {
+          skillName: one.skillName,
+          persistedSupportingFiles: one.persistedSupportingFiles,
+        };
+        yield* printOut(
+          cfg.json,
+          compat,
+          `Detached '${one.skillName}' from upstream into a pure native skill (${one.persistedSupportingFiles} supporting files persisted).`,
+        );
+        return;
+      }
+      const batchRes = yield* detachSkillsBatchCommand({
+        names: nameList,
+        bakePatch: !cfg.noBakePatch,
+        ...(rmRepo ? { rmFromRepoDir: rmRepo } : {}),
+        push: cfg.push,
+        ...(msg ? { commitMessage: msg } : {}),
+        dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(
-        cfg.json,
-        res,
-        `Detached '${res.skillName}' from upstream into a pure native skill (${res.persistedSupportingFiles} supporting files persisted).`,
+      const header = batchRes.dryRun
+        ? `[dry-run] Detach preview for ${batchRes.detached.length} skill(s):`
+        : `Detached ${batchRes.detached.length} skill(s) into pure Notion-native skills${batchRes.pushedOldRepoCommit ? ` (oldRepoCommit=${batchRes.pushedOldRepoCommit.slice(0, 12)})` : ""}:`;
+      const rows = batchRes.detached.map(
+        (d) =>
+          `  [${batchRes.dryRun ? "plan" : "ok"}] ${d.skillName}: files=${d.persistedSupportingFiles}, bakedPatch=${d.bakedLocalPatch}${d.removedRepoDir ? `, repoDir->Trash=${d.removedRepoDir}` : ""}`,
       );
+      yield* printOut(cfg.json, batchRes, [header, ...rows].join("\n"));
     }),
-).pipe(Command.withDescription("Convert an upstream Git skill into a pure Notion-native skill"));
+).pipe(
+  Command.withDescription(
+    "Detach one or more upstream Git skills back into pure Notion-native skills (optionally cleaning --rm-from-repo)",
+  ),
+);
+
+function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
+  return Command.make(
+    cmdName,
+    {
+      names: Argument.String("name").pipe(Argument.atLeast(1)),
+      toRepo: Flag.String("to-repo").pipe(
+        Flag.withDescription(
+          "Target local Git repository checkout path (e.g. ~/Documents/code/personal/my-skills)",
+        ),
+      ),
+      source: Flag.String("source").pipe(
+        Flag.optional,
+        Flag.withDescription(
+          "Target Notion Source name or ID (auto-matched from --to-repo origin URL or auto-created on --push)",
+        ),
+      ),
+      subdir: Flag.String("subdir").pipe(
+        Flag.optional,
+        Flag.withDescription(
+          "Subdirectory inside --to-repo for new/moved skills (default: 'skills'; roundtrip reuses existing sourcePath unless set)",
+        ),
+      ),
+      fromRepo: Flag.String("from-repo").pipe(
+        Flag.optional,
+        Flag.withDescription(
+          "Old local Git repository checkout to remove old skill directory from AFTER Notion Origin rebinds (for Repo A -> Repo B)",
+        ),
+      ),
+      push: Flag.Boolean("push").pipe(
+        Flag.withDescription(
+          "Commit & push --to-repo, atomically rebind Notion Origin (clearing baked overlays/patches), and clean --from-repo",
+        ),
+        Flag.withDefault(false),
+      ),
+      message: Flag.String("message").pipe(
+        Flag.optional,
+        Flag.withDescription("Custom Git commit message when --push is used"),
+      ),
+      noBakePatch: Flag.Boolean("no-bake-patch").pipe(
+        Flag.withDescription("Do not bake Local Patch into exported SKILL.md"),
+        Flag.withDefault(false),
+      ),
+      dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
+      library: libraryFlag,
+      json: jsonFlag,
+    },
+    (cfg) =>
+      Effect.gen(function* () {
+        const src = Option.getOrUndefined(cfg.source);
+        const sub = Option.getOrUndefined(cfg.subdir);
+        const fromRepo = Option.getOrUndefined(cfg.fromRepo);
+        const msg = Option.getOrUndefined(cfg.message);
+        const lib = Option.getOrUndefined(cfg.library);
+        const nameList = splitMulti(cfg.names);
+        const res = yield* migrateSkillsCommand({
+          names: nameList,
+          toRepoDir: cfg.toRepo,
+          ...(src ? { sourceQuery: src } : {}),
+          ...(sub !== undefined ? { subdir: sub } : {}),
+          ...(fromRepo ? { fromRepoDir: fromRepo } : {}),
+          push: cfg.push,
+          ...(msg ? { commitMessage: msg } : {}),
+          bakePatch: !cfg.noBakePatch,
+          dryRun: cfg.dryRun,
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        const lines: string[] = [];
+        if (res.dryRun) {
+          lines.push(
+            `[dry-run] Migrate preview -> ${res.toRepoDir} (source=${res.targetSourceName ?? "auto"}${res.createdSource ? " [will create]" : ""}, push=${cfg.push}):`,
+          );
+        } else if (res.reboundInNotion) {
+          lines.push(
+            `Migrated ${res.items.length} skill(s) -> ${res.targetSourceName} @ ${res.commitSha?.slice(0, 12) ?? "none"}${res.pushedOldRepoCommit ? ` (cleaned old repo @ ${res.pushedOldRepoCommit.slice(0, 12)})` : ""}:`,
+          );
+        } else {
+          lines.push(
+            `Exported ${res.items.length} clean skill tree(s) into ${res.toRepoDir} (commit & push, then run 'ntn-skills attach ${res.items.map((i) => i.skillName).join(" ")} --source "${res.targetSourceName ?? "<source>"}" --clear-patches' or re-run with --push):`,
+          );
+        }
+        for (const it of res.items) {
+          lines.push(
+            `  [${res.dryRun ? "plan" : "ok"}] ${it.skillName} (${it.transition}) -> ${it.destRelPath} (files=${it.fileCount}, bakedPatch=${it.bakedLocalPatch}${it.removedOldRepoDir ? `, oldDir->Trash=${it.removedOldRepoDir}` : ""})`,
+          );
+        }
+        yield* printOut(cfg.json, res, lines.join("\n"));
+      }),
+  ).pipe(Command.withDescription(desc));
+}
+
+const migrateCmd = makeMigrateSubcommand(
+  "migrate",
+  "Graduate Notion drafts into a Git repo, solidify overlays back into their repo, or migrate skills from Repo A to Repo B without breaking IDs",
+);
+const graduateCmd = makeMigrateSubcommand(
+  "graduate",
+  "Alias for 'migrate': graduate Notion drafts or hot-patched skills cleanly into a Git repository",
+);
 
 // 14. reset-overlay
 const resetOverlayCmd = Command.make(
@@ -1589,7 +1786,11 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport): string {
       r.previewDriftWarnings.length > 0
         ? `\n${r.previewDriftWarnings.map((w) => `    ! ${w}`).join("\n")}`
         : "";
-    return `${base}${warns}`;
+    const draftNote =
+      r.unattachedDraftMatches && r.unattachedDraftMatches.length > 0
+        ? `\n    * Unattached Notion draft(s) match '${r.sourceName}': ${r.unattachedDraftMatches.join(", ")} -> run 'ntn-skills attach --source "${r.sourceName}" --all-matching' to link`
+        : "";
+    return `${base}${warns}${draftNote}`;
   });
   return [header, ...rows].join("\n");
 }
@@ -2040,6 +2241,8 @@ const rootCommand = Command.make("ntn-skills").pipe(
     setCmd,
     attachCmd,
     detachCmd,
+    migrateCmd,
+    graduateCmd,
     resetOverlayCmd,
     rmCmd,
     sourceCmd,

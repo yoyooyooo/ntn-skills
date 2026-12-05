@@ -117,6 +117,7 @@ export interface UpstreamSourceCheckItem {
   readonly addedSkills?: ReadonlyArray<string>;
   readonly retiredSkills?: ReadonlyArray<string>;
   readonly prunedSkills?: ReadonlyArray<string>;
+  readonly unattachedDraftMatches?: ReadonlyArray<string>;
   readonly previewDriftWarnings: ReadonlyArray<string>;
   readonly error?: string;
   readonly retryable?: boolean;
@@ -160,7 +161,7 @@ async function scanWorkdirFiles(workdir: string): Promise<Map<string, Materializ
 
 const UPSTREAM_SKILL_CONCURRENCY = 3;
 
-function normalizeSourcePathKey(raw: string): string {
+export function normalizeSourcePathKey(raw: string): string {
   const cleaned = raw.trim().replace(/^\.\/+|^\/+|\/+$/g, "");
   return cleaned === "" ? "." : cleaned;
 }
@@ -181,7 +182,7 @@ export function encodeSupportingFileEffect(
   });
 }
 
-function loadSyncedLibrary(explicitLibraryId?: string) {
+export function loadSyncedLibrary(explicitLibraryId?: string) {
   return Effect.gen(function* () {
     const store = yield* StorePort;
     const { config, libraryId, binding } = yield* loadResolvedLibrary(explicitLibraryId);
@@ -228,7 +229,7 @@ export function loadTableMetadataLibrary(explicitLibraryId?: string) {
   });
 }
 
-function findSkillOrFail(
+export function findSkillOrFail(
   libState: LibrarySnapshotState,
   name: string,
 ): Effect.Effect<SkillRecord, NotFoundError> {
@@ -278,6 +279,7 @@ export function editOrPullSkillCommand(args: {
   readonly name: string;
   readonly targetDir?: string;
   readonly clean?: boolean;
+  readonly bakePatch?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
   { readonly workdir: string; readonly meta: WorkMeta; readonly removedStaleFiles?: number },
@@ -388,7 +390,13 @@ export function editOrPullSkillCommand(args: {
 
     const rawMainToUse = !src || liveSkill.customMain ? liveBody.rawMarkdown : upstreamMainMd;
     const mainBytes = new TextEncoder().encode(
-      applyAuthoritativeFrontmatter(rawMainToUse, liveSkill.name, liveSkill.description),
+      applyAuthoritativeFrontmatter(
+        rawMainToUse,
+        liveSkill.name,
+        liveSkill.description,
+        undefined,
+        args.clean && args.bakePatch ? liveSkill.localPatch : undefined,
+      ),
     );
     treeToWrite.set("SKILL.md", { path: "SKILL.md", bytes: mainBytes, executable: false });
 
@@ -2006,7 +2014,7 @@ export function addSourceCommand(args: {
   });
 }
 
-function findSourceOrFail(
+export function findSourceOrFail(
   libState: LibrarySnapshotState,
   sourceQuery: string,
 ): Effect.Effect<SourceRecord, NotFoundError> {
@@ -2682,6 +2690,7 @@ export function upstreamCheckOrApplyCommand(
 
                   let nextPreviewHash: string | undefined = autoResetPreviewHash;
                   let nextDesc: string | undefined;
+                  let autoResetCustomDesc = false;
                   if (!sk.customMain) {
                     const currentBody = yield* notion.readSkillBody(sk.id);
                     const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
@@ -2710,6 +2719,12 @@ export function upstreamCheckOrApplyCommand(
                       if (matchesTargetUpstream && rawMainText !== null) {
                         const parsedMain = parseSkillFrontmatter(rawMainText);
                         if (
+                          sk.customDescription &&
+                          parsedMain.description !== undefined &&
+                          parsedMain.description.trim() === sk.description.trim()
+                        ) {
+                          autoResetCustomDesc = true;
+                        } else if (
                           !sk.customDescription &&
                           parsedMain.description !== undefined &&
                           parsedMain.description !== sk.description
@@ -2725,6 +2740,12 @@ export function upstreamCheckOrApplyCommand(
                     } else if (rawMainText !== null) {
                       const parsedMain = parseSkillFrontmatter(rawMainText);
                       if (
+                        sk.customDescription &&
+                        parsedMain.description !== undefined &&
+                        parsedMain.description.trim() === sk.description.trim()
+                      ) {
+                        autoResetCustomDesc = true;
+                      } else if (
                         !sk.customDescription &&
                         parsedMain.description !== undefined &&
                         parsedMain.description !== sk.description
@@ -2746,6 +2767,7 @@ export function upstreamCheckOrApplyCommand(
                     libraryId,
                     skillId: sk.id,
                     ...(autoResetCustomMain ? { customMain: false } : {}),
+                    ...(autoResetCustomDesc ? { customDescription: false } : {}),
                     ...(nextDesc !== undefined ? { description: nextDesc } : {}),
                     ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
                     revision: makeRevisionStamp(newDigest),
@@ -2769,13 +2791,31 @@ export function upstreamCheckOrApplyCommand(
           );
 
           // 2) Auto-discover genuinely newly added SKILL.md entries on upstream
-          const takenActiveNames = new Set(
-            allLibSkills.filter((s) => s.enabled).map((s) => s.name.toLowerCase()),
-          );
+          const activeByLowerName = new Map<string, SkillRecord>();
+          for (const s of allLibSkills) {
+            if (!s.enabled) continue;
+            activeByLowerName.set(s.name.toLowerCase(), s);
+            const slug = normalizeSkillSlug(s.name);
+            if (slug) activeByLowerName.set(slug, s);
+          }
+          const unattachedDraftMatches: string[] = [];
           const toAddSkills = discoveredNew.filter((d) => {
             const normPath = normalizeSourcePathKey(d.sourcePath);
             const lowerName = d.name.toLowerCase();
-            if (takenActiveNames.has(lowerName)) return false;
+            const existingActive =
+              activeByLowerName.get(lowerName) ??
+              (normalizeSkillSlug(d.name)
+                ? activeByLowerName.get(normalizeSkillSlug(d.name))
+                : undefined);
+            if (existingActive) {
+              if (
+                !existingActive.originSourceId &&
+                !unattachedDraftMatches.includes(existingActive.name)
+              ) {
+                unattachedDraftMatches.push(existingActive.name);
+              }
+              return false;
+            }
             const alreadyTrackedInThisSource = allLibSkills.some(
               (s) =>
                 s.originSourceId === src.id &&
@@ -2786,7 +2826,23 @@ export function upstreamCheckOrApplyCommand(
             if (oldSkillPaths !== null && childSkills.length > 0 && oldSkillPaths.has(normPath)) {
               return false;
             }
-            takenActiveNames.add(lowerName);
+            activeByLowerName.set(lowerName, {
+              id: "pending",
+              name: d.name,
+              description: d.description,
+              enabled: true,
+              visibility: "manual",
+              kind: "skill",
+              profiles: [],
+              scenes: [],
+              requiresIds: [],
+              originSourceId: src.id,
+              sourcePath: normPath,
+              customMain: false,
+              revision: "",
+              previewHash: "",
+              lastEditedTime: "",
+            });
             return true;
           });
 
@@ -2870,6 +2926,9 @@ export function upstreamCheckOrApplyCommand(
             addedSkills: addedSkills.sort(),
             retiredSkills: retiredSkills.sort(),
             prunedSkills: prunedSkills.sort(),
+            ...(unattachedDraftMatches.length > 0
+              ? { unattachedDraftMatches: unattachedDraftMatches.sort() }
+              : {}),
             previewDriftWarnings,
           };
         });

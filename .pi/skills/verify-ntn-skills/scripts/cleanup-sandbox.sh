@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERIFY_ROOT="${1:?Usage: cleanup-sandbox.sh <verify-root> <evidence-dir>}"
+EVIDENCE_DIR="${2:?Usage: cleanup-sandbox.sh <verify-root> <evidence-dir>}"
+
+if [[ -f "$VERIFY_ROOT/env.sh" ]]; then
+  # shellcheck source=/dev/null
+  source "$VERIFY_ROOT/env.sh"
+fi
+
+EXPECTED_TEST_LIB="4295636c-236e-81e2-b468-ca0aecc3877e"
+if [[ "${NTN_SKILLS_TEST_LIBRARY_ID:-}" == "$EXPECTED_TEST_LIB" && -f "$VERIFY_ROOT/config/config.json" && -s "$VERIFY_ROOT/config/credentials.env" ]]; then
+  bun -e '
+    import fs from "node:fs";
+    const cfg = JSON.parse(fs.readFileSync(process.env.NTN_SKILLS_CONFIG, "utf8"));
+    const testLib = process.env.NTN_SKILLS_TEST_LIBRARY_ID;
+    if (testLib !== "4295636c-236e-81e2-b468-ca0aecc3877e") {
+      throw new Error("Refusing cleanup on unexpected library: " + testLib);
+    }
+    const binding = cfg.libraries[testLib];
+    const credRaw = fs.readFileSync(process.env.VERIFY_ROOT + "/config/credentials.env", "utf8");
+    const token = credRaw.match(/^NOTION_TOKEN=(.+)$/m)?.[1]?.trim()?.replace(/^["\x27]|["\x27]$/g, "");
+    const headers = {
+      Authorization: `Bearer ${token}`,
+      "Notion-Version": "2025-09-03",
+      "Content-Type": "application/json",
+    };
+    let archived = 0;
+    if (binding) {
+      for (const dsId of [binding.files_ds, binding.skills_ds, binding.sources_ds]) {
+        let cursor = undefined;
+        do {
+          const r = await fetch(`https://api.notion.com/v1/data_sources/${dsId}/query`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(cursor ? { start_cursor: cursor, page_size: 100 } : { page_size: 100 }),
+          });
+          const data = await r.json();
+          for (const page of data.results ?? []) {
+            if (!page.in_trash && !page.archived) {
+              await fetch(`https://api.notion.com/v1/pages/${page.id}`, {
+                method: "PATCH",
+                headers,
+                body: JSON.stringify({ in_trash: true }),
+              });
+              archived++;
+            }
+          }
+          cursor = data.has_more ? data.next_cursor : undefined;
+        } while (cursor);
+      }
+    }
+    fs.writeFileSync(
+      process.env.EVIDENCE_DIR + "/cleanup-summary.json",
+      JSON.stringify({ testLibraryId: testLib, archivedPages: archived, cleanedAt: new Date().toISOString() }, null, 2),
+    );
+  ' </dev/null
+fi
+
+if [[ -d "$VERIFY_ROOT" ]]; then
+  if [[ -x /usr/bin/trash ]]; then
+    /usr/bin/trash "$VERIFY_ROOT"
+  elif command -v gio >/dev/null 2>&1; then
+    gio trash "$VERIFY_ROOT"
+  else
+    TRASH_FALLBACK="${XDG_DATA_HOME:-$HOME/.local/share}/Trash/files"
+    mkdir -p "$TRASH_FALLBACK"
+    mv "$VERIFY_ROOT" "$TRASH_FALLBACK/$(basename "$VERIFY_ROOT")-$$"
+  fi
+fi
+
+if [[ ! -d "$EVIDENCE_DIR" ]]; then
+  echo "[FAIL] Evidence directory missing after cleanup: $EVIDENCE_DIR" >&2
+  exit 1
+fi
+echo "[PASS] Sandbox cleaned -> Trash; evidence preserved at $EVIDENCE_DIR"
