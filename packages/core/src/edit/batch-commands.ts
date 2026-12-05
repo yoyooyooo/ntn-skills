@@ -23,10 +23,12 @@ import {
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
+  isValidSkillSlug,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
   parseSkillFrontmatter,
+  resolveCanonicalSkillName,
   resolveExportSelection,
   sha256Hex,
 } from "../domain/policy.ts";
@@ -495,11 +497,10 @@ export function createNewSkillsBatchCommand(
       const mainFile = scan.files.get("SKILL.md");
       const rawMain = mainFile ? new TextDecoder().decode(mainFile.bytes) : "";
       const parsed = mainFile ? parseSkillFrontmatter(rawMain) : null;
-      const skillName = (
-        (explicitDirs.length === 1 && !isPending ? args.name : undefined) ??
-        parsed?.name ??
-        fallbackName
-      ).trim();
+      const explicitName = explicitDirs.length === 1 && !isPending ? args.name?.trim() : undefined;
+      const skillName = explicitName
+        ? normalizeSkillSlug(explicitName)
+        : resolveCanonicalSkillName(parsed?.name, fallbackName);
 
       const resolvedVisibility: SkillVisibility =
         explicitVisibility ?? (parsed?.disableModelInvocation ? "manual" : "discoverable");
@@ -536,10 +537,10 @@ export function createNewSkillsBatchCommand(
         continue;
       }
 
-      if (!skillName) {
+      if (!skillName || !isValidSkillSlug(skillName)) {
         failed.push({
           dir: absDir,
-          name: null,
+          name: skillName || null,
           visibility: resolvedVisibility,
           fileCount: scan.fileCount,
           totalBytes: scan.totalBytes,
@@ -547,7 +548,7 @@ export function createNewSkillsBatchCommand(
           blockedFiles: [],
           conflict: false,
           code: "invalid_skill_name",
-          error: `Could not resolve skill name for ${absDir}.`,
+          error: `Skill name for ${absDir} must form a lowercase hyphenated English slug (a-z, 0-9, -).`,
         });
         continue;
       }

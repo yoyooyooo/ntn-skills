@@ -5,7 +5,12 @@ import * as nodePath from "node:path";
 import { Context, Effect, Layer } from "effect";
 import { AuthError, type StoreError, UpstreamError } from "../domain/errors.ts";
 import type { MaterializedFile } from "../domain/models.ts";
-import { computeSubtreeDigest, parseSkillFrontmatter, sha256Hex } from "../domain/policy.ts";
+import {
+  computeSubtreeDigest,
+  parseSkillFrontmatter,
+  resolveCanonicalSkillName,
+  sha256Hex,
+} from "../domain/policy.ts";
 import { readStoredCredentials } from "../store/credentials.ts";
 import {
   DEAD_PROC_TMP_RE,
@@ -826,7 +831,7 @@ export const UpstreamLiveLayer = Layer.effect(
                               .split("/")
                               .pop()!
                           : dir.split("/").pop()!;
-                      const finalName = (parsed.name || fallbackName).trim();
+                      const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
                       if (!finalName || seenGh.has(finalName.toLowerCase())) continue;
                       seenGh.add(finalName.toLowerCase());
                       discoveredGh.push({
@@ -880,7 +885,7 @@ export const UpstreamLiveLayer = Layer.effect(
                       .split("/")
                       .pop()!
                   : dir.split("/").pop()!;
-              const finalName = (parsed.name || fallbackName).trim();
+              const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
               if (!finalName || seenNames.has(finalName.toLowerCase())) continue;
               seenNames.add(finalName.toLowerCase());
               discovered.push({

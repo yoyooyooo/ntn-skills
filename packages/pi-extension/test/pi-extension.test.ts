@@ -595,4 +595,76 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     const arrRes = stripCatalogSkillFromSystemPrompt(["Header chunk", promptWithCatalog]);
     expect(arrRes).toEqual(["Header chunk", expectedWithoutCatalog]);
   });
+
+  test("7. TUI $ autocomplete canonicalizes spaced/uppercase skill names into valid $slug tokens", async () => {
+    const entry = makeSampleEntry({ name: "Astra commit-range review" });
+    let capturedProvider: any;
+    let prefetched = false;
+    const runner: PrefetchRunner = {
+      load: async (name) => {
+        prefetched = true;
+        return {
+          entry: { ...entry, name },
+          storeDir: "/store/astra",
+          skillMarkdownPath: "/store/astra/SKILL.md",
+          skillMarkdown:
+            "---\nname: astra-commit-range-review\ndescription: Long routing desc\n---\n\n# Astra Body",
+          requiresPaths: {},
+        };
+      },
+      syncIncremental: async () => undefined,
+      readCatalogEntries: async () => ({
+        updatedAt: new Date().toISOString(),
+        catalogEntries: [entry],
+        localSkillDirs: new Map(),
+      }),
+    };
+
+    let sessionStartFn: any;
+    let inputFn: any;
+    const fakePi: any = {
+      registerTool: () => undefined,
+      registerCommand: () => undefined,
+      registerMessageRenderer: () => undefined,
+      on: (ev: string, fn: any) => {
+        if (ev === "session_start") sessionStartFn = fn;
+        if (ev === "input") inputFn = fn;
+      },
+    };
+    registerNtnSkillsExtension(fakePi, runner);
+
+    const ctx: any = {
+      mode: "tui",
+      hasUI: true,
+      cwd: "/tmp",
+      ui: {
+        addAutocompleteProvider: (factory: any) => {
+          capturedProvider = factory({
+            triggerCharacters: [],
+            getSuggestions: async () => null,
+            applyCompletion: (lines: string[]) => ({ lines, cursorLine: 0, cursorCol: 0 }),
+          });
+        },
+        setWidget: () => undefined,
+        setStatus: () => undefined,
+        notify: () => undefined,
+        onTerminalInput: () => () => undefined,
+      },
+      sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+    };
+
+    await sessionStartFn({}, ctx);
+    const applied = capturedProvider.applyCompletion(
+      ["check $Ast"],
+      0,
+      10,
+      { value: "Astra commit-range review", label: "$Astra commit-range review" },
+      "$Ast",
+    );
+    expect(applied.lines[0]).toBe("check $astra-commit-range-review ");
+    expect(extractDollarSkillTokens(applied.lines[0])).toEqual(["astra-commit-range-review"]);
+    const inRes = await inputFn({ text: `${applied.lines[0]}please` }, ctx);
+    expect(inRes).toEqual({ action: "continue" });
+    expect(prefetched).toBe(true);
+  });
 });

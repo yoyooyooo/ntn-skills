@@ -27,13 +27,32 @@ export function libShortHash(libraryId: string): string {
   return normalizeUuid(libraryId).replace(/-/g, "").slice(0, 8);
 }
 
+export const SKILL_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+export function isValidSkillSlug(raw: string): boolean {
+  return SKILL_SLUG_RE.test(raw);
+}
+
 export function normalizeSkillSlug(raw: string): string {
   return raw
     .trim()
     .toLowerCase()
-    .replace(/[\s_]+/g, "-")
+    .replace(/[^a-z0-9]+/g, "-")
     .replace(/-+/g, "-")
     .replace(/^-|-$/g, "");
+}
+
+export function resolveCanonicalSkillName(preferred?: string, fallback?: string): string {
+  const pref = (preferred ?? "").trim();
+  if (pref && isValidSkillSlug(pref)) return pref;
+  const isAsciiOnly = pref.length > 0 && /^[\x20-\x7E]+$/.test(pref);
+  if (isAsciiOnly) {
+    const prefSlug = normalizeSkillSlug(pref);
+    if (prefSlug) return prefSlug;
+  }
+  const fbSlug = normalizeSkillSlug(fallback ?? "");
+  if (fbSlug) return fbSlug;
+  return normalizeSkillSlug(pref);
 }
 
 /**
@@ -169,19 +188,25 @@ export function applyAuthoritativeFrontmatter(
   rawMarkdown: string,
   authoritativeName: string,
   authoritativeDescription: string,
+  requiresPaths?: Readonly<Record<string, string>>,
 ): string {
   const parsed = parseSkillFrontmatter(rawMarkdown);
+  const canonicalName = normalizeSkillSlug(authoritativeName) || authoritativeName.trim();
   const headerLines = [
     "---",
-    `name: ${JSON.stringify(authoritativeName)}`,
+    `name: ${JSON.stringify(canonicalName)}`,
     `description: ${JSON.stringify(authoritativeDescription)}`,
     ...parsed.extraLines,
     "---",
   ];
+  const reqPairs = Object.entries(requiresPaths ?? {})
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${k}=${v}`);
+  const reqLine = reqPairs.length > 0 ? `\nRequires: ${reqPairs.join(", ")}\n` : "";
   const cleanBody = parsed.body.replace(/^\n+/, "").replace(/\s+$/, "");
   return cleanBody.length > 0
-    ? `${headerLines.join("\n")}\n\n${cleanBody}\n`
-    : `${headerLines.join("\n")}\n`;
+    ? `${headerLines.join("\n")}${reqLine}\n${cleanBody}\n`
+    : `${headerLines.join("\n")}${reqLine}\n`;
 }
 
 export function stripFrontmatterOnly(rawMarkdown: string): string {
@@ -657,14 +682,30 @@ function sanitizeSceneSlug(raw: string): string {
   return slug || "general";
 }
 
+export function summarizeCatalogDescription(raw: string, maxChars = 140): string {
+  const flat = raw.replace(/\s+/g, " ").trim();
+  if (!flat) return "(no description)";
+  if (flat.length <= maxChars) return flat;
+  const window = flat.slice(0, maxChars);
+  const sentenceEnd = window.search(/(?:\.\s+|。\s*|；\s*)/);
+  if (sentenceEnd >= 24 && sentenceEnd <= maxChars - 1) {
+    const endChar = window[sentenceEnd]!;
+    const cut = endChar === "." ? sentenceEnd + 1 : sentenceEnd + 1;
+    return window.slice(0, cut).trim();
+  }
+  return `${flat.slice(0, maxChars - 3).trimEnd()}...`;
+}
+
 export function synthesizeSkillCatalogPackage(args: {
   readonly routerName: string;
   readonly discoverableEntries: ReadonlyArray<CatalogEntry>;
   readonly allEntriesById: ReadonlyMap<string, CatalogEntry>;
   readonly byNameRoot?: string;
+  readonly cliCommand?: string;
 }): { readonly effectiveRev: string; readonly files: ReadonlyArray<MaterializedFile> } {
   const enc = new TextEncoder();
   const normalizedByNameRoot = args.byNameRoot?.trim().replace(/\/+$/, "");
+  const cliCmd = args.cliCommand?.trim() || "ntn-skills";
   const sorted = [...args.discoverableEntries].sort((a, b) => {
     if (a.kind === "router" && b.kind !== "router") return -1;
     if (a.kind !== "router" && b.kind === "router") return 1;
@@ -672,16 +713,20 @@ export function synthesizeSkillCatalogPackage(args: {
   });
 
   const formatEntryBullet = (e: CatalogEntry): string => {
+    const slug = normalizeSkillSlug(e.name) || e.name;
     const reqNames = e.requiresIds
-      .map((id) => args.allEntriesById.get(id)?.name)
+      .map((id) => {
+        const n = args.allEntriesById.get(id)?.name;
+        return n ? normalizeSkillSlug(n) || n : undefined;
+      })
       .filter((n): n is string => Boolean(n));
     const kindBadge = e.kind === "router" ? " `[strategy-router]`" : "";
-    const desc = e.description.replace(/\s+/g, " ").trim() || "(no description)";
+    const desc = summarizeCatalogDescription(e.description, 140);
     const reqSuffix = reqNames.length > 0 ? ` *(requires: ${reqNames.join(", ")})*` : "";
     const unmaterializedSuffix = !e.materializedPath
-      ? ` *(load via \`ntn-skills load "${e.name}" --path-only </dev/null\`)*`
+      ? ` *(load via \`${cliCmd} load "${slug}" --path-only </dev/null\`)*`
       : "";
-    return `- **${e.name}**${kindBadge}: ${desc}${reqSuffix}${unmaterializedSuffix}`;
+    return `- **${slug}**${kindBadge}: ${desc}${reqSuffix}${unmaterializedSuffix}`;
   };
 
   const groups = new Map<string, CatalogEntry[]>();
@@ -704,13 +749,15 @@ export function synthesizeSkillCatalogPackage(args: {
   const groupSummaryLines: string[] = [];
   const sceneLoadLine = normalizedByNameRoot
     ? `Load a skill by reading \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
-    : 'Load a skill via `ntn-skills load "<name>" --path-only </dev/null` then read `<dir>/SKILL.md`.';
+    : `Load a skill via \`${cliCmd} load "<name>" --path-only </dev/null\` then read \`<dir>/SKILL.md\`.`;
 
   for (const gk of orderedGroupKeys) {
     const items = groups.get(gk)!;
     const relPath = `references/${gk}.md`;
     const previewCandidates = items.filter((i) => i.kind !== "router");
-    const sampleNames = previewCandidates.slice(0, 4).map((i) => i.name);
+    const sampleNames = previewCandidates
+      .slice(0, 4)
+      .map((i) => normalizeSkillSlug(i.name) || i.name);
     const sampleSuffix =
       sampleNames.length > 0
         ? `: ${sampleNames.join(", ")}${previewCandidates.length > 4 ? "..." : ""}`
@@ -737,11 +784,12 @@ export function synthesizeSkillCatalogPackage(args: {
       ? [
           "## Strategy Routers",
           ...strategyRouters.map((e) => {
-            const desc = e.description.replace(/\s+/g, " ").trim() || "(no description)";
+            const slug = normalizeSkillSlug(e.name) || e.name;
+            const desc = summarizeCatalogDescription(e.description, 140);
             const unmat = !e.materializedPath
-              ? ` (run: ntn-skills load "${e.name}" --path-only </dev/null)`
+              ? ` (run: ${cliCmd} load "${slug}" --path-only </dev/null)`
               : "";
-            return `- **${e.name}**: ${desc}${unmat}`;
+            return `- **${slug}**: ${desc}${unmat}`;
           }),
           "",
         ]
@@ -749,12 +797,13 @@ export function synthesizeSkillCatalogPackage(args: {
 
   const topLoadInstruction = normalizedByNameRoot
     ? `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
-    : 'Open the matching scene file below, then run `ntn-skills load "<name>" --path-only </dev/null` and read `<dir>/SKILL.md`.';
+    : `Open the matching scene file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`;
+  const cliSearchInstruction = `To search all skills (including manual skills) or materialize on demand, run \`${cliCmd} find "<query>" </dev/null\` and \`${cliCmd} load "<name>" --path-only </dev/null\`.`;
 
   const byNameDescClause = normalizedByNameRoot
     ? `; skill files live at ${normalizedByNameRoot}/<name>/SKILL.md`
     : "";
-  const topDescription = `On-demand index of ${sorted.length} specialized skills by scene (${orderedGroupKeys.join(", ")})${byNameDescClause}. Read ONLY when top-level skills do not cover a specialized workflow/tool in these scenes; skip for routine coding/Q&A, or use skill_find directly if available.`;
+  const topDescription = `On-demand index of ${sorted.length} specialized skills by scene${byNameDescClause}. Read ONLY when top-level skills do not cover a specialized workflow or tool; skip for routine coding/Q&A, or use skill_find directly if available.`;
 
   const mainMd = [
     "---",
@@ -764,6 +813,7 @@ export function synthesizeSkillCatalogPackage(args: {
     "",
     `# ${args.routerName} (${sorted.length})`,
     topLoadInstruction,
+    cliSearchInstruction,
     "",
     ...routerSection,
     "## Scenes",
@@ -886,7 +936,21 @@ export function formatLoadedSkillBlock(args: {
   readonly markdown: string;
   readonly requiresPaths?: Readonly<Record<string, string>>;
 }): string {
+  const parsed = parseSkillFrontmatter(args.markdown);
+  let bodyText = parsed.hasFrontmatter ? parsed.body.replace(/^\n+/, "") : args.markdown;
+  let inlineReqLine = "";
+  const leadingReqMatch = bodyText.match(/^Requires:\s*([^\n]+)\n+/);
+  if (leadingReqMatch) {
+    inlineReqLine = leadingReqMatch[1]!.trim();
+    bodyText = bodyText.slice(leadingReqMatch[0].length);
+  }
   const pairs = Object.entries(args.requiresPaths ?? {}).map(([k, v]) => `${k}=${v}`);
-  const reqLine = pairs.length > 0 ? `\nRequires: ${pairs.join(", ")}` : "";
-  return `<skill name="${args.name}" location="${args.dir}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}\n\n${args.markdown.trim()}\n</skill>`;
+  const mergedReq = pairs.length > 0 ? pairs.join(", ") : inlineReqLine;
+  const reqLine = mergedReq ? `\nRequires: ${mergedReq}` : "";
+  const extraFrontmatter =
+    parsed.hasFrontmatter && parsed.extraLines.length > 0
+      ? `---\n${parsed.extraLines.join("\n")}\n---\n\n`
+      : "";
+  const cleanPayload = `${extraFrontmatter}${bodyText.trim()}`.trim();
+  return `<skill name="${args.name}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}\n\n${cleanPayload}\n</skill>`;
 }
