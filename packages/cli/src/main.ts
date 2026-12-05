@@ -526,6 +526,8 @@ const infoCmd = Command.make(
         `Scenes:         ${exact.scenes.join(", ") || "-"}`,
         `Origin:         ${exact.originRepoUrl ? `${exact.originRepoUrl} @ ${exact.originPinnedCommit ?? exact.originRef} (${exact.sourcePath || "."})` : "native"}`,
         `Custom Main:    ${exact.customMain}`,
+        `Custom Desc:    ${Boolean(exact.customDescription)}`,
+        `Local Patch:    ${exact.localPatch?.trim() ? `active (${exact.localPatch.trim().split("\n").length} line(s))` : "none"}`,
         `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
         `Store Path:     ${exact.materializedPath ?? "(not materialized yet)"}`,
         ...(exact.warnings.length > 0 ? [`Warnings:       ${exact.warnings.join("; ")}`] : []),
@@ -1217,6 +1219,24 @@ const setCmd = Command.make(
     addScene: Flag.String("add-scene").pipe(Flag.atLeast(0)),
     rmScene: Flag.String("rm-scene").pipe(Flag.atLeast(0)),
     require: Flag.String("require").pipe(Flag.atLeast(0)),
+    description: Flag.String("description").pipe(
+      Flag.withDescription("Set authoritative Description and lock Custom Description=true"),
+      Flag.optional,
+    ),
+    resetDescription: Flag.Boolean("reset-description").pipe(
+      Flag.withDescription("Unlock Custom Description=false and restore upstream description"),
+      Flag.withDefault(false),
+    ),
+    patch: Flag.String("patch").pipe(
+      Flag.withDescription(
+        "Set Local Patch materialization rules (@replace, @replace-all, @prepend, @append)",
+      ),
+      Flag.optional,
+    ),
+    clearPatch: Flag.Boolean("clear-patch").pipe(
+      Flag.withDescription("Clear Local Patch rules"),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -1236,6 +1256,8 @@ const setCmd = Command.make(
               ? "manual"
               : undefined);
       const srcOpt = Option.getOrUndefined(cfg.source);
+      const descOpt = Option.getOrUndefined(cfg.description);
+      const patchOpt = Option.getOrUndefined(cfg.patch);
       const nameList = splitMulti(cfg.names);
       const reqs = splitMulti(cfg.require);
       const res = yield* setSkillMetaCommand({
@@ -1249,6 +1271,10 @@ const setCmd = Command.make(
         addScenes: splitMulti(cfg.addScene),
         rmScenes: splitMulti(cfg.rmScene),
         ...(reqs.length > 0 ? { requireNames: reqs } : {}),
+        ...(descOpt !== undefined ? { description: descOpt } : {}),
+        ...(cfg.resetDescription ? { resetDescription: true } : {}),
+        ...(patchOpt !== undefined ? { localPatch: patchOpt } : {}),
+        ...(cfg.clearPatch ? { clearPatch: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       yield* printOut(
@@ -1259,7 +1285,7 @@ const setCmd = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "Declaratively update Visibility (always|discoverable|manual), Kind, Enabled, Profiles, Scenes, or Requires",
+    "Declaratively update Visibility, Kind, Enabled, Profiles, Scenes, Requires, Custom Description, or Local Patch",
   ),
 );
 

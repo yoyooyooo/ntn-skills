@@ -68,6 +68,8 @@ export interface UpdateSkillPropsInput {
   readonly originSourceId?: string | null;
   readonly sourcePath?: string;
   readonly customMain?: boolean;
+  readonly customDescription?: boolean;
+  readonly localPatch?: string;
   readonly revision?: string;
   readonly previewHash?: string;
   readonly status?: "active" | "draft" | "retired";
@@ -87,6 +89,8 @@ export interface CreateSkillInput {
   readonly originSourceId: string | null;
   readonly sourcePath: string;
   readonly customMain: boolean;
+  readonly customDescription?: boolean;
+  readonly localPatch?: string;
   readonly revision: string;
   readonly previewHash: string;
   readonly markdownBody: string;
@@ -560,6 +564,8 @@ export function decodeSkillPage(page: any): SkillRecord {
     originSourceId: origins[0] ?? null,
     sourcePath,
     customMain: propCheckbox(p["Custom Main"]),
+    customDescription: propCheckbox(p["Custom Description"]),
+    localPatch: propPlain(p["Local Patch"]).trim(),
     revision: propPlain(p.Revision).trim(),
     previewHash: propPlain(p["Preview Hash"]).trim(),
     kind,
@@ -767,6 +773,8 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
               },
               "Source Path": { rich_text: {} },
               "Custom Main": { checkbox: {} },
+              "Custom Description": { checkbox: {} },
+              "Local Patch": { rich_text: {} },
               Revision: { rich_text: {} },
               "Preview Hash": { rich_text: {} },
               Kind: {
@@ -813,6 +821,25 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
                 },
               },
             });
+          } else {
+            // Idempotently ensure v2.4+ customization columns exist on pre-existing Skills data source
+            const existingSkillsDs: any = await transport
+              .requestJson("GET", `/v1/data_sources/${found.skills}`)
+              .catch(() => null);
+            if (existingSkillsDs?.properties) {
+              const missingProps: Record<string, any> = {};
+              if (!existingSkillsDs.properties["Custom Description"]) {
+                missingProps["Custom Description"] = { checkbox: {} };
+              }
+              if (!existingSkillsDs.properties["Local Patch"]) {
+                missingProps["Local Patch"] = { rich_text: {} };
+              }
+              if (Object.keys(missingProps).length > 0) {
+                await transport.requestJson("PATCH", `/v1/data_sources/${found.skills}`, {
+                  properties: missingProps,
+                });
+              }
+            }
           }
 
           if (!found.files) {
@@ -1134,6 +1161,16 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
             props["Source Path"] = { rich_text: rt };
           }
           if (input.customMain !== undefined) props["Custom Main"] = { checkbox: input.customMain };
+          if (input.customDescription !== undefined) {
+            props["Custom Description"] = { checkbox: input.customDescription };
+          }
+          if (input.localPatch !== undefined) {
+            props["Local Patch"] = {
+              rich_text: input.localPatch
+                ? [{ type: "text", text: { content: input.localPatch.slice(0, 1950) } }]
+                : [],
+            };
+          }
           if (input.revision !== undefined) {
             props.Revision = {
               rich_text: input.revision
@@ -1185,6 +1222,18 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
             },
             "Source Path": { rich_text: rtPath },
             "Custom Main": { checkbox: input.customMain },
+            ...(input.customDescription !== undefined
+              ? { "Custom Description": { checkbox: input.customDescription } }
+              : {}),
+            ...(input.localPatch
+              ? {
+                  "Local Patch": {
+                    rich_text: [
+                      { type: "text", text: { content: input.localPatch.slice(0, 1950) } },
+                    ],
+                  },
+                }
+              : {}),
             Revision: {
               rich_text: input.revision
                 ? [{ type: "text", text: { content: input.revision } }]

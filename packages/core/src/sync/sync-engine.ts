@@ -965,6 +965,7 @@ export function materializeOneSkill(args: {
       args.skill.name,
       args.skill.description,
       args.requiresPaths,
+      args.skill.localPatch,
     );
     fileMap.set("SKILL.md", {
       path: "SKILL.md",
@@ -1453,9 +1454,21 @@ export function publishExportTarget(args: {
         }
 
         // 3. Apply atomic symlink replacement or atomic staging copy for non-conflicting entries only
+        const existingCaseMap = new Map<string, string>();
+        for (const ex of await fsp.readdir(destRoot).catch(() => [] as string[])) {
+          existingCaseMap.set(ex.toLowerCase(), ex);
+        }
         for (const [skillName, entry] of publishableEntries) {
           const storePath = entry.materializedPath!;
           const destPath = nodePath.join(destRoot, skillName);
+          const prevCased = existingCaseMap.get(skillName.toLowerCase());
+          if (prevCased && prevCased !== skillName) {
+            const prevFull = nodePath.join(destRoot, prevCased);
+            const prevLst = await fsp.lstat(prevFull).catch(() => null);
+            if (prevLst?.isSymbolicLink()) {
+              await fsp.unlink(prevFull).catch(() => undefined);
+            }
+          }
 
           if (args.target.mode === "symlink") {
             const lst = await fsp.lstat(destPath).catch(() => null);
@@ -2217,6 +2230,7 @@ export function syncCommand(
           customMain: sk.customMain,
           name: sk.name,
           description: sk.description,
+          ...(sk.localPatch ? { localPatch: sk.localPatch } : {}),
           mainContentIdentity: mainIdentity,
           overlays,
           requiresRevs: reqRevs,
@@ -2411,6 +2425,8 @@ export function syncCommand(
               : null,
             sourcePath: sk.sourcePath,
             customMain: sk.customMain,
+            customDescription: Boolean(sk.customDescription),
+            localPatch: sk.localPatch ?? "",
             revision: sk.revision,
             previewHash: sk.previewHash,
             effectiveRev: rev,
@@ -3129,6 +3145,7 @@ export function loadSkillCommand(args: {
               customMain: sk.customMain,
               name: sk.name,
               description: sk.description,
+              ...(sk.localPatch ? { localPatch: sk.localPatch } : {}),
               mainContentIdentity: mainId,
               overlays,
               requiresRevs: [],
@@ -3335,6 +3352,7 @@ function materializeSkillOutsideCatalog(args: {
           customMain: sk.customMain,
           name: sk.name,
           description: sk.description,
+          ...(sk.localPatch ? { localPatch: sk.localPatch } : {}),
           mainContentIdentity: mainIdentity,
           overlays: overlayFiles.map((ov) => ({
             path: ov.path,
@@ -3914,6 +3932,8 @@ export interface StatusReport {
   readonly activeOverlays: ReadonlyArray<{
     readonly name: string;
     readonly customMain: boolean;
+    readonly customDescription: boolean;
+    readonly hasLocalPatch: boolean;
     readonly overrides: number;
     readonly deletes: number;
     readonly warnings: ReadonlyArray<string>;
@@ -3947,10 +3967,19 @@ export function statusCommand(args?: {
       .sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
 
     const activeOverlays = entries
-      .filter((e) => Boolean(e.originSourceId) && (e.customMain || e.overlays.length > 0))
+      .filter(
+        (e) =>
+          Boolean(e.originSourceId) &&
+          (e.customMain ||
+            Boolean(e.customDescription) ||
+            Boolean(e.localPatch?.trim()) ||
+            e.overlays.length > 0),
+      )
       .map((e) => ({
         name: e.name,
         customMain: e.customMain,
+        customDescription: Boolean(e.customDescription),
+        hasLocalPatch: Boolean(e.localPatch?.trim()),
         overrides: e.overlays.filter((o) => o.status === "override").length,
         deletes: e.overlays.filter((o) => o.status === "delete").length,
         warnings: e.warnings,

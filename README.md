@@ -158,10 +158,30 @@ Created automatically by `ntn-skills init --root <blank-page-url>`:
 | Table | Purpose | Key Properties |
 | :--- | :--- | :--- |
 | **`Sources`** | Upstream & private Git skill repositories | `Name`, `Repo URL`, `Ref`, `Pinned Commit`, `Policy` (`track \| pinned \| manual`), `Enabled`, `Last Checked`, `Skills` |
-| **`Skills`** | Master catalog, 3-tier routing & `SKILL.md` body | `Name`, `Description`, `Enabled`, `Visibility` (`always \| discoverable \| manual`), `Kind` (`skill \| router \| prompt`), `Profiles`, `Scenes`, `Requires`, `Origin`, `Source Path`, `Custom Main`, `Revision`, `Preview Hash`, `Status`, `Supporting Files` |
+| **`Skills`** | Master catalog, 3-tier routing, zero-fork customization & `SKILL.md` body | `Name` (lowercase `a-b-c` slug), `Description`, `Enabled`, `Visibility` (`always \| discoverable \| manual`), `Kind` (`skill \| router \| prompt`), `Profiles`, `Scenes`, `Requires`, `Origin`, `Source Path`, `Custom Main`, `Custom Description`, `Local Patch`, `Status` (`active \| draft \| retired`), `Revision`, `Preview Hash`, `Supporting Files` |
 | **`Files`** | Draft supporting files & upstream diff overlays | `Name`, `Skill`, `Path`, `Status` (`override \| delete`), `Executable`, `SHA256`, `External URL`, `Attachment` |
 
 > **Subtree-Hash Pruning & Zero Redundancy**: Unmodified upstream skills store **0 rows** in `Files` (an auto-maintained read-only `Upstream Files` child page at row 1 of each Skill page shows the upstream file tree). When a multi-skill upstream repo gets a new commit, untouched sibling skills incur **0 Notion writes** and keep a stable `effectiveRev`.
+
+### How Notion Fields & Local `config.json` Work Together
+
+Notion owns **logical intent**, while each machine's `~/.config/ntn-skills/config.json` owns **physical host mounts**:
+
+1. **`Visibility` × `Profiles` × `Scenes` (Three Orthogonal Axes)**
+   - **`Visibility` (Context budget)**: `always` exports directly into default agent skill folders; `discoverable` pre-materializes under `by-name/` behind an $O(1)$ constant-size index (`skill-catalog` or `skill_find`); `manual` stays indexed only until explicitly loaded via `$skill` or `load`.
+   - **`Profiles` (Where a skill lands — machine, agent, or org boundary)**: Intersects `Skills.Profiles` (empty defaults to `["default"]`) with top-level `config.profiles` and per-target `exports[i].profiles`.
+     - *Machine-bound skills*: Tag desktop-only tools (e.g. `ego-browser`) with `["pro"]` and include `"pro"` only in that machine's `config.json`—headless workers never see them.
+     - *Agent-specific skills*: Export shared skills (`["default"]`) to `~/.agents/skills`, and target host-specific skills (`["claude"]`, `["cursor"]`) via per-directory `exports` rules (`profiles`, `skills`, or `exclude`).
+     - *Workspace isolation*: Isolate work/internal skills under `["company"]` to keep your personal `default` plane clean.
+   - **`Scenes` (What task topic it serves)**: Cross-machine topic tags (`coding`, `ops`, `design`, `research`) used strictly for on-demand discovery.
+2. **Zero-Fork Upstream Customization (3 Tiers)**
+   - **Tier ① Lock routing boundaries (`Custom Description`)**: Upstream skills often ship overly broad *"MUST USE"* descriptions that collide on a shared plane. Setting `Custom Description = true` (or `ntn-skills set <name> --description "..."`) keeps your tailored routing description intact across `upstream apply` updates while continuing to track upstream `SKILL.md` body changes.
+   - **Tier ② Declarative materialization hooks (`Local Patch`)**: Adapt upstream `SKILL.md` content during local materialization without setting `Custom Main = true` (included in `effectiveRev`):
+     - `@replace "Cursor" => "your coding agent"`: Replaces prose terms while **automatically skipping fenced code blocks and inline backticks** so real CLI binary names stay intact (use `@replace-all` to include code spans);
+     - `@prepend` / `@append`: Inject local credential/proxy rules at the top or workflow notes at the bottom (plain text without `@` directives defaults to `@prepend`).
+   - **Tier ③ File overlays & full body takeover (`Files` Overlay / `Custom Main`)**: Use `edit -> push` for supporting-file `override | delete` rows, reserving `Custom Main = true` only when replacing the entire `SKILL.md`.
+3. **Pausing vs. Soft Archiving (`Enabled` vs. `Status = retired`)**
+   - Uncheck `Enabled` to pause temporarily; run `ntn-skills rm <name>` (`Enabled = false`, `Visibility = manual`, `Status = retired`) to soft-archive obsolete skills—withdrawing local links across all machines while preserving Notion history (filter Notion views by `Status != retired`).
 
 ---
 
@@ -209,7 +229,8 @@ ntn-skills abort "$WORKDIR"
 ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name...>] [--source <source-name>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
-  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--add-scene <s>] [--require <dep>]
+  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--rm-profile <p>] [--add-scene <s>] [--rm-scene <s>] [--require <dep>] \
+  [--description <text> | --reset-description] [--patch <rules> | --clear-patch]
 
 # Graduate draft or overlay back to Git, or revert overlays
 ntn-skills pull <name> <git-repo-skill-dir> --clean

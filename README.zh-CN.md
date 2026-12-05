@@ -159,10 +159,30 @@ flowchart LR
 | 数据表 | 职责 | 核心字段 |
 | :--- | :--- | :--- |
 | **`Sources`** | 管理外部上游与自有私有 Git 仓库 | `Name`、`Repo URL`、`Ref`、`Pinned Commit`、`Policy` (`track \| pinned \| manual`)、`Enabled`、`Last Checked`、`Skills` |
-| **`Skills`** | 技能总目录、三档可见性路由与 `SKILL.md` 正文 | `Name`、`Description`、`Enabled`、`Visibility` (`always \| discoverable \| manual`)、`Kind` (`skill \| router \| prompt`)、`Profiles`、`Scenes`、`Requires`、`Origin`、`Source Path`、`Custom Main`、`Revision`、`Preview Hash`、`Status`、`Supporting Files` |
+| **`Skills`** | 技能总目录、三档可见性路由、本地无分叉定制与 `SKILL.md` 正文 | `Name`（规范小写 `a-b-c` slug）、`Description`、`Enabled`、`Visibility` (`always \| discoverable \| manual`)、`Kind` (`skill \| router \| prompt`)、`Profiles`、`Scenes`、`Requires`、`Origin`、`Source Path`、`Custom Main`、`Custom Description`、`Local Patch`、`Status` (`active \| draft \| retired`)、`Revision`、`Preview Hash`、`Supporting Files` |
 | **`Files`** | 自有技能附属文件与上游技能差异补丁 | `Name`、`Skill`、`Path`、`Status` (`override \| delete`)、`Executable`、`SHA256`、`External URL`、`Attachment` |
 
 > **子树哈希剪枝与零冗余**：未改动的上游技能在 `Files` 表中占 **0 行**（上游文件清单自动展示在技能页第 1 行的只读子页 `Upstream Files` 中）。当多技能上游仓库有新提交时，未改动的同仓其他技能触发 **0 次 Notion 写入**，本地 `effectiveRev` 保持稳定不重物化。
+
+### 字段与本机 `config.json` 协同心智（怎么配不打架、不膨胀）
+
+Notion 控制面只声明**「逻辑属性」**，每台机器的 `~/.config/ntn-skills/config.json` 只声明**「本机物理挂载」**，二者通过正交组合覆盖多机器、多宿主与外部上游共存场景：
+
+1. **`Visibility` × `Profiles` × `Scenes` 三维分工（切忌混用）**
+   - **`Visibility`（何时占用上下文）**：`always` 直接挂入宿主默认目录（每轮对话可见，建议精选高频底座）；`discoverable` 本地预物化到 `by-name/`，日常仅占 `skill-catalog` 或 `skill_find` 的 $O(1)$ 常数索引，绝不随库规模膨胀；`manual` 仅留索引，显式 `$skill` 或 `load` 时才拉取。
+   - **`Profiles`（投递给哪台机器 / 哪个宿主 / 哪个组织边界）**：`Skills.Profiles` 多选标签（空值视为 `["default"]`）与本机 `config.json` 的顶层 `profiles` 及单个 `exports[i].profiles` 取交集。
+     - *跟机器走*：例如桌面浏览器 `ego-browser` 仅安装在主力机 `pro`，将其 `Profiles` 设为 `["pro"]`，仅在 `pro` 的 `config.json` 声明 `"profiles": ["default", "pro"]`，纯 Worker 机器则完全看不见它。
+     - *跟宿主走*：公共目录 `~/.agents/skills` 放 `["default"]` 公约数；特定 Coding Agent 独享技能（如 `claude`、`cursor`）通过对应私有导出目录（如 `~/.claude/skills`）的 `profiles` / `skills` / `exclude` 精准投递。
+     - *公私隔离*：公司内部部署/监控技能设为 `["company"]`，与个人日常 `default` 平面天然隔离。
+   - **`Scenes`（做什么任务时被检索）**：如 `coding`、`ops`、`design`、`research`，跨机器通用，专供 Agent 按任务主题检索 `discoverable` / `manual` 技能。
+2. **外部上游技能「无分叉定制」三阶梯（既持续跟进上游更新，又在同一平面守规矩）**
+   - **阶梯 ① 锁选路边界（`Custom Description`）**：第三方上游常在 `description` 中写满 `MUST USE` 抢夺调用权。勾选 `Custom Description`（或运行 `ntn-skills set <name> --description "..."`）后，`upstream apply` 在自动拉取上游最新 `SKILL.md` 正文与脚本时**绝不覆盖你的本地 `Description`**。
+   - **阶梯 ② 轻量物化钩子（`Local Patch`）**：无需勾选 `Custom Main` 硬分叉全文，直接在 Notion 的 `Local Patch` 文本列（或 `--patch`）填写声明式物化指令，每次本地合成 `SKILL.md` 时自动套用（纳入 `effectiveRev`）：
+     - `@replace "Cursor" => "your coding agent"`：替换说明文本中的宿主绑定词（**默认自动跳过代码块与行内反引号命令**，防止误伤真实 CLI 命令名；需连同代码块替换时用 `@replace-all`）；
+     - `@prepend` / `@append`：在正文顶部置入本机凭据/代理红线，或在底部追加联动说明（未写 `@` 指令的纯文本默认按 `@prepend` 置顶）。
+   - **阶梯 ③ 文件级覆盖与全文接管（`Files` Overlay / `Custom Main`）**：需替换/屏蔽附属脚本时走 `edit -> push` 写入 `Files` 表 `override | delete`；仅当需彻底重写整篇 `SKILL.md` 时才启用 `Custom Main = true`。
+3. **停用与软归档（`Enabled` vs `Status = retired`）**
+   - 临时调试停用仅取消勾选 `Enabled`；早期不再使用的历史技能运行 `ntn-skills rm <name>`（自动置 `Enabled = false`、`Visibility = manual`、`Status = retired` 并撤回全机软链），Notion 页面完整保留备查，网页主视图过滤 `Status != retired` 即可保持清爽。
 
 ---
 
@@ -210,7 +230,8 @@ ntn-skills abort "$WORKDIR"
 ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name...>] [--source <source-name>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
-  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--add-scene <s>] [--require <dep>]
+  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--rm-profile <p>] [--add-scene <s>] [--rm-scene <s>] [--require <dep>] \
+  [--description <text> | --reset-description] [--patch <rules> | --clear-patch]
 
 # 导出干净源码入仓、草稿毕业挂源、解绑、回退补丁与软退役
 ntn-skills pull <name> <git-repo-skill-dir> --clean
