@@ -139,6 +139,18 @@ export {
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
 } from "./edit/local-upstreams.ts";
+export {
+  type AttachSkillItemResult,
+  type AttachSkillsBatchReport,
+  type DetachSkillItemResult,
+  type DetachSkillsBatchReport,
+  type MigrateSkillItemResult,
+  type MigrateSkillsReport,
+  type MigrateTransitionKind,
+  attachSkillsBatchCommand,
+  detachSkillsBatchCommand,
+  migrateSkillsCommand,
+} from "./edit/provenance-migrate.ts";
 export { type LiveRuntimeOptions, makeCoreLiveLayer } from "./runtime/runtime.ts";
 export {
   type CredentialsInspection,

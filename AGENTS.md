@@ -25,7 +25,8 @@
 - `packages/cli/src`: CLI commands, bundled self-contained `ntn-skills` guide (`assets/ntn-skills/SKILL.md`), unattended `upstream check|apply`, and native OS timer management (`schedule`).
 - `packages/pi-extension/src`: Thin Pi extension (`$skill` inline injection + `skill_find` / `skill_load`).
 - `ops/dagu/`: Reference Dagu DAG template exported by `ntn-skills schedule export --target dagu`.
-- `verification/`: Formal TLA+ specifications and counterexample configs (see `.pi/skills/verify-v2-invariants/SKILL.md`).
+- `verification/`: Formal TLA+ specifications and counterexample configs (see `.pi/skills/verify-ntn-skills/SKILL.md`).
+- `.pi/skills/verify-ntn-skills/`: Live sandbox verification skill & feature map driving compiled `dist/bin.js`, local bare Git remotes, and the isolated Notion test library (`NTN_SKILLS_TEST_ONLY=1`).
 
 ## Quality Gates
 

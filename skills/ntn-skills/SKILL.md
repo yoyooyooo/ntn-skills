@@ -127,20 +127,21 @@ ntn-skills set [<name...>] [--source <source-name-or-id>] \
   [--description <text> | --reset-description] \
   [--patch <rules> | --clear-patch] </dev/null
 
-# 将当前合成后的干净技能源码树（不含 .ntn-skill.json 元数据，自动清理已被删除/改名的旧文件）导出到指定 Git 仓库目录
-ntn-skills pull <name> <git-repo-skill-dir> --clean </dev/null
+# 一键归属迁移 / 草稿毕业 / 补丁回流 / 跨仓搬家（严格保证 Skill ID、Visibility、Profiles、Scenes、Requires 不断链；Repo A -> Repo B 先原子改绑新仓再清理 --from-repo 老仓目录，防止误触发 retired）
+ntn-skills migrate <name...> --to-repo <local-git-repo> [--source <source-name>] [--subdir skills] [--from-repo <old-git-repo>] [--push] [--message "<msg>"] [--no-bake-patch] [--dry-run] [--json] </dev/null
+ntn-skills graduate <name...> --to-repo <local-git-repo> [--push] [--dry-run] </dev/null
 
-# 将已在 Git 仓库落盘的纯 Notion 草稿 Skill 一键毕业挂源（保留原 Skill ID、Visibility、Kind、Profiles、Requires 等全部元数据，自动归档已入仓的 Files 行）
-# 注：省略 --path 时自动在该源的 Subdir 范围内按同名发现；显式传 --path 时请填相对 Git 仓库根目录的路径（如 skills/<name>）
-ntn-skills attach <name> --source <source-name-or-id> [--path <repo-relative-dir>] </dev/null
+# 手动分步导出与批量挂接（--bake-patch 可将 Local Patch 烘焙进导出 SKILL.md；attach --all-matching 可单次扫树批量认领该源下所有同名无源草稿）
+ntn-skills pull <name> <git-repo-skill-dir> --clean [--bake-patch] </dev/null
+ntn-skills attach [<name...>] --source <source-name-or-id> [--path <repo-relative-dir>] [--all-matching] [--clear-patches] </dev/null
 
 # 回退上游 Skill 的局部魔改，恢复跟随干净上游：
 #   - 传 <path>（如 references/guide.md 或 SKILL.md）仅回退该单文件/预览漂移
 #   - 省略 <path> 回退全部（重置 Custom Main=false 并归档所有 Files overlay）
 ntn-skills reset-overlay <name> [<path>] </dev/null
 
-# 将上游 Git Skill 解绑转为纯 Notion 自有 Skill（与 attach 严格互逆：自动把附属文件持久化进 Files 表并清空 Origin）
-ntn-skills detach <name> </dev/null
+# 将一个或多个上游 Git Skill 脱离回纯 Notion 自有 Skill（默认烘焙有效 Local Patch、持久化附属文件并回收 Upstream Files 子页；可选 --rm-from-repo 将老仓子目录移入废纸篓并 --push 提交）
+ntn-skills detach <name...> [--no-bake-patch] [--rm-from-repo <local-git-repo> [--push]] [--dry-run] </dev/null
 
 # 软下线退役 Skill（仅通过 Notion API 更新属性 Enabled=false, Default=false, Status=retired 并撤回本地软链导出，不涉及任何永久删除）
 ntn-skills rm <name> </dev/null
@@ -152,10 +153,10 @@ ntn-skills rm <name> </dev/null
   - **无分叉上游矫正（首选，保持 `Custom Main = false` 持续自动跟进上游正文更新）**：用 `ntn-skills set <name> --description "..."` 开启 `Custom Description` 锁死本地选路触发边界（不被 `upstream apply` 或 `push --overwrite` 覆盖）；用 `--patch`（或 Notion `Local Patch` 列）声明物化规则：`@replace "from" => "to"`（默认自动跳过代码块与行内反引号命令，全局替换用 `@replace-all`）、`@prepend`（置顶本机红线）、`@append`（追加联动说明）。`set --patch` 会前置拦截语法错误，Notion 手改拼写错误或 0 次命中规则会由 `sync`、`doctor`（`local_patches`）与 `info` 自动检出告警。
   - **本机桌面 App 自带技能目录跟随**：首次运行 `ntn-skills new <app-skill-dir> --no-adopt` 保源入库，并在该机 `~/.config/ntn-skills/config.json` 配置 `"local_upstreams": [{ "dir": "<app-skill-dir>", "to": "<skill-name>" }]`，`upstream check | apply` 即按本地文件哈希自动增量同步。
   - **文件级覆盖 / 全文接管**：对附属脚本跑 `edit -> 修改/新增/删除 -> push`（写入 `Files` 表 `override | delete`）；仅当需整篇接管 `SKILL.md` 时修改主文置 `Custom Main = true`，不理想用 `reset-overlay` 秒退。
-- **阶段 ③ 定稿沉淀入 Git 仓**：
-  1. 执行 `ntn-skills pull <name> <repo/skills/name> --clean </dev/null` 导出干净源码树到私有 Git 仓库，审查 `git diff` 后 `commit & push`；
-  2. 若原为纯 Notion 草稿：执行 `ntn-skills attach <name> --source <my-repo> </dev/null` 完成无损挂源并清空冗余 `Files` 行；
-  3. 若原已挂载在该 Git 源：执行 `ntn-skills upstream apply <my-repo> </dev/null`（或等待后台定时调度），内核检测到 Git 新提交已追平 Notion 的 `Custom Main` 与 `override / delete` 后，会**自动归档冗余 `Files` 行并将 `Custom Main` 复位回 `false`**，回到零差分的干净跟随状态。
+- **阶段 ③ 全向归属流转（入仓毕业 / 补丁回流 / 跨仓搬家 / 脱离回炉）**：
+  - **一键入仓或回流**：执行 `ntn-skills migrate <name...> --to-repo <repo-dir> --push </dev/null`（或 `graduate`），自动烘焙 `Local Patch` 与权威描述写入目标仓（已在同源的技能自动复用原 `sourcePath`）、提交推送、原地绑定/复位 Notion `Origin`，并将已吸收的 `Files` 行、`Custom Main`、`Local Patch` 与描述锁全部清零。
+  - **跨仓无损搬家（`Repo A -> Repo B`）**：执行 `ntn-skills migrate <name...> --to-repo <repo-B> --source <source-B> --from-repo <repo-A> --push </dev/null`，严格按「推新仓 -> 改绑 Notion `Origin` -> 废纸篓清理老仓并提交」顺序执行，杜绝后台 `upstream apply` 误判删除退役。
+  - **脱离回炉纯 Notion**：执行 `ntn-skills detach <name...> [--rm-from-repo <repo-dir> --push] </dev/null`。
 
 ---
 
