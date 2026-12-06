@@ -13,7 +13,7 @@
     },
     "packages/cli": {
       "name": "ntn-skills",
-      "version": "0.3.0",
+      "version": "2.6.2",
       "bin": {
         "ntn-skills": "./dist/bin.js",
       },
@@ -27,7 +27,7 @@
     },
     "packages/core": {
       "name": "@ntn-skills/core",
-      "version": "0.3.0",
+      "version": "2.6.2",
       "dependencies": {
         "@effect/platform-node": "4.1.7",
         "effect": "4.1.7",
@@ -35,7 +35,7 @@
     },
     "packages/pi-extension": {
       "name": "@ntn-skills/pi-extension",
-      "version": "0.3.0",
+      "version": "2.6.2",
       "dependencies": {
         "@effect/platform-node": "4.1.7",
         "@ntn-skills/core": "workspace:*",
