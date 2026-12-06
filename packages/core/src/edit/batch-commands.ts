@@ -13,7 +13,6 @@ import {
 import type {
   FileRecord,
   MaterializedFile,
-  SkillKind,
   SkillRecord,
   SkillVisibility,
   WorkBaselineFile,
@@ -125,7 +124,6 @@ export interface NewSkillBatchCreatedItem {
   readonly skillId: string | null;
   readonly name: string;
   readonly visibility: SkillVisibility;
-  readonly kind: SkillKind;
   readonly fileCount: number;
   readonly uploadedFiles: number;
   readonly totalBytes: number;
@@ -177,7 +175,6 @@ export interface CreateNewSkillsBatchOptions {
   readonly profiles?: ReadonlyArray<string>;
   readonly scenes?: ReadonlyArray<string>;
   readonly visibility?: SkillVisibility;
-  readonly kind?: SkillKind;
   readonly adopt?: boolean;
   readonly defaultContext?: boolean;
   readonly dryRun?: boolean;
@@ -409,7 +406,6 @@ export function createNewSkillsBatchCommand(
     );
     const profiles = args.profiles?.length ? [...args.profiles] : ["default"];
     const scenes = args.scenes ? [...args.scenes] : [];
-    const kind: SkillKind = args.kind ?? "skill";
 
     const findMatchingExportRoots = async (absDir: string) => {
       const lst = await fsp.lstat(absDir).catch(() => null);
@@ -433,7 +429,6 @@ export function createNewSkillsBatchCommand(
         description,
         enabled: true,
         visibility,
-        kind,
         profiles,
         scenes,
         requiresIds: [],
@@ -632,7 +627,6 @@ export function createNewSkillsBatchCommand(
           skillId: null,
           name: skillName,
           visibility: resolvedVisibility,
-          kind,
           fileCount: scan.fileCount,
           uploadedFiles: preparedSupporting.length,
           totalBytes: scan.totalBytes,
@@ -657,7 +651,6 @@ export function createNewSkillsBatchCommand(
           description: (parsed.description ?? "").trim(),
           enabled: true,
           visibility: resolvedVisibility,
-          kind,
           profiles,
           scenes,
           requiresIds: [],
@@ -726,7 +719,6 @@ export function createNewSkillsBatchCommand(
         skillId,
         name: skillName,
         visibility: resolvedVisibility,
-        kind,
         fileCount: scan.fileCount,
         uploadedFiles: fileIds.length,
         totalBytes: scan.totalBytes,

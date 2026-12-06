@@ -30,7 +30,7 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall] [--json] </dev/null
 
 # 搜索本地目录缓存（零网络请求）
-ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json] </dev/null
+ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--json] </dev/null
 
 # 查看单个 Skill 详情（Skill ID、Effective Rev、Origin、Custom Main、Overlays、本地 Store Path）
 ntn-skills info <name> [--json] </dev/null
@@ -114,12 +114,11 @@ ntn-skills push <plain-dir> --overwrite [--to <skill-name>] [--force-description
 # 若 <dir> 直接位于导出目录内（如先在 ~/.agents/skills/<name> 本地孵化试跑），上传成功后会自动将该本地目录移入废纸篓并原地接管为受管软链或编入 skill-catalog；其他临时目录可加 --adopt 自动回收
 # 支持多目录 <dir...>、--pending（扫描配置 exports 中所有非受管本地目录，强制要求显式指定可见性；默认跳过外部软链，--include-symlinks 可纳入）、--exclude 与 --dry-run 零写入预演
 # 批量模式下单条失败（重名/敏感文件/解析异常）隔离记入 failed[] 不连坐健康项，成功项先移入废纸篓，末尾合并执行 1 次本地 sync 重建受管软链
-ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual | --default] [--kind skill|router|prompt] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] [--dry-run] [--library <uuid>] [--json] </dev/null
+ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual | --default] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] [--dry-run] [--library <uuid>] [--json] </dev/null
 
 # 声明式修改单个或批量技能元数据（支持多个 <name...> 或 --source <源名> 批量修改，无需 edit/push）
 ntn-skills set [<name...>] [--source <source-name-or-id>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
-  [--kind skill|router|prompt] \
   [--enable | --disable] \
   [--add-profile <p>] [--rm-profile <p>] \
   [--add-scene <s>] [--rm-scene <s>] \

@@ -104,7 +104,7 @@ You do **not** need to memorize CLI flags for daily use. `ntn-skills` separates 
 
 | Mode | When Active | What the Agent Sees & Does |
 | :--- | :--- | :--- |
-| **Consumer Mode (99% of sessions)** | Normal coding, research, design, and ops tasks | **Zero Notion awareness, zero network calls**:<br>1. **`always` skills**: Linked directly at `~/.agents/skills/<name>` (or copied for `:copy` targets) for `0 ms` reads.<br>2. **`discoverable` skills**: Every host sees one auto-synthesized read-only skill **`skill-catalog`**. When a specialized task arises, the agent reads `skill-catalog/SKILL.md` -> `references/<scene>.md` -> directly `Read`s the pre-materialized local `store/.../SKILL.md` (two pure file reads, no plugins required).<br>3. **`manual` skills**: Hidden from default context and `skill-catalog`; woken on demand via `$skill` / `skill_find` / `skill_load` in Pi, strategy routers, or `ntn-skills load`.<br>4. **Read-only rule**: `store/` snapshots are `0444/0555` immutable; agents never edit them in place. |
+| **Consumer Mode (99% of sessions)** | Normal coding, research, design, and ops tasks | **Zero Notion awareness, zero network calls**:<br>1. **`always` skills**: Linked directly at `~/.agents/skills/<name>` (or copied for `:copy` targets) for `0 ms` reads.<br>2. **`discoverable` skills**: Every host sees one auto-synthesized read-only skill **`skill-catalog`**. When a specialized task arises, the agent reads `skill-catalog/SKILL.md` -> `references/<scene>.md` -> directly `Read`s the pre-materialized local `store/.../SKILL.md` (two pure file reads, no plugins required).<br>3. **`manual` skills**: Hidden from default context and `skill-catalog`; woken on demand via `$skill` / `skill_find` / `skill_load` in Pi, MCP, or `ntn-skills load`.<br>4. **Read-only rule**: `store/` snapshots are `0444/0555` immutable; agents never edit them in place. |
 | **Maintainer Mode (1% of sessions)** | Only when you ask to set up, import, create, patch, or diagnose skills | Reads the built-in **`ntn-skills`** guide shipped with the CLI (or runs `ntn-skills skill`), executes isolated `new / set / edit / diff --remote / push` workflows, and moves temporary workdirs to OS Trash on completion. |
 
 ---
@@ -158,7 +158,7 @@ Created automatically by `ntn-skills init --root <blank-page-url>` (which also c
 | Table | Purpose | Key Properties |
 | :--- | :--- | :--- |
 | **`Sources`** | Upstream & private Git skill repositories | `Name`, `Repo URL`, `Ref`, `Pinned Commit`, `Policy` (`track \| pinned \| manual`), `Enabled`, `Last Checked`, `Skills` |
-| **`Skills`** | Master catalog, 3-tier routing, zero-fork customization & `SKILL.md` body | `Name` (lowercase `a-b-c` slug), `Description`, `Enabled`, `Visibility` (`always \| discoverable \| manual`), `Kind` (`skill \| router \| prompt`), `Profiles`, `Scenes`, `Requires`, `Origin`, `Source Path`, `Custom Main`, `Custom Description`, `Local Patch`, `Status` (`active \| draft \| retired`), `Revision`, `Preview Hash`, `Supporting Files` |
+| **`Skills`** | Master catalog, 3-tier routing, zero-fork customization & `SKILL.md` body | `Name` (lowercase `a-b-c` slug), `Description`, `Enabled`, `Visibility` (`always \| discoverable \| manual`), `Profiles`, `Scenes`, `Requires`, `Origin`, `Source Path`, `Custom Main`, `Custom Description`, `Local Patch`, `Status` (`active \| draft \| retired`), `Revision`, `Preview Hash`, `Supporting Files` |
 | **`Files`** | Draft supporting files & upstream diff overlays | `Name`, `Skill`, `Path`, `Status` (`override \| delete`), `Executable`, `SHA256`, `External URL`, `Attachment` |
 
 > **Subtree-Hash Pruning & Zero Redundancy**: Unmodified upstream skills store **0 rows** in `Files` (an auto-maintained read-only `Upstream Files` child page at row 1 of each Skill page shows the upstream file tree). When a multi-skill upstream repo gets a new commit, untouched sibling skills incur **0 Notion writes** and keep a stable `effectiveRev`.
@@ -213,7 +213,7 @@ ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uni
 ntn-skills doctor [--json]
 ntn-skills status [--days 30] [--json]
 ntn-skills sync [--full] [--dry-run] [--coalesce] [--json]
-ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json]
+ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--json]
 ntn-skills info <name> [--json]
 ntn-skills load <name> [--refresh] [--path-only]
 ```
@@ -247,7 +247,7 @@ ntn-skills abort "$WORKDIR"
 ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name...>] [--source <source-name>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
-  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--rm-profile <p>] [--add-scene <s>] [--rm-scene <s>] [--require <dep>] \
+  [--enable|--disable] [--add-profile <p>] [--rm-profile <p>] [--add-scene <s>] [--rm-scene <s>] [--require <dep>] \
   [--description <text> | --reset-description] [--patch <rules> | --clear-patch]
 
 # Full-direction provenance transitions (Notion -> Repo A, Repo A roundtrip, Repo A -> Repo B, Repo -> Notion)
@@ -312,7 +312,7 @@ Use `"args": ["mcp", "--scenes", "ops,coding"]` to scope a host or profile to sp
 
 Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/extensions/ntn-skills`) to unlock:
 - **Inline `$skill-name` triggers**: Type `$my-long-tail-skill` in any prompt — even if its `Visibility` is `discoverable` or `manual` — and Pi automatically materializes it into the immutable local store and injects its path into the turn;
-- **`skill_find` & `skill_load` tools**: Search the local catalog by keyword, `scene`, `visibility`, or `kind` (0 network requests), load long-tail skills on demand, and record `Hot Loads` usage counts.
+- **`skill_find` & `skill_load` tools**: Search the local catalog by keyword, `scene`, or `visibility` (0 network requests), load long-tail skills on demand, and record `Hot Loads` usage counts.
 
 ---
 
@@ -329,7 +329,7 @@ Three common paradigms:
 | Dimension | Plain local / Git symlinks | Multi-agent control planes (e.g. [Magpie](https://usemagpie.ai)) | `ntn-skills` |
 | :--- | :--- | :--- | :--- |
 | **Source of truth & authoring UX** | Local folders and Git commits; full editor/PR control, manual cross-machine sync | Local library folder + config (`library.json`), desktop/TUI/web UI and CLI; optional encrypted WebDAV/S3/GitHub sync | Notion 3-table database + Git upstreams; visual web/mobile metadata & draft editing, pulled one-way into immutable local snapshots (`0444/0555`) |
-| **Scale & multi-view governance** | Transparent for a flat list; lacks structured filtering, usage visibility, or lifecycle states at scale | Per-agent toggles, per-machine `off-here`, per-project assignment, and optional single-skill router (`routed` / `direct`); filesystem-centric rather than relational views | Built for 50–1,000+ skills; filter and group in Notion by `Scenes`, `Profiles`, `Visibility`, `Kind`, `Origin`, and `Status`, backed by local 30-day `Hot Loads`, `Overlays`, and `Draft Buffer` reports |
+| **Scale & multi-view governance** | Transparent for a flat list; lacks structured filtering, usage visibility, or lifecycle states at scale | Per-agent toggles, per-machine `off-here`, per-project assignment, and optional single-skill router (`routed` / `direct`); filesystem-centric rather than relational views | Built for 50–1,000+ skills; filter and group in Notion by `Scenes`, `Profiles`, `Visibility`, `Origin`, and `Status`, backed by local 30-day `Hot Loads`, `Overlays`, and `Draft Buffer` reports |
 | **Upstream tracking & hot-patching** | Git submodules, forks, or re-running installers; customizing upstream skills usually requires maintaining forks | Built-in GitHub/git skill updates and optional `auto-update`; locally edited skills are preserved (skipped unless overwritten with `--replace-edits`) rather than overlay-merged | Multi-skill repo tracking (`track` / `pinned` / `manual`) with subtree-hash pruning; non-destructive Notion overlays (`Custom Main` + `Files` diffs) merged over upstream Git, one-command `reset-overlay`, and clean graduation back to Git |
 | **Context budget & multi-target slicing** | Linked skills sit at the top level unless split manually; dependency closure and per-runtime slicing are DIY | Per-agent & per-project assignment (`link` / `copy`) plus `magpie-skills` router (`routed` / `direct`) to keep prompts compact | 3-tier visibility, zero-hash `by-name/` symlinks with compact `skill-catalog`, declarative multi-directory slicing (`--skills`, `bundles`, `--spec`, `symlink` / `copy`) with automatic `Requires` closure, plus `ntn-skills mcp` and Pi `$skill` on-demand loading |
 | **External dependencies & best fit** | Filesystem + Git only; ideal for `< 20` stable skills or single-repo teams | Offline-first, zero SaaS dependency, out-of-the-box; ideal when you want one tool for models, routing, MCPs, global instructions, and a lightweight-to-moderate skill library | **Trade-off**: requires a Notion account/token and periodic sync; heavier than needed for `< 20` skills. Best for curating 50–1,000+ skills across multiple upstreams, machines, and hosts with zero consumer-time network calls |

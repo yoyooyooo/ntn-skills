@@ -105,7 +105,7 @@ ntn-skills skill                # 直接打印随当前二进制内置的权威 
 
 | 状态 | 触发时机 | Agent 看到与执行的内容 |
 | :--- | :--- | :--- |
-| **日常干活（消费态，99% 会话）** | 所有普通编码、调研、运维业务任务 | **完全不知道 Notion 的存在，0 网络请求**：<br>1. **`always` 技能**：已在 `~/.agents/skills/<name>`（或 `:copy` 目标目录）顶层就位，直接读取。<br>2. **`discoverable` 技能**：所有宿主顶层都会看到一个纯本地自动合成的只读目录技能 **`skill-catalog`** —— 遇到专项任务时，Agent 翻开 `skill-catalog/SKILL.md` -> 对应领域的 `references/<scene>.md` -> 直接读取本地已预物化的只读 `store/.../SKILL.md`（纯文件两跳直达，零插件依赖）。<br>3. **`manual` 技能**：平时完全隐身；在 Pi 中通过用户输入 `$skill` 或 `skill_find / skill_load` 工具按需唤醒，在其他宿主中通过策略型 Router 指引或 `ntn-skills load` 点名加载。<br>4. **只读红线**：`store/` 目录固定 `0444/0555` 只读权限，绝不允许原地修改。 |
+| **日常干活（消费态，99% 会话）** | 所有普通编码、调研、运维业务任务 | **完全不知道 Notion 的存在，0 网络请求**：<br>1. **`always` 技能**：已在 `~/.agents/skills/<name>`（或 `:copy` 目标目录）顶层就位，直接读取。<br>2. **`discoverable` 技能**：所有宿主顶层都会看到一个纯本地自动合成的只读目录技能 **`skill-catalog`** —— 遇到专项任务时，Agent 翻开 `skill-catalog/SKILL.md` -> 对应领域的 `references/<scene>.md` -> 直接读取本地已预物化的只读 `store/.../SKILL.md`（纯文件两跳直达，零插件依赖）。<br>3. **`manual` 技能**：平时完全隐身；在 Pi 中通过用户输入 `$skill` 或 `skill_find / skill_load` 工具按需唤醒，在其他宿主中通过 MCP 或 `ntn-skills load` 点名加载。<br>4. **只读红线**：`store/` 目录固定 `0444/0555` 只读权限，绝不允许原地修改。 |
 | **技能维护（管理态，1% 会话）** | 仅当人类明确要求新建、修改、打补丁、导入源或排障技能库时 | 按需读取随 CLI 内置发布的 **`ntn-skills`** 技能（或运行 `ntn-skills skill` 获取与当前二进制版本严格对齐的手册），通过 `new / set / edit / diff --remote / push` 操作控制面，完活后自动将临时工作区移入系统废纸篓。 |
 
 ---
@@ -159,7 +159,7 @@ flowchart LR
 | 数据表 | 职责 | 核心字段 |
 | :--- | :--- | :--- |
 | **`Sources`** | 管理外部上游与自有私有 Git 仓库 | `Name`、`Repo URL`、`Ref`、`Pinned Commit`、`Policy` (`track \| pinned \| manual`)、`Enabled`、`Last Checked`、`Skills` |
-| **`Skills`** | 技能总目录、三档可见性路由、本地无分叉定制与 `SKILL.md` 正文 | `Name`（规范小写 `a-b-c` slug）、`Description`、`Enabled`、`Visibility` (`always \| discoverable \| manual`)、`Kind` (`skill \| router \| prompt`)、`Profiles`、`Scenes`、`Requires`、`Origin`、`Source Path`、`Custom Main`、`Custom Description`、`Local Patch`、`Status` (`active \| draft \| retired`)、`Revision`、`Preview Hash`、`Supporting Files` |
+| **`Skills`** | 技能总目录、三档可见性路由、本地无分叉定制与 `SKILL.md` 正文 | `Name`（规范小写 `a-b-c` slug）、`Description`、`Enabled`、`Visibility` (`always \| discoverable \| manual`)、`Profiles`、`Scenes`、`Requires`、`Origin`、`Source Path`、`Custom Main`、`Custom Description`、`Local Patch`、`Status` (`active \| draft \| retired`)、`Revision`、`Preview Hash`、`Supporting Files` |
 | **`Files`** | 自有技能附属文件与上游技能差异补丁 | `Name`、`Skill`、`Path`、`Status` (`override \| delete`)、`Executable`、`SHA256`、`External URL`、`Attachment` |
 
 > **子树哈希剪枝与零冗余**：未改动的上游技能在 `Files` 表中占 **0 行**（上游文件清单自动展示在技能页第 1 行的只读子页 `Upstream Files` 中）。当多技能上游仓库有新提交时，未改动的同仓其他技能触发 **0 次 Notion 写入**，本地 `effectiveRev` 保持稳定不重物化。
@@ -214,7 +214,7 @@ ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uni
 ntn-skills doctor [--json]
 ntn-skills status [--days 30] [--json]
 ntn-skills sync [--full] [--dry-run] [--coalesce] [--json]
-ntn-skills find [关键词] [--scene <场景>] [--visibility always|discoverable|manual] [--kind skill|router|prompt] [--json]
+ntn-skills find [关键词] [--scene <场景>] [--visibility always|discoverable|manual] [--json]
 ntn-skills info <name> [--json]
 ntn-skills load <name> [--refresh] [--path-only]
 ```
@@ -248,7 +248,7 @@ ntn-skills abort "$WORKDIR"
 ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name...>] [--source <source-name>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
-  [--kind skill|router|prompt] [--enable|--disable] [--add-profile <p>] [--rm-profile <p>] [--add-scene <s>] [--rm-scene <s>] [--require <dep>] \
+  [--enable|--disable] [--add-profile <p>] [--rm-profile <p>] [--add-scene <s>] [--rm-scene <s>] [--require <dep>] \
   [--description <text> | --reset-description] [--patch <rules> | --clear-patch]
 
 # 全向归属流转（Notion 草稿毕业入仓 / 热补丁定稿回流 / Repo A -> Repo B 跨仓搬家 / 脱离回炉 Notion）
@@ -313,7 +313,7 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 
 安装时追加 `--with-pi`（或将 `packages/pi-extension` 软链至 `~/.pi/agent/extensions/ntn-skills`），即可在 Pi 中获得：
 - **`$skill-name` 内联自动物化**：即使技能处于 `discoverable` 或 `manual` 档位，在提示词中直接写 `$技能名` 即可从本地只读存储按需注入本轮上下文；
-- **`skill_find` 与 `skill_load` 原生工具**：支持按关键词、`scene`、`visibility`、`kind` 零网络检索本地全量目录并按需加载长尾技能，自动计入 `Hot Loads` 热度榜。
+- **`skill_find` 与 `skill_load` 原生工具**：支持按关键词、`scene`、`visibility` 零网络检索本地全量目录并按需加载长尾技能，自动计入 `Hot Loads` 热度榜。
 
 ---
 
@@ -330,7 +330,7 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 | 对比维度 | 纯本地 / Git 软链 | 多 Agent 控制面（如 [Magpie](https://usemagpie.ai)） | `ntn-skills` |
 | :--- | :--- | :--- | :--- |
 | **真相源与编辑体验** | 本地目录与 Git 提交；完全受控于编辑器与 PR，但跨机同步需自行维护 | 本地 Library 目录与配置（`library.json`），支持桌面 / TUI / Web 与 CLI 管理，以及可选的加密 WebDAV / S3 / GitHub 同步 | Notion 3 表数据库 + Git 上游源；支持网页与手机端随时编辑元数据与草稿，单向同步至本机不可变快照（`0444/0555`） |
-| **规模与多视图治理** | 扁平清单直观透明；规模扩大后缺少结构化筛选、使用热度与生命周期视图 | 支持按 Agent 勾选、单机禁用（`off-here`）、按项目挂载与单一 Skill 路由（`routed` / `direct`）；偏文件系统清单视角，无关系型多视图 | 面向 50–1,000+ 技能；可在 Notion 按 `Scenes`、`Profiles`、`Visibility`、`Kind`、`Origin`、`Status` 多维筛选分组，配合本机 30 天 `Hot Loads`、`Overlays` 与 `Draft Buffer` 治理报表 |
+| **规模与多视图治理** | 扁平清单直观透明；规模扩大后缺少结构化筛选、使用热度与生命周期视图 | 支持按 Agent 勾选、单机禁用（`off-here`）、按项目挂载与单一 Skill 路由（`routed` / `direct`）；偏文件系统清单视角，无关系型多视图 | 面向 50–1,000+ 技能；可在 Notion 按 `Scenes`、`Profiles`、`Visibility`、`Origin`、`Status` 多维筛选分组，配合本机 30 天 `Hot Loads`、`Overlays` 与 `Draft Buffer` 治理报表 |
 | **上游追踪与热补丁** | 依赖 Git submodule、Fork 或重跑安装脚本；微调上游技能通常需要维护 Fork | 内置从 GitHub / Git 更新技能与可选 `auto-update`；检测到本地改动时会保留本地版本并跳过更新（除非显式 `--replace-edits` 覆盖），不提供结构化补丁层 | 支持 `track` / `pinned` / `manual` 策略与子树哈希剪枝；可在不 Fork 的前提下用 Notion Overlay（`Custom Main` + `Files` 差异层）叠加上游实测，一键 `reset-overlay` 或干净导出回仓 |
 | **上下文与多目录切片** | 链接的技能默认全部落在顶层；按目录切片与依赖闭合需手工维护 | 支持按 Agent / 项目以软链或副本分发，并可用 `magpie-skills` 路由（`routed` / `direct`）收口提示词开销 | 三层可见性、零哈希 `by-name/` 软链与极简 `skill-catalog`、声明式多目录切片（`--skills`、`bundles`、`--spec`、`symlink` / `copy`）且自动展开 `Requires` 闭包，外加 `ntn-skills mcp` 与 Pi `$skill` 按需加载 |
 | **外部依赖与适用场景** | 仅依赖本地文件系统与 Git；适合 `< 20` 个稳定技能或单仓小团队 | 离线优先、零外部 SaaS 依赖、开箱即用；适合希望用一个工具同时管模型、路由、MCP、全局指令与中小规模技能库 | **代价**：需要 Notion 账号/令牌与后台同步；技能 `< 20` 个时纯本地或 Magpie 更轻量。适合跨多上游源、多机器与多宿主沉淀 50–1,000+ 技能且追求日常消费零网络请求 |

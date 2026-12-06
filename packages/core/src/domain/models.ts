@@ -6,7 +6,6 @@ export const UPSTREAM_FILES_PAGE_TITLE = "Upstream Files";
 
 export type SourcePolicy = "track" | "pinned" | "manual";
 export type SkillVisibility = "always" | "discoverable" | "manual";
-export type SkillKind = "skill" | "router" | "prompt";
 export type FileOverlayStatus = "override" | "delete";
 export type ExportMode = "symlink" | "copy";
 
@@ -39,7 +38,6 @@ export const SkillRecordSchema = Schema.Struct({
   localPatch: Schema.optional(Schema.String),
   revision: Schema.String,
   previewHash: Schema.String,
-  kind: Schema.Literals(["skill", "router", "prompt"]),
   lastEditedTime: Schema.String,
 });
 export type SkillRecord = typeof SkillRecordSchema.Type;
@@ -157,7 +155,6 @@ export const CatalogEntrySchema = Schema.Struct({
   description: Schema.String,
   enabled: Schema.Boolean,
   visibility: Schema.Literals(["always", "discoverable", "manual"]),
-  kind: Schema.Literals(["skill", "router", "prompt"]),
   profiles: Schema.Array(Schema.String),
   scenes: Schema.Array(Schema.String),
   requiresIds: Schema.Array(Schema.String),
@@ -255,7 +252,6 @@ export interface SkillManifestItem {
   readonly name: string;
   readonly description: string;
   readonly visibility: SkillVisibility;
-  readonly kind: SkillKind;
   readonly scenes: ReadonlyArray<string>;
   readonly profiles: ReadonlyArray<string>;
   readonly requires: ReadonlyArray<string>;
@@ -275,7 +271,6 @@ export interface SkillManifestDocument {
     readonly always: number;
     readonly discoverable: number;
     readonly manual: number;
-    readonly routers: number;
   };
   readonly exports: ReadonlyArray<{
     readonly dir: string;

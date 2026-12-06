@@ -16,7 +16,6 @@ import {
   type FileRecord,
   type LibrarySnapshotState,
   type MaterializedFile,
-  type SkillKind,
   type SkillRecord,
   type SkillVisibility,
   type SourcePolicy,
@@ -1015,7 +1014,6 @@ export function createNewSkillCommand(args: {
   readonly profiles?: ReadonlyArray<string>;
   readonly scenes?: ReadonlyArray<string>;
   readonly visibility?: SkillVisibility;
-  readonly kind?: SkillKind;
   readonly adopt?: boolean;
   readonly defaultContext?: boolean;
   readonly libraryId?: string;
@@ -1123,7 +1121,6 @@ export function createNewSkillCommand(args: {
       description: (parsed.description ?? "").trim(),
       enabled: true,
       visibility: resolvedVisibility,
-      ...(args.kind ? { kind: args.kind } : {}),
       profiles: args.profiles?.length ? args.profiles : ["default"],
       scenes: args.scenes ?? [],
       requiresIds: [],
@@ -1222,7 +1219,6 @@ export function setSkillMetaCommand(args: {
   readonly sourceQuery?: string;
   readonly enable?: boolean;
   readonly visibility?: SkillVisibility;
-  readonly kind?: SkillKind;
   readonly defaultContext?: boolean;
   readonly addProfiles?: ReadonlyArray<string>;
   readonly rmProfiles?: ReadonlyArray<string>;
@@ -1386,7 +1382,6 @@ export function setSkillMetaCommand(args: {
               : args.defaultContext !== undefined
                 ? { visibility: args.defaultContext ? ("always" as const) : ("manual" as const) }
                 : {}),
-            ...(args.kind !== undefined ? { kind: args.kind } : {}),
             ...(args.addProfiles?.length || args.rmProfiles?.length
               ? { profiles: [...nextProfiles] }
               : {}),
@@ -2928,7 +2923,6 @@ export function upstreamCheckOrApplyCommand(
               description: d.description,
               enabled: true,
               visibility: "manual",
-              kind: "skill",
               profiles: [],
               scenes: [],
               requiresIds: [],

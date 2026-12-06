@@ -19,7 +19,6 @@ function makeSampleEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
     description: "Operate Dagu workflows",
     enabled: true,
     visibility: "manual",
-    kind: "skill",
     profiles: ["default"],
     scenes: ["ops"],
     requiresIds: [],

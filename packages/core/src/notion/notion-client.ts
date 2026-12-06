@@ -6,7 +6,6 @@ import {
   type FileRecord,
   type LibraryBinding,
   PRODUCTION_LIBRARY_ID,
-  type SkillKind,
   type SkillRecord,
   type SkillVisibility,
   type SourcePolicy,
@@ -61,7 +60,6 @@ export interface UpdateSkillPropsInput {
   readonly description?: string;
   readonly enabled?: boolean;
   readonly visibility?: SkillVisibility;
-  readonly kind?: SkillKind;
   readonly profiles?: ReadonlyArray<string>;
   readonly scenes?: ReadonlyArray<string>;
   readonly requiresIds?: ReadonlyArray<string>;
@@ -82,7 +80,6 @@ export interface CreateSkillInput {
   readonly description: string;
   readonly enabled: boolean;
   readonly visibility: SkillVisibility;
-  readonly kind?: SkillKind;
   readonly profiles: ReadonlyArray<string>;
   readonly scenes: ReadonlyArray<string>;
   readonly requiresIds: ReadonlyArray<string>;
@@ -539,8 +536,6 @@ export function decodeSkillPage(page: any): SkillRecord {
   const origins = propRelations(p.Origin);
   const sourcePath = propPlain(p["Source Path"]).trim();
   const scenes = propMultiSelect(p.Scenes);
-  const rawKind = propPlain(p.Kind);
-  const kind: SkillKind = rawKind === "router" || rawKind === "prompt" ? rawKind : "skill";
   const rawVis = propPlain(p.Visibility).trim();
   const visibility: SkillVisibility =
     rawVis === "always" || rawVis === "discoverable" || rawVis === "manual"
@@ -568,7 +563,6 @@ export function decodeSkillPage(page: any): SkillRecord {
     localPatch: propPlain(p["Local Patch"]).trim(),
     revision: propPlain(p.Revision).trim(),
     previewHash: propPlain(p["Preview Hash"]).trim(),
-    kind,
     lastEditedTime: page.last_edited_time ?? new Date(0).toISOString(),
   };
 }
@@ -780,15 +774,6 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
               "Local Patch": { rich_text: {} },
               Revision: { rich_text: {} },
               "Preview Hash": { rich_text: {} },
-              Kind: {
-                select: {
-                  options: [
-                    { name: "skill", color: "blue" },
-                    { name: "router", color: "purple" },
-                    { name: "prompt", color: "orange" },
-                  ],
-                },
-              },
               Status: {
                 select: {
                   options: [
@@ -1219,9 +1204,6 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
           if (input.visibility !== undefined) {
             props.Visibility = { select: { name: input.visibility } };
           }
-          if (input.kind !== undefined) {
-            props.Kind = { select: { name: input.kind } };
-          }
           if (input.profiles !== undefined) {
             props.Profiles = { multi_select: input.profiles.map((name) => ({ name })) };
           }
@@ -1328,7 +1310,6 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
                 ? [{ type: "text", text: { content: input.previewHash } }]
                 : [],
             },
-            Kind: { select: { name: input.kind ?? "skill" } },
             Status: { select: { name: "active" } },
           };
 

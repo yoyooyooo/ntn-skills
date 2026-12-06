@@ -123,7 +123,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       description: args.description,
       enabled: args.enabled ?? true,
       visibility: args.visibility ?? "always",
-      kind: "skill",
       profiles: ["default"],
       scenes: [],
       requiresIds: [],
@@ -1276,7 +1275,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       createNewSkillCommand({
         dir: dirRouter,
         visibility: "discoverable",
-        kind: "router",
         scenes: ["collab"],
       }),
     );
@@ -1320,10 +1318,8 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       `Open the matching scene file below, then read \`${byNameDir}/<name>/SKILL.md\`.`,
     );
     expect(catalogMain).toContain(
-      "## Strategy Routers\n- **lark-domain-router**: Strategy router for Lark",
+      "- `references/collab.md` (2): lark-domain-router, lark-sheet-helper",
     );
-    // Strategy router excluded from scene sample preview to avoid duplicate printing
-    expect(catalogMain).toContain("- `references/collab.md` (2): lark-sheet-helper");
     expect(catalogMain).not.toContain("obscure-game-shader"); // manual stays out of router noise!
 
     const collabRef = await fsp.readFile(
@@ -1363,7 +1359,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       always: 1,
       discoverable: 2,
       manual: 1,
-      routers: 1,
     });
     expect(manifest.exports[0]?.routerSkill).toBe("skill-catalog");
 
@@ -1396,7 +1391,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       always: 1,
       discoverable: 2,
       manual: 1,
-      routers: 1,
     });
     expect(st.drafts.total).toBe(4);
     expect(st.topOnDemandLoads[0]?.skillName).toBe("obscure-game-shader");
@@ -1494,7 +1488,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     );
     expect(batch1.updatedSkills).toEqual(["r1", "s1"]);
 
-    await runWithFake(setSkillMetaCommand({ name: "r1", kind: "router" }));
     const batchSrc = await runWithFake(
       setSkillMetaCommand({
         sourceQuery: "my-skills-demo",
@@ -2595,7 +2588,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
       customMain: false,
       revision: "r1",
       previewHash: "",
-      kind: "skill",
       lastEditedTime: "2026-12-01T08:00:00.000Z",
     };
     const selExplicitEmpty = resolveExportSelection({
@@ -2820,7 +2812,6 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
         description: args.description,
         enabled: true,
         visibility: args.visibility,
-        kind: "skill",
         defaultContext: args.visibility === "always",
         profiles: ["default"],
         scenes: args.scenes ?? [],
@@ -5194,5 +5185,38 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     expect(boot2.createdTables).toEqual([]);
     expect(mockViews.size).toBe(3);
     expect(mockViews.get(customViewId)?.filter).toBeNull();
+    expect(mockDs.get(boot1.binding.skills_ds)?.Kind).toBeUndefined();
+  });
+
+  test("38. legacy catalog.json with deprecated kind fields decodes seamlessly after upgrade", async () => {
+    await runWithFake(
+      initLibraryCommand({
+        rootPageId: TEST_LIBRARY_ID,
+        exportDirs: [exportDir],
+      }),
+    );
+    const dirLegacy = nodePath.join(tmpRoot, "v-legacy-kind");
+    await fsp.mkdir(dirLegacy, { recursive: true });
+    await fsp.writeFile(
+      nodePath.join(dirLegacy, "SKILL.md"),
+      '---\nname: "legacy-kind-skill"\ndescription: "Legacy catalog test"\n---\n\n# legacy-kind-skill\n',
+      "utf8",
+    );
+    await runWithFake(createNewSkillCommand({ dir: dirLegacy, visibility: "discoverable" }));
+
+    const catalogPath = nodePath.join(homeDir, "catalog.json");
+    const rawCat = JSON.parse(await fsp.readFile(catalogPath, "utf8"));
+    for (const entry of rawCat.entries) {
+      entry.kind = "router";
+    }
+    for (const lib of Object.values(rawCat.libraries) as any[]) {
+      for (const sk of Object.values(lib.skills) as any[]) {
+        sk.kind = "router";
+      }
+    }
+    await fsp.writeFile(catalogPath, JSON.stringify(rawCat, null, 2), "utf8");
+
+    const found = await runWithFake(findSkillsCommand({ query: "legacy-kind-skill" }));
+    expect(found.map((e) => e.name)).toEqual(["legacy-kind-skill"]);
   });
 });

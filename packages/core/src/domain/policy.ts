@@ -549,7 +549,7 @@ export function matchesScenes(
 
 /**
  * Four-tier strict collection boundaries:
- * 1. Effective skills = Skill.Enabled && (!Origin || Source.Enabled) && Kind !== "prompt" (unless explicitly requested)
+ * 1. Effective skills = Skill.Enabled && (!Origin || Source.Enabled)
  * 2. Machine catalog = Effective ∩ machineProfiles
  * 3. Default export = Machine candidates ∩ ExportRule.profiles ∩ DefaultContext=true (unless explicit scene/include_non_default)
  * 4. Materialized store closure = Target skills + transitive enabled Requires (never resurrects disabled skills, never adds to export)
@@ -561,7 +561,6 @@ export function filterEffectiveSkills(
   const result: SkillRecord[] = [];
   for (const sk of skills) {
     if (!sk.enabled) continue;
-    if (sk.kind === "prompt") continue;
     if (sk.originSourceId) {
       const src = sourcesById.get(sk.originSourceId);
       if (!src || !src.enabled) continue;
@@ -982,11 +981,7 @@ export function synthesizeSkillCatalogPackage(args: {
   const enc = new TextEncoder();
   const normalizedByNameRoot = args.byNameRoot?.trim().replace(/\/+$/, "");
   const cliCmd = args.cliCommand?.trim() || "ntn-skills";
-  const sorted = [...args.discoverableEntries].sort((a, b) => {
-    if (a.kind === "router" && b.kind !== "router") return -1;
-    if (a.kind !== "router" && b.kind === "router") return 1;
-    return a.name.localeCompare(b.name);
-  });
+  const sorted = [...args.discoverableEntries].sort((a, b) => a.name.localeCompare(b.name));
 
   const formatEntryBullet = (e: CatalogEntry): string => {
     const slug = normalizeSkillSlug(e.name) || e.name;
@@ -996,13 +991,12 @@ export function synthesizeSkillCatalogPackage(args: {
         return n ? normalizeSkillSlug(n) || n : undefined;
       })
       .filter((n): n is string => Boolean(n));
-    const kindBadge = e.kind === "router" ? " `[strategy-router]`" : "";
     const desc = summarizeCatalogDescription(e.description, 140);
     const reqSuffix = reqNames.length > 0 ? ` *(requires: ${reqNames.join(", ")})*` : "";
     const unmaterializedSuffix = !e.materializedPath
       ? ` *(load via \`${cliCmd} load "${slug}" --path-only </dev/null\`)*`
       : "";
-    return `- **${slug}**${kindBadge}: ${desc}${reqSuffix}${unmaterializedSuffix}`;
+    return `- **${slug}**: ${desc}${reqSuffix}${unmaterializedSuffix}`;
   };
 
   const groups = new Map<string, CatalogEntry[]>();
@@ -1030,14 +1024,9 @@ export function synthesizeSkillCatalogPackage(args: {
   for (const gk of orderedGroupKeys) {
     const items = groups.get(gk)!;
     const relPath = `references/${gk}.md`;
-    const previewCandidates = items.filter((i) => i.kind !== "router");
-    const sampleNames = previewCandidates
-      .slice(0, 4)
-      .map((i) => normalizeSkillSlug(i.name) || i.name);
+    const sampleNames = items.slice(0, 4).map((i) => normalizeSkillSlug(i.name) || i.name);
     const sampleSuffix =
-      sampleNames.length > 0
-        ? `: ${sampleNames.join(", ")}${previewCandidates.length > 4 ? "..." : ""}`
-        : "";
+      sampleNames.length > 0 ? `: ${sampleNames.join(", ")}${items.length > 4 ? "..." : ""}` : "";
     groupSummaryLines.push(`- \`${relPath}\` (${items.length})${sampleSuffix}`);
 
     const refMd = [
@@ -1053,23 +1042,6 @@ export function synthesizeSkillCatalogPackage(args: {
       executable: false,
     });
   }
-
-  const strategyRouters = sorted.filter((e) => e.kind === "router");
-  const routerSection =
-    strategyRouters.length > 0
-      ? [
-          "## Strategy Routers",
-          ...strategyRouters.map((e) => {
-            const slug = normalizeSkillSlug(e.name) || e.name;
-            const desc = summarizeCatalogDescription(e.description, 140);
-            const unmat = !e.materializedPath
-              ? ` (run: ${cliCmd} load "${slug}" --path-only </dev/null)`
-              : "";
-            return `- **${slug}**: ${desc}${unmat}`;
-          }),
-          "",
-        ]
-      : [];
 
   const topLoadInstruction = normalizedByNameRoot
     ? `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
@@ -1091,7 +1063,6 @@ export function synthesizeSkillCatalogPackage(args: {
     topLoadInstruction,
     cliSearchInstruction,
     "",
-    ...routerSection,
     "## Scenes",
     ...groupSummaryLines,
     "",
@@ -1181,11 +1152,10 @@ export function formatSkillFindResults(args: {
   const shown = args.items.slice(0, maxLimit);
   const fmt = (i: CatalogEntry): string => {
     const visTag = i.visibility !== "discoverable" ? ` [${i.visibility}]` : "";
-    const routerTag = i.kind === "router" ? " [router]" : "";
     const sceneTag = !args.hasSceneFilter && i.scenes.length > 0 ? ` (${i.scenes.join(",")})` : "";
     const flatDesc = i.description.replace(/\s+/g, " ").trim();
     const shortDesc = flatDesc.length > 200 ? `${flatDesc.slice(0, 197)}...` : flatDesc;
-    return `- ${i.name}${visTag}${routerTag}${sceneTag}: ${shortDesc}`;
+    return `- ${i.name}${visTag}${sceneTag}: ${shortDesc}`;
   };
 
   const lines = shown.length === 0 ? ["No matching skills found in catalog."] : shown.map(fmt);

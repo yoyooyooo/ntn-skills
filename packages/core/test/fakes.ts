@@ -262,7 +262,6 @@ export class FakeNotionBackend {
             ...(input.description !== undefined ? { description: input.description } : {}),
             ...(input.enabled !== undefined ? { enabled: input.enabled } : {}),
             ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
-            ...(input.kind !== undefined ? { kind: input.kind } : {}),
             ...(input.profiles !== undefined ? { profiles: [...input.profiles] } : {}),
             ...(input.scenes !== undefined ? { scenes: [...input.scenes] } : {}),
             ...(input.requiresIds !== undefined
@@ -308,7 +307,6 @@ export class FakeNotionBackend {
             localPatch: input.localPatch ?? "",
             revision: input.revision,
             previewHash: input.previewHash,
-            kind: input.kind ?? "skill",
             lastEditedTime: ts,
           };
           self.skills.set(id, rec);

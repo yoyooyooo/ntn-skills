@@ -2,7 +2,6 @@ import type { Readable, Writable } from "node:stream";
 import {
   type CatalogEntry,
   type NotionPort,
-  type SkillKind,
   type SkillVisibility,
   type StorePort,
   type UpstreamPort,
@@ -24,7 +23,6 @@ export const DEFAULT_MCP_INSTRUCTIONS =
   "On-demand Notion skills catalog. Use skill_find to discover specialized skills not already in top-level context and skill_load to read a matched skill; skip for routine coding/Q&A.";
 
 const VALID_VISIBILITIES = new Set<SkillVisibility>(["always", "discoverable", "manual"]);
-const VALID_KINDS = new Set<SkillKind>(["skill", "router", "prompt"]);
 
 const READ_ONLY_TOOL_ANNOTATIONS = {
   readOnlyHint: true,
@@ -112,11 +110,6 @@ function buildToolDefinitions(allowedScenes: ReadonlyArray<string>) {
             description:
               "Optional visibility filter (defaults to discoverable when only scene is set)",
           },
-          kind: {
-            type: "string",
-            enum: ["skill", "router", "prompt"],
-            description: "Exact kind filter (skill | router | prompt)",
-          },
           limit: {
             type: "integer",
             minimum: 1,
@@ -163,12 +156,11 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     readonly query?: string;
     readonly scene?: string;
     readonly visibility?: SkillVisibility;
-    readonly kind?: SkillKind;
   }): Promise<ReadonlyArray<CatalogEntry>> => {
     const queryArgs = { ...args, ...libOpt };
     try {
       const items = await options.runCore(findSkillsCommand(queryArgs));
-      if (items.length > 0 || args.query || args.scene || args.visibility || args.kind) {
+      if (items.length > 0 || args.query || args.scene || args.visibility) {
         return items;
       }
       await options
@@ -185,7 +177,6 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     const query = typeof rawArgs.query === "string" ? rawArgs.query.trim() : "";
     const scene = typeof rawArgs.scene === "string" ? rawArgs.scene.trim() : "";
     const rawVis = rawArgs.visibility;
-    const rawKind = rawArgs.kind;
     const rawLimit = rawArgs.limit;
 
     if (rawArgs.query !== undefined && typeof rawArgs.query !== "string") {
@@ -204,16 +195,6 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       }
       visibility = rawVis as SkillVisibility;
     }
-    let kind: SkillKind | undefined;
-    if (rawKind !== undefined) {
-      if (typeof rawKind !== "string" || !VALID_KINDS.has(rawKind as SkillKind)) {
-        return makeToolResult(
-          "Invalid argument 'kind': expected 'skill', 'router', or 'prompt'.",
-          true,
-        );
-      }
-      kind = rawKind as SkillKind;
-    }
     let limit: number | undefined;
     if (rawLimit !== undefined) {
       if (typeof rawLimit !== "number" || !Number.isFinite(rawLimit)) {
@@ -225,7 +206,6 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     const hasQuery = query.length > 0;
     const hasScene = scene.length > 0;
     const hasVis = visibility !== undefined;
-    const hasKind = kind !== undefined;
 
     if (hasScene && allowedSceneLower.size > 0 && !allowedSceneLower.has(scene.toLowerCase())) {
       return makeToolResult(
@@ -233,7 +213,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       );
     }
 
-    if (!hasQuery && !hasScene && !hasVis && !hasKind) {
+    if (!hasQuery && !hasScene && !hasVis) {
       const all = await queryCatalogWithColdSync({});
       const scoped =
         allowedScenes.length > 0
@@ -250,7 +230,6 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       ...(hasQuery ? { query } : {}),
       ...(hasScene ? { scene } : {}),
       ...(effectiveVisibility ? { visibility: effectiveVisibility } : {}),
-      ...(hasKind ? { kind } : {}),
     });
     const scopedItems =
       allowedScenes.length > 0

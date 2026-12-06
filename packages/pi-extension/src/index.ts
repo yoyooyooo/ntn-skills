@@ -5,7 +5,6 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import {
   type CatalogEntry,
   type LoadedSkillResult,
-  type SkillKind,
   type SkillVisibility,
   findSkillsCommand,
   formatLoadedSkillBlock,
@@ -480,11 +479,6 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
             "Optional visibility filter (defaults to discoverable when only scene is set)",
         }),
       ),
-      kind: Type.Optional(
-        Type.Union([Type.Literal("skill"), Type.Literal("router"), Type.Literal("prompt")], {
-          description: "Exact kind filter (skill | router | prompt)",
-        }),
-      ),
       limit: Type.Optional(
         Type.Number({ description: "Max results to return (default 20, max 50)" }),
       ),
@@ -494,9 +488,8 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
       const hasQuery = Boolean(p.query?.trim());
       const hasScene = Boolean(p.scene?.trim());
       const hasVis = Boolean(p.visibility);
-      const hasKind = Boolean(p.kind);
 
-      if (!hasQuery && !hasScene && !hasVis && !hasKind) {
+      if (!hasQuery && !hasScene && !hasVis) {
         let all = await runCore(findSkillsCommand({})).catch(async () => {
           await runner.syncIncremental(true);
           return runCore(findSkillsCommand({}));
@@ -520,7 +513,6 @@ export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: Pref
         ...(hasQuery ? { query: p.query!.trim() } : {}),
         ...(hasScene ? { scene: p.scene!.trim() } : {}),
         ...(defaultSceneVis ? { visibility: defaultSceneVis } : {}),
-        ...(hasKind ? { kind: p.kind as SkillKind } : {}),
       };
       const items = await runCore(findSkillsCommand(q)).catch(async () => {
         await runner.syncIncremental(true);
