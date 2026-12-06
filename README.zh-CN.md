@@ -166,15 +166,27 @@ flowchart LR
 
 ### 字段与本机 `config.json` 协同心智（怎么配不打架、不膨胀）
 
-Notion 控制面只声明**「逻辑属性」**，每台机器的 `~/.config/ntn-skills/config.json` 只声明**「本机物理挂载」**，二者通过正交组合覆盖多机器、多宿主与外部上游共存场景：
+Notion 控制面只声明**「逻辑属性」**，每台机器的 `~/.config/ntn-skills/config.json` 只声明**「本机物理挂载」**，而 **Notion 顶部的各类数据库视图（View）纯粹是给人类巡检用的无副作用仪表盘**——`ntn-skills` 始终直连底层 Data Source 读取属性真值，你在网页端随意调整视图筛选、排序、分组或增删自定义视图，绝不会影响双机同步或本地挂载：
 
 1. **`Visibility` × `Profiles` × `Scenes` 三维分工（切忌混用）**
-   - **`Visibility`（何时占用上下文）**：`always` 直接挂入宿主默认目录（每轮对话可见，建议精选高频底座）；`discoverable` 本地预物化到 `by-name/`，日常仅占 `skill-catalog` 或 `skill_find` 的 $O(1)$ 常数索引，绝不随库规模膨胀；`manual` 仅留索引，显式 `$skill` 或 `load` 时才拉取。
+   - **`Visibility`（何时占用上下文与推荐容量水位）**：
+     - `always`（**建议严控在 `15～30` 个**高频底座与 `router` 路由技能）：直接挂入宿主默认目录，每轮会话常驻提示词；
+     - `discoverable`（**建议 `50～250` 个**常备领域专长）：本地预物化到 `by-name/`，日常仅占 `skill-catalog` 或 `skill_find` 的 $O(1)$ 常数体积索引，库再大也不撑爆系统提示词；
+     - `manual`（**无上限，`1,000+` 个**外部整仓长尾储备）：仅同步轻量元数据索引，显式通过 `$skill`、`skill_load`、`Requires` 或 `ntn-skills load` 点名时才按需拉取。
    - **`Profiles`（投递给哪台机器 / 哪个宿主 / 哪个组织边界）**：`Skills.Profiles` 多选标签（空值视为 `["default"]`）与本机 `config.json` 的顶层 `profiles` 及单个 `exports[i].profiles` 取交集。
      - *跟机器走*：例如桌面浏览器 `ego-browser` 仅安装在主力机 `pro`，将其 `Profiles` 设为 `["pro"]`，仅在 `pro` 的 `config.json` 声明 `"profiles": ["default", "pro"]`，纯 Worker 机器则完全看不见它。
      - *跟宿主走*：公共目录 `~/.agents/skills` 放 `["default"]` 公约数；特定 Coding Agent 独享技能（如 `claude`、`cursor`）通过对应私有导出目录（如 `~/.claude/skills`）的 `profiles` / `skills` / `exclude` 精准投递。
      - *公私隔离*：公司内部部署/监控技能设为 `["company"]`，与个人日常 `default` 平面天然隔离。
-   - **`Scenes`（做什么任务时被检索）**：如 `coding`、`ops`、`design`、`research`，跨机器通用，专供 Agent 按任务主题检索 `discoverable` / `manual` 技能。
+     ```jsonc
+     // 主力桌面机 (~/.config/ntn-skills/config.json)：同时挂载公共 default 与桌面专属 pro 技能
+     { "profiles": ["default", "pro"], "exports": [{ "dir": "~/.agents/skills", "profiles": ["default", "pro"], "default_only": true, "mode": "symlink" }] }
+     // 轻量服务器 / 无头 Worker：共用同一个 Notion 库，自动过滤掉 pro 与 company 技能
+     { "profiles": ["default"], "exports": [{ "dir": "~/.agents/skills", "profiles": ["default"], "default_only": true, "mode": "symlink" }] }
+     ```
+   - **`Scenes`（物理分片降噪、场景提权投影与 MCP 沙箱边界）**：
+     - *决定 `skill-catalog` 物理分片*：引擎按 `Scenes` 将 `discoverable` 技能自动拆分为 `skill-catalog/references/<scene>.md`（未打标项兜底归入 `references/general.md`），保证 Agent 二跳读取时只加载当前领域的小清单。
+     - *抓大放小的打标原则*：只需重点给 **`discoverable`** 技能划分 **5～8 个粗粒度主题**（如 `coding`、`ops`、`design`、`research`、`automation`）防止 `general.md` 臃肿即可；上千个 `manual` 长尾技能完全无需逐一打标。
+     - *场景提权导出与 MCP 硬隔离*：导出目标一旦指定 `scenes`（如 `export --to <dir> --scene mobile` 或 `exports[i].scenes`），会自动将该场景下的 `always` **与 `discoverable`** 技能一并实体投递到目标目录；运行 `ntn-skills mcp --scenes ops,coding` 则会在服务端对 `skill_find` 和 `skill_load` 同时执行越界硬拦截。
 2. **外部上游技能「无分叉定制」三阶梯（既持续跟进上游更新，又在同一平面守规矩）**
    - **阶梯 ① 锁选路边界（`Custom Description`）**：第三方上游常在 `description` 中写满 `MUST USE` 抢夺调用权。勾选 `Custom Description`（或运行 `ntn-skills set <name> --description "..."`）后，`upstream apply` 在自动拉取上游最新 `SKILL.md` 正文与脚本时**绝不覆盖你的本地 `Description`**。
    - **阶梯 ② 轻量物化钩子（`Local Patch`）**：无需勾选 `Custom Main` 硬分叉全文，直接在 Notion 的 `Local Patch` 文本列（或 `--patch`）填写声明式物化指令，每次本地合成 `SKILL.md` 时自动套用（纳入 `effectiveRev`）：
@@ -188,7 +200,7 @@ Notion 控制面只声明**「逻辑属性」**，每台机器的 `~/.config/ntn
 4. **停用与软归档（`Enabled` vs `Status = retired`）**
    - 临时调试停用仅取消勾选 `Enabled`；不再使用的技能运行 `ntn-skills rm <name>`（自动置 `Enabled = false`、`Visibility = manual`、`Status = retired` 并撤回全机软链），Notion 页面完整保留在独立的 `Retired` 视图中备查，日常活跃视图自动过滤 `Status != retired` 保持清爽。
    - **永久剔除外部上游仓库中的指定 Skill（保留墓碑，切勿直接删除 Notion 行）**：若某个上游 Git 源（如第三方技能集合仓）里有个别不需要的子技能，请使用 `ntn-skills rm <name>` 软退役并保留其 `Origin` 关联——该 `retired` 记录会充当永久墓碑，后续定时或手动运行 `ntn-skills upstream apply` 及 `ntn-skills source sync` 均会自动跳过，绝不会随上游新提交把它重新下载回来（若日后确需恢复，运行 `ntn-skills set <name> --enable` 或 `ntn-skills source sync <source> --include-retired` 即可原地复活，不产生重复 ID）。**切勿直接在 Notion 网页把该行删进废纸篓**，否则丢失墓碑后，一旦上游仓库发生 `force-push` 或执行补扫就会将其重新拉回。
-   - **网页端「一键退役」按钮（可选自配技巧）**：由于 Notion 官方 REST API 将 `Button`（按钮）列限定为只读（不支持通过 API 创建或写入动作），`init` 不会越权改动按钮列；你可以在 Notion 的 `Skills` 表手动新建一个类型为「按钮（`Button`）」的属性（如命名 `一键退役`），添加动作「编辑当前页面属性」并将 `Enabled` 设为**未勾选**、`Visibility` 设为 **`manual`**、`Status` 设为 **`retired`**，即可在网页端一键软归档而不误删行数据。
+   - **网页端「一键退役 / 恢复上线」按钮（可选自配技巧）**：由于 Notion 官方 REST API 将 `Button`（按钮）列限定为只读（不支持通过 API 创建或写入动作），`init` 不会越权改动按钮列；你可以在 Notion 的 `Skills` 表自配两个按钮列并按视图分流显隐——在活跃视图显示 **`一键退役`**（`Enabled` 设为**未勾选**、`Visibility` 设为 **`manual`**、`Status` 设为 **`retired`**），在 `Retired` 归档视图显示 **`恢复上线`**（`Enabled` 设为**已勾选**、`Status` 设为 **`active`**），即可在网页端零误触切换生命周期而不动废纸篓。
 
 ---
 
