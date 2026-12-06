@@ -165,15 +165,27 @@ Created automatically by `ntn-skills init --root <blank-page-url>` (which also c
 
 ### How Notion Fields & Local `config.json` Work Together
 
-Notion owns **logical intent**, while each machine's `~/.config/ntn-skills/config.json` owns **physical host mounts**:
+Notion owns **logical intent**, each machine's `~/.config/ntn-skills/config.json` owns **physical host mounts**, and **Notion database views are purely human dashboards**—`ntn-skills` queries the underlying Data Source directly, so filtering, sorting, grouping, or adding custom views in Notion never alters CLI sync or local exports:
 
 1. **`Visibility` × `Profiles` × `Scenes` (Three Orthogonal Axes)**
-   - **`Visibility` (Context budget)**: `always` exports directly into default agent skill folders; `discoverable` pre-materializes under `by-name/` behind an $O(1)$ constant-size index (`skill-catalog` or `skill_find`); `manual` stays indexed only until explicitly loaded via `$skill` or `load`.
+   - **`Visibility` (Context budget & recommended watermarks)**:
+     - `always` (**aim for ~15–30** foundational workflows & `router` skills): Linked directly into default host folders and visible in every session's prompt;
+     - `discoverable` (**~50–250** regular domain skills): Pre-materialized locally under `by-name/` behind an $O(1)$ constant-size index (`skill-catalog` or `skill_find`), keeping prompt cost flat regardless of library size;
+     - `manual` (**unbounded, 1,000+** community/long-tail imports): Metadata-indexed only, woken on explicit `$skill`, `skill_load`, `Requires`, or `ntn-skills load`.
    - **`Profiles` (Where a skill lands — machine, agent, or org boundary)**: Intersects `Skills.Profiles` (empty defaults to `["default"]`) with top-level `config.profiles` and per-target `exports[i].profiles`.
      - *Machine-bound skills*: Tag desktop-only tools (e.g. `ego-browser`) with `["pro"]` and include `"pro"` only in that machine's `config.json`—headless workers never see them.
      - *Agent-specific skills*: Export shared skills (`["default"]`) to `~/.agents/skills`, and target host-specific skills (`["claude"]`, `["cursor"]`) via per-directory `exports` rules (`profiles`, `skills`, or `exclude`).
      - *Workspace isolation*: Isolate work/internal skills under `["company"]` to keep your personal `default` plane clean.
-   - **`Scenes` (What task topic it serves)**: Cross-machine topic tags (`coding`, `ops`, `design`, `research`) used strictly for on-demand discovery.
+     ```jsonc
+     // Desktop workstation (~/.config/ntn-skills/config.json): mounts shared + desktop-only ("pro") skills
+     { "profiles": ["default", "pro"], "exports": [{ "dir": "~/.agents/skills", "profiles": ["default", "pro"], "default_only": true, "mode": "symlink" }] }
+     // Headless worker / server: same Notion library, automatically skips "pro" & "company" skills
+     { "profiles": ["default"], "exports": [{ "dir": "~/.agents/skills", "profiles": ["default"], "default_only": true, "mode": "symlink" }] }
+     ```
+   - **`Scenes` (Catalog sharding, scoped projection & MCP sandboxing)**:
+     - *Physical `skill-catalog` sharding*: Splits `discoverable` skills into per-scene files (`skill-catalog/references/<scene>.md`; untagged entries fall back to `references/general.md`) so second-hop reads stay compact.
+     - *High-leverage curation*: Tag your **`discoverable`** skills into **5–8 coarse buckets** (`coding`, `ops`, `design`, `research`, `automation`) so `general.md` doesn't bloat—there is no need to tag hundreds of `manual` long-tail skills.
+     - *Scoped exports & MCP hard boundaries*: Setting `scenes` on an export target (`export --to <dir> --scene mobile` or `exports[i].scenes`) promotes matching `always` **and** `discoverable` skills into that folder; passing `ntn-skills mcp --scenes ops,coding` enforces a server-side allowlist on both `skill_find` and `skill_load`.
 2. **Zero-Fork Upstream Customization (3 Tiers)**
    - **Tier ① Lock routing boundaries (`Custom Description`)**: Upstream skills often ship overly broad *"MUST USE"* descriptions that collide on a shared plane. Setting `Custom Description = true` (or `ntn-skills set <name> --description "..."`) keeps your tailored routing description intact across `upstream apply` updates while continuing to track upstream `SKILL.md` body changes.
    - **Tier ② Declarative materialization hooks (`Local Patch`)**: Adapt upstream `SKILL.md` content during local materialization without setting `Custom Main = true` (included in `effectiveRev`):
@@ -187,7 +199,7 @@ Notion owns **logical intent**, while each machine's `~/.config/ntn-skills/confi
 4. **Pausing vs. Soft Archiving (`Enabled` vs. `Status = retired`)**
    - Uncheck `Enabled` to pause temporarily; run `ntn-skills rm <name>` (`Enabled = false`, `Visibility = manual`, `Status = retired`) to soft-archive obsolete skills—withdrawing local links across all machines while keeping active views clean (`init` automatically filters the default view by `Status != retired` and creates a separate `Retired` view).
    - **Removing unwanted skills from an upstream Git source (keep the tombstone—do NOT delete the Notion row)**: When a tracked upstream repository includes skills you don't want, retire them via `ntn-skills rm <name>` while keeping `Origin` intact. That `retired` row acts as a permanent tombstone so `ntn-skills upstream apply` and `ntn-skills source sync` never re-download them on future commits (pass `--include-retired` to `source sync` or `ntn-skills set <name> --enable` if you ever want to restore one in place). Moving the Notion page to Trash erases its `Origin` tombstone and can cause future upstream force-pushes or `source sync` runs to re-import it.
-   - **Optional one-click `Retire` button in Notion UI**: Because Notion's REST API treats `Button` properties as read-only, `init` cannot create them via API—but you can add a `Button` property (e.g. `Retire`) in your `Skills` table configured with `Edit property`: `Enabled -> Unchecked`, `Visibility -> manual`, `Status -> retired` for one-click web retirement without touching Trash.
+   - **Optional one-click `Retire` / `Restore` buttons in Notion UI**: Because Notion's REST API treats `Button` properties as read-only, `init` cannot create them via API—but you can add a `Retire` button (`Enabled -> Unchecked`, `Visibility -> manual`, `Status -> retired`, shown in active views) and a companion `Restore` button (`Enabled -> Checked`, `Status -> active`, shown only in the `Retired` view) for safe one-click lifecycle toggles without touching Trash.
 
 ---
 
