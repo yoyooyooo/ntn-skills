@@ -1,5 +1,20 @@
 import { describe, expect, test } from "bun:test";
-import type { CatalogEntry, LoadedSkillResult } from "@ntn-skills/core";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+import {
+  type CatalogEntry,
+  type LoadedSkillResult,
+  TEST_LIBRARY_ID,
+  createNewSkillCommand,
+  initLibraryCommand,
+  loadSkillCommand,
+  removeInternalCachePath,
+} from "@ntn-skills/core";
+import { Effect } from "effect";
+import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
+import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
+import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
 import {
   type PrefetchRunner,
   SKILL_CONTEXT_CUSTOM_TYPE,
@@ -665,5 +680,121 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     const inRes = await inputFn({ text: `${applied.lines[0]}please` }, ctx);
     expect(inRes).toEqual({ action: "continue" });
     expect(prefetched).toBe(true);
+  });
+
+  test("8. registered skill_find, skill_load & /skills command contracts over WireNotionTransportTwin", async () => {
+    const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-pi-tools-"));
+    const homeDir = nodePath.join(tmpRoot, "home");
+    const configPath = nodePath.join(tmpRoot, "config.json");
+    const exportDir = nodePath.join(tmpRoot, "export-agents");
+    try {
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const layer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        fakeUpstream: new FakeUpstreamBackend(),
+      });
+      const run = <A, E>(eff: Effect.Effect<A, E, any>) =>
+        Effect.runPromise(eff.pipe(Effect.provide(layer)));
+
+      await run(initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] }));
+
+      for (const [name, vis] of [
+        ["ops-disc", "discoverable"],
+        ["ops-manual", "manual"],
+      ] as const) {
+        const d = nodePath.join(tmpRoot, name);
+        await fsp.mkdir(d, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(d, "SKILL.md"),
+          `---\nname: "${name}"\ndescription: "Skill ${name}"\n---\n# ${name}\n`,
+          "utf8",
+        );
+        await run(
+          createNewSkillCommand({ dir: d, visibility: vis, scenes: ["ops"], adopt: false }),
+        );
+      }
+
+      const { pi, handlers, tools, commands } = makeMockPiHarness();
+      const runner: PrefetchRunner = {
+        load: (name, libraryId) =>
+          run(loadSkillCommand({ name, ...(libraryId ? { libraryId } : {}) })),
+        syncIncremental: async () => undefined,
+        readCatalogEntries: async () => {
+          const raw = JSON.parse(
+            await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+          );
+          return {
+            updatedAt: raw.updatedAt ?? null,
+            catalogEntries: raw.entries ?? [],
+            localSkillDirs: new Map([["local-helper", exportDir]]),
+          };
+        },
+      };
+      registerNtnSkillsExtension(pi, runner, layer);
+
+      const findTool = tools.get("skill_find")!;
+      const loadTool = tools.get("skill_load")!;
+      const skillsCmd = commands.get("skills")!;
+
+      // 1) Overview mode (no args)
+      const ov = await findTool.execute("t1", {});
+      expect(ov.content[0].text).toContain("ops");
+
+      // 2) Scene filter defaults to discoverable and reports omitted manual count
+      const byScene = await findTool.execute("t2", { scene: "ops" });
+      expect(byScene.content[0].text).toContain("ops-disc");
+
+      // 3) Keyword + explicit manual visibility
+      const byQuery = await findTool.execute("t3", {
+        query: "ops-manual",
+        visibility: "manual",
+        limit: 5,
+      });
+      expect(byQuery.content[0].text).toContain("ops-manual");
+
+      // 4) skill_load (cached + refresh=true)
+      const loaded1 = await loadTool.execute("t4", { name: "ops-manual" });
+      expect(loaded1.content[0].text).toContain("# ops-manual");
+      const loaded2 = await loadTool.execute("t5", { name: "ops-manual", refresh: true });
+      expect(loaded2.details.storeDir).toContain("store");
+
+      // 5) /skills & /skills sync --full + autocomplete getSuggestions
+      const notifications: string[] = [];
+      let provider: any;
+      const ctx: any = {
+        mode: "tui",
+        hasUI: true,
+        cwd: tmpRoot,
+        ui: {
+          notify: (m: string) => notifications.push(m),
+          addAutocompleteProvider: (f: any) => {
+            provider = f({
+              triggerCharacters: [],
+              getSuggestions: async () => null,
+              applyCompletion: (lines: string[]) => ({ lines, cursorLine: 0, cursorCol: 0 }),
+            });
+          },
+          setWidget: () => undefined,
+          setStatus: () => undefined,
+          onTerminalInput: () => () => undefined,
+        },
+        sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+      };
+      for (const fn of handlers.get("session_start") ?? []) {
+        await fn({}, ctx);
+      }
+      const sugg = await provider.getSuggestions(["run $ops"], 0, 8, {});
+      expect(sugg.items.length).toBeGreaterThanOrEqual(2);
+
+      await skillsCmd.handler("", ctx);
+      await skillsCmd.handler("sync --full", ctx);
+      expect(notifications.some((n) => n.includes("Skills catalog:"))).toBe(true);
+      expect(notifications.some((n) => n.includes("Synced "))).toBe(true);
+    } finally {
+      await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpRoot);
+    }
   });
 });

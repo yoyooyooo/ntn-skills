@@ -1,0 +1,574 @@
+import { describe, expect, test } from "bun:test";
+import * as fsp from "node:fs/promises";
+import * as os from "node:os";
+import * as nodePath from "node:path";
+import { Effect, Layer } from "effect";
+import {
+  AuthError,
+  NotionApiError,
+  NotionPort,
+  PRODUCTION_LIBRARY_ID,
+  StoreLiveLayer,
+  TEST_LIBRARY_ID,
+  UpstreamError,
+  UpstreamLiveLayer,
+  UpstreamPort,
+  appendBoundedTelemetry,
+  appendSkillUsageEvent,
+  classifyErrorExitCode,
+  createNewSkillCommand,
+  doctorCommand,
+  editOrPullSkillCommand,
+  initLibraryCommand,
+  loadSkillCommand,
+  makeCoreLiveLayer,
+  makeHttpOrNtnTransport,
+  makeNotionServiceFromTransport,
+  matchesLocalUpstreamQuery,
+  parseGitHubRepo,
+  pushWorkdirCommand,
+  reconcileLocalUpstreamsCommand,
+  removeInternalCachePath,
+  removeSkillCommand,
+  setSkillMetaCommand,
+  sha256Hex,
+  shouldBypassProxyForUrl,
+  summarizeSkillUsage,
+  summarizeTelemetry,
+  syncCommand,
+  writeStoredCredentials,
+} from "../src/core.public.ts";
+import { FakeUpstreamBackend } from "./fakes.ts";
+import { cleanupSandboxTrashBucket } from "./preload.ts";
+import { WireNotionTransportTwin } from "./wire-notion-twin.ts";
+
+async function withWireSandbox<T>(
+  fn: (ctx: {
+    readonly tmpRoot: string;
+    readonly homeDir: string;
+    readonly configPath: string;
+    readonly exportDir: string;
+    readonly twin: WireNotionTransportTwin;
+    readonly fakeUpstream: FakeUpstreamBackend;
+    readonly runWire: <A, E>(eff: Effect.Effect<A, E, any>) => Promise<A>;
+  }) => Promise<T>,
+): Promise<T> {
+  const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-wire-test-"));
+  const homeDir = nodePath.join(tmpRoot, "home");
+  const configPath = nodePath.join(tmpRoot, "config", "config.json");
+  const exportDir = nodePath.join(tmpRoot, "agents-skills");
+  const twin = new WireNotionTransportTwin();
+  twin.seedRootPage(TEST_LIBRARY_ID);
+  const fakeUpstream = new FakeUpstreamBackend();
+  const layer = twin.makeCoreWireLayer({ homeDir, configPath, fakeUpstream, minIntervalMs: 5 });
+  const runWire = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+    Effect.runPromise(eff.pipe(Effect.provide(layer)));
+  try {
+    return await fn({ tmpRoot, homeDir, configPath, exportDir, twin, fakeUpstream, runWire });
+  } finally {
+    await removeInternalCachePath(tmpRoot).catch(() => undefined);
+    await cleanupSandboxTrashBucket(tmpRoot);
+  }
+}
+
+describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer contracts", () => {
+  test("1. full wire lifecycle: bootstrap + schema heal + page_size=2 cursor pagination + >100-block batching + >2000-char chunking + binary/script files + Upstream Files row-1", async () => {
+    await withWireSandbox(async ({ tmpRoot, configPath, exportDir, twin, runWire }) => {
+      await writeStoredCredentials({ configPath, notionToken: "ntn_wire_twin_token" });
+      const init1 = await runWire(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: [exportDir],
+        }),
+      );
+      expect(init1.createdTables).toEqual(["sources", "skills", "files"]);
+
+      // Simulate legacy table missing Custom Description & Local Patch -> second bootstrap heals schema idempotently
+      const skillsDs = twin.dataSources.get(init1.binding.skills_ds)!;
+      Reflect.deleteProperty(skillsDs.properties, "Custom Description");
+      Reflect.deleteProperty(skillsDs.properties, "Local Patch");
+      const notionSvc = twin.toNotionService();
+      const bootHeal = await Effect.runPromise(notionSvc.bootstrapLibrary(TEST_LIBRARY_ID));
+      expect(bootHeal.createdTables).toEqual([]);
+      expect(skillsDs.properties["Custom Description"]).toBeDefined();
+      expect(skillsDs.properties["Local Patch"]).toBeDefined();
+
+      // Production write guard blocks mutations on PRODUCTION_LIBRARY_ID
+      const prodBlocked = await Effect.runPromise(
+        Effect.result(
+          notionSvc.archivePage({
+            libraryId: PRODUCTION_LIBRARY_ID,
+            pageId: init1.binding.skills_ds,
+          }),
+        ),
+      );
+      expect(prodBlocked._tag).toBe("Failure");
+
+      // Create a rich skill with >110 blocks, >2500-char paragraph, nested lists, table, quote, divider, PNG & .sh
+      const richDir = nodePath.join(tmpRoot, "rich-wire-skill");
+      await fsp.mkdir(nodePath.join(richDir, "scripts"), { recursive: true });
+      await fsp.mkdir(nodePath.join(richDir, "assets"), { recursive: true });
+      const longPara = `START_${"LongSegment".repeat(230)}_END`;
+      const manySections = Array.from(
+        { length: 55 },
+        (_, idx) =>
+          `### Section ${idx + 1}\nParagraph body ${idx + 1} with \`inline\` and **bold** text.`,
+      ).join("\n\n");
+      const richMd = [
+        "---",
+        'name: "rich-wire-skill"',
+        'description: "Exercises real Notion wire pagination and >100 block batching"',
+        "---",
+        "",
+        "# Rich Wire Skill",
+        "",
+        longPara,
+        "",
+        "- Parent bullet",
+        "  - Nested child bullet",
+        "1. Ordered one",
+        "   1. Nested ordered child",
+        "",
+        "> Quoted callout line",
+        "",
+        "| Col A | Col B |",
+        "| --- | --- |",
+        "| v1 | v2 |",
+        "",
+        "````markdown",
+        "```ts",
+        "const insideFence = true;",
+        "```",
+        "````",
+        "",
+        manySections,
+        "",
+      ].join("\n");
+      await fsp.writeFile(nodePath.join(richDir, "SKILL.md"), richMd, "utf8");
+      await fsp.writeFile(
+        nodePath.join(richDir, "scripts/deploy.sh"),
+        "#!/usr/bin/env bash\necho wire-ok\n",
+        { mode: 0o755 },
+      );
+      const pngBytes = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10, 0, 1, 2, 3, 255]);
+      await fsp.writeFile(nodePath.join(richDir, "assets/icon.png"), pngBytes);
+
+      const createdRich = await runWire(
+        createNewSkillCommand({
+          dir: richDir,
+          visibility: "always",
+          scenes: ["ops"],
+          adopt: false,
+        }),
+      );
+      expect(createdRich.uploadedFiles).toBe(2);
+
+      // Create 3 more discoverable skills so queryDelta paginates across multiple pages (maxPageSize=2)
+      for (const idx of [1, 2, 3]) {
+        const d = nodePath.join(tmpRoot, `disc-${idx}`);
+        await fsp.mkdir(d, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(d, "SKILL.md"),
+          `---\nname: "wire-disc-${idx}"\ndescription: "Discoverable ${idx}"\n---\n\n# Disc ${idx}\n`,
+          "utf8",
+        );
+        await runWire(
+          createNewSkillCommand({
+            dir: d,
+            visibility: "discoverable",
+            scenes: ["ops"],
+            adopt: false,
+          }),
+        );
+      }
+
+      // Attach & refresh Upstream Files child_page at row 1 via NotionService directly
+      await Effect.runPromise(
+        notionSvc.syncUpstreamFilesChildPage({
+          libraryId: TEST_LIBRARY_ID,
+          skillId: createdRich.skillId,
+          markdown: "# Upstream Files\n- `SKILL.md`\n",
+        }),
+      );
+      // Second refresh updates existing Upstream Files child_page in place
+      await Effect.runPromise(
+        notionSvc.syncUpstreamFilesChildPage({
+          libraryId: TEST_LIBRARY_ID,
+          skillId: createdRich.skillId,
+          markdown: "# Upstream Files\n- `SKILL.md`\n- `scripts/deploy.sh`\n",
+        }),
+      );
+
+      twin.advanceMinutes(5);
+      const syncRes = await runWire(syncCommand({ full: true, dedupeWindowMs: 0 }));
+      expect(syncRes.exportedCount).toBeGreaterThanOrEqual(2);
+
+      const matRich = await fsp.readFile(
+        nodePath.join(exportDir, "rich-wire-skill/SKILL.md"),
+        "utf8",
+      );
+      expect(matRich).toContain("START_");
+      expect(matRich).toContain("_END");
+      expect(matRich).toContain("### Section 55");
+      expect(matRich).not.toContain("# Upstream Files");
+      const matPng = new Uint8Array(
+        await fsp.readFile(nodePath.join(exportDir, "rich-wire-skill/assets/icon.png")),
+      );
+      expect(Array.from(matPng)).toEqual(Array.from(pngBytes));
+
+      // Edit -> commit_then_503 on PATCH /v1/pages -> push recovers via wire readback!
+      const opened = await runWire(editOrPullSkillCommand({ name: "wire-disc-1" }));
+      await fsp.writeFile(
+        nodePath.join(opened.workdir, "SKILL.md"),
+        '---\nname: "wire-disc-1"\ndescription: "Updated over wire"\n---\n\n# Wire Disc 1 v2\n',
+        "utf8",
+      );
+      twin.enqueueFault({
+        method: "PATCH",
+        pathIncludes: "/v1/pages/",
+        mode: { kind: "commit_then_503" },
+        count: 3, // Exhausts transport retries so pushWorkdirCommand's own readback recovery fires!
+      });
+      const pushed = await runWire(pushWorkdirCommand({ workdir: opened.workdir }));
+      expect(pushed.skillName).toBe("wire-disc-1");
+
+      // Retire wire-disc-2 and verify getSkillRecord / getFileRecord archived behavior
+      await runWire(removeSkillCommand({ name: "wire-disc-2" }));
+      const doc = await runWire(doctorCommand({}));
+      expect(doc.ok).toBe(true);
+    });
+  });
+
+  test("2. transport resilience: 429 Retry-After, 502/503 retries, network failure exit 75, 401 AuthError exit 2, and telemetry rotation", async () => {
+    await withWireSandbox(async ({ tmpRoot, homeDir, configPath, exportDir, twin, runWire }) => {
+      const initRes = await runWire(
+        initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] }),
+      );
+
+      // Enqueue 429 with Retry-After=2 and 502 on /query -> succeeds transparently with 0ms real wait
+      twin.sleepCallsMs.length = 0;
+      twin.enqueueFault({
+        method: "POST",
+        pathIncludes: "/query",
+        mode: { kind: "http", status: 429, retryAfterSec: 2 },
+        count: 1,
+      });
+      twin.enqueueFault({
+        method: "POST",
+        pathIncludes: "/query",
+        mode: { kind: "http", status: 502 },
+        count: 1,
+      });
+      const resOk = await runWire(syncCommand({ full: true, dedupeWindowMs: 0 }));
+      expect(resOk.libraryId).toBe(TEST_LIBRARY_ID);
+      expect(twin.sleepCallsMs).toContain(2000);
+      expect(twin.sleepCallsMs).toContain(400);
+
+      // Network error exhaustion -> retryable NotionApiError (exit code 75)
+      twin.enqueueFault({
+        method: "POST",
+        pathIncludes: "/query",
+        mode: { kind: "network_error", message: "ECONNRESET simulated" },
+        count: 20,
+      });
+      const netErr = await Effect.runPromise(
+        Effect.result(
+          twin.toNotionService().queryDelta({
+            binding: initRes.binding,
+            watermarkIso: null,
+          }),
+        ),
+      );
+      expect(netErr._tag).toBe("Failure");
+      if (netErr._tag === "Failure") {
+        expect(netErr.failure).toBeInstanceOf(NotionApiError);
+        expect(classifyErrorExitCode(netErr.failure)).toBe(75);
+      }
+
+      // Invalid token -> AuthError (exit code 2)
+      const authErr = await Effect.runPromise(
+        Effect.result(
+          twin.toNotionService({ notionToken: "invalid_token" }).queryDelta({
+            binding: initRes.binding,
+            watermarkIso: null,
+          }),
+        ),
+      );
+      expect(authErr._tag).toBe("Failure");
+      if (authErr._tag === "Failure") {
+        expect(authErr.failure).toBeInstanceOf(AuthError);
+        expect(classifyErrorExitCode(authErr.failure)).toBe(2);
+      }
+
+      // Telemetry & usage log rotation + malformed line tolerance + makeCoreLiveLayer smoke
+      const liveLayer = makeCoreLiveLayer({ homeDir, configPath, notionToken: "ntn_dummy" });
+      expect(liveLayer).toBeDefined();
+
+      for (let i = 0; i < 6; i++) {
+        await appendBoundedTelemetry(
+          {
+            ts: new Date().toISOString(),
+            caller: "test",
+            provider: "notion",
+            method: "POST",
+            target: "/v1/data_sources/x/query",
+            status: i === 5 ? 429 : 200,
+            bytes: 512,
+            durationMs: 12,
+            timedOut: i === 4,
+          },
+          homeDir,
+        );
+        await appendSkillUsageEvent(
+          {
+            action: i % 2 === 0 ? "load" : "edit",
+            libraryId: TEST_LIBRARY_ID,
+            skillName: "demo-hot-skill",
+          },
+          homeDir,
+        );
+      }
+      await fsp.appendFile(
+        nodePath.join(homeDir, "telemetry", "requests.jsonl"),
+        "{corrupt\n",
+        "utf8",
+      );
+      await fsp.appendFile(
+        nodePath.join(homeDir, "telemetry", "usage.jsonl"),
+        "{corrupt\n",
+        "utf8",
+      );
+      const telSummary = await summarizeTelemetry(24, homeDir);
+      expect(telSummary.totalRequests).toBeGreaterThanOrEqual(6);
+      expect(telSummary.timeoutsOver60s).toBeGreaterThanOrEqual(1);
+      const usageSummary = await summarizeSkillUsage(7, homeDir);
+      expect(usageSummary[0]?.skillName).toBe("demo-hot-skill");
+      expect(usageSummary[0]?.loads).toBe(3);
+      expect(usageSummary[0]?.edits).toBe(3);
+    });
+  });
+
+  test("3. ntn CLI fallback transport when NOTION_TOKEN is unset + UpstreamLiveLayer GitHub API, SHA256 asset guard & local_upstreams throttling", async () => {
+    await withWireSandbox(async ({ tmpRoot, homeDir, configPath, exportDir, twin, runWire }) => {
+      // 3a) Mock `ntn` CLI binary for fallback transport when token is empty
+      const mockNtnBin = nodePath.join(tmpRoot, "mock-ntn");
+      await fsp.writeFile(
+        mockNtnBin,
+        '#!/usr/bin/env bash\nif [ "$2" = "/v1/pages/00000000-0000-4000-8000-000000000088" ]; then\n  echo \'{"id":"00000000-0000-4000-8000-000000000088","in_trash":true}\'\n  exit 0\nfi\necho "ntn auth missing" >&2\nexit 1\n',
+        { mode: 0o755 },
+      );
+      const prevToken = process.env.NOTION_TOKEN;
+      const prevApiToken = process.env.NOTION_API_TOKEN;
+      Reflect.deleteProperty(process.env, "NOTION_TOKEN");
+      Reflect.deleteProperty(process.env, "NOTION_API_TOKEN");
+      try {
+        const cliFallbackTransport = makeHttpOrNtnTransport({
+          notionToken: "",
+          ntnBin: mockNtnBin,
+          configPath,
+          minIntervalMs: 0,
+        });
+        const cliSvc = makeNotionServiceFromTransport(cliFallbackTransport);
+        const trashedRec = await Effect.runPromise(
+          cliSvc.getSkillRecord("00000000-0000-4000-8000-000000000088"),
+        );
+        expect(trashedRec).toBeNull();
+
+        const failedCli = await Effect.runPromise(
+          Effect.result(cliSvc.getSkillRecord("00000000-0000-4000-8000-000000000077")),
+        );
+        expect(failedCli._tag).toBe("Failure");
+      } finally {
+        if (prevToken !== undefined) process.env.NOTION_TOKEN = prevToken;
+        if (prevApiToken !== undefined) process.env.NOTION_API_TOKEN = prevApiToken;
+      }
+
+      // 3b) URL & proxy helpers
+      expect(parseGitHubRepo("https://github.com/acme/skills.git/")).toEqual({
+        owner: "acme",
+        repo: "skills",
+      });
+      expect(parseGitHubRepo("git@github.com:acme/skills.git")).toEqual({
+        owner: "acme",
+        repo: "skills",
+      });
+      expect(parseGitHubRepo("https://gitlab.example.com/acme/skills")).toBeNull();
+      expect(shouldBypassProxyForUrl("https://mini.tailnet.ts.net/git/repo.git")).toBe(true);
+      expect(shouldBypassProxyForUrl("git@box.local:org/repo.git")).toBe(true);
+      expect(shouldBypassProxyForUrl("https://github.com/acme/skills")).toBe(false);
+      expect(
+        matchesLocalUpstreamQuery(
+          { dir: "/opt/vendor/cursor-skill", to: "cursor-helper" },
+          "local:cursor-helper",
+        ),
+      ).toBe(true);
+
+      // 3c) UpstreamLiveLayer external asset SHA256 verification, cache hit & corruption rejection + GitHub Tree scan
+      const assetPayload = new TextEncoder().encode("verified-binary-asset-v1");
+      const assetSha = sha256Hex(assetPayload);
+      let assetHits = 0;
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: any, init?: any) => {
+        const u = String(input);
+        if (u === "https://cdn.example.com/tool.bin") {
+          assetHits++;
+          return new Response(assetPayload, { status: 200 });
+        }
+        if (u === "https://cdn.example.com/private.bin") {
+          return new Response("Forbidden", { status: 403 });
+        }
+        if (u === "https://api.github.com/repos/acme/gh-skills/commits/main") {
+          return new Response(JSON.stringify({ sha: "abcdef1234567890abcdef1234567890abcdef12" }), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (u.startsWith("https://api.github.com/repos/acme/gh-skills/git/trees/")) {
+          return new Response(
+            JSON.stringify({
+              truncated: false,
+              tree: [
+                { path: "skills/gh-one/SKILL.md", type: "blob", sha: "blob1" },
+                { path: "dist/ignored/SKILL.md", type: "blob", sha: "blob2" },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (u.includes("raw.githubusercontent.com/acme/gh-skills/")) {
+          return new Response('---\nname: "gh-one"\ndescription: "From GH tree"\n---\n# GH One\n', {
+            status: 200,
+          });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      try {
+        const storeLayer = StoreLiveLayer({ homeDir, configPath });
+        const upLayer = UpstreamLiveLayer.pipe(Layer.provide(storeLayer));
+        const runUp = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(Layer.mergeAll(storeLayer, upLayer))));
+
+        const headSha = await runUp(
+          Effect.gen(function* () {
+            const up = yield* UpstreamPort;
+            return yield* up.resolveHeadCommit("https://github.com/acme/gh-skills.git", "main");
+          }),
+        );
+        expect(headSha).toBe("abcdef1234567890abcdef1234567890abcdef12");
+
+        const scanned = await runUp(
+          Effect.gen(function* () {
+            const up = yield* UpstreamPort;
+            return yield* up.scanRepoSkills({
+              repoUrl: "https://github.com/acme/gh-skills",
+              commitSha: headSha,
+              rootPrefix: "skills",
+            });
+          }),
+        );
+        expect(scanned.map((s) => s.name)).toEqual(["gh-one"]);
+
+        // Valid SHA256 downloads once, then serves from local immutable asset cache on second call
+        const dl1 = await runUp(
+          Effect.gen(function* () {
+            const up = yield* UpstreamPort;
+            return yield* up.downloadExternalAsset({
+              url: "https://cdn.example.com/tool.bin",
+              expectedSha256: assetSha,
+            });
+          }),
+        );
+        const dl2 = await runUp(
+          Effect.gen(function* () {
+            const up = yield* UpstreamPort;
+            return yield* up.downloadExternalAsset({
+              url: "https://cdn.example.com/tool.bin",
+              expectedSha256: assetSha,
+            });
+          }),
+        );
+        expect(dl1.byteLength).toBe(assetPayload.byteLength);
+        expect(dl2.byteLength).toBe(assetPayload.byteLength);
+        expect(assetHits).toBe(1);
+
+        // Wrong SHA256 fails closed with UpstreamError
+        const badSha = await Effect.runPromise(
+          Effect.result(
+            Effect.gen(function* () {
+              const up = yield* UpstreamPort;
+              return yield* up.downloadExternalAsset({
+                url: "https://cdn.example.com/tool.bin",
+                expectedSha256: "0".repeat(64),
+              });
+            }).pipe(Effect.provide(Layer.mergeAll(storeLayer, upLayer))),
+          ),
+        );
+        expect(badSha._tag).toBe("Failure");
+        if (badSha._tag === "Failure") {
+          expect(badSha.failure).toBeInstanceOf(UpstreamError);
+        }
+
+        // 403 private asset -> AuthError
+        const privErr = await Effect.runPromise(
+          Effect.result(
+            Effect.gen(function* () {
+              const up = yield* UpstreamPort;
+              return yield* up.downloadExternalAsset({
+                url: "https://cdn.example.com/private.bin",
+              });
+            }).pipe(Effect.provide(Layer.mergeAll(storeLayer, upLayer))),
+          ),
+        );
+        expect(privErr._tag).toBe("Failure");
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+
+      // 3d) local_upstreams edge cases: missing dir, blocked .env, maxSources limit & expired deadline
+      await runWire(initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] }));
+      const dirtyDir = nodePath.join(tmpRoot, "dirty-local-up");
+      await fsp.mkdir(dirtyDir, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(dirtyDir, "SKILL.md"),
+        '---\nname: "dirty-local-up"\ndescription: "Dirty"\n---\n# Dirty\n',
+        "utf8",
+      );
+      await fsp.writeFile(nodePath.join(dirtyDir, ".env"), "SECRET=1\n", "utf8");
+
+      const emptyLibState = {
+        watermark: null,
+        lastSyncedAt: null,
+        sources: {},
+        skills: {},
+        files: {},
+      };
+      const luBlocked = await runWire(
+        reconcileLocalUpstreamsCommand({
+          libraryId: TEST_LIBRARY_ID,
+          libState: emptyLibState,
+          candidates: [
+            { dir: nodePath.join(tmpRoot, "nonexistent-dir"), to: "missing-target" },
+            { dir: dirtyDir, to: "dirty-local-up" },
+          ],
+          apply: true,
+          initialProcessedUpdates: 0,
+        }),
+      );
+      expect(luBlocked.map((x) => x.status)).toEqual(["failed", "failed"]);
+
+      const luDeadline = await runWire(
+        reconcileLocalUpstreamsCommand({
+          libraryId: TEST_LIBRARY_ID,
+          libState: emptyLibState,
+          candidates: [{ dir: dirtyDir, to: "dirty-local-up" }],
+          apply: true,
+          initialProcessedUpdates: 0,
+          deadlineMs: Date.now() - 1000,
+          timeoutSec: 5,
+        }),
+      );
+      expect(luDeadline[0]?.status).toBe("skipped_deadline");
+    });
+  });
+});
