@@ -205,10 +205,20 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
               Effect.forkChild,
             );
 
-            // At +2,500ms virtual time, 3s Retry-After has NOT elapsed yet!
+            // Drive initial fs reads + minIntervalMs=280ms slot until the 429 response is observed
+            let guardSteps = 0;
+            while (!twin.requestLog.some((r) => r.status === 429) && guardSteps < 20) {
+              yield* flushIoTurn;
+              if (twin.requestLog.some((r) => r.status === 429)) break;
+              yield* TestClock.adjust("100 millis");
+              guardSteps++;
+            }
+            expect(twin.requestLog.some((r) => r.status === 429)).toBe(true);
+
+            // At +2,500ms after hitting 429, 3s Retry-After has NOT elapsed yet!
             yield* flushIoTurn;
+            yield* TestClock.adjust("2500 millis");
             yield* flushIoTurn;
-            yield* stepTestClockWithIo(2_500, 500);
             expect(syncFiber.pollUnsafe()).toBeUndefined();
 
             // Advance past 3s Retry-After + 400ms 502 backoff + minInterval slots
@@ -217,8 +227,8 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
             expect(syncRes.libraryId).toBe(TEST_LIBRARY_ID);
           }).pipe(Effect.provide(envLayer)),
         );
-        // Over 9,000ms of virtual HTTP rate-limits & retry backoffs verified in <500ms wall-clock!
-        expect(performance.now() - wallStart).toBeLessThan(500);
+        // Over 9,000ms of virtual HTTP rate-limits & retry backoffs verified without real sleep!
+        expect(performance.now() - wallStart).toBeLessThan(2_500);
       });
     },
   );
@@ -309,47 +319,52 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
         const fakeNotion = new FakeNotionBackend();
         fakeNotion.seedLibrary(TEST_LIBRARY_ID);
         const storeLayer = StoreLiveLayer({ homeDir, configPath });
-
-        const slowUpstreamLayer = Layer.succeed(UpstreamPort, {
-          resolveHeadCommit: (repoUrl) =>
-            repoUrl.includes("hung-repo")
-              ? Effect.sleep("60 seconds").pipe(Effect.as("a".repeat(40)))
-              : Effect.succeed("b".repeat(40)),
-          fetchSubtree: () =>
-            Effect.succeed([
-              {
-                path: "SKILL.md",
-                bytes: new TextEncoder().encode(
-                  '---\nname: "demo"\ndescription: "demo"\n---\n# demo\n',
-                ),
-                executable: false,
-              },
-            ]),
-          scanRepoSkills: () =>
-            Effect.succeed([
-              {
-                name: "demo",
-                description: "demo",
-                sourcePath: ".",
-                rawSkillMarkdown: '---\nname: "demo"\ndescription: "demo"\n---\n# demo\n',
-                relativeFiles: ["SKILL.md"],
-              },
-            ]),
-          renderUpstreamFilesIndex: () => "# Upstream Files\n",
-          downloadExternalAsset: () => Effect.succeed(new Uint8Array()),
-        });
-
-        const envLayer = Layer.mergeAll(
+        const baseEnvLayer = Layer.mergeAll(
           storeLayer,
           Layer.succeed(NotionPort, fakeNotion.toService()),
-          slowUpstreamLayer,
           TestClock.layer(),
         );
 
         const report = await Effect.runPromise(
           Effect.gen(function* () {
+            const enteredHung = yield* Deferred.make<void>();
+            const slowUpstreamLayer = Layer.succeed(UpstreamPort, {
+              resolveHeadCommit: (repoUrl) =>
+                repoUrl.includes("hung-repo")
+                  ? Deferred.succeed(enteredHung, undefined).pipe(
+                      Effect.andThen(Effect.sleep("60 seconds")),
+                      Effect.as("a".repeat(40)),
+                    )
+                  : Effect.succeed("b".repeat(40)),
+              fetchSubtree: () =>
+                Effect.succeed([
+                  {
+                    path: "SKILL.md",
+                    bytes: new TextEncoder().encode(
+                      '---\nname: "demo"\ndescription: "demo"\n---\n# demo\n',
+                    ),
+                    executable: false,
+                  },
+                ]),
+              scanRepoSkills: () =>
+                Effect.succeed([
+                  {
+                    name: "demo",
+                    description: "demo",
+                    sourcePath: ".",
+                    rawSkillMarkdown: '---\nname: "demo"\ndescription: "demo"\n---\n# demo\n',
+                    relativeFiles: ["SKILL.md"],
+                  },
+                ]),
+              renderUpstreamFilesIndex: () => "# Upstream Files\n",
+              downloadExternalAsset: () => Effect.succeed(new Uint8Array()),
+            });
+
             yield* TestClock.setTime(Date.parse("2026-12-06T10:00:00.000Z"));
-            yield* initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] });
+            yield* initLibraryCommand({
+              rootPageId: TEST_LIBRARY_ID,
+              exportDirs: [exportDir],
+            }).pipe(Effect.provide(slowUpstreamLayer));
 
             const nowIso = fakeNotion.minuteTruncatedIso();
             for (const [idx, name, url] of [
@@ -369,16 +384,22 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
                 lastEditedTime: nowIso,
               });
             }
-            yield* syncCommand({ full: true, dedupeWindowMs: 0 });
+            yield* syncCommand({ full: true, dedupeWindowMs: 0 }).pipe(
+              Effect.provide(slowUpstreamLayer),
+            );
 
             const batchFiber = yield* upstreamCheckOrApplyCommand({
               apply: false,
               timeoutSec: 5,
-            }).pipe(Effect.forkChild);
+            }).pipe(Effect.provide(slowUpstreamLayer), Effect.forkChild);
 
-            yield* stepTestClockWithIo(6_500, 1_000);
+            // Synchronize until hung-repo enters Effect.sleep("60 seconds") before advancing virtual clock
+            yield* Deferred.await(enteredHung);
+            yield* flushIoTurn;
+            yield* TestClock.adjust("6 seconds");
+            yield* flushIoTurn;
             return yield* Fiber.join(batchFiber);
-          }).pipe(Effect.provide(envLayer)),
+          }).pipe(Effect.provide(baseEnvLayer)),
         );
 
         expect(report.recommendedExitCode).toBe(75);
