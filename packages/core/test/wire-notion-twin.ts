@@ -9,6 +9,7 @@ import {
   normalizeUuid,
 } from "../src/core.public.ts";
 import type { FakeUpstreamBackend } from "./fakes.ts";
+import { AutoAdvanceClock } from "./test-clock.ts";
 
 export interface WireFaultRule {
   readonly method?: string;
@@ -59,11 +60,22 @@ function plainFromRichText(arr: any): string {
  */
 export class WireNotionTransportTwin {
   private seq = 1;
-  public clockMs = Date.parse("2026-12-06T08:00:00.000Z");
+  public readonly clock = new AutoAdvanceClock(Date.now());
   public maxPageSize = 2; // Forces multi-page cursor pagination across queries & block lists!
   public requestLog: Array<{ method: string; path: string; status: number }> = [];
-  public sleepCallsMs: number[] = [];
   public faults: WireFaultRule[] = [];
+
+  public get clockMs(): number {
+    return this.clock.currentMs;
+  }
+
+  public set clockMs(val: number) {
+    this.clock.currentMs = val;
+  }
+
+  public get sleepCallsMs(): number[] {
+    return this.clock.sleepCallsMs;
+  }
 
   public readonly pages = new Map<string, StoredPage>();
   public readonly blocksById = new Map<string, StoredBlock>();
@@ -90,7 +102,7 @@ export class WireNotionTransportTwin {
   }
 
   public advanceMinutes(mins: number): void {
-    this.clockMs += mins * 60_000;
+    this.clock.advanceMinutes(mins);
   }
 
   public seedRootPage(pageId: string): void {
@@ -116,10 +128,6 @@ export class WireNotionTransportTwin {
   public enqueueFault(rule: Omit<WireFaultRule, "remaining"> & { count?: number }): void {
     this.faults.push({ ...rule, remaining: rule.count ?? 1 });
   }
-
-  public readonly sleepImpl = async (ms: number): Promise<void> => {
-    this.sleepCallsMs.push(ms);
-  };
 
   public readonly fetchImpl: typeof fetch = async (input, init) => {
     const urlStr =
@@ -641,12 +649,15 @@ export class WireNotionTransportTwin {
   public toNotionService(options?: {
     readonly notionToken?: string;
     readonly minIntervalMs?: number;
+    readonly homeDir?: string;
+    readonly configPath?: string;
   }) {
     const transport = makeHttpOrNtnTransport({
       notionToken: options?.notionToken ?? "ntn_wire_twin_token",
       minIntervalMs: options?.minIntervalMs ?? 0,
       fetchImpl: this.fetchImpl,
-      sleepImpl: this.sleepImpl,
+      ...(options?.homeDir ? { homeDir: options.homeDir } : {}),
+      ...(options?.configPath ? { configPath: options.configPath } : {}),
     });
     return makeNotionServiceFromTransport(transport);
   }
@@ -657,19 +668,23 @@ export class WireNotionTransportTwin {
     readonly fakeUpstream: FakeUpstreamBackend;
     readonly notionToken?: string;
     readonly minIntervalMs?: number;
+    readonly useExternalClock?: boolean;
   }): Layer.Layer<NotionPort | StorePort | UpstreamPort> {
     const storeLayer = StoreLiveLayer({ homeDir: args.homeDir, configPath: args.configPath });
     const upstreamLayer = args.fakeUpstream.toLayer().pipe(Layer.provide(storeLayer));
-    return Layer.mergeAll(
+    const base = Layer.mergeAll(
       storeLayer,
       Layer.succeed(
         NotionPort,
         this.toNotionService({
+          homeDir: args.homeDir,
+          configPath: args.configPath,
           ...(args.notionToken !== undefined ? { notionToken: args.notionToken } : {}),
           ...(args.minIntervalMs !== undefined ? { minIntervalMs: args.minIntervalMs } : {}),
         }),
       ),
       upstreamLayer,
     );
+    return args.useExternalClock ? base : base.pipe(Layer.provideMerge(this.clock.toLayer()));
   }
 }

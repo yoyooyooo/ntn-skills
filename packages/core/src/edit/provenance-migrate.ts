@@ -74,7 +74,7 @@ function runGitCmd(
           GIT_TERMINAL_PROMPT: "0",
         }
       : { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-    const child = spawn("git", [...args], {
+    const child = spawn("git", ["-c", "gc.auto=0", ...args], {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -809,18 +809,140 @@ export interface MigrateSkillsReport {
   readonly items: ReadonlyArray<MigrateSkillItemResult>;
 }
 
+interface FastGitRepoInspection {
+  readonly gitRoot: string;
+  readonly gitDir: string;
+  readonly originUrl: string;
+  readonly branch: string;
+  readonly hasUpstream: boolean;
+}
+
+function parseGitConfigIni(
+  raw: string,
+  branch: string,
+): { originUrl: string; hasUpstream: boolean } {
+  let section = "";
+  let originUrl = "";
+  let branchRemote = "";
+  let branchMerge = "";
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#") || line.startsWith(";")) continue;
+    if (line.startsWith("[") && line.endsWith("]")) {
+      section = line.slice(1, -1).trim();
+      continue;
+    }
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim().toLowerCase();
+    const val = line.slice(eq + 1).trim();
+    if (section === 'remote "origin"' && key === "url") {
+      originUrl = val;
+    } else if (branch && section === `branch "${branch}"`) {
+      if (key === "remote") branchRemote = val;
+      if (key === "merge") branchMerge = val;
+    }
+  }
+  return { originUrl, hasUpstream: Boolean(branchRemote && branchMerge) };
+}
+
+async function inspectGitRepoFast(dir: string): Promise<FastGitRepoInspection | null> {
+  const candidateRoot = nodePath.resolve(dir);
+  const dotGitDir = nodePath.join(candidateRoot, ".git");
+  const cfgStat = await fsp.stat(nodePath.join(dotGitDir, "config")).catch(() => null);
+  if (cfgStat?.isFile()) {
+    const [cfgRaw, headRaw] = await Promise.all([
+      fsp.readFile(nodePath.join(dotGitDir, "config"), "utf8").catch(() => ""),
+      fsp.readFile(nodePath.join(dotGitDir, "HEAD"), "utf8").catch(() => ""),
+    ]);
+    const refMatch = headRaw.trim().match(/^ref:\s*refs\/heads\/(.+)$/);
+    const branch = refMatch?.[1]?.trim() || "HEAD";
+    const parsed = parseGitConfigIni(cfgRaw, branch === "HEAD" ? "" : branch);
+    return {
+      gitRoot: candidateRoot,
+      gitDir: dotGitDir,
+      originUrl: parsed.originUrl,
+      branch,
+      hasUpstream: parsed.hasUpstream,
+    };
+  }
+
+  const rev = await runGitCmd(
+    ["rev-parse", "--show-toplevel", "--git-common-dir", "--abbrev-ref", "HEAD"],
+    candidateRoot,
+    true,
+  );
+  if (rev.code !== 0) return null;
+  const lines = rev.stdout.trim().split(/\r?\n/);
+  if (lines.length < 3 || !lines[0]) return null;
+  const gitRoot = nodePath.resolve(lines[0]);
+  const gitDir = nodePath.resolve(candidateRoot, lines[1]!);
+  const branch = lines[2]!.trim() || "HEAD";
+  const cfgRaw = await fsp.readFile(nodePath.join(gitDir, "config"), "utf8").catch(() => "");
+  const parsed = parseGitConfigIni(cfgRaw, branch === "HEAD" ? "" : branch);
+  return {
+    gitRoot,
+    gitDir,
+    originUrl: parsed.originUrl,
+    branch,
+    hasUpstream: parsed.hasUpstream,
+  };
+}
+
+async function readGitHeadShaFast(gitDir: string, cwd: string): Promise<string | null> {
+  const headRaw = (
+    await fsp.readFile(nodePath.join(gitDir, "HEAD"), "utf8").catch(() => "")
+  ).trim();
+  if (/^[0-9a-f]{40}$/i.test(headRaw)) return headRaw.toLowerCase();
+  const refMatch = headRaw.match(/^ref:\s*(.+)$/);
+  if (refMatch?.[1]) {
+    const loose = (
+      await fsp.readFile(nodePath.join(gitDir, refMatch[1].trim()), "utf8").catch(() => "")
+    ).trim();
+    if (/^[0-9a-f]{40}$/i.test(loose)) return loose.toLowerCase();
+  }
+  const headRes = await runGitCmd(["rev-parse", "HEAD"], cwd, true);
+  return headRes.code === 0 && headRes.stdout.trim() ? headRes.stdout.trim() : null;
+}
+
+async function readLocalOriginHeadSha(originUrl: string, branch: string): Promise<string | null> {
+  const trimmed = originUrl.trim();
+  if (!/^file:\/\//i.test(trimmed) || !branch || branch === "HEAD") return null;
+  try {
+    const remotePath = nodePath.resolve(new URL(trimmed).pathname);
+    const loose = (
+      await fsp.readFile(nodePath.join(remotePath, "refs", "heads", branch), "utf8").catch(() => "")
+    ).trim();
+    if (/^[0-9a-f]{40}$/i.test(loose)) return loose.toLowerCase();
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function preflightFastForwardPullIfClean(
   repoDir: string,
 ): Effect.Effect<void, ConfigError | UpstreamError> {
   return Effect.tryPromise({
     try: async () => {
-      const originRes = await runGitCmd(["config", "--get", "remote.origin.url"], repoDir, true);
-      const originUrl = originRes.stdout.trim();
-      if (originRes.code !== 0 || !originUrl) {
+      const info = await inspectGitRepoFast(repoDir);
+      const originUrl = info?.originUrl ?? "";
+      if (!info || !originUrl) {
         throw new ConfigError({
           path: repoDir,
           message: `Git repository '${repoDir}' has no 'origin' remote configured; cannot --push.`,
         });
+      }
+
+      // Fast-path for local file:// bare remotes when local HEAD SHA already equals remote branch SHA
+      if (/^file:\/\//i.test(originUrl) && info.branch && info.branch !== "HEAD") {
+        const [localSha, remoteSha] = await Promise.all([
+          readGitHeadShaFast(info.gitDir, repoDir),
+          readLocalOriginHeadSha(originUrl, info.branch),
+        ]);
+        if (localSha && remoteSha && localSha === remoteSha) {
+          return;
+        }
       }
 
       // Only auto-pull when the working tree is completely clean
@@ -830,25 +952,22 @@ function preflightFastForwardPullIfClean(
       }
 
       const bypass = shouldBypassProxyForUrl(originUrl);
-      const upstreamRes = await runGitCmd(
-        ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-        repoDir,
-        true,
-      );
       let pullArgs: string[] | null = null;
-      if (upstreamRes.code === 0 && upstreamRes.stdout.trim()) {
+      if (info.hasUpstream) {
         pullArgs = ["pull", "--ff-only"];
-      } else {
-        const branchRes = await runGitCmd(["rev-parse", "--abbrev-ref", "HEAD"], repoDir, true);
-        const branch = branchRes.code === 0 ? branchRes.stdout.trim() : "";
-        if (branch && branch !== "HEAD") {
-          const refCheck = await runGitCmd(
-            ["show-ref", "--verify", "--quiet", `refs/remotes/origin/${branch}`],
-            repoDir,
-            true,
-          );
-          if (refCheck.code === 0) {
-            pullArgs = ["pull", "--ff-only", "origin", branch];
+      } else if (info.branch && info.branch !== "HEAD") {
+        const looseRemoteRef = await fsp
+          .stat(nodePath.join(info.gitDir, "refs", "remotes", "origin", info.branch))
+          .then(() => true)
+          .catch(() => false);
+        if (looseRemoteRef) {
+          pullArgs = ["pull", "--ff-only", "origin", info.branch];
+        } else {
+          const packed = await fsp
+            .readFile(nodePath.join(info.gitDir, "packed-refs"), "utf8")
+            .catch(() => "");
+          if (packed.includes(`refs/remotes/origin/${info.branch}`)) {
+            pullArgs = ["pull", "--ff-only", "origin", info.branch];
           }
         }
       }
@@ -876,13 +995,9 @@ function commitAndPushPathsInRepo(args: {
 }): Effect.Effect<string | null, ConfigError | UpstreamError> {
   return Effect.tryPromise({
     try: async () => {
-      const originRes = await runGitCmd(
-        ["config", "--get", "remote.origin.url"],
-        args.repoDir,
-        true,
-      );
-      const originUrl = originRes.stdout.trim();
-      if (originRes.code !== 0 || !originUrl) {
+      const info = await inspectGitRepoFast(args.repoDir);
+      const originUrl = info?.originUrl ?? "";
+      if (!info || !originUrl) {
         throw new ConfigError({
           path: args.repoDir,
           message: `Git repository '${args.repoDir}' has no 'origin' remote configured; cannot --push.`,
@@ -898,14 +1013,14 @@ function commitAndPushPathsInRepo(args: {
         });
       }
 
-      const statusRes = await runGitCmd(
-        ["status", "--porcelain", "--", ...args.relPaths],
+      const stagedCheck = await runGitCmd(
+        ["diff", "--cached", "--quiet", "--", ...args.relPaths],
         args.repoDir,
         true,
       );
-      if (statusRes.stdout.trim().length > 0) {
+      if (stagedCheck.code === 1) {
         const commitRes = await runGitCmd(
-          ["commit", "-m", args.message, "--", ...args.relPaths],
+          ["commit", "-q", "-m", args.message, "--", ...args.relPaths],
           args.repoDir,
           true,
         );
@@ -917,7 +1032,7 @@ function commitAndPushPathsInRepo(args: {
         }
       }
 
-      const pushRes = await runGitCmd(["push", "origin", "HEAD"], args.repoDir, bypass);
+      const pushRes = await runGitCmd(["push", "-q", "origin", "HEAD"], args.repoDir, bypass);
       if (pushRes.code !== 0) {
         throw new UpstreamError({
           url: originUrl,
@@ -925,14 +1040,14 @@ function commitAndPushPathsInRepo(args: {
         });
       }
 
-      const headRes = await runGitCmd(["rev-parse", "HEAD"], args.repoDir, true);
-      if (headRes.code !== 0 || !headRes.stdout.trim()) {
+      const headSha = await readGitHeadShaFast(info.gitDir, args.repoDir);
+      if (!headSha) {
         throw new UpstreamError({
           url: originUrl,
           message: `Failed reading HEAD commit in ${args.repoDir}.`,
         });
       }
-      return headRes.stdout.trim();
+      return headSha;
     },
     catch: (e) =>
       e instanceof ConfigError || e instanceof UpstreamError
@@ -983,21 +1098,17 @@ export function migrateSkillsCommand(args: {
     // Verify toRepoDir is a valid Git working tree and inspect its remote/branch
     const repoGitMeta = yield* Effect.tryPromise({
       try: async () => {
-        const top = await runGitCmd(["rev-parse", "--show-toplevel"], toRepoAbs, true);
-        if (top.code !== 0 || !top.stdout.trim()) {
+        const info = await inspectGitRepoFast(toRepoAbs);
+        if (!info) {
           throw new ConfigError({
             path: toRepoAbs,
             message: `Target directory '${toRepoAbs}' is not inside a Git working tree.`,
           });
         }
-        const gitRoot = nodePath.resolve(top.stdout.trim());
-        const origin = await runGitCmd(["config", "--get", "remote.origin.url"], gitRoot, true);
-        const branch = await runGitCmd(["rev-parse", "--abbrev-ref", "HEAD"], gitRoot, true);
         return {
-          gitRoot,
-          originUrl: origin.code === 0 ? origin.stdout.trim() : "",
-          branch:
-            branch.code === 0 && branch.stdout.trim() !== "HEAD" ? branch.stdout.trim() : "main",
+          gitRoot: info.gitRoot,
+          originUrl: info.originUrl,
+          branch: info.branch !== "HEAD" ? info.branch : "main",
         };
       },
       catch: (e) =>

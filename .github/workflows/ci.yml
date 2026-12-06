@@ -25,9 +25,16 @@ jobs:
         uses: actions/setup-node@v7
         with:
           node-version: 24
+      - name: Cache Bun packages
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            bun-${{ runner.os }}-
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Parallel static gates (Biome + TypeScript + install.sh syntax)
+      - name: Parallel static gates & CLI bundle pack verification
         run: |
           bash -n scripts/install.sh &
           P1=$!
@@ -35,10 +42,10 @@ jobs:
           P2=$!
           bun run typecheck &
           P3=$!
-          wait "$P1" "$P2" "$P3"
-      - name: Build standalone CLI bundle & verify npm tarball hygiene
-        run: bun run build && bun run pack:verify
-      - name: Full test, wire-twin, generative fuzz & coverage floor gate
+          (bun run build && bun run pack:verify) &
+          P4=$!
+          wait "$P1" "$P2" "$P3" "$P4"
+      - name: Full concurrent test, TestClock, wire-twin, fuzz & coverage floor gate
         run: bun run test:coverage
 
   formal-tlc:
@@ -63,7 +70,7 @@ jobs:
           mkdir -p ~/.cache/tla2tools
           curl -fsSL --retry 3 -o ~/.cache/tla2tools/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - name: Verify 3 TLA+ formal models & 3 counterexample specifications
+      - name: Verify 3 TLA+ formal models & 3 counterexample specs in parallel
         env:
           TLA2TOOLS_JAR: /home/runner/.cache/tla2tools/tla2tools.jar
         run: bash verification/run-tlc.sh

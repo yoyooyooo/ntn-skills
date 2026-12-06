@@ -1048,7 +1048,9 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
               activeFetches++;
               peakConcurrency = Math.max(peakConcurrency, activeFetches);
               const idx = Number(blockId.replace("item-", ""));
-              await new Promise((r) => setTimeout(r, (6 - idx) * 8));
+              for (let hop = 0; hop < 6 - idx; hop++) {
+                await Promise.resolve();
+              }
               activeFetches--;
               return [
                 {

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { Context, Effect, Layer, Schema } from "effect";
+import { Clock, Context, Duration, Effect, Layer, Schema } from "effect";
 import { ConfigError, StoreError } from "../domain/errors.ts";
 import {
   type CatalogDocument,
@@ -106,13 +106,20 @@ export function repoGitCacheKey(repoUrl: string): string {
 
 export async function removeInternalCachePath(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
-  await makeTreeWritableBestEffort(resolved);
-  await fsp.rm(resolved, { recursive: true, force: true });
+  try {
+    await fsp.rm(resolved, { recursive: true, force: true });
+  } catch (err: any) {
+    if (err?.code === "EACCES" || err?.code === "EPERM" || err?.code === "ENOTEMPTY") {
+      await makeDirectoriesWritableBestEffort(resolved);
+      await fsp.rm(resolved, { recursive: true, force: true });
+    } else {
+      throw err;
+    }
+  }
 }
 
 export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
-  await makeTreeWritableBestEffort(resolved);
 
   const sandboxTrash = process.env.NTN_SKILLS_TRASH_DIR?.trim();
   if (sandboxTrash) {
@@ -133,7 +140,7 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
     } catch (err: any) {
       if (err?.code === "EXDEV") {
         await fsp.cp(resolved, dest, { recursive: true, verbatimSymlinks: true });
-        await fsp.rm(resolved, { recursive: true, force: true });
+        await removeInternalCachePath(resolved);
       } else {
         throw err;
       }
@@ -141,6 +148,7 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
     return;
   }
 
+  await makeDirectoriesWritableBestEffort(resolved);
   if (process.platform === "darwin") {
     await new Promise<void>((resolve, reject) => {
       const child = spawn("/usr/bin/trash", [resolved], { stdio: ["ignore", "pipe", "pipe"] });
@@ -168,18 +176,17 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   await fsp.rename(resolved, dest);
 }
 
-async function makeTreeWritableBestEffort(targetPath: string): Promise<void> {
+async function makeDirectoriesWritableBestEffort(targetPath: string): Promise<void> {
   try {
     const st = await fsp.lstat(targetPath);
-    if (st.isSymbolicLink()) return;
-    if (st.isDirectory()) {
-      await fsp.chmod(targetPath, 0o755);
-      const entries = await fsp.readdir(targetPath);
-      for (const e of entries) {
-        await makeTreeWritableBestEffort(nodePath.join(targetPath, e));
-      }
-    } else {
-      await fsp.chmod(targetPath, 0o644);
+    if (!st.isDirectory()) return;
+    await fsp.chmod(targetPath, 0o755);
+    const entries = await fsp.readdir(targetPath, { withFileTypes: true });
+    const subdirs = entries.filter((e) => e.isDirectory());
+    if (subdirs.length > 0) {
+      await Promise.all(
+        subdirs.map((e) => makeDirectoriesWritableBestEffort(nodePath.join(targetPath, e.name))),
+      );
     }
   } catch {
     // ignore missing
@@ -342,49 +349,67 @@ export function makeStoreService(overrides?: {
 
     withExclusiveLock: (lockName, effect, timeoutMs = 30_000) =>
       Effect.acquireUseRelease(
-        Effect.tryPromise({
-          try: async () => {
-            await fsp.mkdir(paths.locksRoot, { recursive: true });
-            const lockDir = nodePath.join(paths.locksRoot, `${lockName}.lock`);
-            const ownerFile = nodePath.join(lockDir, "owner.json");
-            const deadline = Date.now() + timeoutMs;
-            let delay = 25;
+        Effect.gen(function* () {
+          yield* Effect.tryPromise({
+            try: () => fsp.mkdir(paths.locksRoot, { recursive: true }),
+            catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
+          });
+          const lockDir = nodePath.join(paths.locksRoot, `${lockName}.lock`);
+          const ownerFile = nodePath.join(lockDir, "owner.json");
+          const startedMs = yield* Clock.currentTimeMillis;
+          const deadline = startedMs + timeoutMs;
+          let delay = 25;
 
-            while (true) {
-              try {
-                await fsp.mkdir(lockDir);
-                await fsp.writeFile(
-                  ownerFile,
-                  JSON.stringify({ pid: process.pid, acquiredAt: new Date().toISOString() }),
-                  "utf8",
-                );
-                return lockDir;
-              } catch (err: any) {
-                if (err?.code !== "EEXIST") throw err;
-                // Check if holder died (stale lock recovery)
+          while (true) {
+            const nowMs = yield* Clock.currentTimeMillis;
+            const attempt = yield* Effect.tryPromise({
+              try: async (): Promise<"acquired" | "contended" | "recovered_stale"> => {
                 try {
-                  const raw = await fsp.readFile(ownerFile, "utf8");
-                  const owner = JSON.parse(raw) as { pid?: number };
-                  if (owner.pid && !isProcessAlive(owner.pid)) {
-                    const staleTmp = `${lockDir}.stale.${process.pid}.${randomUUID().slice(0, 6)}`;
-                    await fsp.rename(lockDir, staleTmp).catch(() => undefined);
-                    await removeInternalCachePath(staleTmp).catch(() => undefined);
-                    continue;
-                  }
-                } catch {
-                  // Owner file may still be mid-write; wait briefly
-                }
-                if (Date.now() >= deadline) {
-                  throw new Error(
-                    `Timed out waiting ${timeoutMs}ms for lock '${lockName}' at ${lockDir}`,
+                  await fsp.mkdir(lockDir);
+                  await fsp.writeFile(
+                    ownerFile,
+                    JSON.stringify({
+                      pid: process.pid,
+                      acquiredAt: new Date(nowMs).toISOString(),
+                    }),
+                    "utf8",
                   );
+                  return "acquired";
+                } catch (err: any) {
+                  if (err?.code !== "EEXIST") throw err;
+                  try {
+                    const raw = await fsp.readFile(ownerFile, "utf8");
+                    const owner = JSON.parse(raw) as { pid?: number };
+                    if (owner.pid && !isProcessAlive(owner.pid)) {
+                      const staleTmp = `${lockDir}.stale.${process.pid}.${randomUUID().slice(0, 6)}`;
+                      await fsp.rename(lockDir, staleTmp).catch(() => undefined);
+                      await removeInternalCachePath(staleTmp).catch(() => undefined);
+                      return "recovered_stale";
+                    }
+                  } catch {
+                    // Owner file may still be mid-write; wait via Clock.sleep
+                  }
+                  return "contended";
                 }
-                await new Promise((r) => setTimeout(r, delay));
-                delay = Math.min(250, Math.floor(delay * 1.5));
-              }
+              },
+              catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
+            });
+
+            if (attempt === "acquired") return lockDir;
+            if (attempt === "recovered_stale") continue;
+
+            const afterCheckMs = yield* Clock.currentTimeMillis;
+            if (afterCheckMs >= deadline) {
+              return yield* Effect.fail(
+                new StoreError({
+                  path: paths.locksRoot,
+                  message: `Timed out waiting ${timeoutMs}ms for lock '${lockName}' at ${lockDir}`,
+                }),
+              );
             }
-          },
-          catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
+            yield* Effect.sleep(Duration.millis(delay));
+            delay = Math.min(250, Math.floor(delay * 1.5));
+          }
         }),
         () => effect,
         (lockDir) =>
@@ -408,85 +433,89 @@ export function makeStoreService(overrides?: {
       }),
 
     publishImmutablePackage: ({ libraryId, skillId, effectiveRev, files }) =>
-      Effect.tryPromise({
-        try: async () => {
-          const targetDir = getStoreSkillDir(libraryId, skillId, effectiveRev);
-          if (await verifyStorePackageDir(targetDir, effectiveRev)) {
-            return await fsp.realpath(targetDir);
-          }
-
-          const parentDir = nodePath.dirname(targetDir);
-          const stagingRoot = nodePath.join(paths.storeRoot, ".staging");
-          await fsp.mkdir(parentDir, { recursive: true });
-          await fsp.mkdir(stagingRoot, { recursive: true });
-
-          const stagingDir = nodePath.join(stagingRoot, `pkg-${process.pid}-${randomUUID()}`);
-          await fsp.mkdir(stagingDir, { recursive: true });
-
-          try {
-            const manifestFiles: Array<{ path: string; sha256: string; executable: boolean }> = [];
-            for (const f of files) {
-              const cleanRel = f.path.replace(/^\/+/, "");
-              if (cleanRel.includes("..") || cleanRel.length === 0) {
-                throw new Error(`Unsafe relative path in skill package: ${f.path}`);
-              }
-              const dest = nodePath.join(stagingDir, cleanRel);
-              await fsp.mkdir(nodePath.dirname(dest), { recursive: true });
-              await fsp.writeFile(dest, f.bytes);
-              const digest = sha256Hex(f.bytes);
-              await fsp.chmod(dest, f.executable ? 0o555 : 0o444);
-              manifestFiles.push({ path: cleanRel, sha256: digest, executable: f.executable });
+      Effect.gen(function* () {
+        const publishedMs = yield* Clock.currentTimeMillis;
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const targetDir = getStoreSkillDir(libraryId, skillId, effectiveRev);
+            if (await verifyStorePackageDir(targetDir, effectiveRev)) {
+              return await fsp.realpath(targetDir);
             }
 
-            const manifestPath = nodePath.join(stagingDir, ".ntn-manifest.json");
-            await fsp.writeFile(
-              manifestPath,
-              `${JSON.stringify({ effectiveRev, publishedAt: new Date().toISOString(), files: manifestFiles }, null, 2)}\n`,
-              "utf8",
-            );
-            await fsp.chmod(manifestPath, 0o444);
+            const parentDir = nodePath.dirname(targetDir);
+            const stagingRoot = nodePath.join(paths.storeRoot, ".staging");
+            await fsp.mkdir(parentDir, { recursive: true });
+            await fsp.mkdir(stagingRoot, { recursive: true });
+
+            const stagingDir = nodePath.join(stagingRoot, `pkg-${process.pid}-${randomUUID()}`);
+            await fsp.mkdir(stagingDir, { recursive: true });
 
             try {
-              await fsp.rename(stagingDir, targetDir);
-            } catch (err: any) {
-              const code = err?.code;
-              if (
-                code === "EEXIST" ||
-                code === "ENOTEMPTY" ||
-                code === "EACCES" ||
-                code === "EPERM"
-              ) {
-                if (await verifyStorePackageDir(targetDir, effectiveRev)) {
-                  await removeInternalCachePath(stagingDir);
-                  return await fsp.realpath(targetDir);
+              const manifestFiles: Array<{ path: string; sha256: string; executable: boolean }> =
+                [];
+              for (const f of files) {
+                const cleanRel = f.path.replace(/^\/+/, "");
+                if (cleanRel.includes("..") || cleanRel.length === 0) {
+                  throw new Error(`Unsafe relative path in skill package: ${f.path}`);
                 }
-                // Partial/corrupted pre-existing internal store package: remove directly and retry atomic rename
+                const dest = nodePath.join(stagingDir, cleanRel);
+                await fsp.mkdir(nodePath.dirname(dest), { recursive: true });
+                await fsp.writeFile(dest, f.bytes);
+                const digest = sha256Hex(f.bytes);
+                await fsp.chmod(dest, f.executable ? 0o555 : 0o444);
+                manifestFiles.push({ path: cleanRel, sha256: digest, executable: f.executable });
+              }
+
+              const manifestPath = nodePath.join(stagingDir, ".ntn-manifest.json");
+              await fsp.writeFile(
+                manifestPath,
+                `${JSON.stringify({ effectiveRev, publishedAt: new Date(publishedMs).toISOString(), files: manifestFiles }, null, 2)}\n`,
+                "utf8",
+              );
+              await fsp.chmod(manifestPath, 0o444);
+
+              try {
+                await fsp.rename(stagingDir, targetDir);
+              } catch (err: any) {
+                const code = err?.code;
                 if (
-                  await fsp
-                    .stat(targetDir)
-                    .then(() => true)
-                    .catch(() => false)
+                  code === "EEXIST" ||
+                  code === "ENOTEMPTY" ||
+                  code === "EACCES" ||
+                  code === "EPERM"
                 ) {
-                  await removeInternalCachePath(targetDir);
-                  await fsp.rename(stagingDir, targetDir);
+                  if (await verifyStorePackageDir(targetDir, effectiveRev)) {
+                    await removeInternalCachePath(stagingDir);
+                    return await fsp.realpath(targetDir);
+                  }
+                  // Partial/corrupted pre-existing internal store package: remove directly and retry atomic rename
+                  if (
+                    await fsp
+                      .stat(targetDir)
+                      .then(() => true)
+                      .catch(() => false)
+                  ) {
+                    await removeInternalCachePath(targetDir);
+                    await fsp.rename(stagingDir, targetDir);
+                  } else {
+                    throw err;
+                  }
                 } else {
                   throw err;
                 }
-              } else {
-                throw err;
               }
-            }
 
-            // Seal directory permissions to read-only (0555)
-            await sealDirectoriesReadOnly(targetDir);
-            return await fsp.realpath(targetDir);
-          } catch (err) {
-            await removeInternalCachePath(stagingDir).catch(() => undefined);
-            throw err;
-          }
-        },
-        catch: (err) =>
-          new StoreError({ message: `Failed publishing store package: ${String(err)}` }),
+              // Seal directory permissions to read-only (0555)
+              await sealDirectoriesReadOnly(targetDir);
+              return await fsp.realpath(targetDir);
+            } catch (err) {
+              await removeInternalCachePath(stagingDir).catch(() => undefined);
+              throw err;
+            }
+          },
+          catch: (err) =>
+            new StoreError({ message: `Failed publishing store package: ${String(err)}` }),
+        });
       }),
 
     getCachedAsset: (sha256) =>
@@ -530,7 +559,7 @@ export function makeStoreService(overrides?: {
     pruneStore: ({
       protectedDirs,
       activeRepoCommits,
-      nowMs = Date.now(),
+      nowMs: explicitNowMs,
       minKeepVersions = 3,
       retentionDays = 14,
       repoTreeGraceMs = 3_600_000,
@@ -538,148 +567,153 @@ export function makeStoreService(overrides?: {
       repoGitRetentionDays = 14,
       dryRun = false,
     }) =>
-      Effect.tryPromise({
-        try: async () => {
-          const pruned: string[] = [];
-          const normalizedProtected = new Set<string>();
-          for (const d of protectedDirs) {
-            normalizedProtected.add(nodePath.resolve(d));
-            const real = await fsp.realpath(d).catch(() => null);
-            if (real) normalizedProtected.add(real);
-          }
+      Effect.gen(function* () {
+        const nowMs = explicitNowMs ?? (yield* Clock.currentTimeMillis);
+        return yield* Effect.tryPromise({
+          try: async () => {
+            const pruned: string[] = [];
+            const normalizedProtected = new Set<string>();
+            for (const d of protectedDirs) {
+              normalizedProtected.add(nodePath.resolve(d));
+              const real = await fsp.realpath(d).catch(() => null);
+              if (real) normalizedProtected.add(real);
+            }
 
-          const retentionMs = retentionDays * 86_400_000;
-          const libs = await fsp.readdir(paths.storeRoot).catch(() => [] as string[]);
+            const retentionMs = retentionDays * 86_400_000;
+            const libs = await fsp.readdir(paths.storeRoot).catch(() => [] as string[]);
 
-          for (const lib8 of libs) {
-            if (lib8.startsWith(".")) continue;
-            const libDir = nodePath.join(paths.storeRoot, lib8);
-            const stLib = await fsp.stat(libDir).catch(() => null);
-            if (!stLib?.isDirectory()) continue;
+            for (const lib8 of libs) {
+              if (lib8.startsWith(".")) continue;
+              const libDir = nodePath.join(paths.storeRoot, lib8);
+              const stLib = await fsp.stat(libDir).catch(() => null);
+              if (!stLib?.isDirectory()) continue;
 
-            const skillIds = await fsp.readdir(libDir).catch(() => [] as string[]);
-            for (const sid of skillIds) {
-              if (sid.startsWith(".")) continue;
-              const skillDir = nodePath.join(libDir, sid);
-              const revs = await fsp.readdir(skillDir).catch(() => [] as string[]);
-              const versionInfos: Array<{ dir: string; realDir: string; publishedMs: number }> = [];
+              const skillIds = await fsp.readdir(libDir).catch(() => [] as string[]);
+              for (const sid of skillIds) {
+                if (sid.startsWith(".")) continue;
+                const skillDir = nodePath.join(libDir, sid);
+                const revs = await fsp.readdir(skillDir).catch(() => [] as string[]);
+                const versionInfos: Array<{ dir: string; realDir: string; publishedMs: number }> =
+                  [];
 
-              for (const rev of revs) {
-                if (rev.startsWith(".")) continue;
-                const revDir = nodePath.join(skillDir, rev);
-                const st = await fsp.stat(revDir).catch(() => null);
-                if (!st?.isDirectory()) continue;
-                let publishedMs = st.mtimeMs;
-                try {
-                  const m = JSON.parse(
-                    await fsp.readFile(nodePath.join(revDir, ".ntn-manifest.json"), "utf8"),
-                  );
-                  if (m.publishedAt) {
-                    const parsed = Date.parse(m.publishedAt);
-                    if (!Number.isNaN(parsed)) publishedMs = parsed;
+                for (const rev of revs) {
+                  if (rev.startsWith(".")) continue;
+                  const revDir = nodePath.join(skillDir, rev);
+                  const st = await fsp.stat(revDir).catch(() => null);
+                  if (!st?.isDirectory()) continue;
+                  let publishedMs = st.mtimeMs;
+                  try {
+                    const m = JSON.parse(
+                      await fsp.readFile(nodePath.join(revDir, ".ntn-manifest.json"), "utf8"),
+                    );
+                    if (m.publishedAt) {
+                      const parsed = Date.parse(m.publishedAt);
+                      if (!Number.isNaN(parsed)) publishedMs = parsed;
+                    }
+                  } catch {
+                    // fallback to mtimeMs
                   }
-                } catch {
-                  // fallback to mtimeMs
+                  const realDir = await fsp.realpath(revDir).catch(() => nodePath.resolve(revDir));
+                  versionInfos.push({ dir: nodePath.resolve(revDir), realDir, publishedMs });
                 }
-                const realDir = await fsp.realpath(revDir).catch(() => nodePath.resolve(revDir));
-                versionInfos.push({ dir: nodePath.resolve(revDir), realDir, publishedMs });
-              }
 
-              // Sort newest first; always keep top `minKeepVersions` AND anything within `retentionDays` AND any protected export/catalog dir
-              versionInfos.sort((a, b) => b.publishedMs - a.publishedMs);
-              for (let idx = 0; idx < versionInfos.length; idx++) {
-                const v = versionInfos[idx]!;
-                if (idx < minKeepVersions) continue;
-                if (nowMs - v.publishedMs <= retentionMs) continue;
-                if (normalizedProtected.has(v.dir) || normalizedProtected.has(v.realDir)) continue;
+                // Sort newest first; always keep top `minKeepVersions` AND anything within `retentionDays` AND any protected export/catalog dir
+                versionInfos.sort((a, b) => b.publishedMs - a.publishedMs);
+                for (let idx = 0; idx < versionInfos.length; idx++) {
+                  const v = versionInfos[idx]!;
+                  if (idx < minKeepVersions) continue;
+                  if (nowMs - v.publishedMs <= retentionMs) continue;
+                  if (normalizedProtected.has(v.dir) || normalizedProtected.has(v.realDir))
+                    continue;
 
-                if (!dryRun) await removeInternalCachePath(v.realDir);
-                pruned.push(v.realDir);
-              }
-            }
-          }
-
-          // Bounded GC for upstream repo caches (trees / subtrees / git / stale .tmp) when activeRepoCommits is provided
-          if (activeRepoCommits !== undefined) {
-            const protectedTreeKeys = new Set<string>();
-            const protectedSubtreePrefixes = new Set<string>();
-            const protectedGitKeys = new Set<string>();
-            for (const rc of activeRepoCommits) {
-              const repoUrl = rc.repoUrl.trim();
-              const commitSha = rc.commitSha.trim();
-              if (!repoUrl) continue;
-              protectedGitKeys.add(repoGitCacheKey(repoUrl));
-              protectedGitKeys.add(sha256Hex(repoUrl).slice(0, 20));
-              if (commitSha) {
-                protectedTreeKeys.add(sha256Hex(`${repoUrl}@${commitSha}`).slice(0, 24));
-                protectedSubtreePrefixes.add(
-                  `${sha256Hex(repoUrl).slice(0, 12)}-${commitSha.slice(0, 16)}-`,
-                );
-              }
-            }
-
-            const treesRoot = nodePath.join(paths.reposRoot, "trees");
-            for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
-              if (name.startsWith(".") || protectedTreeKeys.has(name)) continue;
-              const full = nodePath.join(treesRoot, name);
-              const st = await fsp.stat(full).catch(() => null);
-              if (!st?.isDirectory()) continue;
-              if (nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
-              const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              if (!dryRun) await removeInternalCachePath(real);
-              pruned.push(real);
-            }
-
-            const subtreesRoot = nodePath.join(paths.reposRoot, "subtrees");
-            const subRetMs = repoSubtreeRetentionDays * 86_400_000;
-            for (const name of await fsp.readdir(subtreesRoot).catch(() => [] as string[])) {
-              if (name.startsWith(".")) continue;
-              let isProtected = false;
-              for (const pref of protectedSubtreePrefixes) {
-                if (name.startsWith(pref)) {
-                  isProtected = true;
-                  break;
+                  if (!dryRun) await removeInternalCachePath(v.realDir);
+                  pruned.push(v.realDir);
                 }
               }
-              if (isProtected) continue;
-              const full = nodePath.join(subtreesRoot, name);
-              const st = await fsp.stat(full).catch(() => null);
-              if (!st?.isDirectory()) continue;
-              if (nowMs - st.mtimeMs <= subRetMs) continue;
-              const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              if (!dryRun) await removeInternalCachePath(real);
-              pruned.push(real);
             }
 
-            const gitRoot = nodePath.join(paths.reposRoot, "git");
-            const gitRetMs = repoGitRetentionDays * 86_400_000;
-            for (const name of await fsp.readdir(gitRoot).catch(() => [] as string[])) {
-              if (name.startsWith(".") || protectedGitKeys.has(name)) continue;
-              const full = nodePath.join(gitRoot, name);
-              const st = await fsp.stat(full).catch(() => null);
-              if (!st?.isDirectory()) continue;
-              if (nowMs - st.mtimeMs <= gitRetMs) continue;
-              const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              if (!dryRun) await removeInternalCachePath(real);
-              pruned.push(real);
+            // Bounded GC for upstream repo caches (trees / subtrees / git / stale .tmp) when activeRepoCommits is provided
+            if (activeRepoCommits !== undefined) {
+              const protectedTreeKeys = new Set<string>();
+              const protectedSubtreePrefixes = new Set<string>();
+              const protectedGitKeys = new Set<string>();
+              for (const rc of activeRepoCommits) {
+                const repoUrl = rc.repoUrl.trim();
+                const commitSha = rc.commitSha.trim();
+                if (!repoUrl) continue;
+                protectedGitKeys.add(repoGitCacheKey(repoUrl));
+                protectedGitKeys.add(sha256Hex(repoUrl).slice(0, 20));
+                if (commitSha) {
+                  protectedTreeKeys.add(sha256Hex(`${repoUrl}@${commitSha}`).slice(0, 24));
+                  protectedSubtreePrefixes.add(
+                    `${sha256Hex(repoUrl).slice(0, 12)}-${commitSha.slice(0, 16)}-`,
+                  );
+                }
+              }
+
+              const treesRoot = nodePath.join(paths.reposRoot, "trees");
+              for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
+                if (name.startsWith(".") || protectedTreeKeys.has(name)) continue;
+                const full = nodePath.join(treesRoot, name);
+                const st = await fsp.stat(full).catch(() => null);
+                if (!st?.isDirectory()) continue;
+                if (nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
+                const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
+                if (!dryRun) await removeInternalCachePath(real);
+                pruned.push(real);
+              }
+
+              const subtreesRoot = nodePath.join(paths.reposRoot, "subtrees");
+              const subRetMs = repoSubtreeRetentionDays * 86_400_000;
+              for (const name of await fsp.readdir(subtreesRoot).catch(() => [] as string[])) {
+                if (name.startsWith(".")) continue;
+                let isProtected = false;
+                for (const pref of protectedSubtreePrefixes) {
+                  if (name.startsWith(pref)) {
+                    isProtected = true;
+                    break;
+                  }
+                }
+                if (isProtected) continue;
+                const full = nodePath.join(subtreesRoot, name);
+                const st = await fsp.stat(full).catch(() => null);
+                if (!st?.isDirectory()) continue;
+                if (nowMs - st.mtimeMs <= subRetMs) continue;
+                const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
+                if (!dryRun) await removeInternalCachePath(real);
+                pruned.push(real);
+              }
+
+              const gitRoot = nodePath.join(paths.reposRoot, "git");
+              const gitRetMs = repoGitRetentionDays * 86_400_000;
+              for (const name of await fsp.readdir(gitRoot).catch(() => [] as string[])) {
+                if (name.startsWith(".") || protectedGitKeys.has(name)) continue;
+                const full = nodePath.join(gitRoot, name);
+                const st = await fsp.stat(full).catch(() => null);
+                if (!st?.isDirectory()) continue;
+                if (nowMs - st.mtimeMs <= gitRetMs) continue;
+                const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
+                if (!dryRun) await removeInternalCachePath(real);
+                pruned.push(real);
+              }
+
+              const tmpRoot = nodePath.join(paths.reposRoot, ".tmp");
+              for (const name of await fsp.readdir(tmpRoot).catch(() => [] as string[])) {
+                const full = nodePath.join(tmpRoot, name);
+                const st = await fsp.stat(full).catch(() => null);
+                const pidMatch = name.match(DEAD_PROC_TMP_RE);
+                const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
+                if (!st || (!holderDead && nowMs - st.mtimeMs <= repoTreeGraceMs)) continue;
+                const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
+                if (!dryRun) await removeInternalCachePath(real);
+                pruned.push(real);
+              }
             }
 
-            const tmpRoot = nodePath.join(paths.reposRoot, ".tmp");
-            for (const name of await fsp.readdir(tmpRoot).catch(() => [] as string[])) {
-              const full = nodePath.join(tmpRoot, name);
-              const st = await fsp.stat(full).catch(() => null);
-              const pidMatch = name.match(DEAD_PROC_TMP_RE);
-              const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
-              if (!st || (!holderDead && nowMs - st.mtimeMs <= repoTreeGraceMs)) continue;
-              const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-              if (!dryRun) await removeInternalCachePath(real);
-              pruned.push(real);
-            }
-          }
-
-          return pruned;
-        },
-        catch: (err) => new StoreError({ message: `Store prune failed: ${String(err)}` }),
+            return pruned;
+          },
+          catch: (err) => new StoreError({ message: `Store prune failed: ${String(err)}` }),
+        });
       }),
   };
 }

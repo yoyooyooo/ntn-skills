@@ -24,9 +24,13 @@ export interface TelemetrySummaryBucket {
   errors: number;
 }
 
-export async function appendBoundedTelemetry(ev: TelemetryEvent): Promise<void> {
+export async function appendBoundedTelemetry(
+  ev: TelemetryEvent,
+  homeDirOverride?: string,
+): Promise<void> {
   try {
-    const dir = nodePath.join(resolveStorePaths().homeDir, "telemetry");
+    const baseHome = homeDirOverride ?? resolveStorePaths().homeDir;
+    const dir = nodePath.join(baseHome, "telemetry");
     const file = nodePath.join(dir, "requests.jsonl");
     await fsp.mkdir(dir, { recursive: true });
     const st = await fsp.stat(file).catch(() => null);
@@ -39,16 +43,21 @@ export async function appendBoundedTelemetry(ev: TelemetryEvent): Promise<void> 
   }
 }
 
-export async function summarizeTelemetry(hours = 24): Promise<{
+export async function summarizeTelemetry(
+  hours = 24,
+  options?: string | { readonly homeDir?: string; readonly nowMs?: number },
+): Promise<{
   readonly windowHours: number;
   readonly totalRequests: number;
   readonly totalBytes: number;
   readonly timeoutsOver60s: number;
   readonly byCaller: Record<string, TelemetrySummaryBucket>;
 }> {
-  const dir = nodePath.join(resolveStorePaths().homeDir, "telemetry");
+  const normalized = typeof options === "string" ? { homeDir: options } : options;
+  const baseHome = normalized?.homeDir ?? resolveStorePaths().homeDir;
+  const dir = nodePath.join(baseHome, "telemetry");
   const files = [nodePath.join(dir, "requests.jsonl.1"), nodePath.join(dir, "requests.jsonl")];
-  const cutoff = Date.now() - hours * 3_600_000;
+  const cutoff = (normalized?.nowMs ?? Date.now()) - hours * 3_600_000;
   const byCaller: Record<string, TelemetrySummaryBucket> = {};
   let totalRequests = 0;
   let totalBytes = 0;
@@ -133,11 +142,12 @@ export async function appendSkillUsageEvent(
 export async function summarizeSkillUsage(
   days = 30,
   homeDirOverride?: string,
+  nowMsOverride?: number,
 ): Promise<ReadonlyArray<SkillUsageBucket>> {
   const baseHome = homeDirOverride ?? resolveStorePaths().homeDir;
   const dir = nodePath.join(baseHome, "telemetry");
   const files = [nodePath.join(dir, "usage.jsonl.1"), nodePath.join(dir, "usage.jsonl")];
-  const cutoff = Date.now() - days * 86_400_000;
+  const cutoff = (nowMsOverride ?? Date.now()) - days * 86_400_000;
   const map = new Map<
     string,
     { skillName: string; loads: number; edits: number; pushes: number; lastUsedAt: string }

@@ -1,36 +1,40 @@
 #!/usr/bin/env -S bun
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
-// LPT-balanced worker shards: isolates heavy Git subprocess suite from fast concurrent in-memory/wire/fuzz suites
+// LPT-balanced concurrent worker shards with isolated TMPDIR roots (avoids APFS shared-tmp VFS contention)
 const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArray<string> }> = [
   {
-    name: "provenance-git",
-    files: ["packages/core/test/core-provenance-migrate.test.ts"],
+    name: "provenance-and-clock",
+    files: [
+      "packages/core/test/core-provenance-migrate.test.ts",
+      "packages/core/test/test-clock-semantics.test.ts",
+      "packages/cli/test/mcp-server.test.ts",
+      "packages/cli/test/bundled-skill.test.ts",
+    ],
   },
   {
-    name: "wire-and-fuzz",
+    name: "wire-fuzz-and-hosts",
     files: [
       "packages/core/test/wire-notion-and-upstream.test.ts",
       "packages/core/test/property-and-state-fuzz.test.ts",
       "packages/core/test/schedule-and-upstream.test.ts",
+      "packages/pi-extension/test/pi-extension.test.ts",
     ],
   },
   {
-    name: "core-and-hosts",
+    name: "core-and-cli",
     files: [
+      "packages/cli/test/cli-batch-and-dry-run.test.ts",
       "packages/core/test/core-sync-and-store.test.ts",
       "packages/core/test/core-edit-and-batch.test.ts",
       "packages/core/test/core-export-and-env.test.ts",
       "packages/core/test/core-patch-and-views.test.ts",
-      "packages/cli/test/mcp-server.test.ts",
-      "packages/cli/test/cli-batch-and-dry-run.test.ts",
-      "packages/cli/test/bundled-skill.test.ts",
-      "packages/pi-extension/test/pi-extension.test.ts",
     ],
   },
 ];
@@ -48,40 +52,81 @@ for (const pkg of ["core", "cli", "pi-extension"]) {
   }
 }
 
+const runTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ntn-test-run-"));
+const cleanupRunTmp = () => {
+  try {
+    fs.rmSync(runTmpRoot, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup race
+  }
+};
+process.on("SIGINT", () => {
+  cleanupRunTmp();
+  process.exit(130);
+});
+process.on("SIGTERM", () => {
+  cleanupRunTmp();
+  process.exit(143);
+});
+
 const t0 = performance.now();
-const results = await Promise.all(
-  SHARDS.map(
-    (shard) =>
-      new Promise<{
-        name: string;
-        code: number;
-        durationMs: number;
-        output: string;
-      }>((resolve) => {
-        const s0 = performance.now();
-        const child = spawn("bun", ["test", "--timeout", "20000", ...shard.files], {
-          cwd: repoRoot,
-          stdio: ["ignore", "pipe", "pipe"],
-          env: { ...process.env, NTN_SKILLS_TEST_ONLY: "1" },
-        });
-        let out = "";
-        child.stdout.on("data", (d) => {
-          out += String(d);
-        });
-        child.stderr.on("data", (d) => {
-          out += String(d);
-        });
-        child.on("close", (code) => {
-          resolve({
-            name: shard.name,
-            code: code ?? 1,
-            durationMs: Math.round(performance.now() - s0),
-            output: out,
+let results: Array<{
+  name: string;
+  code: number;
+  durationMs: number;
+  output: string;
+}> = [];
+
+try {
+  results = await Promise.all(
+    SHARDS.map(
+      (shard) =>
+        new Promise<{
+          name: string;
+          code: number;
+          durationMs: number;
+          output: string;
+        }>((resolve) => {
+          const shardTmp = path.join(runTmpRoot, shard.name);
+          const shardTrash = path.join(shardTmp, "_trash");
+          fs.mkdirSync(shardTrash, { recursive: true });
+          const s0 = performance.now();
+          const child = spawn(
+            "bun",
+            ["test", "--concurrent", "--max-concurrency=16", "--timeout", "20000", ...shard.files],
+            {
+              cwd: repoRoot,
+              stdio: ["ignore", "pipe", "pipe"],
+              env: {
+                ...process.env,
+                TMPDIR: shardTmp,
+                NTN_SKILLS_TEST_ONLY: "1",
+                NTN_SKILLS_TRASH_DIR: shardTrash,
+                UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "8",
+              },
+            },
+          );
+          let out = "";
+          child.stdout.on("data", (d) => {
+            out += String(d);
           });
-        });
-      }),
-  ),
-);
+          child.stderr.on("data", (d) => {
+            out += String(d);
+          });
+          child.on("close", (code) => {
+            resolve({
+              name: shard.name,
+              code: code ?? 1,
+              durationMs: Math.round(performance.now() - s0),
+              output: out,
+            });
+          });
+        }),
+    ),
+  );
+} finally {
+  cleanupRunTmp();
+}
 
 const wallMs = Math.round(performance.now() - t0);
 let failed = false;

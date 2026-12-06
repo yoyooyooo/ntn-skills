@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { Effect, Schema } from "effect";
+import { Clock, Effect, Schema } from "effect";
 import {
   type AuthError,
   ConfigError,
@@ -1815,9 +1815,10 @@ export function syncCommand(
 
       const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
       const allExportTargets = resolvedExports.targets.map((r) => r.target);
+      const entryNowMs = options.nowMs ?? (yield* Clock.currentTimeMillis);
 
       if (!isDryRun && !options.full && prevLib.lastSyncedAt && dedupeWindowMs > 0) {
-        const age = Date.now() - Date.parse(prevLib.lastSyncedAt);
+        const age = entryNowMs - Date.parse(prevLib.lastSyncedAt);
         if (age >= 0 && age < dedupeWindowMs) {
           const libEntries = currentCatalog.entries.filter((e) => e.libraryId === libraryId);
           const pending = yield* Effect.tryPromise(() =>
@@ -1859,7 +1860,7 @@ export function syncCommand(
       }
 
       const isFull = Boolean(options.full || !prevLib.watermark);
-      const syncStartIso = new Date().toISOString();
+      const syncStartIso = new Date(entryNowMs).toISOString();
       const delta = yield* notion.queryDelta({
         libraryId,
         binding,
@@ -2055,7 +2056,7 @@ export function syncCommand(
               })
               .pipe(Effect.catch(() => Effect.void));
 
-      const currentNowMs = options.nowMs ?? Date.now();
+      const currentNowMs = options.nowMs ?? (yield* Clock.currentTimeMillis);
       const hasPriorWatermark = Boolean(prevLib.watermark);
       const bodyCheckTasks: Array<{ readonly sk: SkillRecord; readonly settled: boolean }> = [];
       const staleMainCacheIds = new Set<string>();

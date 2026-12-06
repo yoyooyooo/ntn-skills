@@ -212,7 +212,12 @@ async function withRepoGitLock<T>(key: string, fn: () => Promise<T>): Promise<T>
 async function runCmd(
   bin: string,
   args: ReadonlyArray<string>,
-  opts?: { readonly cwd?: string; readonly timeoutMs?: number; readonly bypassProxy?: boolean },
+  opts?: {
+    readonly cwd?: string;
+    readonly timeoutMs?: number;
+    readonly bypassProxy?: boolean;
+    readonly extraEnv?: Readonly<Record<string, string>>;
+  },
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   const timeoutMs = opts?.timeoutMs ?? 60_000;
   const bypassProxy = Boolean(opts?.bypassProxy);
@@ -222,7 +227,9 @@ async function runCmd(
     const child = spawn(bin, finalArgs, {
       cwd: opts?.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: buildSubprocessEnv(bypassProxy),
+      env: opts?.extraEnv
+        ? { ...buildSubprocessEnv(bypassProxy), ...opts.extraEnv }
+        : buildSubprocessEnv(bypassProxy),
     });
     let stdout = "";
     let stderr = "";
@@ -330,6 +337,91 @@ export const UpstreamLiveLayer = Layer.effect(
         return outcome.value;
       });
 
+    const ensureBareGitCacheConfig = async (
+      gitCacheDir: string,
+      repoUrl: string,
+      partialClone: boolean,
+    ): Promise<void> => {
+      const hasHead = await fsp
+        .stat(nodePath.join(gitCacheDir, "HEAD"))
+        .then(() => true)
+        .catch(() => false);
+      if (!hasHead) {
+        await runCmd("git", ["init", "--bare", "-q"], { cwd: gitCacheDir });
+      }
+      const cfgPath = nodePath.join(gitCacheDir, "config");
+      const desired = [
+        "[core]",
+        "\trepositoryformatversion = 0",
+        "\tfilemode = true",
+        "\tbare = true",
+        "\thooksPath = hooks",
+        "[gc]",
+        "\tauto = 0",
+        '[remote "origin"]',
+        `\turl = ${repoUrl}`,
+        ...(partialClone ? ["\tpromisor = true", "\tpartialclonefilter = blob:none"] : []),
+        "",
+      ].join("\n");
+      const existing = await fsp.readFile(cfgPath, "utf8").catch(() => "");
+      if (existing !== desired) {
+        await fsp.writeFile(cfgPath, desired, "utf8");
+      }
+    };
+
+    const fetchedRepoCommits = new Set<string>();
+
+    const resolveLocalFileGitDir = async (repoUrl: string): Promise<string | null> => {
+      const trimmed = repoUrl.trim();
+      if (!/^file:\/\//i.test(trimmed)) return null;
+      try {
+        const abs = nodePath.resolve(new URL(trimmed).pathname);
+        const dotGitObjects = await fsp
+          .stat(nodePath.join(abs, ".git", "objects"))
+          .catch(() => null);
+        if (dotGitObjects?.isDirectory()) return nodePath.join(abs, ".git");
+        const bareObjects = await fsp.stat(nodePath.join(abs, "objects")).catch(() => null);
+        if (bareObjects?.isDirectory()) return abs;
+      } catch {
+        // fall through
+      }
+      return null;
+    };
+
+    const readLocalGitRefSha = async (gitDir: string, ref: string): Promise<string | null> => {
+      const cleanRef = ref.trim();
+      const candidates = cleanRef.startsWith("refs/")
+        ? [cleanRef]
+        : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}`];
+      for (const fullRef of candidates) {
+        const loose = (
+          await fsp.readFile(nodePath.join(gitDir, fullRef), "utf8").catch(() => "")
+        ).trim();
+        if (/^[0-9a-f]{40}$/i.test(loose)) return loose.toLowerCase();
+      }
+      const packed = await fsp
+        .readFile(nodePath.join(gitDir, "packed-refs"), "utf8")
+        .catch(() => "");
+      if (packed) {
+        for (const line of packed.split(/\r?\n/)) {
+          if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+          const [sha, name] = line.trim().split(/\s+/);
+          if (sha && name && candidates.includes(name) && /^[0-9a-f]{40}$/i.test(sha)) {
+            return sha.toLowerCase();
+          }
+        }
+      }
+      if (cleanRef === "HEAD") {
+        const head = (
+          await fsp.readFile(nodePath.join(gitDir, "HEAD"), "utf8").catch(() => "")
+        ).trim();
+        if (/^[0-9a-f]{40}$/i.test(head)) return head.toLowerCase();
+        const m = head.match(/^ref:\s*(.+)$/);
+        if (m?.[1]) return readLocalGitRefSha(gitDir, m[1].trim());
+      }
+      return null;
+    };
+
     const fullTreeInFlight = new Map<string, Promise<string>>();
     const ensureFullCommitTree = (repoUrl: string, commitSha: string): Promise<string> => {
       const treeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
@@ -417,50 +509,79 @@ export const UpstreamLiveLayer = Layer.effect(
           const repoLockKey = repoGitCacheKey(repoUrl);
           const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
           extractedRoot = await withCrossProcessRepoGitLock(repoLockKey, gitCacheDir, async () => {
-            const hasHead = await fsp
-              .stat(nodePath.join(gitCacheDir, "HEAD"))
-              .then(() => true)
-              .catch(() => false);
-            if (!hasHead) {
-              await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
+            const localGitDir = await resolveLocalFileGitDir(repoUrl);
+            if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
+              const subOut = nodePath.join(unpackDir, "git-tree");
+              await fsp.mkdir(subOut, { recursive: true });
+              const tmpIndex = nodePath.join(tmpBase, "checkout.idx");
+              const directCo = await runCmd(
+                "git",
+                [
+                  `--git-dir=${localGitDir}`,
+                  `--work-tree=${subOut}`,
+                  "checkout",
+                  "-q",
+                  "-f",
+                  commitSha,
+                  "--",
+                  ".",
+                ],
+                {
+                  cwd: localGitDir,
+                  timeoutMs: 60_000,
+                  extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                },
+              );
+              if (directCo.code === 0) return subOut;
             }
-            await runCmd("git", ["config", "remote.origin.url", repoUrl], { cwd: gitCacheDir });
-            await runCmd("git", ["config", "--unset", "remote.origin.promisor"], {
-              cwd: gitCacheDir,
-            }).catch(() => undefined);
-            await runCmd("git", ["config", "--unset", "remote.origin.partialclonefilter"], {
-              cwd: gitCacheDir,
-            }).catch(() => undefined);
-            const fetchRes = await runCmd("git", ["fetch", "--depth", "1", "origin", commitSha], {
-              cwd: gitCacheDir,
-              timeoutMs: 120_000,
-              bypassProxy,
-            });
-            if (fetchRes.code !== 0) {
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
-              });
-            }
-            const tarPath = nodePath.join(tmpBase, "git-archive.tar");
-            const archRes = await runCmd(
-              "git",
-              ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD"],
-              { cwd: gitCacheDir, timeoutMs: 120_000 },
-            );
-            if (archRes.code !== 0) {
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `Failed archiving ${repoUrl}@${commitSha}: ${archRes.stderr.trim()}`,
-              });
+            await ensureBareGitCacheConfig(gitCacheDir, repoUrl, false);
+            const commitKey = `full:${gitCacheDir}@${commitSha}`;
+            let refSpec = "FETCH_HEAD";
+            if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
+              refSpec = commitSha;
+            } else {
+              const fetchRes = await runCmd(
+                "git",
+                ["-c", "gc.auto=0", "fetch", "-q", "--depth", "1", "origin", commitSha],
+                {
+                  cwd: gitCacheDir,
+                  timeoutMs: 120_000,
+                  bypassProxy,
+                },
+              );
+              if (fetchRes.code !== 0) {
+                throw new UpstreamError({
+                  url: repoUrl,
+                  message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
+                });
+              }
+              if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
             }
             const subOut = nodePath.join(unpackDir, "git-tree");
             await fsp.mkdir(subOut, { recursive: true });
-            const untar = await runCmd("tar", ["-xf", tarPath, "-C", subOut]);
-            if (untar.code !== 0) {
+            const tmpIndex = nodePath.join(tmpBase, "checkout.idx");
+            const coRes = await runCmd(
+              "git",
+              [
+                `--git-dir=${gitCacheDir}`,
+                `--work-tree=${subOut}`,
+                "checkout",
+                "-q",
+                "-f",
+                refSpec,
+                "--",
+                ".",
+              ],
+              {
+                cwd: gitCacheDir,
+                timeoutMs: 120_000,
+                extraEnv: { GIT_INDEX_FILE: tmpIndex },
+              },
+            );
+            if (coRes.code !== 0) {
               throw new UpstreamError({
                 url: repoUrl,
-                message: `Failed unpacking archive for ${repoUrl}@${commitSha}: ${untar.stderr.trim()}`,
+                message: `Failed checking out tree for ${repoUrl}@${commitSha}: ${coRes.stderr.trim()}`,
               });
             }
             return subOut;
@@ -490,6 +611,11 @@ export const UpstreamLiveLayer = Layer.effect(
           try: async () => {
             if (/^[0-9a-f]{40}$/i.test(ref.trim())) {
               return ref.trim().toLowerCase();
+            }
+            const localGitDir = await resolveLocalFileGitDir(repoUrl);
+            if (localGitDir) {
+              const localSha = await readLocalGitRefSha(localGitDir, ref);
+              if (localSha) return localSha;
             }
             const gh = parseGitHubRepo(repoUrl);
             if (gh) {
@@ -658,53 +784,100 @@ export const UpstreamLiveLayer = Layer.effect(
                 repoLockKey,
                 gitCacheDir,
                 async () => {
-                  const hasHead = await fsp
-                    .stat(nodePath.join(gitCacheDir, "HEAD"))
-                    .then(() => true)
-                    .catch(() => false);
-                  if (!hasHead) {
-                    await runCmd("git", ["init", "--bare"], { cwd: gitCacheDir });
+                  const localGitDir = await resolveLocalFileGitDir(repoUrl);
+                  if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                    const tmpSub = nodePath.join(
+                      store.paths.reposRoot,
+                      ".tmp",
+                      `gsub-${process.pid}-${randomUUID()}`,
+                    );
+                    const unpackSub = nodePath.join(tmpSub, "unpack");
+                    await fsp.mkdir(unpackSub, { recursive: true });
+                    const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
+                    const directCo = await runCmd(
+                      "git",
+                      [
+                        `--git-dir=${localGitDir}`,
+                        `--work-tree=${unpackSub}`,
+                        "checkout",
+                        "-q",
+                        "-f",
+                        commitSha,
+                        "--",
+                        cleanSub,
+                      ],
+                      {
+                        cwd: localGitDir,
+                        timeoutMs: 45_000,
+                        extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                      },
+                    );
+                    if (directCo.code === 0) {
+                      return { tmpSub, unpackSub, coCode: 0 };
+                    }
+                    await removeInternalCachePath(tmpSub).catch(() => undefined);
                   }
-                  await runCmd("git", ["config", "remote.origin.url", repoUrl], {
-                    cwd: gitCacheDir,
-                  });
-                  await runCmd("git", ["config", "remote.origin.promisor", "true"], {
-                    cwd: gitCacheDir,
-                  });
-                  await runCmd("git", ["config", "remote.origin.partialclonefilter", "blob:none"], {
-                    cwd: gitCacheDir,
-                  });
-                  const fetchRes = await runCmd(
-                    "git",
-                    ["fetch", "--depth", "1", "--filter=blob:none", "origin", commitSha],
-                    { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
-                  );
-                  if (fetchRes.code !== 0) return null;
+                  await ensureBareGitCacheConfig(gitCacheDir, repoUrl, true);
+                  const commitKey = `sparse:${gitCacheDir}@${commitSha}`;
+                  let refSpec = "FETCH_HEAD";
+                  if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                    refSpec = commitSha;
+                  } else {
+                    const fetchRes = await runCmd(
+                      "git",
+                      [
+                        "-c",
+                        "gc.auto=0",
+                        "fetch",
+                        "-q",
+                        "--depth",
+                        "1",
+                        "--filter=blob:none",
+                        "origin",
+                        commitSha,
+                      ],
+                      { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
+                    );
+                    if (fetchRes.code !== 0) return null;
+                    if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
+                  }
                   const tmpSub = nodePath.join(
                     store.paths.reposRoot,
                     ".tmp",
                     `gsub-${process.pid}-${randomUUID()}`,
                   );
-                  await fsp.mkdir(tmpSub, { recursive: true });
-                  const tarPath = nodePath.join(tmpSub, "sub.tar");
-                  const archRes = await runCmd(
+                  const unpackSub = nodePath.join(tmpSub, "unpack");
+                  await fsp.mkdir(unpackSub, { recursive: true });
+                  const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
+                  const coRes = await runCmd(
                     "git",
-                    ["archive", "--format=tar", "-o", tarPath, "FETCH_HEAD", "--", cleanSub],
-                    { cwd: gitCacheDir, timeoutMs: 45_000 },
+                    [
+                      `--git-dir=${gitCacheDir}`,
+                      `--work-tree=${unpackSub}`,
+                      "checkout",
+                      "-q",
+                      "-f",
+                      refSpec,
+                      "--",
+                      cleanSub,
+                    ],
+                    {
+                      cwd: gitCacheDir,
+                      timeoutMs: 45_000,
+                      bypassProxy,
+                      extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                    },
                   );
-                  return { tmpSub, tarPath, archCode: archRes.code };
+                  return { tmpSub, unpackSub, coCode: coRes.code };
                 },
               );
               if (sparseArchive) {
-                const { tmpSub, tarPath, archCode } = sparseArchive;
+                const { tmpSub, unpackSub, coCode } = sparseArchive;
                 try {
-                  if (archCode === 0) {
-                    const unpackSub = nodePath.join(tmpSub, "unpack");
-                    await fsp.mkdir(unpackSub, { recursive: true });
-                    const untar = await runCmd("tar", ["-xf", tarPath, "-C", unpackSub]);
+                  if (coCode === 0) {
                     const innerDir = nodePath.join(unpackSub, cleanSub);
                     const stInner = await fsp.stat(innerDir).catch(() => null);
-                    if (untar.code === 0 && stInner?.isDirectory()) {
+                    if (stInner?.isDirectory()) {
                       await fsp.writeFile(
                         nodePath.join(innerDir, ".ntn-tree-ready"),
                         `${commitSha}\n`,

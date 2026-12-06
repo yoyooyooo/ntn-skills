@@ -21,6 +21,8 @@ const r = spawnSync(
   [
     "test",
     "--coverage",
+    "--concurrent",
+    "--max-concurrency=16",
     "--timeout",
     "20000",
     "packages/core/test",
@@ -31,7 +33,12 @@ const r = spawnSync(
     cwd: repoRoot,
     stdio: ["ignore", "pipe", "pipe"],
     encoding: "utf8",
-    env: { ...process.env, NTN_SKILLS_TEST_ONLY: "1" },
+    env: {
+      ...process.env,
+      NTN_SKILLS_TEST_ONLY: "1",
+      NTN_FUZZ_TRACES: process.env.NTN_FUZZ_TRACES ?? "20",
+      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "16",
+    },
   },
 );
 

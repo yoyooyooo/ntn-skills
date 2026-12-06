@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
@@ -6,6 +6,8 @@ import * as nodePath from "node:path";
 import { removeInternalCachePath } from "../src/core.public.ts";
 
 let masterTemplateRoot: string | null = null;
+let masterTemplateInFlight: Promise<string> | null = null;
+let activeSuiteRefs = 0;
 
 const TEST_GIT_ENV = {
   ...process.env,
@@ -17,7 +19,7 @@ const TEST_GIT_ENV = {
 };
 
 export function runTestGit(cwd: string, args: ReadonlyArray<string>): string {
-  const r = spawnSync("git", [...args], {
+  const r = spawnSync("git", ["-c", "gc.auto=0", ...args], {
     cwd,
     env: TEST_GIT_ENV,
     encoding: "utf8",
@@ -28,43 +30,110 @@ export function runTestGit(cwd: string, args: ReadonlyArray<string>): string {
   return r.stdout.trim();
 }
 
-function ensureMasterGitPairTemplate(): string {
+export function runTestGitAsync(cwd: string, args: ReadonlyArray<string>): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", ["-c", "gc.auto=0", ...args], {
+      cwd,
+      env: TEST_GIT_ENV,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let out = "";
+    let err = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (d) => {
+      out += d;
+    });
+    child.stderr.on("data", (d) => {
+      err += d;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(`git ${args.join(" ")} failed in ${cwd}: ${err}`));
+      } else {
+        resolve(out.trim());
+      }
+    });
+  });
+}
+
+async function ensureMasterGitPairTemplateAsync(): Promise<string> {
   if (masterTemplateRoot && fs.existsSync(masterTemplateRoot)) {
     return masterTemplateRoot;
   }
-  const root = fs.mkdtempSync(nodePath.join(os.tmpdir(), "ntn-git-master-"));
-  process.on("exit", () => {
-    try {
-      fs.rmSync(root, { recursive: true, force: true });
-    } catch {
-      // ignore
-    }
-  });
+  if (masterTemplateInFlight) return masterTemplateInFlight;
 
-  for (const key of ["a", "b"] as const) {
-    const bare = nodePath.join(root, `repo-${key}.git`);
-    const work = nodePath.join(root, `work-repo-${key}`);
-    fs.mkdirSync(bare, { recursive: true });
-    runTestGit(bare, ["init", "--bare", "-b", "main"]);
-    // Lock local hooksPath so host global core.hooksPath can never hijack bare test remotes
-    runTestGit(bare, ["config", "core.hooksPath", "hooks"]);
-    runTestGit(bare, ["config", "uploadpack.allowReachableSHA1InWant", "true"]);
-    runTestGit(bare, ["config", "uploadpack.allowAnySHA1InWant", "true"]);
+  masterTemplateInFlight = (async () => {
+    const root = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-git-master-"));
+    const bareA = nodePath.join(root, "repo-a.git");
+    const workA = nodePath.join(root, "work-repo-a");
+    await fsp.mkdir(bareA, { recursive: true });
+    await runTestGitAsync(bareA, ["init", "--bare", "-q", "-b", "main"]);
+    await fsp.writeFile(
+      nodePath.join(bareA, "config"),
+      [
+        "[core]",
+        "\trepositoryformatversion = 0",
+        "\tfilemode = true",
+        "\tbare = true",
+        "\thooksPath = hooks",
+        "[gc]",
+        "\tauto = 0",
+        "[uploadpack]",
+        "\tallowReachableSHA1InWant = true",
+        "\tallowAnySHA1InWant = true",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
 
-    fs.mkdirSync(work, { recursive: true });
-    runTestGit(work, ["init", "-b", "main"]);
-    runTestGit(work, ["config", "core.hooksPath", ".git/hooks"]);
-    runTestGit(work, ["config", "user.name", "Test"]);
-    runTestGit(work, ["config", "user.email", "test@example.com"]);
-    runTestGit(work, ["remote", "add", "origin", `file://${bare}`]);
-    fs.writeFileSync(nodePath.join(work, "README.md"), "# Test Repo\n", "utf8");
-    runTestGit(work, ["add", "README.md"]);
-    runTestGit(work, ["commit", "-q", "-m", "init"]);
-    runTestGit(work, ["push", "-q", "-u", "origin", "main"]);
-  }
+    await fsp.mkdir(workA, { recursive: true });
+    await runTestGitAsync(workA, ["init", "-q", "-b", "main"]);
+    await fsp.writeFile(
+      nodePath.join(workA, ".git", "config"),
+      [
+        "[core]",
+        "\trepositoryformatversion = 0",
+        "\tfilemode = true",
+        "\tbare = false",
+        "\tlogallrefupdates = true",
+        "\thooksPath = .git/hooks",
+        "[gc]",
+        "\tauto = 0",
+        "[user]",
+        "\tname = Test",
+        "\temail = test@example.com",
+        '[remote "origin"]',
+        `\turl = file://${bareA}`,
+        "\tfetch = +refs/heads/*:refs/remotes/origin/*",
+        '[branch "main"]',
+        "\tremote = origin",
+        "\tmerge = refs/heads/main",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await fsp.writeFile(nodePath.join(workA, "README.md"), "# Test Repo\n", "utf8");
+    await runTestGitAsync(workA, ["add", "README.md"]);
+    await runTestGitAsync(workA, ["commit", "-q", "-m", "init"]);
+    await runTestGitAsync(workA, ["push", "-q", "-u", "origin", "main"]);
 
-  masterTemplateRoot = root;
-  return root;
+    const bareB = nodePath.join(root, "repo-b.git");
+    const workB = nodePath.join(root, "work-repo-b");
+    await Promise.all([
+      fsp.cp(bareA, bareB, { recursive: true }),
+      fsp.cp(workA, workB, { recursive: true }),
+    ]);
+    const cfgB = nodePath.join(workB, ".git", "config");
+    const rawB = await fsp.readFile(cfgB, "utf8");
+    await fsp.writeFile(cfgB, rawB.replaceAll(`file://${bareA}`, `file://${bareB}`), "utf8");
+
+    masterTemplateRoot = root;
+    masterTemplateInFlight = null;
+    return root;
+  })();
+  return masterTemplateInFlight;
 }
 
 /**
@@ -77,7 +146,7 @@ export async function cloneGitPairFixture(destRoot: string): Promise<{
   readonly workA: string;
   readonly workB: string;
 }> {
-  const tpl = ensureMasterGitPairTemplate();
+  const tpl = await ensureMasterGitPairTemplateAsync();
   const bareA = nodePath.join(destRoot, "repo-a.git");
   const bareB = nodePath.join(destRoot, "repo-b.git");
   const workA = nodePath.join(destRoot, "work-repo-a");
@@ -104,7 +173,15 @@ export async function cloneGitPairFixture(destRoot: string): Promise<{
   return { bareA, bareB, workA, workB };
 }
 
+export function retainMasterGitPairTemplate(): void {
+  activeSuiteRefs += 1;
+}
+
 export async function cleanupMasterGitPairTemplate(): Promise<void> {
+  if (activeSuiteRefs > 0) {
+    activeSuiteRefs -= 1;
+  }
+  if (activeSuiteRefs > 0) return;
   if (!masterTemplateRoot) return;
   const target = masterTemplateRoot;
   masterTemplateRoot = null;

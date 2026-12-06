@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.base.json",
+  "include": [
+    "packages/core/src/**/*.ts",
+    "packages/cli/src/**/*.ts",
+    "packages/pi-extension/src/**/*.ts",
+    "packages/pi-extension/src/**/*.d.ts"
+  ]
+}

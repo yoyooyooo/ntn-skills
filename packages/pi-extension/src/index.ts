@@ -18,7 +18,7 @@ import {
   sha256Hex,
   syncCommand,
 } from "@ntn-skills/core";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import { Type } from "typebox";
 import { renderLoadedSkillBox, renderPendingSkillBox, skillLoadToolRenderers } from "./tui-view.ts";
 
@@ -651,7 +651,8 @@ export function registerNtnSkillsExtension(
       }));
     }
     const updatedMs = Date.parse((await runner.readCatalogEntries(ctx.cwd)).updatedAt ?? "") || 0;
-    if (!updatedMs || Date.now() - updatedMs > STALE_CATALOG_MS)
+    const nowMs = customCoreLayer ? await runCore(Clock.currentTimeMillis) : Date.now();
+    if (!updatedMs || nowMs - updatedMs > STALE_CATALOG_MS)
       void runner.syncIncremental().catch(() => undefined);
   });
 

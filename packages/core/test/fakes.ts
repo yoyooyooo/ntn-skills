@@ -22,6 +22,7 @@ import {
   normalizeUuid,
   parseSkillFrontmatter,
   prepareSkillMarkdownForNotionBody,
+  readStoredCredentials,
   sha256Hex,
 } from "../src/core.public.ts";
 
@@ -514,7 +515,14 @@ export class FakeUpstreamBackend {
               const entry = self.assets.get(url);
               if (!entry)
                 return yield* Effect.fail(new UpstreamError({ url, message: `Fake 404: ${url}` }));
-              if (entry.requireGithubAuth && !process.env.GITHUB_TOKEN) {
+              const storedCreds = yield* Effect.promise(() =>
+                readStoredCredentials(store.paths.configPath),
+              );
+              if (
+                entry.requireGithubAuth &&
+                !storedCreds.githubToken &&
+                !process.env.GITHUB_TOKEN
+              ) {
                 return yield* Effect.fail(
                   new AuthError({ provider: "github", message: `Missing GITHUB_TOKEN: ${url}` }),
                 );

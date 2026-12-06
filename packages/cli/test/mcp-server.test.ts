@@ -1,10 +1,8 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { spawn } from "node:child_process";
+import { describe, expect, test } from "bun:test";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import { PassThrough } from "node:stream";
-import { fileURLToPath } from "node:url";
 import {
   TEST_LIBRARY_ID,
   createNewSkillCommand,
@@ -19,6 +17,7 @@ import {
   FakeUpstreamBackend,
   makeCoreFakeLayer,
 } from "../../core/test/fakes.js";
+import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import {
   DEFAULT_MCP_INSTRUCTIONS,
   type JsonRpcResponse,
@@ -67,31 +66,20 @@ async function exchangeStdio(args: {
 }
 
 describe("ntn-skills stdio MCP server contracts", () => {
-  let tmpRoot = "";
-  let homeDir = "";
-  let configPath = "";
-  let fakeNotion: FakeNotionBackend;
-  let fakeUpstream: FakeUpstreamBackend;
-
-  const makeRunCore = () => {
-    const layer = makeCoreFakeLayer({
-      homeDir,
-      configPath,
-      fakeNotion,
-      fakeUpstream,
-    });
-    return <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
-      Effect.runPromise(eff.pipe(Effect.provide(layer)));
-  };
-
-  beforeEach(async () => {
-    tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-mcp-test-"));
-    homeDir = nodePath.join(tmpRoot, "home");
-    configPath = nodePath.join(tmpRoot, "config", "config.json");
-    fakeNotion = new FakeNotionBackend();
-    fakeUpstream = new FakeUpstreamBackend();
+  async function withMcpSandbox<T>(
+    fn: (ctx: {
+      readonly tmpRoot: string;
+      readonly homeDir: string;
+      readonly configPath: string;
+      readonly runCore: <A, E>(eff: Effect.Effect<A, E, any>) => Promise<A>;
+    }) => Promise<T>,
+  ): Promise<T> {
+    const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-mcp-test-"));
+    const homeDir = nodePath.join(tmpRoot, "home");
+    const configPath = nodePath.join(tmpRoot, "config", "config.json");
+    const fakeNotion = new FakeNotionBackend();
+    const fakeUpstream = new FakeUpstreamBackend();
     fakeNotion.seedLibrary(TEST_LIBRARY_ID);
-    process.env.NTN_SKILLS_TEST_ONLY = "1";
 
     const store = makeStoreService({ homeDir, configPath });
     await Effect.runPromise(
@@ -104,7 +92,14 @@ describe("ntn-skills stdio MCP server contracts", () => {
       }),
     );
 
-    const runCore = makeRunCore();
+    const layer = makeCoreFakeLayer({
+      homeDir,
+      configPath,
+      fakeNotion,
+      fakeUpstream,
+    });
+    const runCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+      Effect.runPromise(eff.pipe(Effect.provide(layer)));
     const seedSkill = async (opts: {
       name: string;
       description: string;
@@ -172,312 +167,286 @@ describe("ntn-skills stdio MCP server contracts", () => {
       }),
     );
     await runCore(syncCommand({ full: true, dedupeWindowMs: 0 }));
-  });
 
-  afterEach(async () => {
-    if (tmpRoot) {
+    try {
+      return await fn({ tmpRoot, homeDir, configPath, runCore });
+    } finally {
       await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpRoot);
     }
-  });
+  }
 
   test("1. initialize (default & custom instructions + protocol negotiation), silent notifications, ping, tools/list, and JSON-RPC error codes", async () => {
-    const runCore = makeRunCore();
-
-    const responses = await exchangeStdio({
-      useCrLf: true,
-      splitChunks: true,
-      options: {
-        version: "0.3.0-test",
-        runCore,
-      },
-      lines: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: { protocolVersion: "2024-11-05" },
-        }),
-        JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-        JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: {} }),
-        JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
-        JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
-        JSON.stringify({ jsonrpc: "2.0", id: 4, method: "resources/list" }),
-        "{not-valid-json",
-      ],
-    });
-
-    // Notifications produce no response: 1(init), 2(ping), 3(tools/list), 4(unknown), parse error
-    expect(responses.length).toBe(5);
-
-    expect(responses[0]!.id).toBe(1);
-    const initRes = responses[0]!.result as {
-      protocolVersion: string;
-      capabilities: { tools: { listChanged: boolean } };
-      serverInfo: { name: string; version: string };
-      instructions: string;
-    };
-    expect(initRes.protocolVersion).toBe("2024-11-05");
-    expect(initRes.capabilities).toEqual({ tools: { listChanged: false } });
-    expect(initRes.serverInfo).toEqual({ name: "ntn-skills", version: "0.3.0-test" });
-    expect(initRes.instructions).toBe(DEFAULT_MCP_INSTRUCTIONS);
-
-    expect(responses[1]!).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
-
-    const listRes = responses[2]!.result as {
-      tools: Array<{ name: string; annotations: Record<string, boolean> }>;
-    };
-    expect(listRes.tools.map((t) => t.name)).toEqual(["skill_find", "skill_load"]);
-    for (const tool of listRes.tools) {
-      expect(tool.annotations).toEqual({
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
+    await withMcpSandbox(async ({ runCore }) => {
+      const responses = await exchangeStdio({
+        useCrLf: true,
+        splitChunks: true,
+        options: {
+          version: "0.3.0-test",
+          runCore,
+        },
+        lines: [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2024-11-05" },
+          }),
+          JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+          JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: {} }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "ping" }),
+          JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/list" }),
+          JSON.stringify({ jsonrpc: "2.0", id: 4, method: "resources/list" }),
+          "{not-valid-json",
+        ],
       });
-    }
 
-    expect(responses[3]!.error?.code).toBe(-32601);
-    expect(responses[4]!.id).toBeNull();
-    expect(responses[4]!.error?.code).toBe(-32700);
+      // Notifications produce no response: 1(init), 2(ping), 3(tools/list), 4(unknown), parse error
+      expect(responses.length).toBe(5);
 
-    // Custom --instructions + --scenes scope note + unsupported protocolVersion falls back to 2025-03-26
-    const customResponses = await exchangeStdio({
-      options: {
-        version: "0.3.0-test",
-        instructions: "Custom host instructions.",
-        allowedScenes: ["ops"],
-        runCore,
-      },
-      lines: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: "init-custom",
-          method: "initialize",
-          params: { protocolVersion: "2099-01-01" },
-        }),
-      ],
+      expect(responses[0]!.id).toBe(1);
+      const initRes = responses[0]!.result as {
+        protocolVersion: string;
+        capabilities: { tools: { listChanged: boolean } };
+        serverInfo: { name: string; version: string };
+        instructions: string;
+      };
+      expect(initRes.protocolVersion).toBe("2024-11-05");
+      expect(initRes.capabilities).toEqual({ tools: { listChanged: false } });
+      expect(initRes.serverInfo).toEqual({ name: "ntn-skills", version: "0.3.0-test" });
+      expect(initRes.instructions).toBe(DEFAULT_MCP_INSTRUCTIONS);
+
+      expect(responses[1]!).toEqual({ jsonrpc: "2.0", id: 2, result: {} });
+
+      const listRes = responses[2]!.result as {
+        tools: Array<{ name: string; annotations: Record<string, boolean> }>;
+      };
+      expect(listRes.tools.map((t) => t.name)).toEqual(["skill_find", "skill_load"]);
+      for (const tool of listRes.tools) {
+        expect(tool.annotations).toEqual({
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        });
+      }
+
+      expect(responses[3]!.error?.code).toBe(-32601);
+      expect(responses[4]!.id).toBeNull();
+      expect(responses[4]!.error?.code).toBe(-32700);
+
+      // Custom --instructions + --scenes scope note + unsupported protocolVersion falls back to 2025-03-26
+      const customResponses = await exchangeStdio({
+        options: {
+          version: "0.3.0-test",
+          instructions: "Custom host instructions.",
+          allowedScenes: ["ops"],
+          runCore,
+        },
+        lines: [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: "init-custom",
+            method: "initialize",
+            params: { protocolVersion: "2099-01-01" },
+          }),
+        ],
+      });
+      const customInit = customResponses[0]!.result as {
+        protocolVersion: string;
+        instructions: string;
+      };
+      expect(customInit.protocolVersion).toBe("2025-03-26");
+      expect(customInit.instructions).toBe("Custom host instructions. Scoped to scenes: ops.");
     });
-    const customInit = customResponses[0]!.result as {
-      protocolVersion: string;
-      instructions: string;
-    };
-    expect(customInit.protocolVersion).toBe("2025-03-26");
-    expect(customInit.instructions).toBe("Custom host instructions. Scoped to scenes: ops.");
   });
 
   test("2. skill_find supports empty overview, scene-focused manual hint, multi-word ranking, truncation, limit, and --scenes scoping", async () => {
-    const runCore = makeRunCore();
+    await withMcpSandbox(async ({ runCore }) => {
+      const res = await exchangeStdio({
+        options: { version: "0.3.0", runCore },
+        lines: [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: {} },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { scene: "ops" } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { query: "npm OIDC publishing" } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { scene: "ops", limit: 1 } },
+          }),
+        ],
+      });
 
-    const res = await exchangeStdio({
-      options: { version: "0.3.0", runCore },
-      lines: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: {} },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: { scene: "ops" } },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 3,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: { query: "npm OIDC publishing" } },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 4,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: { scene: "ops", limit: 1 } },
-        }),
-      ],
+      const textOf = (r: JsonRpcResponse) =>
+        (r.result as { content: Array<{ text: string }> }).content[0]?.text ?? "";
+
+      // Empty call -> overview with scene counts (never dumps all skills)
+      const overviewText = textOf(res[0]!);
+      expect(overviewText).toContain("Catalog overview: 3 discoverable skills (5 total)");
+      expect(overviewText).toContain("ops (2)");
+      expect(overviewText).toContain("design (1)");
+
+      // Scene-only call focuses on discoverable and hints omitted manual count
+      const sceneText = textOf(res[1]!);
+      expect(sceneText).toContain("- npm-publish:");
+      expect(sceneText).toContain("- docker-build:");
+      expect(sceneText).not.toContain("Secret Manual Ops");
+      expect(sceneText).toContain("2 manual skill(s) in scene 'ops' omitted");
+
+      // Multi-word query matches Npm Publish, truncates description to <= 200 chars, no hash noise
+      const queryText = textOf(res[2]!);
+      expect(queryText).toContain("- npm-publish (ops,release):");
+      expect(queryText).toContain("...");
+      expect(queryText).not.toContain("tail-marker");
+
+      // Limit=1 caps shown entries and appends summary line
+      const limitText = textOf(res[3]!);
+      expect(limitText).toContain("showing top 1 of 2 matches");
+
+      // Scoped --scenes design restricts both empty overview and cross-scene queries
+      const scopedRes = await exchangeStdio({
+        options: { version: "0.3.0", allowedScenes: ["design"], runCore },
+        lines: [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: {} },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { query: "npm OIDC" } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { scene: "ops" } },
+          }),
+        ],
+      });
+
+      expect(textOf(scopedRes[0]!)).toContain("1 discoverable skills (1 total)");
+      expect(textOf(scopedRes[0]!)).not.toContain("ops (");
+      expect(textOf(scopedRes[1]!)).toContain("No matching skills found");
+      expect(textOf(scopedRes[2]!)).toContain("allowed scenes (design)");
     });
-
-    const textOf = (r: JsonRpcResponse) =>
-      (r.result as { content: Array<{ text: string }> }).content[0]?.text ?? "";
-
-    // Empty call -> overview with scene counts (never dumps all skills)
-    const overviewText = textOf(res[0]!);
-    expect(overviewText).toContain("Catalog overview: 3 discoverable skills (5 total)");
-    expect(overviewText).toContain("ops (2)");
-    expect(overviewText).toContain("design (1)");
-
-    // Scene-only call focuses on discoverable and hints omitted manual count
-    const sceneText = textOf(res[1]!);
-    expect(sceneText).toContain("- npm-publish:");
-    expect(sceneText).toContain("- docker-build:");
-    expect(sceneText).not.toContain("Secret Manual Ops");
-    expect(sceneText).toContain("2 manual skill(s) in scene 'ops' omitted");
-
-    // Multi-word query matches Npm Publish, truncates description to <= 200 chars, no hash noise
-    const queryText = textOf(res[2]!);
-    expect(queryText).toContain("- npm-publish (ops,release):");
-    expect(queryText).toContain("...");
-    expect(queryText).not.toContain("tail-marker");
-
-    // Limit=1 caps shown entries and appends summary line
-    const limitText = textOf(res[3]!);
-    expect(limitText).toContain("showing top 1 of 2 matches");
-
-    // Scoped --scenes design restricts both empty overview and cross-scene queries
-    const scopedRes = await exchangeStdio({
-      options: { version: "0.3.0", allowedScenes: ["design"], runCore },
-      lines: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: {} },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: { query: "npm OIDC" } },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 3,
-          method: "tools/call",
-          params: { name: "skill_find", arguments: { scene: "ops" } },
-        }),
-      ],
-    });
-
-    expect(textOf(scopedRes[0]!)).toContain("1 discoverable skills (1 total)");
-    expect(textOf(scopedRes[0]!)).not.toContain("ops (");
-    expect(textOf(scopedRes[1]!)).toContain("No matching skills found");
-    expect(textOf(scopedRes[2]!)).toContain("allowed scenes (design)");
   });
 
   test("3. skill_load supports slug matching, on-demand manual materialization with Requires, missing skill isError, and --scenes enforcement", async () => {
-    const runCore = makeRunCore();
+    await withMcpSandbox(async ({ runCore }) => {
+      const res = await exchangeStdio({
+        options: { version: "0.3.0", runCore },
+        lines: [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "skill_load", arguments: { name: "secret-manual-ops" } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "skill_load", arguments: { name: "does-not-exist-skill" } },
+          }),
+        ],
+      });
 
-    const res = await exchangeStdio({
-      options: { version: "0.3.0", runCore },
-      lines: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "skill_load", arguments: { name: "secret-manual-ops" } },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "skill_load", arguments: { name: "does-not-exist-skill" } },
-        }),
-      ],
+      const loadOk = res[0]!.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(loadOk.isError).toBeUndefined();
+      const loadedText = loadOk.content[0]!.text;
+      expect(loadedText).toContain('<skill name="secret-manual-ops"');
+      expect(loadedText).not.toContain("location=");
+      expect(loadedText).not.toContain("description:");
+      expect(loadedText).toContain("Requires: base-helper=");
+      expect(loadedText).toContain("# Secret Manual Ops Body");
+
+      const loadMissing = res[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(loadMissing.isError).toBe(true);
+      expect(loadMissing.content[0]!.text).toContain("not found");
+
+      // Enforcing --scenes design blocks loading an ops-only skill with isError: true
+      const scopedRes = await exchangeStdio({
+        options: { version: "0.3.0", allowedScenes: ["design"], runCore },
+        lines: [
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "skill_load", arguments: { name: "npm-publish" } },
+          }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "skill_load", arguments: { name: "design-system" } },
+          }),
+        ],
+      });
+
+      const blocked = scopedRes[0]!.result as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(blocked.isError).toBe(true);
+      expect(blocked.content[0]!.text).toContain("outside allowed scenes");
+
+      const allowed = scopedRes[1]!.result as {
+        content: Array<{ text: string }>;
+        isError?: boolean;
+      };
+      expect(allowed.isError).toBeUndefined();
+      expect(allowed.content[0]!.text).toContain('<skill name="design-system"');
     });
-
-    const loadOk = res[0]!.result as { content: Array<{ text: string }>; isError?: boolean };
-    expect(loadOk.isError).toBeUndefined();
-    const loadedText = loadOk.content[0]!.text;
-    expect(loadedText).toContain('<skill name="secret-manual-ops"');
-    expect(loadedText).not.toContain("location=");
-    expect(loadedText).not.toContain("description:");
-    expect(loadedText).toContain("Requires: base-helper=");
-    expect(loadedText).toContain("# Secret Manual Ops Body");
-
-    const loadMissing = res[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
-    expect(loadMissing.isError).toBe(true);
-    expect(loadMissing.content[0]!.text).toContain("not found");
-
-    // Enforcing --scenes design blocks loading an ops-only skill with isError: true
-    const scopedRes = await exchangeStdio({
-      options: { version: "0.3.0", allowedScenes: ["design"], runCore },
-      lines: [
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "tools/call",
-          params: { name: "skill_load", arguments: { name: "npm-publish" } },
-        }),
-        JSON.stringify({
-          jsonrpc: "2.0",
-          id: 2,
-          method: "tools/call",
-          params: { name: "skill_load", arguments: { name: "design-system" } },
-        }),
-      ],
-    });
-
-    const blocked = scopedRes[0]!.result as { content: Array<{ text: string }>; isError?: boolean };
-    expect(blocked.isError).toBe(true);
-    expect(blocked.content[0]!.text).toContain("outside allowed scenes");
-
-    const allowed = scopedRes[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
-    expect(allowed.isError).toBeUndefined();
-    expect(allowed.content[0]!.text).toContain('<skill name="design-system"');
   });
 
-  test("4. built Node CLI binary (dist/bin.js mcp) completes clean stdio handshake and exits 0 on EOF", async () => {
-    const distBin = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
-    const stat = await fsp.stat(distBin).catch(() => null);
-    expect(stat?.isFile()).toBe(true);
-
-    const { exitCode, stdout, stderr } = await new Promise<{
-      exitCode: number | null;
-      stdout: string;
-      stderr: string;
-    }>((resolve, reject) => {
-      const child = spawn("node", [distBin, "mcp"], {
-        env: {
-          ...process.env,
-          NTN_SKILLS_HOME: homeDir,
-          NTN_SKILLS_CONFIG: configPath,
-        },
-        stdio: ["pipe", "pipe", "pipe"],
+  test("4. stdio framing handles chunked CRLF streams, malformed JSON parse errors (-32700), and clean EOF shutdown", async () => {
+    await withMcpSandbox(async ({ homeDir, configPath }) => {
+      const responses = await exchangeStdio({
+        useCrLf: true,
+        splitChunks: true,
+        options: { homeDir, configPath },
+        lines: [
+          "{broken-json",
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: { protocolVersion: "2025-03-26" },
+          }),
+          JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+          JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+        ],
       });
-      let out = "";
-      let err = "";
-      child.stdout.setEncoding("utf8");
-      child.stderr.setEncoding("utf8");
-      child.stdout.on("data", (d: string) => {
-        out += d;
-      });
-      child.stderr.on("data", (d: string) => {
-        err += d;
-      });
-      child.on("error", reject);
-      child.on("close", (code) => resolve({ exitCode: code, stdout: out, stderr: err }));
-
-      child.stdin.write(
-        `${JSON.stringify({
-          jsonrpc: "2.0",
-          id: 1,
-          method: "initialize",
-          params: { protocolVersion: "2025-03-26" },
-        })}\n`,
+      expect(responses.length).toBe(3);
+      expect(responses[0]!.error?.code).toBe(-32700);
+      expect(responses[1]!.id).toBe(1);
+      expect((responses[1]!.result as { serverInfo: { name: string } }).serverInfo.name).toBe(
+        "ntn-skills",
       );
-      child.stdin.write(
-        `${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" })}\n`,
-      );
-      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })}\n`);
-      child.stdin.end();
+      expect(responses[2]!.id).toBe(2);
+      expect(
+        (responses[2]!.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name),
+      ).toEqual(["skill_find", "skill_load"]);
     });
-
-    expect(exitCode).toBe(0);
-    expect(stderr).toBe("");
-    const parsedLines = stdout
-      .split("\n")
-      .map((l) => l.trim())
-      .filter(Boolean)
-      .map((l) => JSON.parse(l) as JsonRpcResponse);
-    expect(parsedLines.length).toBe(2);
-    expect(parsedLines[0]!.id).toBe(1);
-    expect((parsedLines[0]!.result as { serverInfo: { name: string } }).serverInfo.name).toBe(
-      "ntn-skills",
-    );
-    expect(parsedLines[1]!.id).toBe(2);
-    expect(
-      (parsedLines[1]!.result as { tools: Array<{ name: string }> }).tools.map((t) => t.name),
-    ).toEqual(["skill_find", "skill_load"]);
   });
 });

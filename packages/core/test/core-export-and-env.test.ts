@@ -68,67 +68,69 @@ import {
   syncCommand,
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
+  writeStoredCredentials,
 } from "../src/core.public.ts";
 import { makeCoreFakeLayer } from "./fakes.ts";
+import { withProcessEnvLock } from "./preload.ts";
 import { withCoreSandbox } from "./test-harness.ts";
 
 describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & XDG/env boundaries", () => {
-  test("10. bootstrapLibrary creates 3 tables idempotently on blank page, init supports custom exports/profiles, and doctor diagnoses health & foreign conflicts", async () => {
-    await withCoreSandbox(async (__sb) => {
-      const {
-        tmpRoot,
-        homeDir,
-        configPath,
-        exportDir,
-        copyExportDir,
-        fakeNotion,
-        fakeUpstream,
-        runWithFake,
-        seedFakeSkill,
-        mutateFakeSkill,
-        seedFakeFile,
-        seedFakeSource,
-      } = __sb;
-      {
-        const blankRoot = "00000000-0000-4000-8000-000000000098";
+  test.concurrent(
+    "10. bootstrapLibrary creates 3 tables idempotently on blank page, init supports custom exports/profiles, and doctor diagnoses health & foreign conflicts",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const {
+          tmpRoot,
+          homeDir,
+          configPath,
+          exportDir,
+          copyExportDir,
+          fakeNotion,
+          fakeUpstream,
+          runWithFake,
+          seedFakeSkill,
+          mutateFakeSkill,
+          seedFakeFile,
+          seedFakeSource,
+        } = __sb;
+        {
+          const blankRoot = "00000000-0000-4000-8000-000000000098";
 
-        // --no-create fails on blank page
-        await expect(
-          runWithFake(
+          // --no-create fails on blank page
+          await expect(
+            runWithFake(
+              initLibraryCommand({
+                rootPageId: blankRoot,
+                createMissingTables: false,
+              }),
+            ),
+          ).rejects.toThrow();
+
+          // Default init bootstraps all 3 tables on blank page + custom export dir & profile
+          const customExport = nodePath.join(tmpRoot, "custom-agent-skills");
+          const first = await runWithFake(
             initLibraryCommand({
               rootPageId: blankRoot,
-              createMissingTables: false,
+              exportDirs: [customExport],
+              profiles: ["default", "work"],
             }),
-          ),
-        ).rejects.toThrow();
+          );
+          expect(first.createdTables).toEqual(["sources", "skills", "files"]);
+          expect(first.exports).toHaveLength(1);
+          expect(first.exports[0]?.dir).toBe(customExport);
+          expect(first.exports[0]?.profiles).toEqual(["default", "work"]);
 
-        // Default init bootstraps all 3 tables on blank page + custom export dir & profile
-        const customExport = nodePath.join(tmpRoot, "custom-agent-skills");
-        const first = await runWithFake(
-          initLibraryCommand({
-            rootPageId: blankRoot,
-            exportDirs: [customExport],
-            profiles: ["default", "work"],
-          }),
-        );
-        expect(first.createdTables).toEqual(["sources", "skills", "files"]);
-        expect(first.exports).toHaveLength(1);
-        expect(first.exports[0]?.dir).toBe(customExport);
-        expect(first.exports[0]?.profiles).toEqual(["default", "work"]);
+          // Second init on the same page is idempotent (0 newly created tables)
+          const second = await runWithFake(
+            initLibraryCommand({
+              rootPageId: blankRoot,
+            }),
+          );
+          expect(second.createdTables).toEqual([]);
+          expect(second.binding).toEqual(first.binding);
 
-        // Second init on the same page is idempotent (0 newly created tables)
-        const second = await runWithFake(
-          initLibraryCommand({
-            rootPageId: blankRoot,
-          }),
-        );
-        expect(second.createdTables).toEqual([]);
-        expect(second.binding).toEqual(first.binding);
-
-        // Sync & doctor healthy check
-        const prevNotion = process.env.NOTION_TOKEN;
-        process.env.NOTION_TOKEN = "ntn_fake_test_token";
-        try {
+          // Sync & doctor healthy check
+          await writeStoredCredentials({ configPath, notionToken: "ntn_fake_test_token" });
           await runWithFake(syncCommand({ libraryId: blankRoot, full: true, dedupeWindowMs: 0 }));
           await fsp.mkdir(customExport, { recursive: true });
           const healthy = await runWithFake(doctorCommand({ libraryId: blankRoot }));
@@ -145,194 +147,202 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
           const expCheck = withForeign.checks.find((c) => c.name === `export:${customExport}`);
           expect(expCheck?.status).toBe("warn");
           expect(expCheck?.detail).toContain("legacy-local-skill");
-        } finally {
-          if (prevNotion === undefined) Reflect.deleteProperty(process.env, "NOTION_TOKEN");
-          else process.env.NOTION_TOKEN = prevNotion;
         }
-      }
-    });
-  });
+      });
+    },
+  );
 
-  test("14. Grok Box style ${HOME}/agent-data/workflows:copy + ~/.agents/skills:symlink dual export targets, literal ${HOME} expansion, and doctor managed-copy recognition", async () => {
-    await withCoreSandbox(async (__sb) => {
-      const {
-        tmpRoot,
-        homeDir,
-        configPath,
-        exportDir,
-        copyExportDir,
-        fakeNotion,
-        fakeUpstream,
-        runWithFake,
-        seedFakeSkill,
-        mutateFakeSkill,
-        seedFakeFile,
-        seedFakeSource,
-      } = __sb;
-      {
-        const prevHome = process.env.HOME;
-        process.env.HOME = tmpRoot;
-        try {
-          const initRes = await runWithFake(
-            initLibraryCommand({
-              rootPageId: TEST_LIBRARY_ID,
-              exportDirs: ["~/.agents/skills:symlink", "${HOME}/agent-data/workflows:copy"],
-            }),
-          );
-          expect(initRes.exports).toEqual([
-            { dir: "~/.agents/skills", profiles: ["default"], default_only: true, mode: "symlink" },
-            {
-              dir: "${HOME}/agent-data/workflows",
-              profiles: ["default"],
-              default_only: true,
-              mode: "copy",
-            },
-          ]);
+  test.concurrent(
+    "14. Grok Box style ${HOME}/agent-data/workflows:copy + ~/.agents/skills:symlink dual export targets, literal ${HOME} expansion, and doctor managed-copy recognition",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const {
+          tmpRoot,
+          homeDir,
+          configPath,
+          exportDir,
+          copyExportDir,
+          fakeNotion,
+          fakeUpstream,
+          runWithFake,
+          seedFakeSkill,
+          mutateFakeSkill,
+          seedFakeFile,
+          seedFakeSource,
+        } = __sb;
+        await withProcessEnvLock(async () => {
+          const prevHome = process.env.HOME;
+          process.env.HOME = tmpRoot;
+          try {
+            const initRes = await runWithFake(
+              initLibraryCommand({
+                rootPageId: TEST_LIBRARY_ID,
+                exportDirs: ["~/.agents/skills:symlink", "${HOME}/agent-data/workflows:copy"],
+              }),
+            );
+            expect(initRes.exports).toEqual([
+              {
+                dir: "~/.agents/skills",
+                profiles: ["default"],
+                default_only: true,
+                mode: "symlink",
+              },
+              {
+                dir: "${HOME}/agent-data/workflows",
+                profiles: ["default"],
+                default_only: true,
+                mode: "copy",
+              },
+            ]);
 
-          const workflowsDir = nodePath.join(tmpRoot, "agent-data/workflows");
-          const agentsDir = nodePath.join(tmpRoot, ".agents/skills");
+            const workflowsDir = nodePath.join(tmpRoot, "agent-data/workflows");
+            const agentsDir = nodePath.join(tmpRoot, ".agents/skills");
 
-          // Incubate a temporary workflow directly inside ${HOME}/agent-data/workflows/<name> and adopt into Notion!
-          const localWf = nodePath.join(workflowsDir, "box-daily-check");
-          await fsp.mkdir(localWf, { recursive: true });
-          await fsp.writeFile(
-            nodePath.join(localWf, "SKILL.md"),
-            '---\nname: "box-daily-check"\ndescription: "Grok box daily check"\n---\n\n# Box Daily Check\n',
-          );
-          const adopted = await runWithFake(
-            createNewSkillCommand({
-              dir: localWf,
-              visibility: "always",
-              scenes: ["ops"],
-            }),
-          );
-          expect(adopted.adoptedSourceDir).toBe(true);
+            // Incubate a temporary workflow directly inside ${HOME}/agent-data/workflows/<name> and adopt into Notion!
+            const localWf = nodePath.join(workflowsDir, "box-daily-check");
+            await fsp.mkdir(localWf, { recursive: true });
+            await fsp.writeFile(
+              nodePath.join(localWf, "SKILL.md"),
+              '---\nname: "box-daily-check"\ndescription: "Grok box daily check"\n---\n\n# Box Daily Check\n',
+            );
+            const adopted = await runWithFake(
+              createNewSkillCommand({
+                dir: localWf,
+                visibility: "always",
+                scenes: ["ops"],
+              }),
+            );
+            expect(adopted.adoptedSourceDir).toBe(true);
 
-          // Add one discoverable skill -> verify skill-catalog is materialized as a REAL directory in workflowsDir (copy) and symlink in agentsDir!
-          const discSrc = nodePath.join(tmpRoot, "disc-src");
-          await fsp.mkdir(discSrc, { recursive: true });
-          await fsp.writeFile(
-            nodePath.join(discSrc, "SKILL.md"),
-            '---\nname: "box-hidden-ops"\ndescription: "On-demand ops skill"\n---\n\n# Box Hidden Ops\n',
-          );
-          await runWithFake(
-            createNewSkillCommand({
-              dir: discSrc,
-              visibility: "discoverable",
-              scenes: ["ops"],
-              adopt: true,
-            }),
-          );
+            // Add one discoverable skill -> verify skill-catalog is materialized as a REAL directory in workflowsDir (copy) and symlink in agentsDir!
+            const discSrc = nodePath.join(tmpRoot, "disc-src");
+            await fsp.mkdir(discSrc, { recursive: true });
+            await fsp.writeFile(
+              nodePath.join(discSrc, "SKILL.md"),
+              '---\nname: "box-hidden-ops"\ndescription: "On-demand ops skill"\n---\n\n# Box Hidden Ops\n',
+            );
+            await runWithFake(
+              createNewSkillCommand({
+                dir: discSrc,
+                visibility: "discoverable",
+                scenes: ["ops"],
+                adopt: true,
+              }),
+            );
 
-          // Verify ~/.agents/skills has symlinks while ${HOME}/agent-data/workflows has physical copy directories!
-          expect(
-            (await fsp.lstat(nodePath.join(agentsDir, "box-daily-check"))).isSymbolicLink(),
-          ).toBe(true);
-          expect(
-            (await fsp.lstat(nodePath.join(workflowsDir, "box-daily-check"))).isSymbolicLink(),
-          ).toBe(false);
-          expect(
-            (await fsp.lstat(nodePath.join(workflowsDir, "box-daily-check"))).isDirectory(),
-          ).toBe(true);
-          expect(
-            (await fsp.lstat(nodePath.join(workflowsDir, "skill-catalog"))).isSymbolicLink(),
-          ).toBe(false);
-          expect(
-            await fsp.readFile(
-              nodePath.join(workflowsDir, "skill-catalog/references/ops.md"),
-              "utf8",
-            ),
-          ).toContain("box-hidden-ops");
+            // Verify ~/.agents/skills has symlinks while ${HOME}/agent-data/workflows has physical copy directories!
+            expect(
+              (await fsp.lstat(nodePath.join(agentsDir, "box-daily-check"))).isSymbolicLink(),
+            ).toBe(true);
+            expect(
+              (await fsp.lstat(nodePath.join(workflowsDir, "box-daily-check"))).isSymbolicLink(),
+            ).toBe(false);
+            expect(
+              (await fsp.lstat(nodePath.join(workflowsDir, "box-daily-check"))).isDirectory(),
+            ).toBe(true);
+            expect(
+              (await fsp.lstat(nodePath.join(workflowsDir, "skill-catalog"))).isSymbolicLink(),
+            ).toBe(false);
+            expect(
+              await fsp.readFile(
+                nodePath.join(workflowsDir, "skill-catalog/references/ops.md"),
+                "utf8",
+              ),
+            ).toContain("box-hidden-ops");
 
-          // Doctor recognizes both symlink surface AND managed-copy surface as 100% clean `pass`!
-          await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
-          await fsp.writeFile(
-            nodePath.join(nodePath.dirname(configPath), "credentials.env"),
-            "NOTION_TOKEN=ntn_test_token\n",
-            { mode: 0o600 },
-          );
-          const doc = await runWithFake(doctorCommand({}));
-          const expChecks = doc.checks.filter((c) => c.name.startsWith("export:"));
-          expect(expChecks).toHaveLength(2);
-          expect(expChecks.every((c) => c.status === "pass")).toBe(true);
-        } finally {
-          if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
-          else process.env.HOME = prevHome;
-        }
-      }
-    });
-  });
+            // Doctor recognizes both symlink surface AND managed-copy surface as 100% clean `pass`!
+            await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
+            await fsp.writeFile(
+              nodePath.join(nodePath.dirname(configPath), "credentials.env"),
+              "NOTION_TOKEN=ntn_test_token\n",
+              { mode: 0o600 },
+            );
+            const doc = await runWithFake(doctorCommand({}));
+            const expChecks = doc.checks.filter((c) => c.name.startsWith("export:"));
+            expect(expChecks).toHaveLength(2);
+            expect(expChecks.every((c) => c.status === "pass")).toBe(true);
+          } finally {
+            if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+            else process.env.HOME = prevHome;
+          }
+        });
+      });
+    },
+  );
 
-  test("15. XDG_DATA_HOME and XDG_CONFIG_HOME act as native defaults for store/config/credentials without custom NTN_SKILLS_* vars", async () => {
-    await withCoreSandbox(async (__sb) => {
-      const {
-        tmpRoot,
-        homeDir,
-        configPath,
-        exportDir,
-        copyExportDir,
-        fakeNotion,
-        fakeUpstream,
-        runWithFake,
-        seedFakeSkill,
-        mutateFakeSkill,
-        seedFakeFile,
-        seedFakeSource,
-      } = __sb;
-      {
-        const prevXdgData = process.env.XDG_DATA_HOME;
-        const prevXdgCfg = process.env.XDG_CONFIG_HOME;
-        const prevNtnHome = process.env.NTN_SKILLS_HOME;
-        const prevNtnCfg = process.env.NTN_SKILLS_CONFIG;
+  test.concurrent(
+    "15. XDG_DATA_HOME and XDG_CONFIG_HOME act as native defaults for store/config/credentials without custom NTN_SKILLS_* vars",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const {
+          tmpRoot,
+          homeDir,
+          configPath,
+          exportDir,
+          copyExportDir,
+          fakeNotion,
+          fakeUpstream,
+          runWithFake,
+          seedFakeSkill,
+          mutateFakeSkill,
+          seedFakeFile,
+          seedFakeSource,
+        } = __sb;
+        await withProcessEnvLock(async () => {
+          const prevXdgData = process.env.XDG_DATA_HOME;
+          const prevXdgCfg = process.env.XDG_CONFIG_HOME;
+          const prevNtnHome = process.env.NTN_SKILLS_HOME;
+          const prevNtnCfg = process.env.NTN_SKILLS_CONFIG;
 
-        const customXdgData = nodePath.join(tmpRoot, "xdg-data");
-        const customXdgCfg = nodePath.join(tmpRoot, "xdg-config");
-        process.env.XDG_DATA_HOME = customXdgData;
-        process.env.XDG_CONFIG_HOME = customXdgCfg;
-        Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
-        Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          const customXdgData = nodePath.join(tmpRoot, "xdg-data");
+          const customXdgCfg = nodePath.join(tmpRoot, "xdg-config");
+          process.env.XDG_DATA_HOME = customXdgData;
+          process.env.XDG_CONFIG_HOME = customXdgCfg;
+          Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
 
-        try {
-          const paths = resolveStorePaths();
-          expect(paths.homeDir).toBe(nodePath.join(customXdgData, "ntn-skills"));
-          expect(paths.configPath).toBe(nodePath.join(customXdgCfg, "ntn-skills", "config.json"));
-          expect(paths.manifestPath).toBe(
-            nodePath.join(customXdgData, "ntn-skills", "manifest.json"),
-          );
+          try {
+            const paths = resolveStorePaths();
+            expect(paths.homeDir).toBe(nodePath.join(customXdgData, "ntn-skills"));
+            expect(paths.configPath).toBe(nodePath.join(customXdgCfg, "ntn-skills", "config.json"));
+            expect(paths.manifestPath).toBe(
+              nodePath.join(customXdgData, "ntn-skills", "manifest.json"),
+            );
 
-          const xdgLayer = makeCoreFakeLayer({
-            homeDir: paths.homeDir,
-            configPath: paths.configPath,
-            fakeNotion,
-            fakeUpstream,
-          });
+            const xdgLayer = makeCoreFakeLayer({
+              homeDir: paths.homeDir,
+              configPath: paths.configPath,
+              fakeNotion,
+              fakeUpstream,
+            });
 
-          const expDir = nodePath.join(tmpRoot, "xdg-exports");
-          await Effect.runPromise(
-            initLibraryCommand({
-              rootPageId: TEST_LIBRARY_ID,
-              exportDirs: ["${XDG_DATA_HOME}/custom-skills", expDir],
-            }).pipe(Effect.provide(xdgLayer)),
-          );
+            const expDir = nodePath.join(tmpRoot, "xdg-exports");
+            await Effect.runPromise(
+              initLibraryCommand({
+                rootPageId: TEST_LIBRARY_ID,
+                exportDirs: ["${XDG_DATA_HOME}/custom-skills", expDir],
+              }).pipe(Effect.provide(xdgLayer)),
+            );
 
-          const writtenCfg = JSON.parse(await fsp.readFile(paths.configPath, "utf8"));
-          expect(writtenCfg.default_library).toBe(TEST_LIBRARY_ID);
-          expect(
-            (await fsp.stat(nodePath.join(customXdgData, "custom-skills"))).isDirectory(),
-          ).toBe(true);
-        } finally {
-          if (prevXdgData === undefined) Reflect.deleteProperty(process.env, "XDG_DATA_HOME");
-          else process.env.XDG_DATA_HOME = prevXdgData;
-          if (prevXdgCfg === undefined) Reflect.deleteProperty(process.env, "XDG_CONFIG_HOME");
-          else process.env.XDG_CONFIG_HOME = prevXdgCfg;
-          if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
-          else process.env.NTN_SKILLS_HOME = prevNtnHome;
-          if (prevNtnCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
-          else process.env.NTN_SKILLS_CONFIG = prevNtnCfg;
-        }
-      }
-    });
-  });
+            const writtenCfg = JSON.parse(await fsp.readFile(paths.configPath, "utf8"));
+            expect(writtenCfg.default_library).toBe(TEST_LIBRARY_ID);
+            expect(
+              (await fsp.stat(nodePath.join(customXdgData, "custom-skills"))).isDirectory(),
+            ).toBe(true);
+          } finally {
+            if (prevXdgData === undefined) Reflect.deleteProperty(process.env, "XDG_DATA_HOME");
+            else process.env.XDG_DATA_HOME = prevXdgData;
+            if (prevXdgCfg === undefined) Reflect.deleteProperty(process.env, "XDG_CONFIG_HOME");
+            else process.env.XDG_CONFIG_HOME = prevXdgCfg;
+            if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+            else process.env.NTN_SKILLS_HOME = prevNtnHome;
+            if (prevNtnCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+            else process.env.NTN_SKILLS_CONFIG = prevNtnCfg;
+          }
+        });
+      });
+    },
+  );
 
   test.concurrent(
     "19. exact skills allowlist selects discoverable/manual/cross-profile skills by name or slug, skips global always & default router, warns on missing, and auto-materializes manual skills",
