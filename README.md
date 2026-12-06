@@ -153,7 +153,7 @@ flowchart LR
 
 ## Minimal 3-Table Notion Schema
 
-Created automatically by `ntn-skills init --root <blank-page-url>`:
+Created automatically by `ntn-skills init --root <blank-page-url>` (which also configures the default `Skills` view to filter `Status != retired` and adds a dedicated `Retired` archive view via the Notion Views API):
 
 | Table | Purpose | Key Properties |
 | :--- | :--- | :--- |
@@ -185,7 +185,9 @@ Notion owns **logical intent**, while each machine's `~/.config/ntn-skills/confi
    - When a closed-source desktop app ships skills locally on disk (e.g. `/Applications/SomeApp.app/.../skills/<name>`) with no Git repo, import once with `ntn-skills new <dir> --no-adopt` and add `"local_upstreams": [{ "dir": "...", "to": "<name>" }]` to that machine's `~/.config/ntn-skills/config.json`.
    - `upstream check | apply` (and scheduled background runs) hash the local directory tree: **0 Notion body reads/writes** while the app is unchanged, and automatic `Custom Description`-safe + `Local Patch`-preserving sync whenever the app updates (manual `push <dir> --overwrite` likewise honors `Custom Description` unless `--force-description` is passed).
 4. **Pausing vs. Soft Archiving (`Enabled` vs. `Status = retired`)**
-   - Uncheck `Enabled` to pause temporarily; run `ntn-skills rm <name>` (`Enabled = false`, `Visibility = manual`, `Status = retired`) to soft-archive obsolete skills—withdrawing local links across all machines while preserving Notion history (filter Notion views by `Status != retired`).
+   - Uncheck `Enabled` to pause temporarily; run `ntn-skills rm <name>` (`Enabled = false`, `Visibility = manual`, `Status = retired`) to soft-archive obsolete skills—withdrawing local links across all machines while keeping active views clean (`init` automatically filters the default view by `Status != retired` and creates a separate `Retired` view).
+   - **Removing unwanted skills from an upstream Git source (keep the tombstone—do NOT delete the Notion row)**: When a tracked upstream repository includes skills you don't want, retire them via `ntn-skills rm <name>` while keeping `Origin` intact. That `retired` row acts as a permanent tombstone so `ntn-skills upstream apply` and `ntn-skills source sync` never re-download them on future commits (pass `--include-retired` to `source sync` or `ntn-skills set <name> --enable` if you ever want to restore one in place). Moving the Notion page to Trash erases its `Origin` tombstone and can cause future upstream force-pushes or `source sync` runs to re-import it.
+   - **Optional one-click `Retire` button in Notion UI**: Because Notion's REST API treats `Button` properties as read-only, `init` cannot create them via API—but you can add a `Button` property (e.g. `Retire`) in your `Skills` table configured with `Edit property`: `Enabled -> Unchecked`, `Visibility -> manual`, `Status -> retired` for one-click web retirement without touching Trash.
 
 ---
 
@@ -251,7 +253,7 @@ ntn-skills rm <name>   # Soft retire (never hard-deletes)
 # Onboard Git repos (community repos default to manual; pass --discoverable for personal primary repos)
 ntn-skills source add <repo-url> [--name <name>] [--ref main] [--root skills] [--policy track|pinned|manual] [--discoverable] [--scenes ops,coding]
 ntn-skills source list
-ntn-skills source sync <name> [--update-pinned]
+ntn-skills source sync <name> [--update-pinned] [--include-retired]
 ntn-skills upstream check [<source>]
 ntn-skills upstream apply [<source>] [--dry-run] [--max-sources 10] [--timeout-sec 180]
 

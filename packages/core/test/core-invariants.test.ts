@@ -4967,4 +4967,232 @@ describe("ntn-skills v2 core invariants & behavioral contracts", () => {
     ).toBe(false);
     expect(fakeNotion.skills.get(divSkill.skillId)?.originSourceId).toBeNull();
   });
+
+  test("37. source sync honors same-source retired tombstones (restorable in-place via --include-retired) and bootstrapLibrary provisions Status!=retired & Retired views", async () => {
+    await runWithFake(
+      initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+    );
+    const repoUrl = "https://github.com/example/khazix-skills.git";
+    const c1 = "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa";
+    const c2 = "2222bbbb2222bbbb2222bbbb2222bbbb2222bbbb";
+    const enc = (s: string) => new TextEncoder().encode(s);
+
+    fakeUpstream.setRepo(repoUrl, "main", c1, [
+      {
+        path: "storage-analyzer/SKILL.md",
+        bytes: enc(
+          '---\nname: "storage-analyzer"\ndescription: "Disk analyzer v1"\n---\n# Analyzer v1\n',
+        ),
+        executable: false,
+      },
+      {
+        path: "keep-helper/SKILL.md",
+        bytes: enc('---\nname: "keep-helper"\ndescription: "Keep helper v1"\n---\n# Keep v1\n'),
+        executable: false,
+      },
+    ]);
+
+    const added = await runWithFake(
+      addSourceCommand({
+        repoUrl,
+        name: "khazix-skills",
+        ref: "main",
+        policy: "track",
+      }),
+    );
+    expect(added.registeredSkills.sort()).toEqual(["keep-helper", "storage-analyzer"]);
+
+    const origAnalyzer = [...fakeNotion.skills.values()].find(
+      (s) => s.name === "storage-analyzer",
+    )!;
+    expect(origAnalyzer.enabled).toBe(true);
+
+    // Soft-retire storage-analyzer via `rm` -> leaves Origin tombstone intact
+    await runWithFake(removeSkillCommand({ name: "storage-analyzer" }));
+    expect(fakeNotion.skills.get(origAnalyzer.id)?.enabled).toBe(false);
+    expect(fakeNotion.skills.get(origAnalyzer.id)?.originSourceId).toBe(added.source.id);
+
+    // Advance upstream to c2 (both storage-analyzer updated AND brand-new-tool added)
+    fakeUpstream.setRepo(repoUrl, "main", c2, [
+      {
+        path: "storage-analyzer/SKILL.md",
+        bytes: enc(
+          '---\nname: "storage-analyzer"\ndescription: "Disk analyzer v2"\n---\n# Analyzer v2\n',
+        ),
+        executable: false,
+      },
+      {
+        path: "keep-helper/SKILL.md",
+        bytes: enc('---\nname: "keep-helper"\ndescription: "Keep helper v1"\n---\n# Keep v1\n'),
+        executable: false,
+      },
+      {
+        path: "brand-new-tool/SKILL.md",
+        bytes: enc(
+          '---\nname: "brand-new-tool"\ndescription: "Brand new tool"\n---\n# Brand new\n',
+        ),
+        executable: false,
+      },
+    ]);
+
+    // 1) Default `source sync --update-pinned` registers `brand-new-tool` while strictly skipping retired `storage-analyzer`!
+    const syncDefault = await runWithFake(
+      syncSourceSkillsCommand({
+        sourceQuery: "khazix-skills",
+        updatePinned: true,
+      }),
+    );
+    expect(syncDefault.registeredSkills).toEqual(["brand-new-tool"]);
+    expect(syncDefault.skippedRetired).toEqual(["storage-analyzer"]);
+    expect(syncDefault.restoredRetired).toEqual([]);
+    expect(fakeNotion.skills.get(origAnalyzer.id)?.enabled).toBe(false);
+    expect(
+      [...fakeNotion.skills.values()].filter((s) => s.name === "storage-analyzer").length,
+    ).toBe(1);
+
+    // 2) Explicit `includeRetired: true` (`--include-retired`) restores the original row IN PLACE (same Skill ID, refreshed body)!
+    const syncRestored = await runWithFake(
+      syncSourceSkillsCommand({
+        sourceQuery: "khazix-skills",
+        includeRetired: true,
+      }),
+    );
+    expect(syncRestored.registeredSkills).toEqual([]);
+    expect(syncRestored.restoredRetired).toEqual(["storage-analyzer"]);
+    expect(syncRestored.skippedRetired).toEqual([]);
+    expect(fakeNotion.skills.get(origAnalyzer.id)?.enabled).toBe(true);
+    expect(fakeNotion.skills.get(origAnalyzer.id)?.description).toBe("Disk analyzer v2");
+    expect(
+      [...fakeNotion.skills.values()].filter((s) => s.name === "storage-analyzer").length,
+    ).toBe(1);
+
+    // 3) Verify live Notion client `bootstrapLibrary` provisions active `Status != retired` filter + `Retired` view
+    const { makeNotionServiceFromTransport } = await import("../src/notion/notion-client.js");
+    const rootPageId = "00000000-0000-4000-8000-000000000077";
+    const mockDbs = new Map<string, { title: string; dsId: string }>();
+    const mockDs = new Map<string, Record<string, any>>();
+    const mockViews = new Map<string, any>();
+    let seq = 1;
+    const mkId = (prefix: string) => `${prefix}-${String(seq++).padStart(12, "0")}`;
+
+    const mockTransport = {
+      async requestJson(method: string, path: string, body?: any): Promise<any> {
+        if (method === "GET" && path.startsWith(`/v1/blocks/${rootPageId}/children`)) {
+          return {
+            results: [...mockDbs.entries()].map(([id, v]) => ({
+              id,
+              type: "child_database",
+              child_database: { title: v.title },
+            })),
+            has_more: false,
+            next_cursor: null,
+          };
+        }
+        if (method === "POST" && path === "/v1/databases") {
+          const title = body.title?.[0]?.text?.content ?? "Untitled";
+          const dbId = mkId("00000000-0000-4200-8000");
+          const dsId = mkId("00000000-0000-4300-8000");
+          const props: Record<string, any> = {};
+          for (const [k, v] of Object.entries<any>(body.initial_data_source?.properties ?? {})) {
+            props[k] = {
+              id: k === "Status" ? "prop-status-id" : `prop-${k}`,
+              ...v,
+              ...(v.relation?.dual_property
+                ? {
+                    relation: {
+                      ...v.relation,
+                      dual_property: { synced_property_id: `sync-${k}` },
+                    },
+                  }
+                : {}),
+            };
+          }
+          mockDbs.set(dbId, { title, dsId });
+          mockDs.set(dsId, props);
+          if (title === "Skills") {
+            const defViewId = mkId("00000000-0000-4400-8000");
+            mockViews.set(defViewId, {
+              id: defViewId,
+              database_id: dbId,
+              data_source_id: dsId,
+              name: "Default view",
+              type: "table",
+              filter: null,
+            });
+          }
+          return { id: dbId, data_sources: [{ id: dsId }] };
+        }
+        if (method === "GET" && path.startsWith("/v1/databases/")) {
+          const dbId = path.slice("/v1/databases/".length);
+          const db = mockDbs.get(dbId);
+          return { id: dbId, data_sources: db ? [{ id: db.dsId }] : [] };
+        }
+        if (method === "GET" && path.startsWith("/v1/data_sources/")) {
+          const dsId = path.slice("/v1/data_sources/".length);
+          return { id: dsId, properties: mockDs.get(dsId) ?? {} };
+        }
+        if (method === "PATCH" && path.startsWith("/v1/data_sources/")) {
+          const dsId = path.slice("/v1/data_sources/".length);
+          const cur = mockDs.get(dsId) ?? {};
+          mockDs.set(dsId, { ...cur, ...(body?.properties ?? {}) });
+          return { id: dsId, properties: mockDs.get(dsId) };
+        }
+        if (method === "GET" && path.startsWith("/v1/views?")) {
+          return {
+            results: [...mockViews.values()].map((v) => ({ object: "view", id: v.id })),
+            has_more: false,
+            next_cursor: null,
+          };
+        }
+        if (method === "GET" && path.startsWith("/v1/views/")) {
+          const vid = path.slice("/v1/views/".length);
+          return mockViews.get(vid);
+        }
+        if (method === "PATCH" && path.startsWith("/v1/views/")) {
+          const vid = path.slice("/v1/views/".length);
+          const cur = mockViews.get(vid);
+          const updated = { ...cur, ...body };
+          mockViews.set(vid, updated);
+          return updated;
+        }
+        if (method === "POST" && path === "/v1/views") {
+          const vid = mkId("00000000-0000-4400-8000");
+          const created = { id: vid, ...body };
+          mockViews.set(vid, created);
+          return created;
+        }
+        if (method === "PATCH" && path.startsWith("/v1/blocks/")) {
+          return { results: [] };
+        }
+        throw new Error(`Unexpected mock request: ${method} ${path}`);
+      },
+    };
+
+    const notionSvc = makeNotionServiceFromTransport(mockTransport);
+    const boot1 = await Effect.runPromise(notionSvc.bootstrapLibrary(rootPageId));
+    expect(boot1.createdTables).toEqual(["sources", "skills", "files"]);
+    const viewsAfterCreate = [...mockViews.values()];
+    expect(viewsAfterCreate.length).toBe(2);
+    expect(viewsAfterCreate.find((v) => v.name === "Default view")?.filter).toEqual({
+      property: "Status",
+      select: { does_not_equal: "retired" },
+    });
+    expect(viewsAfterCreate.find((v) => v.name === "Retired")?.filter).toEqual({
+      property: "Status",
+      select: { equals: "retired" },
+    });
+
+    // Simulate a custom unfiltered audit view added by user + re-run bootstrapLibrary -> preserves custom view, doesn't duplicate Retired!
+    const customViewId = mkId("00000000-0000-4400-8000");
+    mockViews.set(customViewId, {
+      id: customViewId,
+      name: "Full Audit View",
+      type: "table",
+      filter: null,
+    });
+    const boot2 = await Effect.runPromise(notionSvc.bootstrapLibrary(rootPageId));
+    expect(boot2.createdTables).toEqual([]);
+    expect(mockViews.size).toBe(3);
+    expect(mockViews.get(customViewId)?.filter).toBeNull();
+  });
 });

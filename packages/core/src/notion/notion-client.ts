@@ -695,6 +695,7 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
         return yield* wrap(async () => {
           const blocks = await listAllBlockChildren(rootId);
           const found: Partial<Record<"skills" | "sources" | "files", string>> = {};
+          let skillsDbId: string | null = null;
           let hasCallout = false;
 
           for (const b of blocks) {
@@ -704,7 +705,9 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
               .trim()
               .toLowerCase();
             if (title !== "skills" && title !== "sources" && title !== "files") continue;
-            const db = await transport.requestJson("GET", `/v1/databases/${normalizeUuid(b.id)}`);
+            const dbId = normalizeUuid(b.id);
+            if (title === "skills") skillsDbId = dbId;
+            const db = await transport.requestJson("GET", `/v1/databases/${dbId}`);
             const dsId = db.data_sources?.[0]?.id ?? b.id;
             found[title] = normalizeUuid(dsId);
           }
@@ -796,6 +799,7 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
                 },
               },
             });
+            skillsDbId = created.dbId;
             found.skills = created.dsId;
             createdTables.push("skills");
 
@@ -840,6 +844,86 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
                 });
               }
             }
+          }
+
+          if (skillsDbId && found.skills) {
+            const skillsWasCreated = createdTables.includes("skills");
+            const notRetiredRule = {
+              property: "Status",
+              select: { does_not_equal: "retired" },
+            };
+            const isRetiredRule = {
+              property: "Status",
+              select: { equals: "retired" },
+            };
+            const statusPropId = await transport
+              .requestJson("GET", `/v1/data_sources/${found.skills}`)
+              .then((ds: any) => String(ds?.properties?.Status?.id ?? ""))
+              .catch(() => "");
+            const matchesStatusProp = (prop: unknown): boolean =>
+              prop === "Status" || (statusPropId.length > 0 && prop === statusPropId);
+            const filterHasNotRetired = (f: any): boolean => {
+              if (!f || typeof f !== "object") return false;
+              if (matchesStatusProp(f.property) && f.select?.does_not_equal === "retired") {
+                return true;
+              }
+              if (Array.isArray(f.and)) return f.and.some(filterHasNotRetired);
+              return false;
+            };
+            const viewIsRetired = (v: any): boolean => {
+              const nm = String(v?.name ?? "")
+                .trim()
+                .toLowerCase();
+              if (nm === "retired" || nm === "已退役") return true;
+              const f = v?.filter;
+              return Boolean(f && matchesStatusProp(f.property) && f.select?.equals === "retired");
+            };
+
+            // Best-effort view provisioning via Notion Views API (graceful no-op on restricted/legacy tokens)
+            await (async () => {
+              const listed: any = await transport.requestJson(
+                "GET",
+                `/v1/views?database_id=${skillsDbId}&page_size=100`,
+              );
+              const refs: ReadonlyArray<any> = Array.isArray(listed?.results) ? listed.results : [];
+              const views: any[] = [];
+              for (const r of refs) {
+                if (!r?.id) continue;
+                const det = await transport.requestJson("GET", `/v1/views/${normalizeUuid(r.id)}`);
+                if (det) views.push(det);
+              }
+
+              const hasRetiredView = views.some(viewIsRetired);
+              for (const v of views) {
+                if (viewIsRetired(v) || filterHasNotRetired(v.filter)) continue;
+                const isUnfilteredDefault =
+                  v.filter == null &&
+                  (skillsWasCreated ||
+                    views.length === 1 ||
+                    String(v.name ?? "")
+                      .trim()
+                      .toLowerCase() === "default view");
+                if (!skillsWasCreated && !isUnfilteredDefault) continue;
+                const nextFilter = v.filter
+                  ? Array.isArray(v.filter.and)
+                    ? { and: [...v.filter.and, notRetiredRule] }
+                    : { and: [v.filter, notRetiredRule] }
+                  : notRetiredRule;
+                await transport.requestJson("PATCH", `/v1/views/${normalizeUuid(v.id)}`, {
+                  filter: nextFilter,
+                });
+              }
+
+              if (!hasRetiredView) {
+                await transport.requestJson("POST", "/v1/views", {
+                  database_id: skillsDbId,
+                  data_source_id: found.skills,
+                  name: "Retired",
+                  type: "table",
+                  filter: isRetiredRule,
+                });
+              }
+            })().catch(() => undefined);
           }
 
           if (!found.files) {
