@@ -2078,6 +2078,7 @@ export function syncSourceSkillsCommand(args: {
   readonly sourceQuery: string;
   readonly rootPrefix?: string;
   readonly updatePinned?: boolean;
+  readonly includeRetired?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
   {
@@ -2085,8 +2086,10 @@ export function syncSourceSkillsCommand(args: {
     readonly commitSha: string;
     readonly discoveredCount: number;
     readonly registeredSkills: ReadonlyArray<string>;
+    readonly restoredRetired: ReadonlyArray<string>;
     readonly repairedSourcePaths: ReadonlyArray<string>;
     readonly skippedExisting: ReadonlyArray<string>;
+    readonly skippedRetired: ReadonlyArray<string>;
   },
   | ConfigError
   | NotFoundError
@@ -2123,8 +2126,25 @@ export function syncSourceSkillsCommand(args: {
     });
 
     const discoveredByName = new Map(discovered.map((d) => [d.name.toLowerCase(), d]));
-    const existingSkills = Object.values(libState.skills).filter((s) => s.enabled);
+    const allLibSkills = Object.values(libState.skills);
+    const existingSkills = allLibSkills.filter((s) => s.enabled);
     const existingByName = new Map(existingSkills.map((s) => [s.name.toLowerCase(), s]));
+    for (const s of existingSkills) {
+      const slug = normalizeSkillSlug(s.name);
+      if (slug && !existingByName.has(slug)) existingByName.set(slug, s);
+    }
+    const sameSourceRetired = allLibSkills.filter((s) => !s.enabled && s.originSourceId === src.id);
+    const findSameSourceTombstone = (d: (typeof discovered)[number]): SkillRecord | undefined => {
+      const lower = d.name.toLowerCase();
+      const slug = normalizeSkillSlug(d.name);
+      const normPath = normalizeSourcePathKey(d.sourcePath);
+      return sameSourceRetired.find(
+        (s) =>
+          s.name.toLowerCase() === lower ||
+          (slug.length > 0 && normalizeSkillSlug(s.name) === slug) ||
+          (normPath.length > 0 && normalizeSourcePathKey(s.sourcePath) === normPath),
+      );
+    };
 
     const toRepair = existingSkills
       .filter((sk) => sk.originSourceId === src.id && !sk.sourcePath)
@@ -2165,16 +2185,85 @@ export function syncSourceSkillsCommand(args: {
     );
 
     const skippedExisting: string[] = [];
+    const skippedRetired: string[] = [];
+    const toRestore: Array<{ readonly sk: SkillRecord; readonly d: (typeof discovered)[number] }> =
+      [];
+    const claimedTombstoneIds = new Set<string>();
     const seenNames = new Set(existingByName.keys());
     const toRegister = discovered.filter((d) => {
       const lower = d.name.toLowerCase();
-      if (seenNames.has(lower)) {
+      const slug = normalizeSkillSlug(d.name);
+      if (seenNames.has(lower) || (slug.length > 0 && seenNames.has(slug))) {
         skippedExisting.push(d.name);
         return false;
       }
+      const tombstone = findSameSourceTombstone(d);
+      if (tombstone && !claimedTombstoneIds.has(tombstone.id)) {
+        claimedTombstoneIds.add(tombstone.id);
+        seenNames.add(lower);
+        if (slug.length > 0) seenNames.add(slug);
+        if (args.includeRetired) {
+          toRestore.push({ sk: tombstone, d });
+        } else {
+          skippedRetired.push(tombstone.name || d.name);
+        }
+        return false;
+      }
       seenNames.add(lower);
+      if (slug.length > 0) seenNames.add(slug);
       return true;
     });
+
+    const restoreResults = yield* Effect.forEach(
+      toRestore,
+      ({ sk, d }) =>
+        Effect.gen(function* () {
+          const subtreeFiles = yield* upstream.fetchSubtree({
+            repoUrl: src.repoUrl,
+            commitSha,
+            sourcePath: d.sourcePath,
+          });
+          const subDigest = computeSubtreeDigest(subtreeFiles);
+          yield* notion.syncUpstreamFilesChildPage({
+            libraryId,
+            skillId: sk.id,
+            markdown: upstream.renderUpstreamFilesIndex({
+              repoUrl: src.repoUrl,
+              commitSha,
+              sourcePath: d.sourcePath,
+              files: subtreeFiles,
+            }),
+          });
+          let nextPreviewHash: string | undefined;
+          let nextDesc: string | undefined;
+          if (!sk.customMain) {
+            if (!sk.customDescription && d.description !== sk.description) {
+              nextDesc = d.description;
+            }
+            yield* notion.writeSkillBody({
+              libraryId,
+              skillId: sk.id,
+              markdownBody: d.rawSkillMarkdown,
+              preserveUpstreamChild: true,
+            });
+            const rb = yield* notion.readSkillBody(sk.id);
+            nextPreviewHash = sha256Hex(rb.rawMarkdown);
+          }
+          yield* notion.updateSkillProps({
+            libraryId,
+            skillId: sk.id,
+            enabled: true,
+            status: "active",
+            visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
+            sourcePath: d.sourcePath,
+            ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+            ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
+            revision: makeRevisionStamp(subDigest),
+          });
+          return { id: sk.id, name: sk.name };
+        }),
+      { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+    );
 
     const createResults = yield* Effect.forEach(
       toRegister,
@@ -2232,7 +2321,12 @@ export function syncSourceSkillsCommand(args: {
 
     const repairedSourcePaths = repairResults.map((r) => r.entry);
     const registeredSkills = createResults.map((r) => r.name);
-    const touchedSkillIds = [...repairResults.map((r) => r.id), ...createResults.map((r) => r.id)];
+    const restoredRetired = restoreResults.map((r) => r.name);
+    const touchedSkillIds = [
+      ...repairResults.map((r) => r.id),
+      ...restoreResults.map((r) => r.id),
+      ...createResults.map((r) => r.id),
+    ];
 
     if (shouldResolve && commitSha !== src.pinnedCommit) {
       yield* notion.updateSourceProps({
@@ -2254,8 +2348,10 @@ export function syncSourceSkillsCommand(args: {
       commitSha,
       discoveredCount: discovered.length,
       registeredSkills,
+      restoredRetired,
       repairedSourcePaths,
       skippedExisting,
+      skippedRetired,
     };
   });
 }

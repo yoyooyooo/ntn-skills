@@ -154,7 +154,7 @@ flowchart LR
 
 ## 极简三表结构
 
-由 `ntn-skills init --root <空白页链接>` 自动创建并双向关联：
+由 `ntn-skills init --root <空白页链接>` 自动创建并双向关联（同时自动通过 Notion Views API 将 `Skills` 默认主视图设为过滤 `Status != retired`，并创建独立的 `Retired` 归档视图）：
 
 | 数据表 | 职责 | 核心字段 |
 | :--- | :--- | :--- |
@@ -186,7 +186,9 @@ Notion 控制面只声明**「逻辑属性」**，每台机器的 `~/.config/ntn
    - 对于随本机桌面 App 安装包释放、无公开 Git 仓库的自带技能目录（如 `/Applications/SomeApp.app/.../skills/<name>`），首次运行 `ntn-skills new <dir> --no-adopt` 保源入库，再将该机器 `~/.config/ntn-skills/config.json` 配入 `"local_upstreams": [{ "dir": "...", "to": "<name>" }]`。
    - 本机跑 `upstream check | apply`（及后台定时任务）时自动比对目录文件哈希：App 未升级时 **0 次 Notion 读写**；升级变更后自动触发遵守 `Custom Description` 与 `Local Patch` 的覆盖同步（手动运行 `push <dir> --overwrite` 同样默认保护 `Custom Description`，仅传 `--force-description` 时才覆盖锁定描述）。
 4. **停用与软归档（`Enabled` vs `Status = retired`）**
-   - 临时调试停用仅取消勾选 `Enabled`；早期不再使用的历史技能运行 `ntn-skills rm <name>`（自动置 `Enabled = false`、`Visibility = manual`、`Status = retired` 并撤回全机软链），Notion 页面完整保留备查，网页主视图过滤 `Status != retired` 即可保持清爽。
+   - 临时调试停用仅取消勾选 `Enabled`；不再使用的技能运行 `ntn-skills rm <name>`（自动置 `Enabled = false`、`Visibility = manual`、`Status = retired` 并撤回全机软链），Notion 页面完整保留在独立的 `Retired` 视图中备查，日常活跃视图自动过滤 `Status != retired` 保持清爽。
+   - **永久剔除外部上游仓库中的指定 Skill（保留墓碑，切勿直接删除 Notion 行）**：若某个上游 Git 源（如第三方技能集合仓）里有个别不需要的子技能，请使用 `ntn-skills rm <name>` 软退役并保留其 `Origin` 关联——该 `retired` 记录会充当永久墓碑，后续定时或手动运行 `ntn-skills upstream apply` 及 `ntn-skills source sync` 均会自动跳过，绝不会随上游新提交把它重新下载回来（若日后确需恢复，运行 `ntn-skills set <name> --enable` 或 `ntn-skills source sync <source> --include-retired` 即可原地复活，不产生重复 ID）。**切勿直接在 Notion 网页把该行删进废纸篓**，否则丢失墓碑后，一旦上游仓库发生 `force-push` 或执行补扫就会将其重新拉回。
+   - **网页端「一键退役」按钮（可选自配技巧）**：由于 Notion 官方 REST API 将 `Button`（按钮）列限定为只读（不支持通过 API 创建或写入动作），`init` 不会越权改动按钮列；你可以在 Notion 的 `Skills` 表手动新建一个类型为「按钮（`Button`）」的属性（如命名 `一键退役`），添加动作「编辑当前页面属性」并将 `Enabled` 设为**未勾选**、`Visibility` 设为 **`manual`**、`Status` 设为 **`retired`**，即可在网页端一键软归档而不误删行数据。
 
 ---
 
@@ -252,7 +254,7 @@ ntn-skills rm <name>   # 软标记 retired 并撤回本地软链，绝不物理�
 # 导入新 Git 源（外部大仓默认 manual；个人主力仓可加 --discoverable 与 --scenes）
 ntn-skills source add <repo-url> [--name <name>] [--ref main] [--root skills] [--policy track|pinned|manual] [--discoverable] [--scenes ops,coding]
 ntn-skills source list
-ntn-skills source sync <name> [--update-pinned]
+ntn-skills source sync <name> [--update-pinned] [--include-retired]
 ntn-skills upstream check [<source>]
 ntn-skills upstream apply [<source>] [--dry-run] [--max-sources 10] [--timeout-sec 180]
 

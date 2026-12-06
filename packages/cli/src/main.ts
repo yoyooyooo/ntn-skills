@@ -1736,6 +1736,12 @@ const sourceSyncCmd = Command.make(
     source: Argument.String("source"),
     root: Flag.String("root").pipe(Flag.optional),
     updatePinned: Flag.Boolean("update-pinned").pipe(Flag.withDefault(false)),
+    includeRetired: Flag.Boolean("include-retired").pipe(
+      Flag.withDescription(
+        "Re-enable previously retired/disabled skills belonging to this Source instead of skipping their tombstones",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -1747,12 +1753,13 @@ const sourceSyncCmd = Command.make(
         sourceQuery: cfg.source,
         ...(rt ? { rootPrefix: rt } : {}),
         updatePinned: cfg.updatePinned,
+        includeRetired: cfg.includeRetired,
         ...(lib ? { libraryId: lib } : {}),
       });
       yield* printOut(
         cfg.json,
         res,
-        `Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}, repairedPaths=${res.repairedSourcePaths.length}, skippedExisting=${res.skippedExisting.length}`,
+        `Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}, restoredRetired=${res.restoredRetired.length}, repairedPaths=${res.repairedSourcePaths.length}, skippedExisting=${res.skippedExisting.length}, skippedRetired=${res.skippedRetired.length}`,
       );
     }),
 ).pipe(
