@@ -25,7 +25,6 @@ import {
   type LibrarySnapshotState,
   type MaterializedFile,
   type SkillBundles,
-  type SkillKind,
   type SkillManifestDocument,
   type SkillRecord,
   type SkillVisibility,
@@ -2090,7 +2089,6 @@ export function syncCommand(
             prevSk.description === sk.description &&
             prevSk.enabled === sk.enabled &&
             prevSk.visibility === sk.visibility &&
-            prevSk.kind === sk.kind &&
             prevSk.customMain === sk.customMain &&
             prevSk.revision === sk.revision &&
             prevSk.previewHash === sk.previewHash &&
@@ -2523,7 +2521,6 @@ export function syncCommand(
             description: sk.description,
             enabled: sk.enabled,
             visibility: sk.visibility,
-            kind: sk.kind,
             profiles: [...sk.profiles],
             scenes: [...sk.scenes],
             requiresIds: [...sk.requiresIds],
@@ -2635,7 +2632,6 @@ export function syncCommand(
             description: `Auto-generated local catalog of ${discoverableEntries.length} discoverable skills`,
             enabled: true,
             visibility: "always",
-            kind: "router",
             profiles: exp.profiles ? [...exp.profiles] : ["default"],
             scenes: [],
             requiresIds: [],
@@ -2681,7 +2677,6 @@ export function syncCommand(
           always: nextLibEntries.filter((e) => e.visibility === "always").length,
           discoverable: nextLibEntries.filter((e) => e.visibility === "discoverable").length,
           manual: nextLibEntries.filter((e) => e.visibility === "manual").length,
-          routers: nextLibEntries.filter((e) => e.kind === "router").length,
         },
         exports: manifestExports,
         skills: nextLibEntries.map((e) => ({
@@ -2689,7 +2684,6 @@ export function syncCommand(
           name: e.name,
           description: e.description,
           visibility: e.visibility,
-          kind: e.kind,
           scenes: e.scenes,
           profiles: e.profiles,
           requires: e.requiresIds
@@ -2841,7 +2835,6 @@ export function syncCommand(
         } else if (
           prevE.effectiveRev !== nextE.effectiveRev ||
           prevE.visibility !== nextE.visibility ||
-          prevE.kind !== nextE.kind ||
           prevE.name !== nextE.name ||
           prevE.description !== nextE.description ||
           prevE.scenes.join("\u0000") !== nextE.scenes.join("\u0000") ||
@@ -3016,7 +3009,6 @@ export function findSkillsCommand(args: {
   readonly query?: string;
   readonly scene?: string;
   readonly visibility?: SkillVisibility;
-  readonly kind?: SkillKind;
   readonly libraryId?: string;
 }): Effect.Effect<ReadonlyArray<CatalogEntry>, ConfigError | StoreError, StorePort> {
   return Effect.gen(function* () {
@@ -3033,16 +3025,11 @@ export function findSkillsCommand(args: {
       if (e.libraryId !== targetLib) return false;
       if (scene && !e.scenes.includes(scene)) return false;
       if (args.visibility && e.visibility !== args.visibility) return false;
-      if (args.kind && e.kind !== args.kind) return false;
       return true;
     });
 
     if (!q) {
-      return candidates.sort((a, b) => {
-        if (a.kind === "router" && b.kind !== "router") return -1;
-        if (a.kind !== "router" && b.kind === "router") return 1;
-        return a.name.localeCompare(b.name);
-      });
+      return candidates.sort((a, b) => a.name.localeCompare(b.name));
     }
 
     const qSlug = normalizeSkillSlug(q);
@@ -3060,8 +3047,6 @@ export function findSkillsCommand(args: {
       if (b.score !== a.score) return b.score - a.score;
       const vr = visRank(a.entry.visibility) - visRank(b.entry.visibility);
       if (vr !== 0) return vr;
-      if (a.entry.kind === "router" && b.entry.kind !== "router") return -1;
-      if (a.entry.kind !== "router" && b.entry.kind === "router") return 1;
       return a.entry.name.localeCompare(b.entry.name);
     });
 
@@ -3502,7 +3487,6 @@ function materializeSkillOutsideCatalog(args: {
           description: sk.description,
           enabled: sk.enabled,
           visibility: sk.visibility,
-          kind: sk.kind,
           profiles: [...sk.profiles],
           scenes: [...sk.scenes],
           requiresIds: [...sk.requiresIds],
@@ -3795,7 +3779,6 @@ export function exportCommand(
         description: sk.description,
         enabled: sk.enabled,
         visibility: sk.visibility,
-        kind: sk.kind,
         profiles: [...sk.profiles],
         scenes: [...sk.scenes],
         requiresIds: [...sk.requiresIds],
@@ -3939,7 +3922,6 @@ export function exportCommand(
           description: `Auto-generated local catalog of ${discoverableEntries.length} discoverable skills`,
           enabled: true,
           visibility: "always",
-          kind: "router",
           profiles: target.profiles ? [...target.profiles] : ["default"],
           scenes: [],
           requiresIds: [],
@@ -4028,7 +4010,6 @@ export interface StatusReport {
     readonly always: number;
     readonly discoverable: number;
     readonly manual: number;
-    readonly routers: number;
   };
   readonly drafts: {
     readonly total: number;
@@ -4116,7 +4097,6 @@ export function statusCommand(args?: {
         always: entries.filter((e) => e.visibility === "always").length,
         discoverable: entries.filter((e) => e.visibility === "discoverable").length,
         manual: entries.filter((e) => e.visibility === "manual").length,
-        routers: entries.filter((e) => e.kind === "router").length,
       },
       drafts: {
         total: draftEntries.length,

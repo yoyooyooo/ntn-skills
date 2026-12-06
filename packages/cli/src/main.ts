@@ -7,7 +7,6 @@ import {
   type NotionPort,
   type ScheduleExportTarget,
   type ScheduledJobKind,
-  type SkillKind,
   type SkillVisibility,
   StoreError,
   StorePort,
@@ -423,10 +422,6 @@ const findCmd = Command.make(
       Flag.withDescription("Filter by Visibility tier (always | discoverable | manual)"),
       Flag.optional,
     ),
-    kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
-      Flag.withDescription("Filter by Kind (skill | router | prompt)"),
-      Flag.optional,
-    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -435,23 +430,21 @@ const findCmd = Command.make(
       const q = Option.getOrUndefined(cfg.query);
       const sc = Option.getOrUndefined(cfg.scene);
       const vis = Option.getOrUndefined(cfg.visibility);
-      const kd = Option.getOrUndefined(cfg.kind);
       const lib = Option.getOrUndefined(cfg.library);
       const items = yield* findSkillsCommand({
         ...(q ? { query: q } : {}),
         ...(sc ? { scene: sc } : {}),
         ...(vis ? { visibility: vis } : {}),
-        ...(kd ? { kind: kd } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       const lines =
         items.length === 0
           ? "No matching skills in local catalog."
           : items
-              .map((e) => {
-                const kindTag = e.kind === "router" ? " {router}" : "";
-                return `[${e.visibility}]${kindTag} ${e.name} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`;
-              })
+              .map(
+                (e) =>
+                  `[${e.visibility}] ${e.name} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`,
+              )
               .join("\n");
       yield* printOut(cfg.json, items, lines);
     }),
@@ -524,7 +517,6 @@ const infoCmd = Command.make(
         `Library ID:     ${exact.libraryId}`,
         `Effective Rev:  ${exact.effectiveRev}`,
         `Visibility:     ${exact.visibility}`,
-        `Kind:           ${exact.kind}`,
         `Profiles:       ${exact.profiles.join(", ") || "(default)"}`,
         `Scenes:         ${exact.scenes.join(", ") || "-"}`,
         `Origin:         ${exact.originRepoUrl ? `${exact.originRepoUrl} @ ${exact.originPinnedCommit ?? exact.originRef} (${exact.sourcePath || "."})` : "native"}`,
@@ -571,7 +563,7 @@ const statusCmd = Command.make(
       const lines = [
         `Library:      ${rep.libraryId}`,
         `Manifest:     ${rep.manifestPath}`,
-        `Catalog:      ${rep.counts.totalEnabled} enabled skill(s) across ${rep.counts.sources} source(s) [always=${rep.counts.always}, discoverable=${rep.counts.discoverable}, manual=${rep.counts.manual}, routers=${rep.counts.routers}]`,
+        `Catalog:      ${rep.counts.totalEnabled} enabled skill(s) across ${rep.counts.sources} source(s) [always=${rep.counts.always}, discoverable=${rep.counts.discoverable}, manual=${rep.counts.manual}]`,
         `Draft Buffer: ${rep.drafts.total} Notion-native skill(s)${
           rep.drafts.items.length > 0
             ? ` (recent: ${rep.drafts.items
@@ -1056,10 +1048,6 @@ const newCmd = Command.make(
       ),
       Flag.optional,
     ),
-    kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
-      Flag.withDescription("Skill kind (default: skill)"),
-      Flag.optional,
-    ),
     always: Flag.Boolean("always").pipe(
       Flag.withDescription("Shorthand for --visibility always"),
       Flag.withDefault(false),
@@ -1106,7 +1094,6 @@ const newCmd = Command.make(
       }
       const nm = Option.getOrUndefined(cfg.name);
       const visOpt = Option.getOrUndefined(cfg.visibility);
-      const kindOpt = Option.getOrUndefined(cfg.kind);
       const lib = Option.getOrUndefined(cfg.library);
       const excludeList = splitMulti(cfg.exclude);
       const chosenVis = new Set<SkillVisibility>();
@@ -1132,7 +1119,6 @@ const newCmd = Command.make(
           profiles: splitMulti(cfg.profiles),
           scenes: splitMulti(cfg.scenes),
           ...(visibility ? { visibility } : {}),
-          ...(kindOpt ? { kind: kindOpt } : {}),
           ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
           ...(lib ? { libraryId: lib } : {}),
         });
@@ -1160,7 +1146,6 @@ const newCmd = Command.make(
         profiles: splitMulti(cfg.profiles),
         scenes: splitMulti(cfg.scenes),
         ...(visibility ? { visibility } : {}),
-        ...(kindOpt ? { kind: kindOpt } : {}),
         ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
         dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
@@ -1227,10 +1212,6 @@ const setCmd = Command.make(
       Flag.withDescription("Shorthand for --visibility manual"),
       Flag.withDefault(false),
     ),
-    kind: Flag.Literals("kind", ["skill", "router", "prompt"]).pipe(
-      Flag.withDescription("Set Kind (skill | router | prompt)"),
-      Flag.optional,
-    ),
     default: Flag.Boolean("default").pipe(
       Flag.withDescription("Alias for --visibility always"),
       Flag.withDefault(false),
@@ -1271,7 +1252,6 @@ const setCmd = Command.make(
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
       const visOpt = Option.getOrUndefined(cfg.visibility);
-      const kindOpt = Option.getOrUndefined(cfg.kind);
       const enable = cfg.enable ? true : cfg.disable ? false : undefined;
       const visibility: SkillVisibility | undefined =
         visOpt ??
@@ -1292,7 +1272,6 @@ const setCmd = Command.make(
         ...(srcOpt ? { sourceQuery: srcOpt } : {}),
         ...(enable !== undefined ? { enable } : {}),
         ...(visibility !== undefined ? { visibility } : {}),
-        ...(kindOpt !== undefined ? { kind: kindOpt } : {}),
         addProfiles: splitMulti(cfg.addProfile),
         rmProfiles: splitMulti(cfg.rmProfile),
         addScenes: splitMulti(cfg.addScene),
@@ -1316,7 +1295,7 @@ const setCmd = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "Declaratively update Visibility, Kind, Enabled, Profiles, Scenes, Requires, Custom Description, or Local Patch",
+    "Declaratively update Visibility, Enabled, Profiles, Scenes, Requires, Custom Description, or Local Patch",
   ),
 );
 
