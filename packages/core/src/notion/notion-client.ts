@@ -243,9 +243,13 @@ export function makeHttpOrNtnTransport(options?: {
   readonly timeoutMs?: number;
   readonly minIntervalMs?: number;
   readonly configPath?: string;
+  readonly fetchImpl?: typeof fetch;
+  readonly sleepImpl?: (ms: number) => Promise<void>;
 }): LowLevelNotionTransport {
   const timeoutMs = options?.timeoutMs ?? 25_000;
   const minIntervalMs = options?.minIntervalMs ?? 280;
+  const doFetch = options?.fetchImpl ?? fetch;
+  const doSleep = options?.sleepImpl ?? sleep;
   let nextAllowedAt = 0;
 
   const acquireSlot = async (): Promise<void> => {
@@ -255,7 +259,7 @@ export function makeHttpOrNtnTransport(options?: {
     nextAllowedAt = scheduled + minIntervalMs;
     const waitMs = scheduled - now;
     if (waitMs > 0) {
-      await sleep(waitMs);
+      await doSleep(waitMs);
     }
   };
 
@@ -294,14 +298,14 @@ export function makeHttpOrNtnTransport(options?: {
               signal: ctrl.signal,
               ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
             };
-            const res = await fetch(url, init);
+            const res = await doFetch(url, init);
             if (res.status === 429 && attempt <= 4) {
               const retryAfterSec = Number(res.headers.get("retry-after") ?? "1");
-              await sleep(Math.min(10_000, Math.max(500, retryAfterSec * 1000)));
+              await doSleep(Math.min(10_000, Math.max(500, retryAfterSec * 1000)));
               continue;
             }
             if (res.status >= 500 && attempt <= 3 && isSafeIdempotent) {
-              await sleep(400 * attempt);
+              await doSleep(400 * attempt);
               continue;
             }
             const text = await res.text();
@@ -336,7 +340,7 @@ export function makeHttpOrNtnTransport(options?: {
           } catch (err) {
             if (err instanceof AuthError || err instanceof NotionApiError) throw err;
             if (isSafeIdempotent && attempt <= 4 && !ctrl.signal.aborted) {
-              await sleep(400 * attempt);
+              await doSleep(400 * attempt);
               continue;
             }
             throw new NotionApiError({

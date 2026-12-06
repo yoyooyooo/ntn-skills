@@ -17,6 +17,7 @@ import {
   FakeUpstreamBackend,
   makeCoreFakeLayer,
 } from "../../core/test/fakes.js";
+import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import {
   installBundledSkill,
   readBundledSkill,
@@ -118,6 +119,7 @@ describe("bundled ntn-skills guide & CLI skill subcommand contracts", () => {
       expect(uninst.status).toBe("removed");
     } finally {
       await removeInternalCachePath(tmpHome).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpHome);
     }
   });
 });

@@ -40,6 +40,7 @@ import {
   writeStoredCredentials,
 } from "../src/core.public.ts";
 import { FakeNotionBackend, FakeUpstreamBackend, makeCoreFakeLayer } from "./fakes.ts";
+import { cleanupSandboxTrashBucket } from "./preload.ts";
 
 describe("ntn-skills v2 unattended upstream & native schedule contracts", () => {
   let tmpRoot = "";
@@ -61,6 +62,7 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
   afterEach(async () => {
     if (tmpRoot) {
       await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpRoot);
     }
   });
 

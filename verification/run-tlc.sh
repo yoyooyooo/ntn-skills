@@ -10,9 +10,7 @@ fi
 
 META_ROOT="$(mktemp -d /tmp/ntn-skills-tlc-XXXXXX)"
 cleanup() {
-  if [ -x /usr/bin/trash ]; then
-    /usr/bin/trash "$META_ROOT" >/dev/null 2>&1 || true
-  fi
+  rm -rf "$META_ROOT" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 

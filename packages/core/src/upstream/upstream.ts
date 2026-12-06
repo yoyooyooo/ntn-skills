@@ -65,6 +65,7 @@ export function parseGitHubRepo(
 ): { readonly owner: string; readonly repo: string } | null {
   const cleaned = repoUrl
     .trim()
+    .replace(/\/+$/, "")
     .replace(/\.git$/i, "")
     .replace(/\/+$/, "");
   const httpsMatch = cleaned.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)$/i);

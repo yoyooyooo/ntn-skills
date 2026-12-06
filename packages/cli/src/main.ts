@@ -2249,8 +2249,12 @@ const DOMAIN_ERROR_TAGS = new Set([
   "StoreError",
 ]);
 
-export function runCli(argv: ReadonlyArray<string>) {
-  const appLayer = Layer.mergeAll(NodeServices.layer, makeCoreLiveLayer());
+export interface RunCliOptions {
+  readonly coreLayer?: Layer.Layer<NotionPort | StorePort | UpstreamPort>;
+}
+
+export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
+  const appLayer = Layer.mergeAll(NodeServices.layer, options?.coreLayer ?? makeCoreLiveLayer());
   return Command.runWith(rootCommand, { version: BUNDLED_SKILL_VERSION })(argv).pipe(
     Effect.provide(appLayer),
     Effect.catch((err) => {

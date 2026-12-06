@@ -15,7 +15,6 @@ concurrency:
 
 jobs:
   main:
-
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -28,9 +27,43 @@ jobs:
           node-version: 24
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Shell script syntax check
-        run: bash -n scripts/install.sh
-      - name: Check
-        run: bun run check
-      - name: CLI smoke
-        run: node packages/cli/dist/bin.js --version
+      - name: Parallel static gates (Biome + TypeScript + install.sh syntax)
+        run: |
+          bash -n scripts/install.sh &
+          P1=$!
+          bun run lint &
+          P2=$!
+          bun run typecheck &
+          P3=$!
+          wait "$P1" "$P2" "$P3"
+      - name: Build standalone CLI bundle & verify npm tarball hygiene
+        run: bun run build && bun run pack:verify
+      - name: Full test, wire-twin, generative fuzz & coverage floor gate
+        run: bun run test:coverage
+
+  formal-tlc:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Java (Temurin 21)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Cache tla2tools.jar (v1.8.0)
+        id: tla-cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/tla2tools/tla2tools.jar
+          key: tla2tools-v1.8.0
+      - name: Download tla2tools.jar if cache missed
+        if: steps.tla-cache.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p ~/.cache/tla2tools
+          curl -fsSL --retry 3 -o ~/.cache/tla2tools/tla2tools.jar \
+            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+      - name: Verify 3 TLA+ formal models & 3 counterexample specifications
+        env:
+          TLA2TOOLS_JAR: /home/runner/.cache/tla2tools/tla2tools.jar
+        run: bash verification/run-tlc.sh

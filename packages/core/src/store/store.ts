@@ -114,6 +114,33 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
   await makeTreeWritableBestEffort(resolved);
 
+  const sandboxTrash = process.env.NTN_SKILLS_TRASH_DIR?.trim();
+  if (sandboxTrash) {
+    const tmpBase = nodePath.resolve(os.tmpdir());
+    const relFromTmp = nodePath.relative(tmpBase, resolved);
+    const bucket =
+      !relFromTmp.startsWith("..") && !nodePath.isAbsolute(relFromTmp)
+        ? (relFromTmp.split(nodePath.sep)[0] ?? "_root")
+        : "_ext";
+    const targetBucketDir = nodePath.join(sandboxTrash, bucket);
+    await fsp.mkdir(targetBucketDir, { recursive: true });
+    const dest = nodePath.join(
+      targetBucketDir,
+      `${nodePath.basename(resolved)}.${Date.now()}-${randomUUID().slice(0, 8)}`,
+    );
+    try {
+      await fsp.rename(resolved, dest);
+    } catch (err: any) {
+      if (err?.code === "EXDEV") {
+        await fsp.cp(resolved, dest, { recursive: true, verbatimSymlinks: true });
+        await fsp.rm(resolved, { recursive: true, force: true });
+      } else {
+        throw err;
+      }
+    }
+    return;
+  }
+
   if (process.platform === "darwin") {
     await new Promise<void>((resolve, reject) => {
       const child = spawn("/usr/bin/trash", [resolved], { stdio: ["ignore", "pipe", "pipe"] });

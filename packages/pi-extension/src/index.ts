@@ -273,15 +273,15 @@ async function scanLocalSkillDirs(cwd: string): Promise<Map<string, string>> {
   return map;
 }
 
-const runCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+const defaultRunCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
   Effect.runPromise(eff.pipe(Effect.provide(makeCoreLiveLayer())) as Effect.Effect<A, E, never>);
 
 function makeDefaultRunner(): PrefetchRunner {
   return {
     load: (name, libraryId) =>
-      runCore(loadSkillCommand({ name, ...(libraryId ? { libraryId } : {}) })),
+      defaultRunCore(loadSkillCommand({ name, ...(libraryId ? { libraryId } : {}) })),
     syncIncremental: async (immediate = false) => {
-      await runCore(syncCommand({ dedupeWindowMs: immediate ? 0 : 5_000 }));
+      await defaultRunCore(syncCommand({ dedupeWindowMs: immediate ? 0 : 5_000 }));
     },
     readCatalogEntries: async (cwd) => {
       const localSkillDirs = await scanLocalSkillDirs(cwd);
@@ -348,7 +348,19 @@ async function resolveLocalDir(
   };
 }
 
-export function registerNtnSkillsExtension(pi: ExtensionAPI, customRunner?: PrefetchRunner): void {
+export function registerNtnSkillsExtension(
+  pi: ExtensionAPI,
+  customRunner?: PrefetchRunner,
+  customCoreLayer?: any,
+): void {
+  const runCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+    Effect.runPromise(
+      eff.pipe(Effect.provide(customCoreLayer ?? makeCoreLiveLayer())) as Effect.Effect<
+        A,
+        E,
+        never
+      >,
+    );
   const runner = customRunner ?? makeDefaultRunner();
   const coordinator = createPrefetchCoordinator(runner);
   let tuiAutocompleteInstalled = false;
