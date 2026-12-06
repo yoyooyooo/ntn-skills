@@ -68,213 +68,215 @@ import {
   syncCommand,
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
+  writeStoredCredentials,
 } from "../src/core.public.ts";
 import { withCoreSandbox } from "./test-harness.ts";
 
 describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch commands", () => {
-  test("3. upstream source, External URL SHA256 waterfall, edit/diff/push conflict & 503 readback recovery, preview drift warning, reset-overlay, detach", async () => {
-    await withCoreSandbox(async (__sb) => {
-      const {
-        tmpRoot,
-        homeDir,
-        configPath,
-        exportDir,
-        copyExportDir,
-        fakeNotion,
-        fakeUpstream,
-        runWithFake,
-        seedFakeSkill,
-        mutateFakeSkill,
-        seedFakeFile,
-        seedFakeSource,
-      } = __sb;
-      {
-        await runWithFake(
-          initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
-        );
-        const repoUrl = "https://github.com/acme/demo-skills";
-        const commit1 = "1111111111111111111111111111111111111111";
-        const commit2 = "2222222222222222222222222222222222222222";
+  test.concurrent(
+    "3. upstream source, External URL SHA256 waterfall, edit/diff/push conflict & 503 readback recovery, preview drift warning, reset-overlay, detach",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const {
+          tmpRoot,
+          homeDir,
+          configPath,
+          exportDir,
+          copyExportDir,
+          fakeNotion,
+          fakeUpstream,
+          runWithFake,
+          seedFakeSkill,
+          mutateFakeSkill,
+          seedFakeFile,
+          seedFakeSource,
+        } = __sb;
+        {
+          await runWithFake(
+            initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+          );
+          const repoUrl = "https://github.com/acme/demo-skills";
+          const commit1 = "1111111111111111111111111111111111111111";
+          const commit2 = "2222222222222222222222222222222222222222";
 
-        fakeUpstream.setRepo(repoUrl, "main", commit1, [
-          {
-            path: "skills/web-tool/SKILL.md",
-            bytes: new TextEncoder().encode(
-              '---\nname: "web-tool"\ndescription: "Upstream web tool"\n---\n\n# Upstream v1\n',
+          fakeUpstream.setRepo(repoUrl, "main", commit1, [
+            {
+              path: "skills/web-tool/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "web-tool"\ndescription: "Upstream web tool"\n---\n\n# Upstream v1\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/web-tool/references/guide.md",
+              bytes: new TextEncoder().encode("# Upstream Guide v1\n"),
+              executable: false,
+            },
+            {
+              path: "skills/web-tool/references/obsolete.md",
+              bytes: new TextEncoder().encode("Obsolete file\n"),
+              executable: false,
+            },
+          ]);
+
+          const added = await runWithFake(
+            addSourceCommand({ repoUrl, ref: "main", policy: "track" }),
+          );
+          expect(added.registeredSkills).toEqual(["web-tool"]);
+
+          // Pull isolated workspace A and workspace B concurrently
+          const workA = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
+          const workB = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
+          expect(workA.workdir).not.toBe(workB.workdir);
+
+          // Modify guide.md and delete obsolete.md in workA; inject simulated 503 AFTER server persisted write to prove readback recovery!
+          await fsp.writeFile(
+            nodePath.join(workA.workdir, "references/guide.md"),
+            "# Custom Guide Overlay\n",
+            "utf8",
+          );
+          await fsp.unlink(nodePath.join(workA.workdir, "references/obsolete.md"));
+          const diffA = await runWithFake(
+            diffWorkdirCommand({ workdir: workA.workdir, remote: true }),
+          );
+          expect(diffA.remoteDrifted).toBe(false);
+          expect(diffA.items.map((i) => `${i.path}:${i.plannedAction}`)).toEqual([
+            "references/guide.md:upsert_file_override",
+            "references/obsolete.md:upsert_file_delete_overlay",
+          ]);
+
+          fakeNotion.failAfterWriteOnce = true; // Simulate Notion returning 503 after saving the file page!
+          const pushA = await runWithFake(pushWorkdirCommand({ workdir: workA.workdir }));
+          expect(pushA.updatedFiles).toBe(2);
+          expect(pushA.workdirCleaned).toBe(true);
+          // Verify no duplicate file pages were created during 503 recovery!
+          const skillFilesAfterPush = [...fakeNotion.files.values()].filter(
+            (f) => f.skillId === workA.meta.skillId,
+          );
+          expect(skillFilesAfterPush.length).toBe(2);
+
+          // Now try pushing stale workB without --force -> MUST fail with baseline_drift ConflictError and preserve workB!
+          await fsp.writeFile(
+            nodePath.join(workB.workdir, "SKILL.md"),
+            "# Conflicting Edit\n",
+            "utf8",
+          );
+          let caughtConflict: ConflictError | null = null;
+          try {
+            await runWithFake(pushWorkdirCommand({ workdir: workB.workdir }));
+          } catch (err: any) {
+            caughtConflict = err;
+          }
+          expect(caughtConflict).toBeTruthy();
+          expect(
+            await fsp
+              .stat(workB.workdir)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(true);
+
+          // Simulate accidental human edit on Notion preview while Custom Main=false -> must emit explicit warning and block silent overwrite on upstream apply!
+          const prevBody = fakeNotion.skillBodies.get(workA.meta.skillId)!;
+          fakeNotion.clockMs += 120_000;
+          fakeNotion.skillBodies.set(workA.meta.skillId, {
+            ...prevBody,
+            rawMarkdown: "# Accidental Unchecked Preview Edit",
+            lastEditedTime: fakeNotion.minuteTruncatedIso(),
+          });
+          const skBefore = fakeNotion.skills.get(workA.meta.skillId)!;
+          fakeNotion.skills.set(workA.meta.skillId, {
+            ...skBefore,
+            lastEditedTime: fakeNotion.minuteTruncatedIso(),
+          });
+
+          const syncWarnRes = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
+          const driftWarning = syncWarnRes.warnings.find((w) => w.includes("未进入消费"));
+          expect(driftWarning).toBeDefined();
+          expect(driftWarning).toContain("reset-overlay");
+          expect(driftWarning).toContain("ntn-skills edit");
+          expect(driftWarning).toContain("Custom Main=true");
+          expect(driftWarning).not.toContain("ntn-skills detach");
+
+          // Advance upstream to commit2 and run `upstream apply` -> refuses overwriting drifted preview, updates pinnedCommit & Upstream Files child!
+          fakeUpstream.setRepo(repoUrl, "main", commit2, [
+            {
+              path: "skills/web-tool/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "web-tool"\ndescription: "Upstream web tool"\n---\n\n# Upstream v2\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/web-tool/references/guide.md",
+              bytes: new TextEncoder().encode("# Upstream Guide v2\n"),
+              executable: false,
+            },
+          ]);
+          const applyRes = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+          expect(applyRes.sources[0]!.previewDriftWarnings.length).toBe(2);
+          expect(
+            applyRes.sources[0]!.previewDriftWarnings.some((w) => w.includes("Custom Main")),
+          ).toBe(true);
+          expect(
+            applyRes.sources[0]!.previewDriftWarnings.some((w) =>
+              w.includes("references/guide.md"),
             ),
-            executable: false,
-          },
-          {
-            path: "skills/web-tool/references/guide.md",
-            bytes: new TextEncoder().encode("# Upstream Guide v1\n"),
-            executable: false,
-          },
-          {
-            path: "skills/web-tool/references/obsolete.md",
-            bytes: new TextEncoder().encode("Obsolete file\n"),
-            executable: false,
-          },
-        ]);
+          ).toBe(true);
+          // And consumer STILL gets authoritative Upstream v2 (because Custom Main=false), with our guide.md overlay!
+          const loadedV2 = await runWithFake(loadSkillCommand({ name: "web-tool" }));
+          expect(loadedV2.skillMarkdown).toContain("# Upstream v2");
+          expect(
+            await fsp.readFile(nodePath.join(loadedV2.storeDir, "references/guide.md"), "utf8"),
+          ).toContain("# Custom Guide Overlay");
 
-        const added = await runWithFake(
-          addSourceCommand({ repoUrl, ref: "main", policy: "track" }),
-        );
-        expect(added.registeredSkills).toEqual(["web-tool"]);
+          // External URL + SHA256 verification & GitHub private asset AuthError
+          const assetBytes = new TextEncoder().encode("BINARY-PAYLOAD-123");
+          const assetSha = sha256Hex(assetBytes);
+          const assetUrl = "https://api.github.com/repos/acme/private/releases/assets/99";
+          fakeUpstream.assets.set(assetUrl, { bytes: assetBytes, requireGithubAuth: true });
 
-        // Pull isolated workspace A and workspace B concurrently
-        const workA = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
-        const workB = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
-        expect(workA.workdir).not.toBe(workB.workdir);
+          const fileId = fakeNotion.nextId();
+          fakeNotion.clockMs += 120_000;
+          fakeNotion.files.set(fileId, {
+            id: fileId,
+            skillId: workA.meta.skillId,
+            path: "assets/tool.bin",
+            status: "override",
+            externalUrl: assetUrl,
+            sha256: assetSha,
+            executable: true,
+            attachmentUrls: [],
+            lastEditedTime: fakeNotion.minuteTruncatedIso(),
+          });
+          await expect(
+            runWithFake(loadSkillCommand({ name: "web-tool", refresh: true })),
+          ).rejects.toThrow();
 
-        // Modify guide.md and delete obsolete.md in workA; inject simulated 503 AFTER server persisted write to prove readback recovery!
-        await fsp.writeFile(
-          nodePath.join(workA.workdir, "references/guide.md"),
-          "# Custom Guide Overlay\n",
-          "utf8",
-        );
-        await fsp.unlink(nodePath.join(workA.workdir, "references/obsolete.md"));
-        const diffA = await runWithFake(
-          diffWorkdirCommand({ workdir: workA.workdir, remote: true }),
-        );
-        expect(diffA.remoteDrifted).toBe(false);
-        expect(diffA.items.map((i) => `${i.path}:${i.plannedAction}`)).toEqual([
-          "references/guide.md:upsert_file_override",
-          "references/obsolete.md:upsert_file_delete_overlay",
-        ]);
+          await writeStoredCredentials({ configPath, githubToken: "ghs_test_token" });
+          const loadedWithAsset = await runWithFake(
+            loadSkillCommand({ name: "web-tool", refresh: true }),
+          );
+          expect(
+            await fsp.readFile(nodePath.join(loadedWithAsset.storeDir, "assets/tool.bin"), "utf8"),
+          ).toBe("BINARY-PAYLOAD-123");
 
-        fakeNotion.failAfterWriteOnce = true; // Simulate Notion returning 503 after saving the file page!
-        const pushA = await runWithFake(pushWorkdirCommand({ workdir: workA.workdir }));
-        expect(pushA.updatedFiles).toBe(2);
-        expect(pushA.workdirCleaned).toBe(true);
-        // Verify no duplicate file pages were created during 503 recovery!
-        const skillFilesAfterPush = [...fakeNotion.files.values()].filter(
-          (f) => f.skillId === workA.meta.skillId,
-        );
-        expect(skillFilesAfterPush.length).toBe(2);
+          // Reset overlay -> reverts back to clean upstream guide.md
+          await runWithFake(resetOverlayCommand({ name: "web-tool", path: "references/guide.md" }));
+          const afterReset = await runWithFake(loadSkillCommand({ name: "web-tool" }));
+          expect(
+            await fsp.readFile(nodePath.join(afterReset.storeDir, "references/guide.md"), "utf8"),
+          ).toContain("# Upstream Guide v2");
 
-        // Now try pushing stale workB without --force -> MUST fail with baseline_drift ConflictError and preserve workB!
-        await fsp.writeFile(
-          nodePath.join(workB.workdir, "SKILL.md"),
-          "# Conflicting Edit\n",
-          "utf8",
-        );
-        let caughtConflict: ConflictError | null = null;
-        try {
-          await runWithFake(pushWorkdirCommand({ workdir: workB.workdir }));
-        } catch (err: any) {
-          caughtConflict = err;
+          // Detach -> converts upstream skill into pure native skill and archives Upstream Files child page!
+          const detached = await runWithFake(detachSkillCommand({ name: "web-tool" }));
+          expect(detached.skillName).toBe("web-tool");
+          const postDetachSkill = fakeNotion.skills.get(workA.meta.skillId)!;
+          expect(postDetachSkill.originSourceId).toBeNull();
+          expect(fakeNotion.skillBodies.get(workA.meta.skillId)!.upstreamPageId).toBeNull();
         }
-        expect(caughtConflict).toBeTruthy();
-        expect(
-          await fsp
-            .stat(workB.workdir)
-            .then(() => true)
-            .catch(() => false),
-        ).toBe(true);
-
-        // Simulate accidental human edit on Notion preview while Custom Main=false -> must emit explicit warning and block silent overwrite on upstream apply!
-        const prevBody = fakeNotion.skillBodies.get(workA.meta.skillId)!;
-        fakeNotion.clockMs += 120_000;
-        fakeNotion.skillBodies.set(workA.meta.skillId, {
-          ...prevBody,
-          rawMarkdown: "# Accidental Unchecked Preview Edit",
-          lastEditedTime: fakeNotion.minuteTruncatedIso(),
-        });
-        const skBefore = fakeNotion.skills.get(workA.meta.skillId)!;
-        fakeNotion.skills.set(workA.meta.skillId, {
-          ...skBefore,
-          lastEditedTime: fakeNotion.minuteTruncatedIso(),
-        });
-
-        const syncWarnRes = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
-        const driftWarning = syncWarnRes.warnings.find((w) => w.includes("未进入消费"));
-        expect(driftWarning).toBeDefined();
-        expect(driftWarning).toContain("reset-overlay");
-        expect(driftWarning).toContain("ntn-skills edit");
-        expect(driftWarning).toContain("Custom Main=true");
-        expect(driftWarning).not.toContain("ntn-skills detach");
-
-        // Advance upstream to commit2 and run `upstream apply` -> refuses overwriting drifted preview, updates pinnedCommit & Upstream Files child!
-        fakeUpstream.setRepo(repoUrl, "main", commit2, [
-          {
-            path: "skills/web-tool/SKILL.md",
-            bytes: new TextEncoder().encode(
-              '---\nname: "web-tool"\ndescription: "Upstream web tool"\n---\n\n# Upstream v2\n',
-            ),
-            executable: false,
-          },
-          {
-            path: "skills/web-tool/references/guide.md",
-            bytes: new TextEncoder().encode("# Upstream Guide v2\n"),
-            executable: false,
-          },
-        ]);
-        const applyRes = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
-        expect(applyRes.sources[0]!.previewDriftWarnings.length).toBe(2);
-        expect(
-          applyRes.sources[0]!.previewDriftWarnings.some((w) => w.includes("Custom Main")),
-        ).toBe(true);
-        expect(
-          applyRes.sources[0]!.previewDriftWarnings.some((w) => w.includes("references/guide.md")),
-        ).toBe(true);
-        // And consumer STILL gets authoritative Upstream v2 (because Custom Main=false), with our guide.md overlay!
-        const loadedV2 = await runWithFake(loadSkillCommand({ name: "web-tool" }));
-        expect(loadedV2.skillMarkdown).toContain("# Upstream v2");
-        expect(
-          await fsp.readFile(nodePath.join(loadedV2.storeDir, "references/guide.md"), "utf8"),
-        ).toContain("# Custom Guide Overlay");
-
-        // External URL + SHA256 verification & GitHub private asset AuthError
-        const assetBytes = new TextEncoder().encode("BINARY-PAYLOAD-123");
-        const assetSha = sha256Hex(assetBytes);
-        const assetUrl = "https://api.github.com/repos/acme/private/releases/assets/99";
-        fakeUpstream.assets.set(assetUrl, { bytes: assetBytes, requireGithubAuth: true });
-
-        const fileId = fakeNotion.nextId();
-        fakeNotion.clockMs += 120_000;
-        fakeNotion.files.set(fileId, {
-          id: fileId,
-          skillId: workA.meta.skillId,
-          path: "assets/tool.bin",
-          status: "override",
-          externalUrl: assetUrl,
-          sha256: assetSha,
-          executable: true,
-          attachmentUrls: [],
-          lastEditedTime: fakeNotion.minuteTruncatedIso(),
-        });
-        const prevGhToken = process.env.GITHUB_TOKEN;
-        Reflect.deleteProperty(process.env, "GITHUB_TOKEN");
-        await expect(
-          runWithFake(loadSkillCommand({ name: "web-tool", refresh: true })),
-        ).rejects.toThrow();
-
-        process.env.GITHUB_TOKEN = "ghs_test_token";
-        const loadedWithAsset = await runWithFake(
-          loadSkillCommand({ name: "web-tool", refresh: true }),
-        );
-        expect(
-          await fsp.readFile(nodePath.join(loadedWithAsset.storeDir, "assets/tool.bin"), "utf8"),
-        ).toBe("BINARY-PAYLOAD-123");
-        if (prevGhToken === undefined) Reflect.deleteProperty(process.env, "GITHUB_TOKEN");
-        else process.env.GITHUB_TOKEN = prevGhToken;
-
-        // Reset overlay -> reverts back to clean upstream guide.md
-        await runWithFake(resetOverlayCommand({ name: "web-tool", path: "references/guide.md" }));
-        const afterReset = await runWithFake(loadSkillCommand({ name: "web-tool" }));
-        expect(
-          await fsp.readFile(nodePath.join(afterReset.storeDir, "references/guide.md"), "utf8"),
-        ).toContain("# Upstream Guide v2");
-
-        // Detach -> converts upstream skill into pure native skill and archives Upstream Files child page!
-        const detached = await runWithFake(detachSkillCommand({ name: "web-tool" }));
-        expect(detached.skillName).toBe("web-tool");
-        const postDetachSkill = fakeNotion.skills.get(workA.meta.skillId)!;
-        expect(postDetachSkill.originSourceId).toBeNull();
-        expect(fakeNotion.skillBodies.get(workA.meta.skillId)!.upstreamPageId).toBeNull();
-      }
-    });
-  });
+      });
+    },
+  );
 
   test.concurrent("5. rm retires skill and withdraws local export cleanly", async () => {
     await withCoreSandbox(async (__sb) => {

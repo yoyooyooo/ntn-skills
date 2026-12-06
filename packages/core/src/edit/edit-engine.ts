@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
-import { Effect, Option, Schema } from "effect";
+import { Clock, Duration, Effect, Option, Schema } from "effect";
 import {
   type AuthError,
   ConfigError,
@@ -429,7 +429,7 @@ export function editOrPullSkillCommand(args: {
       baseRemoteRawMainSha256: sha256Hex(liveBody.rawMarkdown),
       upstreamFilesPageId: liveBody.upstreamFilesPageId,
       baseFiles,
-      createdAt: new Date().toISOString(),
+      createdAt: new Date(yield* Clock.currentTimeMillis).toISOString(),
     };
 
     const removedStaleFiles = yield* Effect.tryPromise({
@@ -988,7 +988,7 @@ export function cleanWorkdirsCommand(
 ): Effect.Effect<ReadonlyArray<string>, StoreError, StorePort> {
   return Effect.gen(function* () {
     const all = yield* listWorkdirsCommand();
-    const cutoff = Date.now() - olderThanDays * 86_400_000;
+    const cutoff = (yield* Clock.currentTimeMillis) - olderThanDays * 86_400_000;
     const cleaned: string[] = [];
     for (const item of all) {
       const created = Date.parse(item.meta.createdAt);
@@ -2386,7 +2386,7 @@ export function upstreamCheckOrApplyCommand(
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
     const store = yield* StorePort;
-    const startedMs = Date.now();
+    const startedMs = yield* Clock.currentTimeMillis;
     const startedAt = new Date(startedMs).toISOString();
     const deadlineMs =
       args.timeoutSec !== undefined ? startedMs + Math.round(args.timeoutSec * 1000) : undefined;
@@ -2448,7 +2448,8 @@ export function upstreamCheckOrApplyCommand(
       let processedUpdates = 0;
 
       for (const src of candidateSources) {
-        if (deadlineMs !== undefined && Date.now() >= deadlineMs) {
+        const checkNowMs = yield* Clock.currentTimeMillis;
+        if (deadlineMs !== undefined && checkNowMs >= deadlineMs) {
           skippedDeadline++;
           retryableFailures++;
           sourcesOut.push({
@@ -3026,7 +3027,7 @@ export function upstreamCheckOrApplyCommand(
         const isolatedEffect = (
           deadlineMs !== undefined
             ? singleEffect.pipe(
-                Effect.timeoutOption(Math.max(500, deadlineMs - Date.now())),
+                Effect.timeoutOption(Duration.millis(Math.max(500, deadlineMs - checkNowMs))),
                 Effect.map(
                   (opt): UpstreamSourceCheckItem =>
                     Option.isSome(opt)
@@ -3179,7 +3180,7 @@ export function upstreamCheckOrApplyCommand(
         }
       }
 
-      const finishedMs = Date.now();
+      const finishedMs = yield* Clock.currentTimeMillis;
       const permanentFailures = failed - retryableFailures;
       const recommendedExitCode: 0 | 2 | 3 | 75 =
         permanentFailures > 0

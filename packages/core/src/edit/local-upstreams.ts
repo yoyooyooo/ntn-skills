@@ -1,6 +1,6 @@
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
-import { Effect, Option } from "effect";
+import { Clock, Duration, Effect, Option } from "effect";
 import type {
   AuthError,
   ConflictError,
@@ -125,8 +125,9 @@ export function reconcileLocalUpstreamsCommand(args: {
     for (const lu of args.candidates) {
       const absDir = resolveHomePath(lu.dir);
       const fallbackLabel = `local:${lu.to?.trim() || nodePath.basename(absDir)}`;
+      const iterNowMs = yield* Clock.currentTimeMillis;
 
-      if (args.deadlineMs !== undefined && Date.now() >= args.deadlineMs) {
+      if (args.deadlineMs !== undefined && iterNowMs >= args.deadlineMs) {
         out.push({
           sourceId: fallbackLabel,
           sourceName: fallbackLabel,
@@ -390,7 +391,7 @@ export function reconcileLocalUpstreamsCommand(args: {
       const isolatedEffect = (
         args.deadlineMs !== undefined
           ? singleEffect.pipe(
-              Effect.timeoutOption(Math.max(500, args.deadlineMs - Date.now())),
+              Effect.timeoutOption(Duration.millis(Math.max(500, args.deadlineMs - iterNowMs))),
               Effect.map(
                 (opt): UpstreamSourceCheckItem =>
                   Option.isSome(opt)

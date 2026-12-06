@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
-import { Context, Effect, Layer } from "effect";
+import { Clock, Context, Duration, Effect, Layer } from "effect";
 import { AuthError, ConflictError, NotionApiError } from "../domain/errors.ts";
 import {
   type FileOverlayStatus,
@@ -237,24 +238,41 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface FiberClockBridge {
+  readonly nowMs: () => number;
+  readonly sleepMs: (ms: number) => Promise<void>;
+}
+
+const activeFiberClockStorage = new AsyncLocalStorage<FiberClockBridge>();
+
 export function makeHttpOrNtnTransport(options?: {
   readonly notionToken?: string;
   readonly ntnBin?: string;
   readonly timeoutMs?: number;
   readonly minIntervalMs?: number;
   readonly configPath?: string;
+  readonly homeDir?: string;
   readonly fetchImpl?: typeof fetch;
   readonly sleepImpl?: (ms: number) => Promise<void>;
+  readonly nowImpl?: () => number;
 }): LowLevelNotionTransport {
   const timeoutMs = options?.timeoutMs ?? 25_000;
   const minIntervalMs = options?.minIntervalMs ?? 280;
   const doFetch = options?.fetchImpl ?? fetch;
-  const doSleep = options?.sleepImpl ?? sleep;
+  const readNow = (): number =>
+    options?.nowImpl
+      ? options.nowImpl()
+      : (activeFiberClockStorage.getStore()?.nowMs() ?? Date.now());
+  const doSleep = (ms: number): Promise<void> => {
+    if (options?.sleepImpl) return options.sleepImpl(ms);
+    const bridge = activeFiberClockStorage.getStore();
+    return bridge ? bridge.sleepMs(ms) : sleep(ms);
+  };
   let nextAllowedAt = 0;
 
   const acquireSlot = async (): Promise<void> => {
     if (minIntervalMs <= 0) return;
-    const now = Date.now();
+    const now = readNow();
     const scheduled = Math.max(now, nextAllowedAt);
     nextAllowedAt = scheduled + minIntervalMs;
     const waitMs = scheduled - now;
@@ -271,7 +289,7 @@ export function makeHttpOrNtnTransport(options?: {
       const token = envToken?.trim()
         ? envToken
         : (await readStoredCredentials(options?.configPath)).notionToken;
-      const startedAt = Date.now();
+      const startedAt = readNow();
       const caller = process.env.NTN_SKILLS_CALLER || "cli";
       const normalizedPath = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
 
@@ -309,17 +327,20 @@ export function makeHttpOrNtnTransport(options?: {
               continue;
             }
             const text = await res.text();
-            void appendBoundedTelemetry({
-              ts: new Date().toISOString(),
-              caller,
-              provider: "notion",
-              method,
-              target: normalizedPath,
-              status: res.status,
-              bytes: Buffer.byteLength(text),
-              durationMs: Date.now() - startedAt,
-              timedOut: false,
-            });
+            void appendBoundedTelemetry(
+              {
+                ts: new Date(readNow()).toISOString(),
+                caller,
+                provider: "notion",
+                method,
+                target: normalizedPath,
+                status: res.status,
+                bytes: Buffer.byteLength(text),
+                durationMs: Math.max(0, readNow() - startedAt),
+                timedOut: false,
+              },
+              options?.homeDir,
+            );
             const parsed = text ? JSON.parse(text) : {};
             if (!res.ok) {
               if (res.status === 401 || res.status === 403) {
@@ -393,17 +414,20 @@ export function makeHttpOrNtnTransport(options?: {
         child.on("close", (code) => {
           clearTimeout(timer);
           if (killedByTimeout) {
-            void appendBoundedTelemetry({
-              ts: new Date().toISOString(),
-              caller,
-              provider: "notion",
-              method,
-              target: normalizedPath,
-              status: 0,
-              bytes: Buffer.byteLength(stdout),
-              durationMs: Date.now() - startedAt,
-              timedOut: true,
-            });
+            void appendBoundedTelemetry(
+              {
+                ts: new Date(readNow()).toISOString(),
+                caller,
+                provider: "notion",
+                method,
+                target: normalizedPath,
+                status: 0,
+                bytes: Buffer.byteLength(stdout),
+                durationMs: Math.max(0, readNow() - startedAt),
+                timedOut: true,
+              },
+              options?.homeDir,
+            );
             reject(
               new NotionApiError({
                 message: `ntn api timed out after ${timeoutMs}ms on ${method} ${normalizedPath}`,
@@ -445,17 +469,20 @@ export function makeHttpOrNtnTransport(options?: {
               );
               return;
             }
-            void appendBoundedTelemetry({
-              ts: new Date().toISOString(),
-              caller,
-              provider: "notion",
-              method,
-              target: normalizedPath,
-              status: 200,
-              bytes: Buffer.byteLength(cleanJson),
-              durationMs: Date.now() - startedAt,
-              timedOut: false,
-            });
+            void appendBoundedTelemetry(
+              {
+                ts: new Date(readNow()).toISOString(),
+                caller,
+                provider: "notion",
+                method,
+                target: normalizedPath,
+                status: 200,
+                bytes: Buffer.byteLength(cleanJson),
+                durationMs: Math.max(0, readNow() - startedAt),
+                timedOut: false,
+              },
+              options?.homeDir,
+            );
             resolve(parsed);
           } catch (e) {
             reject(
@@ -601,12 +628,20 @@ export function decodeFilePage(page: any): FileRecord | null {
 
 export function makeNotionServiceFromTransport(transport: LowLevelNotionTransport): NotionService {
   const wrap = <A>(thunk: () => Promise<A>): Effect.Effect<A, NotionApiError | AuthError> =>
-    Effect.tryPromise({
-      try: thunk,
-      catch: (err) => {
-        if (err instanceof AuthError || err instanceof NotionApiError) return err;
-        return new NotionApiError({ message: String(err) });
-      },
+    Effect.withFiber((fiber) => {
+      const clock = fiber.getRef(Clock.Clock);
+      const bridge: FiberClockBridge = {
+        nowMs: () => clock.currentTimeMillisUnsafe(),
+        sleepMs: (ms: number) =>
+          Effect.runPromise(Effect.provide(clock.sleep(Duration.millis(ms)), fiber.context)),
+      };
+      return Effect.tryPromise({
+        try: () => activeFiberClockStorage.run(bridge, thunk),
+        catch: (err) => {
+          if (err instanceof AuthError || err instanceof NotionApiError) return err;
+          return new NotionApiError({ message: String(err) });
+        },
+      });
     });
 
   const listAllBlockChildren = async (blockId: string): Promise<NotionBlock[]> => {
@@ -1442,4 +1477,5 @@ export const NotionLiveLayer = (options?: {
   readonly notionToken?: string;
   readonly ntnBin?: string;
   readonly configPath?: string;
+  readonly homeDir?: string;
 }) => Layer.succeed(NotionPort, makeNotionServiceFromTransport(makeHttpOrNtnTransport(options)));

@@ -11,7 +11,8 @@ import {
   loadSkillCommand,
   removeInternalCachePath,
 } from "@ntn-skills/core";
-import { Effect } from "effect";
+import { Clock, Effect, Layer } from "effect";
+import { TestClock } from "effect/testing";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
 import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
@@ -197,11 +198,24 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     const notifications: string[] = [];
     const activeMessages: any[] = [];
     const widgetSnapshots: Array<string[] | null> = [];
+    let notifyPrefetchStarted!: () => void;
+    const prefetchStarted = new Promise<void>((r) => {
+      notifyPrefetchStarted = r;
+    });
+    let releaseFirstLoad!: () => void;
+    const firstLoadGate = new Promise<void>((r) => {
+      releaseFirstLoad = r;
+    });
+    let holdFirstLoad = true;
 
     const runner: PrefetchRunner = {
       load: async () => {
         loadCalls++;
-        await new Promise((r) => setTimeout(r, 30));
+        if (holdFirstLoad) {
+          holdFirstLoad = false;
+          notifyPrefetchStarted();
+          await firstLoadGate;
+        }
         const dir = `/tmp/ntn-skills-test/store/00000000/11111111-2222-3333-4444-555555555555/${entryCurrent.effectiveRev}`;
         return {
           entry: entryCurrent,
@@ -246,6 +260,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
           if (typeof content === "function") {
             const comp = content({}, makeFakeTheme());
             widgetSnapshots.push(comp.render(80));
+            releaseFirstLoad();
           } else {
             widgetSnapshots.push(null);
           }
@@ -273,7 +288,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       "$dag",
     );
     expect(applied.lines[0]).toBe("run $dagu-cli ");
-    await new Promise((r) => setTimeout(r, 5));
+    await prefetchStarted;
 
     const inputFn = harness.handlers.get("input")![0]!;
     const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
@@ -797,4 +812,55 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       await cleanupSandboxTrashBucket(tmpRoot);
     }
   });
+
+  test.concurrent(
+    "9. session_start STALE_CATALOG_MS (10-minute) background sync threshold driven deterministically by Effect TestClock",
+    async () => {
+      let syncCalls = 0;
+      const tBase = Date.parse("2026-12-06T08:00:00.000Z");
+      const runner: PrefetchRunner = {
+        load: async () => {
+          throw new Error("unused");
+        },
+        syncIncremental: async () => {
+          syncCalls++;
+        },
+        readCatalogEntries: async () => ({
+          updatedAt: new Date(tBase).toISOString(),
+          catalogEntries: [],
+          localSkillDirs: new Map(),
+        }),
+      };
+
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const clockLayer = yield* TestClock.testClockWith((tc) =>
+            Effect.succeed(Layer.succeed(Clock.Clock, tc)),
+          );
+          yield* TestClock.setTime(tBase);
+
+          const harness = makeMockPiHarness();
+          registerNtnSkillsExtension(harness.pi, runner, clockLayer);
+          const sessionStart = harness.handlers.get("session_start")![0]!;
+          const tuiCtx: any = {
+            mode: "tui",
+            hasUI: true,
+            cwd: "/tmp",
+            ui: { addAutocompleteProvider: () => undefined },
+            sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+          };
+
+          // At +9 minutes (< 10 min STALE_CATALOG_MS): zero background sync
+          yield* TestClock.adjust("9 minutes");
+          yield* Effect.promise(() => sessionStart({}, tuiCtx));
+          expect(syncCalls).toBe(0);
+
+          // At +11 minutes (> 10 min STALE_CATALOG_MS): triggers background syncIncremental
+          yield* TestClock.adjust("2 minutes");
+          yield* Effect.promise(() => sessionStart({}, tuiCtx));
+          expect(syncCalls).toBe(1);
+        }).pipe(Effect.provide(TestClock.layer())),
+      );
+    },
+  );
 });

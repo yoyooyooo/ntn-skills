@@ -5,14 +5,15 @@
   "type": "module",
   "workspaces": ["packages/*"],
   "scripts": {
-    "typecheck": "tsc --noEmit -p packages/core && tsc --noEmit -p packages/cli && tsc --noEmit -p packages/pi-extension",
+    "typecheck": "tsgo --noEmit -p tsconfig.typecheck.json",
+    "typecheck:tsc": "tsc --noEmit -p tsconfig.typecheck.json",
     "lint": "biome check .",
     "test": "bun scripts/run-tests-parallel.ts",
     "test:serial": "bun test --timeout 20000 packages/core/test packages/cli/test packages/pi-extension/test",
     "test:coverage": "bun scripts/verify-coverage.ts",
     "pack:verify": "bun scripts/verify-pack.ts",
     "loc": "find packages -path \"*/src/*.ts\" -print0 | xargs -0 wc -l",
-    "check": "bun run lint && bun run typecheck && bun run build && bun run pack:verify && bun run test",
+    "check": "bun scripts/run-check.ts",
     "release": "bun scripts/release.ts",
     "release:precheck": "bun scripts/release.ts --precheck",
     "build": "bun scripts/build-cli.ts"
@@ -21,6 +22,7 @@
     "@biomejs/biome": "^1.9.4",
     "@types/bun": "latest",
     "@types/node": "^22.13.0",
+    "@typescript/native-preview": "^7.0.0-dev.20260707.2",
     "typescript": "^5.8.2"
   },
   "description": "Notion 3-table control plane and zero-latency local skill runtime for AI coding agents.",

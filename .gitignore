@@ -10,3 +10,4 @@ packages/cli/LICENSE
 packages/cli/CHANGELOG.md
 packages/cli/CONTRIBUTING.md
 packages/cli/SECURITY.md
+verification/*_TTrace_*
