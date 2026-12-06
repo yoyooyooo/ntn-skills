@@ -581,7 +581,7 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             candidates: [{ dir: dirtyDir, to: "dirty-local-up" }],
             apply: true,
             initialProcessedUpdates: 0,
-            deadlineMs: Date.now() - 1000,
+            deadlineMs: twin.clock.currentMs - 1000,
             timeoutSec: 5,
           }),
         );
