@@ -32,8 +32,8 @@ ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uni
 # 搜索本地目录缓存（零网络请求）
 ntn-skills find [query] [--scene <scene>] [--source <source>] [--visibility always|discoverable|manual] [--json] </dev/null
 
-# 查看单个 Skill 详情、真实 Store 路径与软链路径（支持 <name> 或 <source>/<name>；加 --path 单行输出真实目录并按需物化）
-ntn-skills info <name-or-source/name> [--path] [--materialize] [--json] </dev/null
+# 查看单个 Skill 详情、真实 Store 路径与软链路径（未物化时默认自动物化；传 --no-materialize 可纯离线只看元数据，传 --path 单行输出真实目录）
+ntn-skills info <name-or-source/name> [--path] [--no-materialize] [--json] </dev/null
 
 # 按需物化单个 Skill 到只读 store（同步建立 by-name/<name> 与 by-source/<source>/<name> 软链；仅拿目录路径可加 --path-only）
 ntn-skills load <name-or-source/name> [--refresh] [--path-only] [--json] </dev/null

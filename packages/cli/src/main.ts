@@ -514,9 +514,9 @@ const infoCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
-    materialize: Flag.Boolean("materialize").pipe(
+    noMaterialize: Flag.Boolean("no-materialize").pipe(
       Flag.withDescription(
-        "Materialize on demand before inspecting if not yet present in local store",
+        "Inspect catalog metadata only without auto-materializing unmaterialized skills",
       ),
       Flag.withDefault(false),
     ),
@@ -536,7 +536,7 @@ const infoCmd = Command.make(
         ...(scopedSrc ? { source: scopedSrc } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      let exact =
+      const foundExact =
         items.find(
           (i) =>
             i.name.toLowerCase() === skillPart.toLowerCase() &&
@@ -547,19 +547,33 @@ const infoCmd = Command.make(
             normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
             (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
         );
-      if ((!exact || !exact.materializedPath) && (cfg.path || cfg.materialize)) {
-        const loaded = yield* loadSkillCommand({
-          name: cfg.name,
-          ...(lib ? { libraryId: lib } : {}),
-        });
-        exact = loaded.entry;
-      }
-      if (!exact) {
+      if (!foundExact) {
         yield* Console.error(`Skill '${cfg.name}' not found in local catalog.`);
         process.exitCode = 1;
         return;
       }
-      const localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
+      let exact = foundExact;
+      let materializeWarn: string | null = null;
+      let localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
+      if (!localPaths.storePath && (cfg.path || !cfg.noMaterialize)) {
+        const loadEff = loadSkillCommand({
+          name: cfg.name,
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        if (cfg.path) {
+          const loaded = yield* loadEff;
+          exact = loaded.entry;
+        } else {
+          const maybeLoaded = yield* Effect.result(loadEff);
+          if (maybeLoaded._tag === "Success") {
+            exact = maybeLoaded.success.entry;
+          } else {
+            const err = maybeLoaded.failure;
+            materializeWarn = `Auto-materialize skipped (${err instanceof Error ? err.message : String(err)})`;
+          }
+        }
+        localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
+      }
       if (cfg.path && !cfg.json) {
         yield* Console.log(localPaths.storePath ?? "");
         return;
@@ -581,11 +595,12 @@ const infoCmd = Command.make(
         `Custom Desc:    ${Boolean(exact.customDescription)}`,
         `Local Patch:    ${exact.localPatch?.trim() ? `active (${exact.localPatch.trim().split("\n").length} line(s))` : "none"}`,
         `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
-        `Store Path:     ${localPaths.storePath ?? "(not materialized yet — pass --materialize or --path)"}`,
+        `Store Path:     ${localPaths.storePath ?? "(not materialized — --no-materialize specified)"}`,
         ...(localPaths.byNamePath ? [`By-Name Path:   ${localPaths.byNamePath}`] : []),
         ...(localPaths.bySourcePath ? [`By-Source Path: ${localPaths.bySourcePath}`] : []),
         ...(() => {
           const allWarns = [...exact.warnings];
+          if (materializeWarn) allWarns.push(materializeWarn);
           for (const iss of validateLocalPatchSyntax(exact.localPatch)) {
             const msg = `Local Patch syntax issue on '${exact.name}': ${iss.message}`;
             if (!allWarns.includes(msg)) allWarns.push(msg);
