@@ -260,7 +260,8 @@ export function makeHttpOrNtnTransport(options?: {
 }): LowLevelNotionTransport {
   const timeoutMs = options?.timeoutMs ?? 25_000;
   const minIntervalMs = options?.minIntervalMs ?? 280;
-  const doFetch = options?.fetchImpl ?? fetch;
+  const doFetch: typeof fetch =
+    options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const readNow = (): number =>
     options?.nowImpl
       ? options.nowImpl()
@@ -273,8 +274,16 @@ export function makeHttpOrNtnTransport(options?: {
   let nextAllowedAt = 0;
   let lastServerTimeMs: number | undefined;
 
+  const isLoopbackTestBase = (): boolean => {
+    if (options?.minIntervalMs !== undefined || process.env.NTN_SKILLS_TEST_ONLY !== "1") {
+      return false;
+    }
+    const raw = process.env.NTN_SKILLS_NOTION_API_BASE?.trim().replace(/\/+$/, "");
+    return Boolean(raw && /^http:\/\/127\.0\.0\.1:\d+$/.test(raw));
+  };
+
   const acquireSlot = async (): Promise<void> => {
-    if (minIntervalMs <= 0) return;
+    if (minIntervalMs <= 0 || isLoopbackTestBase()) return;
     const now = readNow();
     const scheduled = Math.max(now, nextAllowedAt);
     nextAllowedAt = scheduled + minIntervalMs;

@@ -39,6 +39,8 @@ const ENV_TEMPLATE_SUFFIXES = [
   ".dist.env",
 ] as const;
 
+const TRAILING_TEMPLATE_EXTS = [".example", ".sample", ".template", ".dist"] as const;
+
 const PRIVATE_KEY_EXACT_NAMES = new Set(["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]);
 const PRIVATE_KEY_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"] as const;
 const CREDENTIAL_EXACT_NAMES = new Set([
@@ -120,7 +122,9 @@ export function classifySensitiveFile(relPath: string, bytes?: Uint8Array): stri
   }
 
   const isAllowedEnvTemplate =
-    ENV_TEMPLATE_ALLOWLIST.has(base) || ENV_TEMPLATE_SUFFIXES.some((suf) => base.endsWith(suf));
+    ENV_TEMPLATE_ALLOWLIST.has(base) ||
+    ENV_TEMPLATE_SUFFIXES.some((suf) => base.endsWith(suf)) ||
+    (base.includes(".env.") && TRAILING_TEMPLATE_EXTS.some((ext) => base.endsWith(ext)));
   if (
     base === ".env" ||
     base === ".envrc" ||

@@ -73,6 +73,7 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
       expect(classifySensitiveFile(".env.example")).toBeNull();
       expect(classifySensitiveFile("example.env")).toBeNull();
       expect(classifySensitiveFile("config/app.template.env")).toBeNull();
+      expect(classifySensitiveFile("assets/templates/job.env.git-head.example")).toBeNull();
       expect(classifySensitiveFile("schemas/aws-secrets-manager-policy.json")).toBeNull();
       expect(classifySensitiveFile("schemas/external-secrets-schema.json")).toBeNull();
       expect(
