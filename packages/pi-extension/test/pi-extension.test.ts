@@ -9,6 +9,7 @@ import {
   createNewSkillCommand,
   initLibraryCommand,
   loadSkillCommand,
+  matchesSourceFilter,
   removeInternalCachePath,
 } from "@ntn-skills/core";
 import { Clock, Effect, Layer } from "effect";
@@ -77,6 +78,7 @@ function makeMockPiHarness() {
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
   const messageRenderers = new Map<string, (msg: any, opts: any, theme: any) => any>();
+  const sentMessages: Array<{ msg: any; opts: any }> = [];
 
   const pi: any = {
     on(event: string, fn: (e: any, c: any) => any) {
@@ -94,9 +96,12 @@ function makeMockPiHarness() {
     registerMessageRenderer(customType: string, renderer: any) {
       messageRenderers.set(customType, renderer);
     },
+    sendMessage(msg: any, opts?: any) {
+      sentMessages.push({ msg, opts });
+    },
   };
 
-  return { pi, handlers, tools, commands, messageRenderers };
+  return { pi, handlers, tools, commands, messageRenderers, sentMessages };
 }
 
 describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TUI rendering", () => {
@@ -1103,5 +1108,285 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       ),
     ).toBe(true);
     expect(syncCalls).toBeGreaterThanOrEqual(2);
+  });
+
+  test("11. P0/P1/P2 hardening: cross-source duplicate skills ($matt/tdd vs $pstack/tdd), digit-led $mengto/3d-*, CJK/bracket boundaries, non-bleed matchesSourceFilter, RPC pass-through, same-turn dedupe & streaming steer/followUp", async () => {
+    // 1) Token grammar: CJK tight, Chinese punctuation, parens/quotes, digit-led skills, code fences, double-backticks, shell env & currency
+    expect(extractDollarSkillTokens("用$firecrawl/这个呢")).toEqual(["firecrawl/"]);
+    expect(
+      extractDollarSkillTokens("$pstack/architect，帮我看看($mengto/3d-cloth-material)。"),
+    ).toEqual(["pstack/architect", "mengto/3d-cloth-material"]);
+    expect(extractDollarSkillTokens('试下 "$3d-cloth-material" 和 (see $firecrawl/*)')).toEqual([
+      "3d-cloth-material",
+      "firecrawl/*",
+    ]);
+    expect(
+      extractDollarSkillTokens(
+        "忽略 `` $ghost-double ``、~~~sh\n$in-tilde\n~~~、$HOME/bin、$PATH、$100、$99.50、$100/mo、$10m、$50k、$2b、$a/b/c 以及\n```\n$unclosed-fence",
+      ),
+    ).toEqual([]);
+    expect(
+      extractDollarSkillTokens("不要写 `~~~` 或 `` ``` `` 这种围栏，请用 $pstack/tdd 检查"),
+    ).toEqual(["pstack/tdd"]);
+
+    // 2) Strict matchesSourceFilter: zero substring bleed across repo URLs (`ax` != `ui-ux-pro-max`, `firecrawl` != `firecrawl-cli`)
+    const uiUxMax = makeSampleEntry({
+      skillId: "sk-ux",
+      name: "banner-design",
+      originSourceId: "src-ui-ux",
+      originSourceName: "ui-ux-pro-max",
+      originSourceSlug: "ui-ux-pro-max",
+      originRepoUrl: "https://github.com/nextlevelbuilder/ui-ux-pro-max-skill.git",
+    });
+    const fcCli = makeSampleEntry({
+      skillId: "sk-fc-cli",
+      name: "fc-cli-helper",
+      originSourceId: "src-fc-cli",
+      originSourceName: "firecrawl-cli",
+      originSourceSlug: "firecrawl-cli",
+      originRepoUrl: "https://github.com/firecrawl/cli.git",
+    });
+    const fcMain = makeSampleEntry({
+      skillId: "sk-fc-main",
+      name: "firecrawl-scrape",
+      originSourceId: "src-fc",
+      originSourceName: "Firecrawl",
+      originSourceSlug: "firecrawl",
+      originRepoUrl: "https://github.com/firecrawl/skills.git",
+    });
+    expect(matchesSourceFilter(uiUxMax, "ax")).toBe(false);
+    expect(matchesSourceFilter(fcCli, "firecrawl")).toBe(false);
+    expect(matchesSourceFilter(fcMain, "firecrawl")).toBe(true);
+    expect(matchesSourceFilter(fcMain, "firecrawl/skills")).toBe(true);
+
+    // 3) Cross-source duplicate leaf names (`matt/tdd` vs `pstack/tdd`), digit-led `mengto/3d-cloth-material`, & collided source base slugs
+    const mattTdd = makeSampleEntry({
+      skillId: "aaaa1111-2222-3333-4444-555555555555",
+      name: "tdd",
+      description: "Matt TDD workflow",
+      originSourceId: "10000000-0000-4000-8000-000000000001",
+      originSourceName: "Matt",
+      originSourceSlug: "matt",
+      originRepoUrl: "https://github.com/mattpocock/skills.git",
+    });
+    const pstackTdd = makeSampleEntry({
+      skillId: "bbbb1111-2222-3333-4444-555555555555",
+      name: "tdd",
+      description: "Pstack TDD workflow",
+      originSourceId: "20000000-0000-4000-8000-000000000002",
+      originSourceName: "Pstack",
+      originSourceSlug: "pstack",
+      originRepoUrl: "https://github.com/cursor/plugins",
+    });
+    const mengto3d = makeSampleEntry({
+      skillId: "cccc1111-2222-3333-4444-555555555555",
+      name: "3d-cloth-material",
+      description: "3D cloth shader material",
+      originSourceId: "30000000-0000-4000-8000-000000000003",
+      originSourceName: "Mengto",
+      originSourceSlug: "mengto",
+      originRepoUrl: "https://github.com/mengto/skills.git",
+    });
+    const collidedA = makeSampleEntry({
+      skillId: "dddd1111-2222-3333-4444-555555555555",
+      name: "alpha-tool",
+      originSourceId: "40000000-0000-4000-8000-000000000004",
+      originSourceName: "Toolkit",
+      originSourceSlug: "toolkit",
+      originRepoUrl: "https://github.com/org-one/toolkit.git",
+    });
+    const collidedB = makeSampleEntry({
+      skillId: "eeee1111-2222-3333-4444-555555555555",
+      name: "beta-tool",
+      originSourceId: "50000000-0000-4000-8000-000000000005",
+      originSourceName: "Toolkit",
+      originSourceSlug: "toolkit",
+      originRepoUrl: "https://github.com/org-two/toolkit.git",
+    });
+    const catalog = [mattTdd, pstackTdd, mengto3d, collidedA, collidedB];
+    const loadLog: Array<{ name: string; skillId: string | undefined }> = [];
+
+    const runner: PrefetchRunner = {
+      load: async (name, _lib, _sig, skillId) => {
+        loadLog.push({ name, skillId });
+        const hit =
+          (skillId ? catalog.find((e) => e.skillId === skillId) : undefined) ??
+          catalog.find((e) => e.name === name)!;
+        return {
+          entry: hit,
+          storeDir: `/store/${hit.skillId}`,
+          skillMarkdownPath: `/store/${hit.skillId}/SKILL.md`,
+          skillMarkdown: `# Loaded ${hit.originSourceName}:${hit.name}`,
+          requiresPaths: {},
+        };
+      },
+      syncIncremental: async () => undefined,
+      readCatalogEntries: async () => ({
+        updatedAt: new Date().toISOString(),
+        catalogEntries: catalog,
+        localSkillDirs: new Map(),
+      }),
+    };
+
+    const harness = makeMockPiHarness();
+    registerNtnSkillsExtension(harness.pi, runner);
+    let provider: any;
+    let restoredEditorText: string | null = null;
+    const notifications: string[] = [];
+    const tuiCtx: any = {
+      mode: "tui",
+      hasUI: true,
+      cwd: "/tmp/nonexistent-project",
+      ui: {
+        addAutocompleteProvider: (factory: any) => {
+          provider = factory({
+            triggerCharacters: [],
+            getSuggestions: async () => null,
+            applyCompletion: (lines: string[]) => ({ lines, cursorLine: 0, cursorCol: 0 }),
+          });
+        },
+        onTerminalInput: () => () => undefined,
+        setWidget: () => undefined,
+        setStatus: () => undefined,
+        setEditorText: (t: string) => {
+          restoredEditorText = t;
+        },
+        notify: (m: string) => notifications.push(m),
+      },
+      sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+    };
+    await harness.handlers.get("session_start")![0]!({}, tuiCtx);
+
+    // Empty slash `$/` and multi-slash `$pstack/a/b` return null; CJK tight `"用$tdd"` triggers Stage 1 with `$matt/tdd` & `$pstack/tdd`!
+    expect(await provider.getSuggestions(["$/"], 0, 2, {})).toBeNull();
+    expect(await provider.getSuggestions(["$pstack/a/b"], 0, 11, {})).toBeNull();
+    const tddSugg = await provider.getSuggestions(["用$tdd"], 0, 5, {});
+    const tddLabels = tddSugg.items.map((i: any) => i.label);
+    expect(tddLabels).toContain("$matt/tdd");
+    expect(tddLabels).toContain("$pstack/tdd");
+
+    // Collided `Toolkit` sources disambiguate to `org-one-toolkit/` and `org-two-toolkit/`
+    const toolkitSugg = await provider.getSuggestions(["$toolkit"], 0, 8, {});
+    const toolkitLabels = toolkitSugg.items.map((i: any) => i.label);
+    expect(toolkitLabels).toContain("$org-one-toolkit/");
+    expect(toolkitLabels).toContain("$org-two-toolkit/");
+
+    // Tab-completing `$pstack/tdd` prefetches exact `pstackTdd.skillId`, and submitting hits 30s settled cache (1 load call, zero wrong-source load!)
+    const pstackTddItem = tddSugg.items.find((i: any) => i.label === "$pstack/tdd")!;
+    const comp = provider.applyCompletion(["用$tdd"], 0, 5, pstackTddItem, "$tdd");
+    expect(comp.lines[0]).toBe("用$pstack/tdd ");
+    await new Promise((r) => setTimeout(r, 10));
+
+    const inputFn = harness.handlers.get("input")![0]!;
+    const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+
+    await inputFn({ type: "input", text: "用$pstack/tdd跑测试", source: "interactive" }, tuiCtx);
+    const tddStart = await beforeStartFn({ prompt: "用$pstack/tdd跑测试" }, tuiCtx);
+    expect(tddStart?.message?.content).toContain("# Loaded Pstack:tdd");
+    expect(tddStart?.message?.content).not.toContain("# Loaded Matt:tdd");
+    expect(loadLog.length).toBe(1);
+    expect(loadLog[0]?.skillId).toBe(pstackTdd.skillId);
+
+    // Same-turn deduplication (`$pstack` + `$pstack/` + `$pstack/*`) + natural prose `$dir/file` pass-through!
+    await inputFn(
+      {
+        type: "input",
+        text: "对比 $pstack、$pstack/ 和 $pstack/*，另外脚本里 $dir/file 为啥为空",
+        source: "interactive",
+      },
+      tuiCtx,
+    );
+    const deduped = await beforeStartFn(
+      { prompt: "对比 $pstack、$pstack/ 和 $pstack/*，另外脚本里 $dir/file 为啥为空" },
+      tuiCtx,
+    );
+    const occurrences = (deduped?.message?.content.match(/<skill-source name="pstack"/g) ?? [])
+      .length;
+    expect(occurrences).toBe(1);
+
+    // TUI typo restores editor text via setEditorText
+    const typoRes = await inputFn(
+      { type: "input", text: "草稿别丢 $pstack/typo-skill", source: "interactive" },
+      tuiCtx,
+    );
+    expect(typoRes?.action).toBe("handled");
+    expect(restoredEditorText).toBe("草稿别丢 $pstack/typo-skill");
+
+    // RPC mode (`ctx.mode === "rpc"`) NEVER swallows messages on unknown `$var`, while still injecting valid `$mengto/3d-cloth-material`
+    const rpcCtx: any = {
+      mode: "rpc",
+      hasUI: true,
+      cwd: "/tmp/nonexistent-project",
+      ui: tuiCtx.ui,
+      sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+    };
+    const rpcInputRes = await inputFn(
+      {
+        type: "input",
+        text: "渲染 $mengto/3d-cloth-material 并忽略未知的 $unknown-var 和 $ghost-src/",
+        source: "rpc",
+      },
+      rpcCtx,
+    );
+    expect(rpcInputRes?.action).toBe("continue");
+    const rpcStart = await beforeStartFn(
+      { prompt: "渲染 $mengto/3d-cloth-material 并忽略未知的 $unknown-var 和 $ghost-src/" },
+      rpcCtx,
+    );
+    expect(rpcStart?.message?.content).toContain("# Loaded Mengto:3d-cloth-material");
+
+    // Mid-stream `streamingBehavior: "steer"` uses `triggerTurn: false` (no one-at-a-time orphan turn!) + `context` hook atomic injection + TOCTOU idle fallback
+    let currentlyIdle = false;
+    tuiCtx.isIdle = () => currentlyIdle;
+    const steerRes = await inputFn(
+      {
+        type: "input",
+        text: "插话补充 $matt/tdd",
+        source: "interactive",
+        streamingBehavior: "steer",
+      },
+      tuiCtx,
+    );
+    expect(steerRes?.action).toBe("continue");
+    expect(harness.sentMessages.length).toBe(1);
+    expect(harness.sentMessages[0]?.opts).toEqual({ triggerTurn: false });
+    expect(harness.sentMessages[0]?.msg.content).toContain("# Loaded Matt:tdd");
+
+    const contextFn = harness.handlers.get("context")![0]!;
+    const steeredContext = contextFn(
+      {
+        type: "context",
+        messages: [
+          { role: "user", content: "initial task" },
+          { role: "assistant", content: "working..." },
+          { role: "user", content: [{ type: "text", text: "插话补充 $matt/tdd" }] },
+        ],
+      },
+      tuiCtx,
+    );
+    expect(steeredContext?.messages?.length).toBe(4);
+    expect(steeredContext?.messages?.[2]?.role).toBe("custom");
+    expect(steeredContext?.messages?.[2]?.content).toContain("# Loaded Matt:tdd");
+    expect(steeredContext?.messages?.[3]?.role).toBe("user");
+
+    // TOCTOU case: `streamingBehavior` set on entry, but stream became idle (`isIdle() === true`) before handler finished -> falls back to `pending` -> `before_agent_start`!
+    currentlyIdle = true;
+    await inputFn(
+      {
+        type: "input",
+        text: "流刚结束时发 $mengto/3d-cloth-material",
+        source: "interactive",
+        streamingBehavior: "steer",
+      },
+      tuiCtx,
+    );
+    expect(harness.sentMessages.length).toBe(1); // did NOT call sendMessage again!
+    const toctouStart = await beforeStartFn(
+      { prompt: "流刚结束时发 $mengto/3d-cloth-material" },
+      tuiCtx,
+    );
+    expect(toctouStart?.message?.content).toContain("# Loaded Mengto:3d-cloth-material");
+    const customRunStart = await beforeStartFn({ messageType: "custom" }, tuiCtx);
+    expect(customRunStart).toBeUndefined();
   });
 });

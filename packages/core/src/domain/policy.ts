@@ -80,10 +80,160 @@ export function normalizeSourceSlug(
   return deriveRepoSlugFromUrl(repoUrl);
 }
 
+function extractRepoOwnerSlug(repoUrl?: string | null): string | null {
+  const raw = repoUrl?.trim();
+  if (!raw) return null;
+  const cleaned = raw
+    .replace(/^[a-z]+:\/\/[^/]+\//i, "")
+    .replace(/^git@[^:]+:/i, "")
+    .replace(/[#?].*$/, "")
+    .replace(/\.git$/i, "")
+    .replace(/\/+$/, "");
+  const segs = cleaned.split("/").filter(Boolean);
+  if (segs.length >= 2) {
+    return normalizeSkillSlug(segs[segs.length - 2]!) || null;
+  }
+  return null;
+}
+
+function normalizeRepoComparable(raw?: string | null): {
+  readonly full: string | null;
+  readonly ownerRepo: string | null;
+} {
+  const trimmed = raw?.trim();
+  if (!trimmed) return { full: null, ownerRepo: null };
+  const noGit = trimmed
+    .toLowerCase()
+    .replace(/[#?].*$/, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "");
+  const pathOnly = noGit.replace(/^[a-z]+:\/\/[^/]+\//, "").replace(/^git@[^:]+:/, "");
+  const segs = pathOnly.split("/").filter(Boolean);
+  const ownerRepo = segs.length >= 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : null;
+  return { full: noGit || null, ownerRepo };
+}
+
 function isSourceRecordMap(
   input: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
 ): input is ReadonlyMap<string, SourceRecord> {
   return input instanceof Map;
+}
+
+const sourceSlugMapCache = new WeakMap<object, ReadonlyMap<string, string>>();
+
+export function buildDisambiguatedSourceSlugMap(
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): ReadonlyMap<string, string> {
+  if (!sourcesById) return new Map<string, string>();
+  const cached = sourceSlugMapCache.get(sourcesById as object);
+  if (cached) return cached;
+
+  const out = new Map<string, string>();
+  const list: SourceRecord[] = isSourceRecordMap(sourcesById)
+    ? [...sourcesById.values()]
+    : Object.values(sourcesById);
+  if (list.length === 0) {
+    sourceSlugMapCache.set(sourcesById as object, out);
+    return out;
+  }
+
+  const sorted = [...list].sort((a, b) => normalizeUuid(a.id).localeCompare(normalizeUuid(b.id)));
+  const byBase = new Map<string, SourceRecord[]>();
+  for (const src of sorted) {
+    const base = normalizeSourceSlug(src.name, src.repoUrl);
+    if (!base) continue;
+    const bucket = byBase.get(base) ?? [];
+    bucket.push(src);
+    byBase.set(base, bucket);
+  }
+
+  const taken = new Set<string>();
+  for (const [base, bucket] of byBase) {
+    if (bucket.length === 1) {
+      out.set(bucket[0]!.id, base);
+      taken.add(base);
+    }
+  }
+  for (const [base, bucket] of byBase) {
+    if (bucket.length <= 1) continue;
+    const ownerCandidates = bucket.map((src) => {
+      const owner = extractRepoOwnerSlug(src.repoUrl);
+      return owner && owner !== base ? `${owner}-${base}` : null;
+    });
+    const candidateCounts = new Map<string, number>();
+    for (const c of ownerCandidates) {
+      if (c) candidateCounts.set(c, (candidateCounts.get(c) ?? 0) + 1);
+    }
+    bucket.forEach((src, idx) => {
+      const ownerCand = ownerCandidates[idx];
+      let chosen =
+        ownerCand && candidateCounts.get(ownerCand) === 1 && !taken.has(ownerCand)
+          ? ownerCand
+          : `${base}-${normalizeUuid(src.id).slice(0, 6)}`;
+      if (taken.has(chosen)) {
+        chosen = `${base}-${normalizeUuid(src.id).slice(0, 8)}`;
+      }
+      taken.add(chosen);
+      out.set(src.id, chosen);
+    });
+  }
+  sourceSlugMapCache.set(sourcesById as object, out);
+  return out;
+}
+
+export function disambiguateCatalogEntriesSourceSlugs(
+  entries: ReadonlyArray<CatalogEntry>,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): ReadonlyArray<CatalogEntry> {
+  const hydrated = entries.map((e) => hydrateCatalogEntrySource(e, sourcesById));
+  const hasAuthoritativeSources = sourcesById
+    ? isSourceRecordMap(sourcesById)
+      ? sourcesById.size > 0
+      : Object.keys(sourcesById).length > 0
+    : false;
+  if (hasAuthoritativeSources) {
+    return hydrated;
+  }
+  const synthSources = new Map<string, SourceRecord>();
+  for (const e of hydrated) {
+    if (!e.originSourceId) continue;
+    if (!synthSources.has(e.originSourceId)) {
+      synthSources.set(e.originSourceId, {
+        id: e.originSourceId,
+        name: e.originSourceName ?? e.originSourceSlug ?? "",
+        repoUrl: e.originRepoUrl ?? "",
+        ref: e.originRef ?? "main",
+        pinnedCommit: e.originPinnedCommit ?? "",
+        policy: "track",
+        enabled: true,
+        lastChecked: null,
+        lastEditedTime: e.lastEditedTime,
+      });
+    }
+  }
+  if (synthSources.size <= 1) return hydrated;
+  const slugMap = buildDisambiguatedSourceSlugMap(synthSources);
+  return hydrated.map((e) => {
+    if (!e.originSourceId) return e;
+    const disambiguated = slugMap.get(e.originSourceId);
+    if (!disambiguated || disambiguated === e.originSourceSlug) return e;
+    return { ...e, originSourceSlug: disambiguated };
+  });
+}
+
+export function splitScopedSkillTarget(rawTarget: string): {
+  readonly scopedSource: string;
+  readonly skillName: string;
+} {
+  const trimmed = rawTarget.trim();
+  const slashIdx = trimmed.lastIndexOf("/");
+  if (slashIdx <= 0) {
+    return { scopedSource: "", skillName: trimmed };
+  }
+  return {
+    scopedSource: trimmed.slice(0, slashIdx).trim(),
+    skillName: trimmed.slice(slashIdx + 1).trim(),
+  };
 }
 
 export function resolveEntrySourceInfo(
@@ -104,7 +254,12 @@ export function resolveEntrySourceInfo(
     lookedUp?.name?.trim() ||
     deriveRepoSlugFromUrl(entry.originRepoUrl ?? lookedUp?.repoUrl) ||
     null;
+  const disambiguatedSlug =
+    entry.originSourceId && sourcesById
+      ? buildDisambiguatedSourceSlugMap(sourcesById).get(entry.originSourceId)
+      : undefined;
   const sourceSlug =
+    disambiguatedSlug ||
     entry.originSourceSlug?.trim() ||
     normalizeSourceSlug(sourceName, entry.originRepoUrl ?? lookedUp?.repoUrl) ||
     null;
@@ -149,8 +304,13 @@ export function matchesSourceFilter(
       return true;
     }
   }
-  if (entry.originRepoUrl?.toLowerCase().includes(q)) {
-    return true;
+  if (entry.originRepoUrl) {
+    const repoCmp = normalizeRepoComparable(entry.originRepoUrl);
+    const qCmp = normalizeRepoComparable(q);
+    if (repoCmp.full && qCmp.full && repoCmp.full === qCmp.full) return true;
+    if (repoCmp.ownerRepo && (repoCmp.ownerRepo === q || repoCmp.ownerRepo === qCmp.ownerRepo)) {
+      return true;
+    }
   }
   return false;
 }
