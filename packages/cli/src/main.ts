@@ -29,6 +29,7 @@ import {
   exportCommand,
   exportScheduleTemplateCommand,
   findSkillsCommand,
+  infoSourceCommand,
   initLibraryCommand,
   installScheduleCommand,
   listSourcesCommand,
@@ -1907,11 +1908,46 @@ const sourceListCmd = Command.make(
           : sources
               .map(
                 (s) =>
-                  `${s.enabled ? "[on]" : "[off]"} ${s.name} (${s.policy}) — ${s.repoUrl}@${s.ref} [${s.pinnedCommit.slice(0, 12) || "unpinned"}]`,
+                  `${s.enabled ? "[on]" : "[off]"} ${s.name} (${s.policy}) — ${s.repoUrl}@${s.ref} [${s.pinnedCommit.slice(0, 12) || "unpinned"}]${s.rootPrefix ? ` root=${s.rootPrefix}` : ""}`,
               )
               .join("\n"),
       );
     }),
+);
+
+const sourceInfoCmd = Command.make(
+  "info",
+  {
+    source: Argument.String("source"),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* infoSourceCommand({
+        sourceQuery: cfg.source,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const text = [
+        `Name:           ${res.source.name}${res.sourceSlug ? ` (${res.sourceSlug})` : ""}`,
+        `Source ID:      ${res.source.id}`,
+        `Enabled:        ${res.source.enabled}`,
+        `Policy:         ${res.source.policy}`,
+        `Repo URL:       ${res.source.repoUrl}`,
+        `Ref:            ${res.source.ref}`,
+        `Root Prefix:    ${res.rootPrefix || "(none)"}`,
+        `Pinned Commit:  ${res.source.pinnedCommit || "(unpinned)"}`,
+        `Last Checked:   ${res.source.lastChecked ?? "-"}`,
+        `Active Skills:  ${res.activeSkillsCount}${res.activeSkills.length > 0 ? ` (${res.activeSkills.slice(0, 12).join(", ")}${res.activeSkills.length > 12 ? `, ... +${res.activeSkills.length - 12}` : ""})` : ""}`,
+        `Retired Skills: ${res.retiredSkillsCount}`,
+      ].join("\n");
+      yield* printOut(cfg.json, res, text);
+    }),
+).pipe(
+  Command.withDescription(
+    "Inspect Source configuration, persisted Root Prefix, pinned commit, and attached skills",
+  ),
 );
 
 const sourceAddCmd = Command.make(
@@ -1984,6 +2020,12 @@ const sourceSetCmd = Command.make(
     source: Argument.String("source"),
     policy: Flag.Literals("policy", ["track", "pinned", "manual"]).pipe(Flag.optional),
     ref: Flag.String("ref").pipe(Flag.optional),
+    root: Flag.String("root").pipe(
+      Flag.withDescription(
+        'Set or clear persisted Root Prefix subpath(s) on Notion Source (comma-separated; pass "" to clear)',
+      ),
+      Flag.optional,
+    ),
     enable: Flag.Boolean("enable").pipe(Flag.withDefault(false)),
     disable: Flag.Boolean("disable").pipe(Flag.withDefault(false)),
     library: libraryFlag,
@@ -1993,24 +2035,42 @@ const sourceSetCmd = Command.make(
     Effect.gen(function* () {
       const pol = Option.getOrUndefined(cfg.policy);
       const refVal = Option.getOrUndefined(cfg.ref);
+      const rootVal = Option.getOrUndefined(cfg.root);
       const enable = cfg.enable ? true : cfg.disable ? false : undefined;
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* setSourceMetaCommand({
         sourceQuery: cfg.source,
         ...(pol !== undefined ? { policy: pol } : {}),
         ...(refVal !== undefined ? { ref: refVal } : {}),
+        ...(rootVal !== undefined ? { rootPrefix: rootVal } : {}),
         ...(enable !== undefined ? { enable } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(cfg.json, res, `Updated source '${res.sourceName}' (${res.sourceId}).`);
+      yield* printOut(
+        cfg.json,
+        res,
+        `Updated source '${res.sourceName}' (${res.sourceId})${rootVal !== undefined ? ` [root=${res.rootPrefix || "(none)"}]` : ""}.`,
+      );
     }),
-).pipe(Command.withDescription("Update Policy, Ref, or Enabled flag on an existing Source"));
+).pipe(
+  Command.withDescription("Update Policy, Ref, Root Prefix, or Enabled flag on an existing Source"),
+);
 
 const sourceSyncCmd = Command.make(
   "sync",
   {
     source: Argument.String("source"),
     root: Flag.String("root").pipe(Flag.optional),
+    prune: Flag.Boolean("prune").pipe(
+      Flag.withDescription(
+        "Soft-retire active child skills whose paths are empty, outside Root Prefix, or absent in scanned tree (protects customized skills)",
+      ),
+      Flag.withDefault(false),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription("Preview discovery, path repairs, and pruning without modifying Notion"),
+      Flag.withDefault(false),
+    ),
     updatePinned: Flag.Boolean("update-pinned").pipe(Flag.withDefault(false)),
     includeRetired: Flag.Boolean("include-retired").pipe(
       Flag.withDescription(
@@ -2034,27 +2094,46 @@ const sourceSyncCmd = Command.make(
       const profList = splitMulti(cfg.profiles);
       const res = yield* syncSourceSkillsCommand({
         sourceQuery: cfg.source,
-        ...(rt ? { rootPrefix: rt } : {}),
+        ...(rt !== undefined ? { rootPrefix: rt } : {}),
+        prune: cfg.prune,
+        dryRun: cfg.dryRun,
         updatePinned: cfg.updatePinned,
         includeRetired: cfg.includeRetired,
         ...(profList.length > 0 ? { profiles: profList } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
+      const prefixTag = res.dryRun ? "[dry-run] " : "";
+      const pruneSummary =
+        res.retiredSkills.length > 0
+          ? `, retired=${res.retiredSkills.length}`
+          : res.toRetire.length > 0
+            ? `, staleToRetire=${res.toRetire.length}`
+            : "";
+      const protSummary =
+        res.protectedSkills.length > 0 ? `, protected=${res.protectedSkills.length}` : "";
+      const warnLines =
+        res.warnings.length > 0 ? `\n${res.warnings.map((w) => `  ! ${w}`).join("\n")}` : "";
       yield* printOut(
         cfg.json,
         res,
-        `Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}, restoredRetired=${res.restoredRetired.length}, repairedPaths=${res.repairedSourcePaths.length}, skippedExisting=${res.skippedExisting.length}, skippedRetired=${res.skippedRetired.length}`,
+        `${prefixTag}Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}${res.rootPrefix ? ` [root=${res.rootPrefix}]` : ""}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}, restoredRetired=${res.restoredRetired.length}, repairedPaths=${res.repairedSourcePaths.length}${pruneSummary}${protSummary}, skippedExisting=${res.skippedExisting.length}, skippedRetired=${res.skippedRetired.length}${warnLines}`,
       );
     }),
 ).pipe(
   Command.withDescription(
-    "Discover and register missing SKILL.md entries from an existing Source and repair empty Source Paths",
+    "Discover and register missing SKILL.md entries from an existing Source, repair/relocate Source Paths, and optionally --prune stale entries",
   ),
 );
 
 const sourceCmd = Command.make("source").pipe(
   Command.withDescription("Manage upstream Git repositories in Notion Sources table"),
-  Command.withSubcommands([sourceListCmd, sourceAddCmd, sourceSetCmd, sourceSyncCmd]),
+  Command.withSubcommands([
+    sourceListCmd,
+    sourceInfoCmd,
+    sourceAddCmd,
+    sourceSetCmd,
+    sourceSyncCmd,
+  ]),
 );
 
 function formatUpstreamReportHuman(rep: UpstreamBatchReport): string {
@@ -2065,10 +2144,14 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport): string {
   const rows = rep.sources.map((r) => {
     const details: string[] = [];
     if (r.updatedSkills.length > 0) details.push(`updated: ${r.updatedSkills.join(", ")}`);
+    if (r.relocatedSkills && r.relocatedSkills.length > 0)
+      details.push(`relocated: ${r.relocatedSkills.join(", ")}`);
     if (r.addedSkills && r.addedSkills.length > 0)
       details.push(`added: ${r.addedSkills.join(", ")}`);
     if (r.retiredSkills && r.retiredSkills.length > 0)
       details.push(`retired: ${r.retiredSkills.join(", ")}`);
+    if (r.protectedSkills && r.protectedSkills.length > 0)
+      details.push(`protected: ${r.protectedSkills.join(", ")}`);
     if (r.prunedSkills && r.prunedSkills.length > 0)
       details.push(`unchanged: ${r.prunedSkills.length}`);
     const summaryPart = details.length > 0 ? ` (${details.join("; ")})` : "";

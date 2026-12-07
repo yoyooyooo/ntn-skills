@@ -19,10 +19,12 @@ import {
   computeOverlapWindowIso,
   computeSubtreeDigest,
   decodeSupportingFilePayload,
+  isRepoSkillMarkdownPathAllowed,
+  normalizeRootPrefixSpec,
   normalizeUuid,
-  parseSkillFrontmatter,
   prepareSkillMarkdownForNotionBody,
   readStoredCredentials,
+  selectCanonicalRepoSkills,
   sha256Hex,
 } from "../src/core.public.ts";
 
@@ -331,6 +333,7 @@ export class FakeNotionBackend {
             name: input.name,
             repoUrl: input.repoUrl,
             ref: input.ref,
+            rootPrefix: normalizeRootPrefixSpec(input.rootPrefix),
             pinnedCommit: input.pinnedCommit,
             policy: input.policy,
             enabled: input.enabled,
@@ -354,6 +357,9 @@ export class FakeNotionBackend {
           self.sources.set(id, {
             ...prev,
             ...(input.ref !== undefined ? { ref: input.ref } : {}),
+            ...(input.rootPrefix !== undefined
+              ? { rootPrefix: normalizeRootPrefixSpec(input.rootPrefix) }
+              : {}),
             ...(input.pinnedCommit !== undefined ? { pinnedCommit: input.pinnedCommit } : {}),
             ...(input.lastCheckedIso !== undefined ? { lastChecked: input.lastCheckedIso } : {}),
             ...(input.policy !== undefined ? { policy: input.policy } : {}),
@@ -439,67 +445,19 @@ export class FakeUpstreamBackend {
 
           scanRepoSkills: ({ repoUrl, commitSha, rootPrefix }) =>
             Effect.sync(() => {
-              const ignoredDirs = new Set([
-                "dist",
-                "build",
-                "skill-snapshots",
-                "notion-stage",
-                ".worktree",
-                ".worktrees",
-                ".git",
-                "node_modules",
-                ".cache",
-                ".state",
-                "__pycache__",
-                "vendor",
-                ".venv",
-              ]);
-              const cleanRoot = (rootPrefix ?? "").replace(/^\.\/+|^\/+|\/+$/g, "");
               const all = self.trees.get(`${repoUrl}@${commitSha}`) ?? [];
-              const seen = new Set<string>();
-              const out: DiscoveredRepoSkill[] = [];
+              const mdByPath = new Map<string, string>();
               for (const smd of all) {
-                if (smd.path !== "SKILL.md" && !smd.path.endsWith("/SKILL.md")) continue;
-                if (cleanRoot && cleanRoot !== ".") {
-                  if (
-                    smd.path !== `${cleanRoot}/SKILL.md` &&
-                    !smd.path.startsWith(`${cleanRoot}/`)
-                  ) {
-                    continue;
-                  }
+                if (isRepoSkillMarkdownPathAllowed(smd.path, rootPrefix)) {
+                  mdByPath.set(smd.path, new TextDecoder().decode(smd.bytes));
                 }
-                if (
-                  smd.path
-                    .split("/")
-                    .slice(0, -1)
-                    .some((seg) => ignoredDirs.has(seg))
-                )
-                  continue;
-                const dir = smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
-                const prefix = dir === "." ? "" : `${dir}/`;
-                const raw = new TextDecoder().decode(smd.bytes);
-                const parsed = parseSkillFrontmatter(raw);
-                const name = (
-                  parsed.name || (dir === "." ? "root-skill" : dir.split("/").pop()!)
-                ).trim();
-                if (!name || seen.has(name.toLowerCase())) continue;
-                seen.add(name.toLowerCase());
-                out.push({
-                  name,
-                  description: parsed.description || "",
-                  disableModelInvocation: parsed.disableModelInvocation,
-                  sourcePath: dir,
-                  rawSkillMarkdown: raw,
-                  relativeFiles: all
-                    .filter((f: MaterializedFile) =>
-                      prefix === "" ? true : f.path.startsWith(prefix),
-                    )
-                    .map((f: MaterializedFile) =>
-                      prefix === "" ? f.path : f.path.slice(prefix.length),
-                    ),
-                });
               }
-              return out;
+              return selectCanonicalRepoSkills({
+                repoUrl,
+                allFilePaths: all.map((f) => f.path),
+                skillMarkdownByPath: mdByPath,
+                ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+              });
             }),
 
           renderUpstreamFilesIndex: ({ commitSha, sourcePath, files }) =>

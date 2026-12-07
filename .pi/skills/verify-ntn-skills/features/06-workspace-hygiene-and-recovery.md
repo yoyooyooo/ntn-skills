@@ -1,13 +1,13 @@
 # Feature 06 — Workspace Hygiene, Source Lifecycle, Overlay Reset, Governance Status & Telemetry
 
-Covers the day-2 operational and recovery CLI subcommands: inspecting and cleaning edit workdirs (`work list`, `work clean`, `abort`), pulling clean directories (`pull --clean`), surgical vs full overlay rollback (`reset-overlay`), source lifecycle (`source list`, `source add`, `source set`, `source sync --include-retired`), soft retirement (`rm`), library governance (`status`), and request/usage telemetry (`telemetry`).
+Covers the day-2 operational and recovery CLI subcommands: inspecting and cleaning edit workdirs (`work list`, `work clean`, `abort`), pulling clean directories (`pull --clean`), surgical vs full overlay rollback (`reset-overlay`), source lifecycle (`source list`, `source info`, `source add --root`, `source set --root`, `source sync --prune --include-retired`), soft retirement (`rm`), library governance (`status`), and request/usage telemetry (`telemetry`).
 
 ## Sub-features
 
 - `ntn-skills edit <name>` -> `work list` -> `abort <workdir>` -> `work clean --days 7`
 - `ntn-skills pull <name> <target-dir> --clean [--bake-patch]`
 - `ntn-skills reset-overlay <name> [<path>]`
-- `ntn-skills source list`, `source add [--profiles <p1,p2>]`, `source set`, `source sync [--include-retired] [--profiles <p1,p2>]` (plus automatic uniform `childSkills` profile inheritance on `source sync` & `upstream apply`)
+- `ntn-skills source list`, `source info <src>`, `source add [--root <prefix>] [--profiles <p1,p2>]`, `source set [--root <prefix>]`, `source sync [--prune] [--include-retired] [--profiles <p1,p2>]` (plus automatic uniform `childSkills` profile inheritance on `source sync` & `upstream apply`)
 - `ntn-skills rm <name>` (soft archive tombstone)
 - `ntn-skills status [--days 30]` & `ntn-skills telemetry [--hours 24]`
 
@@ -32,6 +32,7 @@ test -f "$VERIFY_ROOT/pulled-dep/SKILL.md"
 
 # 3. Source lifecycle + soft rm + source sync --include-retired + reset-overlay + status + telemetry
 $NTN_BIN source list --json </dev/null > "$EVIDENCE_DIR/06-sources.json"
+$NTN_BIN source info repo-a --json </dev/null > "$EVIDENCE_DIR/06-source-info.json"
 $NTN_BIN source set repo-a --policy track </dev/null
 $NTN_BIN status --days 30 --json </dev/null > "$EVIDENCE_DIR/06-status.json"
 $NTN_BIN telemetry --hours 24 --json </dev/null > "$EVIDENCE_DIR/06-telemetry.json"

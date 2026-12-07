@@ -17,6 +17,7 @@ import {
   computeOverlapWindowIso,
   formatSha256WithBase,
   isScriptLikePath,
+  normalizeRootPrefixSpec,
   normalizeUuid,
   parseSha256WithBase,
 } from "../domain/policy.ts";
@@ -101,6 +102,7 @@ export interface CreateSourceInput {
   readonly name: string;
   readonly repoUrl: string;
   readonly ref: string;
+  readonly rootPrefix?: string;
   readonly pinnedCommit: string;
   readonly policy: SourcePolicy;
   readonly enabled: boolean;
@@ -178,8 +180,10 @@ export interface NotionService {
   ) => Effect.Effect<SourceRecord, NotionApiError | AuthError | ConflictError>;
   readonly updateSourceProps: (args: {
     readonly libraryId: string;
+    readonly sourcesDs?: string;
     readonly sourceId: string;
     readonly ref?: string;
+    readonly rootPrefix?: string;
     readonly pinnedCommit?: string;
     readonly lastCheckedIso?: string;
     readonly policy?: SourcePolicy;
@@ -579,6 +583,7 @@ export function decodeSourcePage(page: any): SourceRecord {
   const p = page.properties ?? {};
   const repoUrl = propPlain(p["Repo URL"]).trim();
   const ref = propPlain(p.Ref).trim() || "main";
+  const rootPrefix = normalizeRootPrefixSpec(propPlain(p["Root Prefix"]));
   const explicitPinned = propPlain(p["Pinned Commit"]).trim();
   const pinnedCommit = explicitPinned || (/^[0-9a-f]{40}$/i.test(ref) ? ref : "");
   const rawPolicy = propPlain(p.Policy);
@@ -592,6 +597,7 @@ export function decodeSourcePage(page: any): SourceRecord {
     name: propPlain(p.Name).trim(),
     repoUrl,
     ref,
+    rootPrefix,
     pinnedCommit,
     policy,
     enabled: propCheckbox(p.Enabled) && !page.in_trash && !page.archived,
@@ -729,6 +735,31 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
     }
   };
 
+  const ensuredSourcesRootPrefixDs = new Set<string>();
+
+  const inspectOrEnsureSourcesRootPrefixColumn = async (
+    sourcesDsId: string,
+    autoCreateIfMissing: boolean,
+  ): Promise<boolean> => {
+    const dsId = normalizeUuid(sourcesDsId);
+    if (ensuredSourcesRootPrefixDs.has(dsId)) return true;
+    const ds = await transport.requestJson("GET", `/v1/data_sources/${dsId}`);
+    if (ds?.properties?.["Root Prefix"]) {
+      ensuredSourcesRootPrefixDs.add(dsId);
+      return true;
+    }
+    if (!autoCreateIfMissing) {
+      return false;
+    }
+    await transport.requestJson("PATCH", `/v1/data_sources/${dsId}`, {
+      properties: {
+        "Root Prefix": { rich_text: {} },
+      },
+    });
+    ensuredSourcesRootPrefixDs.add(dsId);
+    return true;
+  };
+
   return {
     discoverLibrary: (rootPageId) =>
       wrap(async () => {
@@ -802,6 +833,7 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
               Name: { title: {} },
               "Repo URL": { url: {} },
               Ref: { rich_text: {} },
+              "Root Prefix": { rich_text: {} },
               "Pinned Commit": { rich_text: {} },
               Policy: {
                 select: {
@@ -1413,10 +1445,21 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
       Effect.gen(function* () {
         yield* assertNotProductionInTestMode(input.libraryId);
         return yield* wrap(async () => {
+          const normRootPrefix = normalizeRootPrefixSpec(input.rootPrefix);
+          if (normRootPrefix.length > 0) {
+            await inspectOrEnsureSourcesRootPrefixColumn(input.sourcesDs, true);
+          }
           const properties: Record<string, any> = {
             Name: { title: [{ type: "text", text: { content: input.name } }] },
             "Repo URL": { url: input.repoUrl },
             Ref: { rich_text: [{ type: "text", text: { content: input.ref } }] },
+            ...(normRootPrefix.length > 0
+              ? {
+                  "Root Prefix": {
+                    rich_text: [{ type: "text", text: { content: normRootPrefix } }],
+                  },
+                }
+              : {}),
             "Pinned Commit": {
               rich_text: input.pinnedCommit
                 ? [{ type: "text", text: { content: input.pinnedCommit } }]
@@ -1443,6 +1486,34 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
               rich_text: input.ref ? [{ type: "text", text: { content: input.ref } }] : [],
             };
           }
+          if (input.rootPrefix !== undefined) {
+            const normRoot = normalizeRootPrefixSpec(input.rootPrefix);
+            let dsId = input.sourcesDs ? normalizeUuid(input.sourcesDs) : "";
+            if (!dsId) {
+              const page = await transport.requestJson(
+                "GET",
+                `/v1/pages/${normalizeUuid(input.sourceId)}`,
+              );
+              if (page?.parent?.data_source_id) {
+                dsId = normalizeUuid(String(page.parent.data_source_id));
+              }
+            }
+            if (normRoot.length > 0) {
+              if (dsId) {
+                await inspectOrEnsureSourcesRootPrefixColumn(dsId, true);
+              }
+              props["Root Prefix"] = {
+                rich_text: [{ type: "text", text: { content: normRoot } }],
+              };
+            } else {
+              const hasCol = dsId
+                ? await inspectOrEnsureSourcesRootPrefixColumn(dsId, false)
+                : true;
+              if (hasCol) {
+                props["Root Prefix"] = { rich_text: [] };
+              }
+            }
+          }
           if (input.pinnedCommit !== undefined) {
             props["Pinned Commit"] = {
               rich_text: input.pinnedCommit
@@ -1458,6 +1529,9 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
           }
           if (input.enabled !== undefined) {
             props.Enabled = { checkbox: input.enabled };
+          }
+          if (Object.keys(props).length === 0) {
+            return;
           }
           await transport.requestJson("PATCH", `/v1/pages/${normalizeUuid(input.sourceId)}`, {
             properties: props,

@@ -63,8 +63,9 @@ ntn-skills status [--days 30] [--json] </dev/null
 # 启动内置只读 stdio MCP Server（向 Claude Desktop / Cursor / agy 等任意 MCP 宿主暴露 skill_find 与 skill_load）
 ntn-skills mcp [--library <uuid>] [--scenes <a,b>] [--instructions "<text>"]
 
-# 查看上游源列表 / 孤儿编辑工作区 / 请求遥测统计
+# 查看上游源列表 / 单个源详情（含持久化 Root Prefix） / 孤儿编辑工作区 / 请求遥测统计
 ntn-skills source list [--json] </dev/null
+ntn-skills source info <source> [--json] </dev/null
 ntn-skills work list [--json] </dev/null
 ntn-skills telemetry [--hours 24] [--json] </dev/null
 ```
@@ -167,17 +168,17 @@ ntn-skills rm <name> </dev/null
 
 ### 5.1 接入与更新上游 Git 源
 ```bash
-# 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 仅扫指定子目录，自动跳过 dist/skill-snapshots 等历史产物目录）
-# 注：支持 --profiles <p1,p2> 指定初始 Profile（如 --profiles company）；含 disable-model-invocation: true 的子技能会自动归入 manual
+# 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 持久化单个或逗号分隔的多个子目录前缀，默认过滤 test/tests/fixtures/e2e/.agents/.automations/harness/dist/build 等目录并按正本路径择优消解同名镜像）
+# 注：支持 --profiles <p1,p2> 指定初始 Profile（如 --profiles company）；含 disable-model-invocation: true 的子技能也会自动归入 manual
 ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--profiles company] [--scenes ops,coding] </dev/null
 
-# 调整已有上游源的策略、分支或启停状态
-ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [--enable | --disable] </dev/null
+# 调整已有上游源的策略、分支、Root Prefix（传 --root "" 可清空）或启停状态
+ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [--root <prefix,...>] [--enable | --disable] </dev/null
 
-# 扫描已有上游源补注册缺失的 SKILL.md 并修复空 Source Path（未显式传 --profiles 时，若该源现有启用子技能 Profiles 集合非空且一致如 ["company"]，新增技能与 upstream apply 均自动继承该 Profiles！）
-ntn-skills source sync <source> [--root <subdir>] [--update-pinned] [--include-retired] [--profiles <p1,p2>] [--json] </dev/null
+# 扫描已有上游源补注册缺失的 SKILL.md、修复空/镜像遮蔽 Source Path，并可选 --prune 软退役失效/越界子技能（保护本地定制项；未显式传 --profiles 时自动继承一致的子技能 Profiles；支持 --dry-run）
+ntn-skills source sync <source> [--root <subdir>] [--prune] [--dry-run] [--update-pinned] [--include-retired] [--profiles <p1,p2>] [--json] </dev/null
 
-# 只读检查 track 源（或指定源）是否有新 commit
+# 只读检查 track 源（或指定源）是否有新 commit 或失效路径待对账
 ntn-skills upstream check [<source>] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null
 
 # 应用上游新 commit（子树哈希剪枝未变更子技能 0 写入、自动发现新增 SKILL.md、安全退役无定制已删子技能、自动消解已合入的冗余 override；单源故障隔离且后置提交 Pinned Commit）

@@ -23,6 +23,61 @@ export function normalizeUuid(raw: string): string {
   return `${hexMatch[1]}-${hexMatch[2]}-${hexMatch[3]}-${hexMatch[4]}-${hexMatch[5]}`.toLowerCase();
 }
 
+export function hasInvalidRootPrefixTraversal(raw?: string | null): boolean {
+  if (!raw) return false;
+  for (const part of raw.split(",")) {
+    const cleaned = part.trim().replace(/\\/g, "/");
+    if (!cleaned) continue;
+    if (cleaned.split("/").some((seg) => seg === "..")) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function parseRootPrefixes(raw?: string | null): ReadonlyArray<string> {
+  if (!raw) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const part of raw.split(",")) {
+    const cleaned = part
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/{2,}/g, "/")
+      .replace(/^\.\/+|^\/+|\/+$/g, "")
+      .split("/")
+      .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+      .join("/");
+    if (!cleaned || cleaned === ".") continue;
+    if (!seen.has(cleaned)) {
+      seen.add(cleaned);
+      out.push(cleaned);
+    }
+  }
+  return out;
+}
+
+export function normalizeRootPrefixSpec(raw?: string | null): string {
+  return parseRootPrefixes(raw).join(",");
+}
+
+export function isPathWithinRootPrefixes(
+  sourcePath: string,
+  rootPrefixSpec?: string | null,
+): boolean {
+  const prefixes = parseRootPrefixes(rootPrefixSpec);
+  if (prefixes.length === 0) return true;
+  const trimmed = sourcePath.trim();
+  if (!trimmed) return false;
+  const cleanDir =
+    trimmed
+      .replace(/\\/g, "/")
+      .replace(/\/{2,}/g, "/")
+      .replace(/^\.\/+|^\/+|\/+$/g, "") || ".";
+  if (cleanDir === ".") return false;
+  return prefixes.some((p) => cleanDir === p || cleanDir.startsWith(`${p}/`));
+}
+
 export function libShortHash(libraryId: string): string {
   return normalizeUuid(libraryId).replace(/-/g, "").slice(0, 8);
 }
