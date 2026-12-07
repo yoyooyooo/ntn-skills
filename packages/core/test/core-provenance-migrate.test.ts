@@ -5,6 +5,7 @@ import { Effect, Layer } from "effect";
 import {
   NotionPort,
   StoreLiveLayer,
+  StorePort,
   TEST_LIBRARY_ID,
   UpstreamLiveLayer,
   addSourceCommand,
@@ -16,6 +17,7 @@ import {
   migrateSkillsCommand,
   normalizePrUrlForOrigin,
   parseGitRemoteForPr,
+  pushWorkdirCommand,
   setSkillMetaCommand,
   upstreamCheckOrApplyCommand,
 } from "../src/core.public.ts";
@@ -862,6 +864,64 @@ console.log("http://ags-imile-win.tail9146e0.ts.net:3000/ux/ags-team-docs/pull/4
           "utf8",
         );
         expect(exportedMd).toContain("AgsCompanyAgent");
+
+        // Cross-profile authoring: when host profiles exclude 'company' (e.g. ['default', 'pro']),
+        // edit/pull/push and new-skill duplicate guard still resolve 'company'-profile skills offline!
+        await runLiveGit(
+          Effect.gen(function* () {
+            const store = yield* StorePort;
+            const cfg = yield* store.readConfig();
+            yield* store.writeConfig({
+              ...cfg,
+              profiles: ["default", "pro"],
+              exports: cfg.exports.map((ex) => ({ ...ex, profiles: ["default", "pro"] })),
+            });
+          }),
+        );
+        await runLiveGit(
+          setSkillMetaCommand({
+            names: ["alpha-flow"],
+            addProfiles: ["company"],
+            rmProfiles: ["default"],
+          }),
+        );
+        const catAfterProfile = await runLiveGit(
+          Effect.gen(function* () {
+            const store = yield* StorePort;
+            return yield* store.readCatalog();
+          }),
+        );
+        expect(catAfterProfile.entries.some((e) => e.name === "alpha-flow")).toBe(false);
+
+        const editedCompany = await runLiveGit(
+          editOrPullSkillCommand({ name: "ags-team-docs/alpha-flow" }),
+        );
+        expect(editedCompany.meta.skillName).toBe("alpha-flow");
+        const editedMd = await fsp.readFile(
+          nodePath.join(editedCompany.workdir, "SKILL.md"),
+          "utf8",
+        );
+        expect(editedMd).toContain("AgsCompanyAgent");
+        await fsp.writeFile(
+          nodePath.join(editedCompany.workdir, "SKILL.md"),
+          editedMd.replace("AgsCompanyAgent", "AgsCompanyAgentV2"),
+          "utf8",
+        );
+        const pushedCompany = await runLiveGit(
+          pushWorkdirCommand({ workdir: editedCompany.workdir }),
+        );
+        expect(pushedCompany.updatedMain).toBe(true);
+
+        // Duplicate guard on createNewSkillCommand also catches active cross-profile skills
+        const dupDraftDir = nodePath.join(tmpRoot, "dup-alpha-flow");
+        await fsp.mkdir(dupDraftDir, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(dupDraftDir, "SKILL.md"),
+          "---\nname: alpha-flow\ndescription: dup\n---\n# Dup\n",
+          "utf8",
+        );
+        const dupRes = await runLiveGit(Effect.result(createNewSkillCommand({ dir: dupDraftDir })));
+        expect(dupRes._tag).toBe("Failure");
       },
     );
   });

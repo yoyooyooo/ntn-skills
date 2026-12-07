@@ -305,7 +305,10 @@ export function hydrateCatalogEntrySource(
 }
 
 export function matchesSourceFilter(
-  entry: CatalogEntry,
+  entry: Pick<
+    CatalogEntry,
+    "originSourceId" | "originSourceName" | "originSourceSlug" | "originRepoUrl"
+  >,
   rawSourceFilter: string,
   sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
 ): boolean {

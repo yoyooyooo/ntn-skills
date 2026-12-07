@@ -29,8 +29,10 @@ import {
   applyLocalPatchWithDiagnostics,
   computeSubtreeDigest,
   extractSubtreeDigestFromRevision,
+  hydrateCatalogEntrySource,
   isValidSkillSlug,
   libShortHash,
+  matchesSourceFilter,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
@@ -38,6 +40,7 @@ import {
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
   sha256Hex,
+  splitScopedSkillTarget,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
 import {
@@ -319,13 +322,30 @@ export function findSkillOrFail(
   libState: LibrarySnapshotState,
   name: string,
 ): Effect.Effect<SkillRecord, NotFoundError> {
-  const needle = name.trim().toLowerCase();
-  const needleSlug = normalizeSkillSlug(name);
+  const { scopedSource, skillName } = splitScopedSkillTarget(name);
+  if (!skillName) {
+    return Effect.fail(
+      new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
+    );
+  }
+  const needle = skillName.toLowerCase();
+  const needleSlug = normalizeSkillSlug(skillName);
   const candidates = Object.values(libState.skills)
     .filter(
       (s) =>
-        s.name.toLowerCase() === needle ||
-        (needleSlug.length > 0 && normalizeSkillSlug(s.name) === needleSlug),
+        (s.name.toLowerCase() === needle ||
+          (needleSlug.length > 0 && normalizeSkillSlug(s.name) === needleSlug)) &&
+        (!scopedSource ||
+          matchesSourceFilter(
+            {
+              originSourceId: s.originSourceId,
+              originRepoUrl: s.originSourceId
+                ? (libState.sources[s.originSourceId]?.repoUrl ?? null)
+                : null,
+            },
+            scopedSource,
+            libState.sources,
+          )),
     )
     .sort(
       (a, b) =>
@@ -384,25 +404,49 @@ export function editOrPullSkillCommand(args: {
     const upstream = yield* UpstreamPort;
     const { libraryId, binding, catalog, libState } = yield* loadSyncedLibrary(args.libraryId);
 
-    const targetLower = args.name.trim().toLowerCase();
-    const targetSlug = normalizeSkillSlug(args.name);
+    const { scopedSource, skillName: targetName } = splitScopedSkillTarget(args.name);
+    const targetLower = targetName.toLowerCase();
+    const targetSlug = normalizeSkillSlug(targetName);
     const entry = catalog.entries.find(
       (e) =>
         e.libraryId === libraryId &&
+        Boolean(targetName) &&
+        (!scopedSource ||
+          matchesSourceFilter(
+            hydrateCatalogEntrySource(e, libState.sources),
+            scopedSource,
+            libState.sources,
+          )) &&
         (e.name.toLowerCase() === targetLower ||
           (targetSlug.length > 0 && normalizeSkillSlug(e.name) === targetSlug)),
     );
-    if (!entry) {
-      return yield* Effect.fail(
-        new NotFoundError({
-          entity: "skill",
-          target: args.name,
-          message: `Skill '${args.name}' not found in library ${libraryId}.`,
-        }),
-      );
-    }
+    const resolvedSkillId = entry
+      ? entry.skillId
+      : yield* findSkillOrFail(libState, args.name).pipe(
+          Effect.filterOrFail(
+            (sk) => sk.enabled,
+            () =>
+              new NotFoundError({
+                entity: "skill",
+                target: args.name,
+                message: `Skill '${args.name}' is disabled or deleted in Notion.`,
+              }),
+          ),
+          Effect.map((sk) => sk.id),
+          Effect.catchTag("NotFoundError", (err) =>
+            err.message.includes("disabled or deleted")
+              ? Effect.fail(err)
+              : Effect.fail(
+                  new NotFoundError({
+                    entity: "skill",
+                    target: args.name,
+                    message: `Skill '${args.name}' not found in library ${libraryId}.`,
+                  }),
+                ),
+          ),
+        );
 
-    const liveSkill = yield* notion.getSkillRecord(entry.skillId);
+    const liveSkill = yield* notion.getSkillRecord(resolvedSkillId);
     if (!liveSkill || !liveSkill.enabled) {
       return yield* Effect.fail(
         new NotFoundError({
@@ -1257,7 +1301,7 @@ export function createNewSkillCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const config = yield* store.readConfig();
-    const { libraryId, binding, catalog } = yield* loadSyncedLibrary(args.libraryId);
+    const { libraryId, binding, catalog, libState } = yield* loadSyncedLibrary(args.libraryId);
     const absDir = nodePath.resolve(args.dir);
 
     const scan = yield* Effect.tryPromise({
@@ -1288,17 +1332,26 @@ export function createNewSkillCommand(args: {
         }),
       );
     }
-    const duplicate = catalog.entries.find(
+    const duplicateEntry = catalog.entries.find(
       (e) =>
         e.libraryId === libraryId &&
         (e.name.toLowerCase() === skillName.toLowerCase() ||
           normalizeSkillSlug(e.name) === normalizeSkillSlug(skillName)),
     );
-    if (duplicate) {
+    const duplicateLibSkill = !duplicateEntry
+      ? Object.values(libState.skills).find(
+          (s) =>
+            s.enabled &&
+            (s.name.toLowerCase() === skillName.toLowerCase() ||
+              normalizeSkillSlug(s.name) === normalizeSkillSlug(skillName)),
+        )
+      : undefined;
+    const duplicateId = duplicateEntry?.skillId ?? duplicateLibSkill?.id;
+    if (duplicateId) {
       return yield* Effect.fail(
         new ConflictError({
           kind: "duplicate_name",
-          message: `Skill '${skillName}' already exists (${duplicate.skillId}). Use 'ntn-skills push "${absDir}" --overwrite' or 'ntn-skills edit "${skillName}"' instead.`,
+          message: `Skill '${skillName}' already exists (${duplicateId}). Use 'ntn-skills push "${absDir}" --overwrite' or 'ntn-skills edit "${skillName}"' instead.`,
         }),
       );
     }
