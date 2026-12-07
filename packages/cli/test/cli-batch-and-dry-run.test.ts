@@ -256,7 +256,16 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         const rInfoMiss = await invokeCli(["info", "no-such-skill"], layer);
         expect(rInfoMiss.status).toBe(1);
 
-        // info --path auto-materializes an unmaterialized manual skill and prints single-line store path
+        // info --no-materialize keeps manual skill unmaterialized; plain `info` auto-materializes by default!
+        const rInfoNoMat = await invokeCli(["info", "native-two", "--no-materialize"], layer);
+        expect(rInfoNoMat.status).toBe(0);
+        expect(rInfoNoMat.stdout).toContain("(not materialized");
+
+        const rInfoAutoMat = await invokeCli(["info", "native-two"], layer);
+        expect(rInfoAutoMat.status).toBe(0);
+        expect(rInfoAutoMat.stdout).toContain("By-Name Path:");
+        expect(rInfoAutoMat.stdout).not.toContain("(not materialized");
+
         const rInfoPath = await invokeCli(["info", "native-two", "--path"], layer);
         expect(rInfoPath.status).toBe(0);
         expect(rInfoPath.stdout.trim()).toContain("store");

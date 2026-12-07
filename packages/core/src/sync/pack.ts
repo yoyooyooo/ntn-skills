@@ -68,8 +68,14 @@ export async function resolveSkillLocalPaths(
   storePaths: StorePaths,
   entry: CatalogEntry,
 ): Promise<SkillLocalPaths> {
-  const storePath = entry.materializedPath ?? null;
-  if (!storePath) {
+  const candidateStore = entry.materializedPath ?? null;
+  const storeExists = candidateStore
+    ? await fsp
+        .stat(candidateStore)
+        .then((st) => st.isDirectory())
+        .catch(() => false)
+    : false;
+  if (!candidateStore || !storeExists) {
     return { storePath: null, byNamePath: null, bySourcePath: null };
   }
   const slug = normalizeSkillSlug(entry.name) || entry.name.trim();
@@ -93,7 +99,7 @@ export async function resolveSkillLocalPaths(
   }
 
   return {
-    storePath,
+    storePath: candidateStore,
     byNamePath: byNameExists ? candidateByName : null,
     bySourcePath,
   };
