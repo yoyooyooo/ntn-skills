@@ -60,28 +60,57 @@ import {
 } from "./skill-dir-scan.ts";
 
 const MIGRATE_CONCURRENCY = 3;
+const DEFAULT_INTERNAL_NO_PROXY =
+  ".ts.net,.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1";
 
-function runGitCmd(
+function buildSubprocessEnvForRemote(
+  bypassProxy: boolean,
+  extraEnv?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
+  const proxyKeys = new Set([
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+  ]);
+  const baseEntries = bypassProxy
+    ? Object.entries(process.env).filter(([k]) => !proxyKeys.has(k))
+    : Object.entries(process.env);
+  const env: NodeJS.ProcessEnv = {
+    ...Object.fromEntries(baseEntries),
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  const existingNoProxy = env.NO_PROXY || env.no_proxy || "";
+  const mergedNoProxy = [
+    ...new Set(
+      `${existingNoProxy},${DEFAULT_INTERNAL_NO_PROXY}`
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    ),
+  ].join(",");
+  env.NO_PROXY = mergedNoProxy;
+  env.no_proxy = mergedNoProxy;
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      env[k] = v;
+    }
+  }
+  return env;
+}
+
+function runSubprocessCmd(
+  bin: string,
   args: ReadonlyArray<string>,
   cwd: string,
   bypassProxy = false,
+  extraEnv?: Readonly<Record<string, string>>,
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   return new Promise((resolve, reject) => {
-    const proxyKeys = new Set([
-      "HTTP_PROXY",
-      "HTTPS_PROXY",
-      "ALL_PROXY",
-      "http_proxy",
-      "https_proxy",
-      "all_proxy",
-    ]);
-    const env: NodeJS.ProcessEnv = bypassProxy
-      ? {
-          ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !proxyKeys.has(k))),
-          GIT_TERMINAL_PROMPT: "0",
-        }
-      : { ...process.env, GIT_TERMINAL_PROMPT: "0" };
-    const child = spawn("git", ["-c", "gc.auto=0", ...args], {
+    const env = buildSubprocessEnvForRemote(bypassProxy, extraEnv);
+    const child = spawn(bin, [...args], {
       cwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
@@ -99,6 +128,117 @@ function runGitCmd(
       });
     });
   });
+}
+
+function runGitCmd(
+  args: ReadonlyArray<string>,
+  cwd: string,
+  bypassProxy = false,
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  const gitPrefix = bypassProxy
+    ? ["-c", "http.proxy=", "-c", "https.proxy=", "-c", "gc.auto=0"]
+    : ["-c", "gc.auto=0"];
+  return runSubprocessCmd("git", [...gitPrefix, ...args], cwd, bypassProxy);
+}
+
+export interface ParsedGitPrRemote {
+  readonly scheme: "https" | "http" | "ssh" | "file";
+  readonly host: string;
+  readonly originOrigin: string | null;
+  readonly ownerRepo: string;
+}
+
+export function parseGitRemoteForPr(rawUrl: string): ParsedGitPrRemote | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/^https?:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const scheme = u.protocol.toLowerCase() === "https:" ? "https" : "http";
+      const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const segs = u.pathname
+        .replace(/\/+$/, "")
+        .replace(/\.git$/i, "")
+        .split("/")
+        .filter(Boolean);
+      if (!host || segs.length < 2) return null;
+      return { scheme, host, originOrigin: u.origin, ownerRepo: segs.join("/") };
+    } catch {
+      return null;
+    }
+  }
+  if (/^ssh:\/\//i.test(trimmed)) {
+    try {
+      const u = new URL(trimmed);
+      const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const segs = u.pathname
+        .replace(/\/+$/, "")
+        .replace(/\.git$/i, "")
+        .split("/")
+        .filter(Boolean);
+      if (!host || segs.length < 2) return null;
+      return { scheme: "ssh", host, originOrigin: null, ownerRepo: segs.join("/") };
+    } catch {
+      return null;
+    }
+  }
+  if (/^file:\/\//i.test(trimmed) || trimmed.startsWith("/")) {
+    try {
+      const fsPath = /^file:\/\//i.test(trimmed) ? new URL(trimmed).pathname : trimmed;
+      const segs = fsPath
+        .replace(/\/+$/, "")
+        .replace(/\.git$/i, "")
+        .split("/")
+        .filter(Boolean);
+      if (segs.length === 0) return null;
+      const ownerRepo =
+        segs.length >= 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : `local/${segs[0]}`;
+      return { scheme: "file", host: "", originOrigin: null, ownerRepo };
+    } catch {
+      return null;
+    }
+  }
+  const scpMatch = trimmed.match(/^(?:[^@\s]+@)?([^:/\s]+):(.+)$/);
+  if (scpMatch?.[1] && scpMatch[2]) {
+    const host = scpMatch[1].replace(/^\[|\]$/g, "").toLowerCase();
+    const segs = scpMatch[2]
+      .replace(/\/+$/, "")
+      .replace(/\.git$/i, "")
+      .split("/")
+      .filter(Boolean);
+    if (!host || segs.length < 2) return null;
+    return { scheme: "ssh", host, originOrigin: null, ownerRepo: segs.join("/") };
+  }
+  return null;
+}
+
+export function normalizePrUrlForOrigin(rawGhOutput: string, originUrl: string): string {
+  const matches = [...rawGhOutput.matchAll(/https?:\/\/\S+/gi)].map((m) => m[0]!);
+  const extracted = (matches.length > 0 ? matches[matches.length - 1]! : rawGhOutput).trim();
+  if (!extracted) return "";
+  const parsedRemote = parseGitRemoteForPr(originUrl);
+  if (
+    parsedRemote?.scheme === "https" &&
+    parsedRemote.originOrigin &&
+    /^http:\/\//i.test(extracted)
+  ) {
+    try {
+      const prUrl = new URL(extracted);
+      const escapedRepo = parsedRemote.ownerRepo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const samePullPathRe = new RegExp(`^/${escapedRepo}/pulls?/\\d+(?:/.*)?$`, "i");
+      if (samePullPathRe.test(prUrl.pathname)) {
+        return `${parsedRemote.originOrigin}${prUrl.pathname}${prUrl.search}${prUrl.hash}`;
+      }
+    } catch {
+      // keep extracted URL as-is
+    }
+  }
+  return extracted;
+}
+
+function formatCompactUtcTimestamp(d: Date): string {
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 }
 
 function normalizeRepoIdentity(rawUrl: string): string {
@@ -263,12 +403,17 @@ export interface AttachSkillItemResult {
   readonly remainingOverrides: number;
   readonly customMain: boolean;
   readonly clearedPatches: boolean;
+  readonly oldSourceId?: string | null;
+  readonly oldSourcePath?: string;
+  readonly removedOldRepoDir?: string | null;
 }
 
 export interface AttachSkillsBatchReport {
+  readonly dryRun?: boolean;
   readonly sourceId: string;
   readonly sourceName: string;
   readonly commitSha: string;
+  readonly pushedOldRepoCommit?: string | null;
   readonly attached: ReadonlyArray<AttachSkillItemResult>;
 }
 
@@ -278,6 +423,10 @@ export function attachSkillsBatchCommand(args: {
   readonly sourcePath?: string;
   readonly allMatching?: boolean;
   readonly clearPatches?: boolean;
+  readonly rmFromRepoDir?: string;
+  readonly push?: boolean;
+  readonly commitMessage?: string;
+  readonly dryRun?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
   AttachSkillsBatchReport,
@@ -292,9 +441,19 @@ export function attachSkillsBatchCommand(args: {
 > {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
+    const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
     const requestedNames = (args.names ?? []).map((n) => n.trim()).filter(Boolean);
+    const isDryRun = Boolean(args.dryRun);
+    const resolvedOldRepo = args.rmFromRepoDir ? resolveHomePath(args.rmFromRepoDir) : null;
 
+    if (args.push && !args.rmFromRepoDir) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "--push on attach requires --rm-from-repo <local-repo-dir>.",
+        }),
+      );
+    }
     if (!args.allMatching && requestedNames.length === 0) {
       return yield* Effect.fail(
         new ConfigError({
@@ -322,6 +481,29 @@ export function attachSkillsBatchCommand(args: {
       );
     }
 
+    if (resolvedOldRepo) {
+      const oldGitInfo = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
+      if (args.push && (!oldGitInfo || !oldGitInfo.originUrl)) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: resolvedOldRepo,
+            message: `Git repository '${resolvedOldRepo}' has no 'origin' remote configured; cannot --push.`,
+          }),
+        );
+      }
+      if (
+        oldGitInfo?.originUrl &&
+        normalizeRepoIdentity(oldGitInfo.originUrl) === normalizeRepoIdentity(src.repoUrl)
+      ) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: resolvedOldRepo,
+            message: `--rm-from-repo '${resolvedOldRepo}' points to the same repository as target source '${src.name}'.`,
+          }),
+        );
+      }
+    }
+
     const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
     const discovered: ReadonlyArray<DiscoveredRepoSkill> = args.sourcePath
       ? []
@@ -334,7 +516,36 @@ export function attachSkillsBatchCommand(args: {
       if (slug) discoveredByNameOrSlug.set(slug, d);
     }
 
-    const targets: Array<{ readonly skill: SkillRecord; readonly resolvedPath: string }> = [];
+    const targets: Array<{
+      readonly skill: SkillRecord;
+      readonly resolvedPath: string;
+      readonly oldSourceId: string | null;
+      readonly oldSourcePath: string;
+      readonly candidateOldRemoveDir: string | null;
+    }> = [];
+    const buildTarget = (
+      sk: SkillRecord,
+      resolvedPath: string,
+    ): Effect.Effect<(typeof targets)[number], ConfigError> =>
+      Effect.try({
+        try: () => {
+          const oldSourceId = sk.originSourceId;
+          const oldSourcePath = sk.sourcePath;
+          const candidateOldRemoveDir =
+            resolvedOldRepo && oldSourceId && oldSourceId !== src.id && oldSourcePath
+              ? assertSafeSubpath(resolvedOldRepo, oldSourcePath)
+              : null;
+          return {
+            skill: sk,
+            resolvedPath,
+            oldSourceId,
+            oldSourcePath,
+            candidateOldRemoveDir,
+          };
+        },
+        catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+      });
+
     if (args.allMatching) {
       const unattached = Object.values(libState.skills)
         .filter((s) => s.enabled && !s.originSourceId)
@@ -344,7 +555,7 @@ export function attachSkillsBatchCommand(args: {
           discoveredByNameOrSlug.get(sk.name.toLowerCase()) ??
           discoveredByNameOrSlug.get(normalizeSkillSlug(sk.name));
         if (match) {
-          targets.push({ skill: sk, resolvedPath: normalizeSourcePathKey(match.sourcePath) });
+          targets.push(yield* buildTarget(sk, normalizeSourcePathKey(match.sourcePath)));
         }
       }
     }
@@ -352,7 +563,7 @@ export function attachSkillsBatchCommand(args: {
       const sk = yield* findSkillOrFail(libState, nm);
       if (targets.some((t) => t.skill.id === sk.id)) continue;
       if (args.sourcePath) {
-        targets.push({ skill: sk, resolvedPath: normalizeSourcePathKey(args.sourcePath) });
+        targets.push(yield* buildTarget(sk, normalizeSourcePathKey(args.sourcePath)));
       } else {
         const match =
           discoveredByNameOrSlug.get(sk.name.toLowerCase()) ??
@@ -366,169 +577,334 @@ export function attachSkillsBatchCommand(args: {
             }),
           );
         }
-        targets.push({ skill: sk, resolvedPath: normalizeSourcePathKey(match.sourcePath) });
+        targets.push(yield* buildTarget(sk, normalizeSourcePathKey(match.sourcePath)));
       }
     }
 
     if (targets.length === 0) {
-      return { sourceId: src.id, sourceName: src.name, commitSha, attached: [] };
+      return {
+        dryRun: isDryRun,
+        sourceId: src.id,
+        sourceName: src.name,
+        commitSha,
+        pushedOldRepoCommit: null,
+        attached: [],
+      };
     }
 
-    const allArchivedFileIds: string[] = [];
-    const attachedResults = yield* Effect.forEach(
-      targets,
-      ({ skill: sk, resolvedPath }) =>
-        Effect.gen(function* () {
-          const subtreeFiles = yield* upstream.fetchSubtree({
-            repoUrl: src.repoUrl,
-            commitSha,
-            sourcePath: resolvedPath,
-          });
-          const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
-          if (!upstreamMain) {
-            return yield* Effect.fail(
-              new StoreError({
-                path: resolvedPath,
-                message: `No SKILL.md found at '${resolvedPath}' in ${src.repoUrl}@${commitSha.slice(0, 12)}.`,
-              }),
-            );
-          }
-
-          const subDigest = computeSubtreeDigest(subtreeFiles);
-          const upByPath = new Map(
-            subtreeFiles.filter((f) => f.path !== "SKILL.md").map((f) => [f.path, f]),
-          );
-          const [liveFiles, liveBody] = yield* Effect.all([
-            notion.getSkillFiles({ filesDs: binding.files_ds, skillId: sk.id }),
-            notion.readSkillBody(sk.id),
-          ]);
-
-          const isCrossRepoRebind = Boolean(sk.originSourceId && sk.originSourceId !== src.id);
-          let archivedCount = 0;
-          let remainingOverrides = 0;
-          for (const rf of liveFiles) {
-            const upf = upByPath.get(rf.path);
-            if (args.clearPatches) {
-              yield* notion.archivePage({ libraryId, pageId: rf.id });
-              allArchivedFileIds.push(rf.id);
-              archivedCount++;
-              continue;
+    const runAttach = Effect.gen(function* () {
+      const targetsWithOldCleanup = targets.filter((t) => Boolean(t.candidateOldRemoveDir));
+      if (targetsWithOldCleanup.length > 0) {
+        yield* Effect.tryPromise({
+          try: async () => {
+            for (const t of targetsWithOldCleanup) {
+              const nestedSibling = await findNestedSiblingSkillMarkdown(t.candidateOldRemoveDir!);
+              if (nestedSibling) {
+                throw new ConflictError({
+                  kind: "nested_skill_overlap",
+                  message: `Refusing to remove old skill directory '${t.candidateOldRemoveDir}' for '${t.skill.name}' because it contains nested sibling skill '${nestedSibling}'. Relocate nested skills first.`,
+                });
+              }
             }
-            if (rf.status === "delete") {
-              if (!upf || isCrossRepoRebind) {
-                yield* notion.archivePage({ libraryId, pageId: rf.id });
-                allArchivedFileIds.push(rf.id);
+          },
+          catch: (e) => (e instanceof ConflictError ? e : new StoreError({ message: String(e) })),
+        });
+        if (args.push && resolvedOldRepo) {
+          const oldRepoRelPaths = targetsWithOldCleanup.map((t) =>
+            normalizeSourcePathKey(t.oldSourcePath),
+          );
+          yield* assertGitPathsCleanEffect(resolvedOldRepo, oldRepoRelPaths);
+          if (!isDryRun) {
+            yield* preflightFastForwardPullIfClean(resolvedOldRepo);
+          }
+        }
+      }
+
+      const allArchivedFileIds: string[] = [];
+      const rebindResults = yield* Effect.forEach(
+        targets,
+        ({ skill: sk, resolvedPath, oldSourceId, oldSourcePath, candidateOldRemoveDir }) =>
+          Effect.gen(function* () {
+            const subtreeFiles = yield* upstream.fetchSubtree({
+              repoUrl: src.repoUrl,
+              commitSha,
+              sourcePath: resolvedPath,
+            });
+            const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
+            if (!upstreamMain) {
+              return yield* Effect.fail(
+                new StoreError({
+                  path: resolvedPath,
+                  message: `No SKILL.md found at '${resolvedPath}' in ${src.repoUrl}@${commitSha.slice(0, 12)}.`,
+                }),
+              );
+            }
+
+            const subDigest = computeSubtreeDigest(subtreeFiles);
+            const upByPath = new Map(
+              subtreeFiles.filter((f) => f.path !== "SKILL.md").map((f) => [f.path, f]),
+            );
+            const [liveFiles, liveBody] = yield* Effect.all([
+              notion.getSkillFiles({ filesDs: binding.files_ds, skillId: sk.id }),
+              notion.readSkillBody(sk.id),
+            ]);
+
+            const isCrossRepoRebind = Boolean(oldSourceId && oldSourceId !== src.id);
+            let archivedCount = 0;
+            let remainingOverrides = 0;
+            for (const rf of liveFiles) {
+              const upf = upByPath.get(rf.path);
+              if (args.clearPatches) {
+                if (!isDryRun) {
+                  yield* notion.archivePage({ libraryId, pageId: rf.id });
+                  allArchivedFileIds.push(rf.id);
+                }
+                archivedCount++;
+                continue;
+              }
+              if (rf.status === "delete") {
+                if (!upf || isCrossRepoRebind) {
+                  if (!isDryRun) {
+                    yield* notion.archivePage({ libraryId, pageId: rf.id });
+                    allArchivedFileIds.push(rf.id);
+                  }
+                  archivedCount++;
+                } else {
+                  remainingOverrides++;
+                }
+                continue;
+              }
+              if (
+                upf &&
+                rf.sha256 &&
+                rf.sha256 === sha256Hex(upf.bytes) &&
+                rf.executable === upf.executable
+              ) {
+                if (!isDryRun) {
+                  yield* notion.archivePage({ libraryId, pageId: rf.id });
+                  allArchivedFileIds.push(rf.id);
+                }
                 archivedCount++;
               } else {
                 remainingOverrides++;
               }
-              continue;
             }
-            if (
-              upf &&
-              rf.sha256 &&
-              rf.sha256 === sha256Hex(upf.bytes) &&
-              rf.executable === upf.executable
-            ) {
-              yield* notion.archivePage({ libraryId, pageId: rf.id });
-              allArchivedFileIds.push(rf.id);
-              archivedCount++;
-            } else {
-              remainingOverrides++;
+
+            const rawUpMain = new TextDecoder().decode(upstreamMain.bytes);
+            const parsedUpMain = parseSkillFrontmatter(rawUpMain);
+            const preparedUpMain =
+              prepareSkillMarkdownForNotionBody(rawUpMain).cleanNotionMarkdown.trim();
+            const mainMatchesUpstream =
+              Boolean(args.clearPatches) || liveBody.rawMarkdown.trim() === preparedUpMain;
+            const nextCustomMain = !mainMatchesUpstream;
+
+            const descMatchesUp =
+              parsedUpMain.description !== undefined &&
+              parsedUpMain.description.trim() === sk.description.trim();
+            const shouldClearCustomDesc =
+              Boolean(args.clearPatches) || (Boolean(sk.customDescription) && descMatchesUp);
+            const shouldClearLocalPatch = Boolean(args.clearPatches && sk.localPatch?.trim());
+
+            if (isDryRun) {
+              const oldExists = candidateOldRemoveDir
+                ? yield* Effect.promise(() =>
+                    fsp
+                      .stat(candidateOldRemoveDir)
+                      .then((s) => s.isDirectory())
+                      .catch(() => false),
+                  )
+                : false;
+              return {
+                item: {
+                  skillId: sk.id,
+                  skillName: sk.name,
+                  sourceId: src.id,
+                  sourceName: src.name,
+                  sourcePath: resolvedPath,
+                  commitSha,
+                  archivedFiles: archivedCount,
+                  remainingOverrides,
+                  customMain: nextCustomMain,
+                  clearedPatches: shouldClearCustomDesc || shouldClearLocalPatch,
+                  oldSourceId,
+                  oldSourcePath,
+                  removedOldRepoDir: oldExists ? candidateOldRemoveDir : null,
+                } satisfies AttachSkillItemResult,
+                candidateOldRemoveDir,
+                oldSourceId,
+                oldSourcePath,
+              };
             }
-          }
 
-          const rawUpMain = new TextDecoder().decode(upstreamMain.bytes);
-          const parsedUpMain = parseSkillFrontmatter(rawUpMain);
-          const preparedUpMain =
-            prepareSkillMarkdownForNotionBody(rawUpMain).cleanNotionMarkdown.trim();
-          const mainMatchesUpstream =
-            Boolean(args.clearPatches) || liveBody.rawMarkdown.trim() === preparedUpMain;
-          const nextCustomMain = !mainMatchesUpstream;
-
-          yield* notion.syncUpstreamFilesChildPage({
-            libraryId,
-            skillId: sk.id,
-            markdown: upstream.renderUpstreamFilesIndex({
-              repoUrl: src.repoUrl,
-              commitSha,
-              sourcePath: resolvedPath,
-              files: subtreeFiles,
-            }),
-          });
-
-          let nextPreviewHash = sk.previewHash;
-          if (!nextCustomMain) {
-            yield* notion.writeSkillBody({
+            yield* notion.syncUpstreamFilesChildPage({
               libraryId,
               skillId: sk.id,
-              markdownBody: rawUpMain,
-              preserveUpstreamChild: true,
+              markdown: upstream.renderUpstreamFilesIndex({
+                repoUrl: src.repoUrl,
+                commitSha,
+                sourcePath: resolvedPath,
+                files: subtreeFiles,
+              }),
             });
-            const afterBody = yield* notion.readSkillBody(sk.id);
-            nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+
+            let nextPreviewHash = sk.previewHash;
+            if (!nextCustomMain) {
+              yield* notion.writeSkillBody({
+                libraryId,
+                skillId: sk.id,
+                markdownBody: rawUpMain,
+                preserveUpstreamChild: true,
+              });
+              const afterBody = yield* notion.readSkillBody(sk.id);
+              nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+            }
+
+            yield* notion.updateSkillProps({
+              libraryId,
+              skillId: sk.id,
+              enabled: true,
+              status: "active",
+              originSourceId: src.id,
+              sourcePath: resolvedPath,
+              customMain: nextCustomMain,
+              ...(shouldClearCustomDesc ? { customDescription: false } : {}),
+              ...(shouldClearLocalPatch ? { localPatch: "" } : {}),
+              previewHash: nextPreviewHash,
+              revision: makeRevisionStamp(subDigest),
+            });
+
+            return {
+              item: {
+                skillId: sk.id,
+                skillName: sk.name,
+                sourceId: src.id,
+                sourceName: src.name,
+                sourcePath: resolvedPath,
+                commitSha,
+                archivedFiles: archivedCount,
+                remainingOverrides,
+                customMain: nextCustomMain,
+                clearedPatches: shouldClearCustomDesc || shouldClearLocalPatch,
+                oldSourceId,
+                oldSourcePath,
+                removedOldRepoDir: null,
+              } satisfies AttachSkillItemResult,
+              candidateOldRemoveDir,
+              oldSourceId,
+              oldSourcePath,
+            };
+          }),
+        { concurrency: MIGRATE_CONCURRENCY },
+      );
+
+      if (isDryRun) {
+        return {
+          dryRun: true,
+          sourceId: src.id,
+          sourceName: src.name,
+          commitSha,
+          pushedOldRepoCommit: null,
+          attached: rebindResults.map((r) => r.item),
+        };
+      }
+
+      if (commitSha !== src.pinnedCommit) {
+        yield* notion.updateSourceProps({
+          libraryId,
+          sourceId: src.id,
+          pinnedCommit: commitSha,
+          lastCheckedIso: new Date().toISOString(),
+        });
+      }
+
+      // Step (b): ONLY AFTER Notion Origin rebind succeeds, move old repo subdirectories to OS Trash!
+      const attachedResults: AttachSkillItemResult[] = [];
+      const removedOldRelPaths: string[] = [];
+      const removedSkillNames: string[] = [];
+      const affectedOldSourceIds = new Set<string>();
+
+      for (const r of rebindResults) {
+        let actualRemovedOldDir: string | null = null;
+        if (r.candidateOldRemoveDir && resolvedOldRepo) {
+          const exists = yield* Effect.promise(() =>
+            fsp
+              .stat(r.candidateOldRemoveDir!)
+              .then((s) => s.isDirectory())
+              .catch(() => false),
+          );
+          if (exists) {
+            yield* Effect.tryPromise(() => moveToSystemTrash(r.candidateOldRemoveDir!)).pipe(
+              Effect.mapError(
+                (e) => new StoreError({ path: r.candidateOldRemoveDir!, message: String(e) }),
+              ),
+            );
+            actualRemovedOldDir = r.candidateOldRemoveDir;
+            removedOldRelPaths.push(normalizeSourcePathKey(r.oldSourcePath));
+            removedSkillNames.push(r.item.skillName);
+            if (r.oldSourceId) affectedOldSourceIds.add(r.oldSourceId);
           }
+        }
+        attachedResults.push({
+          ...r.item,
+          removedOldRepoDir: actualRemovedOldDir,
+        });
+      }
 
-          const descMatchesUp =
-            parsedUpMain.description !== undefined &&
-            parsedUpMain.description.trim() === sk.description.trim();
-          const shouldClearCustomDesc =
-            Boolean(args.clearPatches) || (Boolean(sk.customDescription) && descMatchesUp);
-          const shouldClearLocalPatch = Boolean(args.clearPatches && sk.localPatch?.trim());
+      // Step (c): Optionally commit & push removal in old repository and advance old Source pinnedCommit
+      let pushedOldRepoCommit: string | null = null;
+      const touchedSourceIds: string[] = [src.id];
+      if (args.push && resolvedOldRepo && removedOldRelPaths.length > 0) {
+        pushedOldRepoCommit = yield* commitAndPushPathsInRepo({
+          repoDir: resolvedOldRepo,
+          relPaths: removedOldRelPaths,
+          message:
+            args.commitMessage ??
+            `chore(skills): migrate ${removedSkillNames.join(", ")} to ${src.name}`,
+        });
+        if (pushedOldRepoCommit) {
+          for (const oldSrcId of affectedOldSourceIds) {
+            const oldSrc = libState.sources[oldSrcId];
+            if (oldSrc?.enabled && oldSrcId !== src.id) {
+              yield* notion.updateSourceProps({
+                libraryId,
+                sourceId: oldSrcId,
+                pinnedCommit: pushedOldRepoCommit,
+                lastCheckedIso: new Date().toISOString(),
+              });
+              touchedSourceIds.push(oldSrcId);
+            }
+          }
+        }
+      }
 
-          yield* notion.updateSkillProps({
-            libraryId,
-            skillId: sk.id,
-            originSourceId: src.id,
-            sourcePath: resolvedPath,
-            customMain: nextCustomMain,
-            ...(shouldClearCustomDesc ? { customDescription: false } : {}),
-            ...(shouldClearLocalPatch ? { localPatch: "" } : {}),
-            previewHash: nextPreviewHash,
-            revision: makeRevisionStamp(subDigest),
-          });
-
-          return {
-            skillId: sk.id,
-            skillName: sk.name,
-            sourceId: src.id,
-            sourceName: src.name,
-            sourcePath: resolvedPath,
-            commitSha,
-            archivedFiles: archivedCount,
-            remainingOverrides,
-            customMain: nextCustomMain,
-            clearedPatches: shouldClearCustomDesc || shouldClearLocalPatch,
-          } satisfies AttachSkillItemResult;
-        }),
-      { concurrency: MIGRATE_CONCURRENCY },
-    );
-
-    if (commitSha !== src.pinnedCommit) {
-      yield* notion.updateSourceProps({
+      // Step (d): Single coalesced local sync
+      yield* syncCommand({
         libraryId,
-        sourceId: src.id,
-        pinnedCommit: commitSha,
-        lastCheckedIso: new Date().toISOString(),
+        dedupeWindowMs: 0,
+        readYourWrites: {
+          sourceIds: touchedSourceIds,
+          skillIds: attachedResults.map((r) => r.skillId),
+          archivedFileIds: allArchivedFileIds,
+        },
       });
-    }
 
-    yield* syncCommand({
-      libraryId,
-      dedupeWindowMs: 0,
-      readYourWrites: {
-        sourceIds: [src.id],
-        skillIds: attachedResults.map((r) => r.skillId),
-        archivedFileIds: allArchivedFileIds,
-      },
+      return {
+        dryRun: false,
+        sourceId: src.id,
+        sourceName: src.name,
+        commitSha,
+        pushedOldRepoCommit,
+        attached: attachedResults,
+      };
     });
 
-    return {
-      sourceId: src.id,
-      sourceName: src.name,
-      commitSha,
-      attached: attachedResults,
-    };
+    return isDryRun
+      ? yield* runAttach
+      : yield* store.withExclusiveLock(
+          `upstream-${libShortHash(libraryId)}`,
+          store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runAttach, 120_000),
+          120_000,
+        );
   });
 }
 
@@ -813,6 +1189,11 @@ export interface MigrateSkillsReport {
   readonly commitSha: string | null;
   readonly reboundInNotion: boolean;
   readonly pushedOldRepoCommit: string | null;
+  readonly prMode?: boolean;
+  readonly prBranch?: string | null;
+  readonly prBase?: string | null;
+  readonly prUrl?: string | null;
+  readonly alreadyUpToDate?: boolean;
   readonly items: ReadonlyArray<MigrateSkillItemResult>;
 }
 
@@ -1130,6 +1511,45 @@ function commitAndPushPathsInRepo(args: {
   });
 }
 
+async function resolveRemoteDefaultBranch(gitDir: string, gitRoot: string): Promise<string | null> {
+  const looseHead = (
+    await fsp
+      .readFile(nodePath.join(gitDir, "refs", "remotes", "origin", "HEAD"), "utf8")
+      .catch(() => "")
+  ).trim();
+  const refMatch = looseHead.match(/^ref:\s*refs\/remotes\/origin\/(.+)$/);
+  if (refMatch?.[1]?.trim()) return refMatch[1].trim();
+  const symRes = await runGitCmd(
+    ["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"],
+    gitRoot,
+    true,
+  );
+  if (symRes.code === 0 && symRes.stdout.trim().startsWith("origin/")) {
+    const branch = symRes.stdout.trim().slice("origin/".length).trim();
+    if (branch) return branch;
+  }
+  return null;
+}
+
+async function assertValidGitBranchRef(
+  branchName: string,
+  cwd: string,
+  flagLabel: string,
+): Promise<void> {
+  const trimmed = branchName.trim();
+  if (!trimmed || trimmed.startsWith("-") || trimmed === "HEAD") {
+    throw new ConfigError({
+      message: `Invalid Git branch name '${branchName}' for ${flagLabel}.`,
+    });
+  }
+  const chk = await runGitCmd(["check-ref-format", "--branch", trimmed], cwd, true);
+  if (chk.code !== 0) {
+    throw new ConfigError({
+      message: `Invalid Git branch name '${branchName}' for ${flagLabel}: ${chk.stderr.trim() || "failed git check-ref-format"}.`,
+    });
+  }
+}
+
 export function migrateSkillsCommand(args: {
   readonly names: ReadonlyArray<string>;
   readonly toRepoDir: string;
@@ -1137,6 +1557,11 @@ export function migrateSkillsCommand(args: {
   readonly subdir?: string;
   readonly fromRepoDir?: string;
   readonly push?: boolean;
+  readonly pr?: boolean;
+  readonly prBranch?: string;
+  readonly prBase?: string;
+  readonly prTitle?: string;
+  readonly prBody?: string;
   readonly commitMessage?: string;
   readonly bakePatch?: boolean;
   readonly dryRun?: boolean;
@@ -1163,10 +1588,40 @@ export function migrateSkillsCommand(args: {
         new ConfigError({ message: "Specify at least one skill <name...> to migrate." }),
       );
     }
+    if (args.pr && args.push) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "Cannot combine --pr with --push; use --pr to open a Pull Request on a working branch or --push for direct branch pushes.",
+        }),
+      );
+    }
+    if (
+      !args.pr &&
+      (args.prBranch !== undefined ||
+        args.prBase !== undefined ||
+        args.prTitle !== undefined ||
+        args.prBody !== undefined)
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "--branch, --base, --title, and --body require --pr.",
+        }),
+      );
+    }
+    if (args.pr && args.fromRepoDir) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "Cannot combine --pr with --from-repo because the Pull Request has not merged into the base branch yet. After the PR merges, run 'ntn-skills attach <names> --source <source> --clear-patches --rm-from-repo <old-repo> --push' to rebind Notion and clean the old repository.",
+        }),
+      );
+    }
 
     const toRepoAbs = resolveHomePath(args.toRepoDir);
     const fromRepoAbs = args.fromRepoDir ? resolveHomePath(args.fromRepoDir) : null;
     const isDryRun = Boolean(args.dryRun);
+    const isPrMode = Boolean(args.pr);
     const bakePatch = args.bakePatch !== false;
 
     // Verify toRepoDir is a valid Git working tree and inspect its remote/branch
@@ -1181,7 +1636,9 @@ export function migrateSkillsCommand(args: {
         }
         return {
           gitRoot: info.gitRoot,
+          gitDir: info.gitDir,
           originUrl: info.originUrl,
+          rawBranch: info.branch,
           branch: info.branch !== "HEAD" ? info.branch : "main",
         };
       },
@@ -1194,6 +1651,24 @@ export function migrateSkillsCommand(args: {
         new ConfigError({
           path: repoGitMeta.gitRoot,
           message: `Git repository '${repoGitMeta.gitRoot}' has no 'origin' remote configured; cannot --push.`,
+        }),
+      );
+    }
+    if (isPrMode && !repoGitMeta.originUrl) {
+      return yield* Effect.fail(
+        new ConfigError({
+          path: repoGitMeta.gitRoot,
+          message: `Git repository '${repoGitMeta.gitRoot}' has no 'origin' remote configured; cannot --pr.`,
+        }),
+      );
+    }
+
+    const parsedPrRemote = isPrMode ? parseGitRemoteForPr(repoGitMeta.originUrl) : null;
+    if (isPrMode && !parsedPrRemote) {
+      return yield* Effect.fail(
+        new ConfigError({
+          path: repoGitMeta.gitRoot,
+          message: `Could not extract <owner>/<repo> from origin remote URL '${repoGitMeta.originUrl}' for --pr.`,
         }),
       );
     }
@@ -1213,7 +1688,7 @@ export function migrateSkillsCommand(args: {
         Object.values(libState.sources).find(
           (s) => s.name.toLowerCase() === q || s.id === normalizeUuid(q),
         ) ?? null;
-      if (!matchedSource && !args.push && !isDryRun) {
+      if (!matchedSource && !args.push && !isPrMode && !isDryRun) {
         return yield* Effect.fail(
           new NotFoundError({
             entity: "source",
@@ -1229,6 +1704,34 @@ export function migrateSkillsCommand(args: {
           (s) => s.enabled && normalizeRepoIdentity(s.repoUrl) === normOrigin,
         ) ?? null;
     }
+
+    const prMeta = isPrMode
+      ? yield* Effect.tryPromise({
+          try: async () => {
+            const resolvedBranch =
+              args.prBranch?.trim() ||
+              `feat/ntn-skills-sync-${formatCompactUtcTimestamp(new Date())}`;
+            await assertValidGitBranchRef(resolvedBranch, repoGitMeta.gitRoot, "--branch");
+            const explicitBase = args.prBase?.trim();
+            const remoteDefault = explicitBase
+              ? null
+              : await resolveRemoteDefaultBranch(repoGitMeta.gitDir, repoGitMeta.gitRoot);
+            const resolvedBase =
+              explicitBase ||
+              matchedSource?.ref?.trim() ||
+              remoteDefault ||
+              (repoGitMeta.rawBranch !== "HEAD" ? repoGitMeta.rawBranch : "main");
+            await assertValidGitBranchRef(resolvedBase, repoGitMeta.gitRoot, "--base");
+            if (resolvedBranch === resolvedBase) {
+              throw new ConfigError({
+                message: `--branch '${resolvedBranch}' must differ from --base '${resolvedBase}' in --pr mode.`,
+              });
+            }
+            return { prBranch: resolvedBranch, prBase: resolvedBase };
+          },
+          catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+        })
+      : null;
 
     const explicitSubdir = args.subdir !== undefined ? args.subdir.trim() : undefined;
     const defaultSubdir = "skills";
@@ -1396,11 +1899,20 @@ export function migrateSkillsCommand(args: {
             matchedSource?.name ??
             args.sourceQuery?.trim() ??
             nodePath.basename(repoGitMeta.gitRoot),
-          createdSource: !matchedSource && Boolean(args.push),
+          createdSource: !matchedSource && Boolean(args.push) && !isPrMode,
           committedAndPushed: false,
           commitSha: null,
           reboundInNotion: false,
           pushedOldRepoCommit: null,
+          ...(isPrMode && prMeta
+            ? {
+                prMode: true,
+                prBranch: prMeta.prBranch,
+                prBase: prMeta.prBase,
+                prUrl: null,
+                alreadyUpToDate: false,
+              }
+            : {}),
           items: prepared.map((p) => ({
             skillId: p.skill.id,
             skillName: p.skill.name,
@@ -1414,6 +1926,254 @@ export function migrateSkillsCommand(args: {
             removedOldRepoDir: args.push
               ? (p.candidateOldRemoveDir ?? p.candidateSameRepoOldDir)
               : null,
+          })),
+        } satisfies MigrateSkillsReport;
+      }
+
+      // Zero-pollution isolated Git worktree PR flow (--pr): never mutates --to-repo working tree or prematurely rebinds Notion!
+      if (isPrMode && prMeta && parsedPrRemote) {
+        const { prBranch, prBase } = prMeta;
+        const bypassProxy = shouldBypassProxyForUrl(repoGitMeta.originUrl);
+        const prOutcome = yield* Effect.tryPromise({
+          try: async () => {
+            const branchExistsRes = await runGitCmd(
+              ["show-ref", "--verify", "--quiet", `refs/heads/${prBranch}`],
+              repoGitMeta.gitRoot,
+              true,
+            );
+            if (branchExistsRes.code === 0) {
+              throw new ConflictError({
+                kind: "duplicate_name",
+                message: `Local branch '${prBranch}' already exists in '${repoGitMeta.gitRoot}'. Pass a fresh --branch <name> or delete the stale local branch first.`,
+              });
+            }
+
+            const fetchRes = await runGitCmd(
+              ["fetch", "-q", "origin", prBase],
+              repoGitMeta.gitRoot,
+              bypassProxy,
+            );
+            if (fetchRes.code !== 0) {
+              throw new UpstreamError({
+                url: repoGitMeta.originUrl,
+                message: `git fetch origin ${prBase} failed in '${repoGitMeta.gitRoot}': ${fetchRes.stderr.trim() || fetchRes.stdout.trim()}`,
+              });
+            }
+
+            const wtDir = nodePath.join(
+              repoGitMeta.gitDir,
+              `ntn-pr-worktree-${process.pid}-${randomUUID().slice(0, 8)}`,
+            );
+            let createdLocalBranch = false;
+            try {
+              const addWt = await runGitCmd(
+                ["worktree", "add", "-q", "-b", prBranch, wtDir, "FETCH_HEAD"],
+                repoGitMeta.gitRoot,
+                true,
+              );
+              if (addWt.code !== 0) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: `git worktree add -b ${prBranch} failed in '${repoGitMeta.gitRoot}': ${addWt.stderr.trim() || addWt.stdout.trim()}`,
+                });
+              }
+              createdLocalBranch = true;
+
+              const wtRelPathsSet = new Set<string>();
+              for (const p of prepared) {
+                if (p.sameRepoOldRelPath) {
+                  const oldInWt = assertSafeSubpath(wtDir, p.sameRepoOldRelPath);
+                  const nestedInWt = await findNestedSiblingSkillMarkdown(oldInWt);
+                  if (nestedInWt) {
+                    throw new ConflictError({
+                      kind: "nested_skill_overlap",
+                      message: `Refusing to relocate '${p.sameRepoOldRelPath}' for '${p.skill.name}' because it contains nested sibling skill '${nestedInWt}'.`,
+                    });
+                  }
+                  await removeInternalCachePath(oldInWt).catch(() => undefined);
+                  if (p.sameRepoOldRelPath.toLowerCase() === p.destRelPath.toLowerCase()) {
+                    await runGitCmd(
+                      ["rm", "-r", "--cached", "--ignore-unmatch", "--", p.sameRepoOldRelPath],
+                      wtDir,
+                      true,
+                    );
+                  }
+                  wtRelPathsSet.add(p.sameRepoOldRelPath);
+                }
+                const destInWt = assertSafeSubpath(wtDir, p.destRelPath);
+                await writeCleanSkillTreeToDir(destInWt, p.tree);
+                wtRelPathsSet.add(p.destRelPath);
+              }
+
+              const wtRelPaths = [...wtRelPathsSet];
+              const addRes = await runGitCmd(["add", "-A", "--", ...wtRelPaths], wtDir, true);
+              if (addRes.code !== 0) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: `git add failed in temporary PR worktree: ${addRes.stderr.trim() || addRes.stdout.trim()}`,
+                });
+              }
+
+              const diffRes = await runGitCmd(
+                ["diff", "--cached", "--quiet", "--", ...wtRelPaths],
+                wtDir,
+                true,
+              );
+              if (diffRes.code === 0) {
+                return {
+                  alreadyUpToDate: true as const,
+                  commitSha: null,
+                  prUrl: null,
+                };
+              }
+              if (diffRes.code !== 1) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: `git diff --cached failed in temporary PR worktree: ${diffRes.stderr.trim() || diffRes.stdout.trim()}`,
+                });
+              }
+
+              const commitMsg =
+                args.commitMessage ??
+                `feat(skills): sync ${prepared.map((p) => p.skill.name).join(", ")}`;
+              const commitRes = await runGitCmd(
+                ["commit", "-q", "-m", commitMsg, "--", ...wtRelPaths],
+                wtDir,
+                true,
+              );
+              if (commitRes.code !== 0) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: `git commit failed in temporary PR worktree: ${commitRes.stderr.trim() || commitRes.stdout.trim()}`,
+                });
+              }
+
+              const headRes = await runGitCmd(["rev-parse", "HEAD"], wtDir, true);
+              const prCommitSha =
+                headRes.code === 0 && headRes.stdout.trim() ? headRes.stdout.trim() : null;
+              if (!prCommitSha) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: "Failed resolving HEAD SHA in temporary PR worktree.",
+                });
+              }
+
+              const pushRes = await runGitCmd(
+                ["push", "-q", "origin", `HEAD:refs/heads/${prBranch}`],
+                wtDir,
+                bypassProxy,
+              );
+              if (pushRes.code !== 0) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: `git push origin HEAD:refs/heads/${prBranch} failed: ${pushRes.stderr.trim() || pushRes.stdout.trim()}`,
+                });
+              }
+
+              const ghBin = process.env.NTN_SKILLS_GH_BIN?.trim() || "gh";
+              const prTitle = args.prTitle?.trim() || commitMsg;
+              const defaultBodyLines = [
+                `Synchronized ${prepared.length} skill(s) from Notion via \`ntn-skills migrate --pr\`:`,
+                "",
+                ...prepared.map(
+                  (p) =>
+                    `- \`${p.skill.name}\` (\`${p.transition}\` -> \`${p.destRelPath}\`, ${p.tree.size} file(s))`,
+                ),
+              ];
+              const prBody = args.prBody !== undefined ? args.prBody : defaultBodyLines.join("\n");
+              const ghExtraEnv: Record<string, string> = {};
+              if (parsedPrRemote.host && parsedPrRemote.host !== "github.com") {
+                ghExtraEnv.GH_HOST = parsedPrRemote.host;
+              }
+              const ghRes = await runSubprocessCmd(
+                ghBin,
+                [
+                  "pr",
+                  "create",
+                  "--base",
+                  prBase,
+                  "--head",
+                  prBranch,
+                  "--title",
+                  prTitle,
+                  "--body",
+                  prBody,
+                  "-R",
+                  parsedPrRemote.ownerRepo,
+                ],
+                wtDir,
+                bypassProxy,
+                ghExtraEnv,
+              );
+              if (ghRes.code !== 0) {
+                throw new UpstreamError({
+                  url: repoGitMeta.originUrl,
+                  message: `gh pr create failed (branch '${prBranch}' was pushed to origin): ${ghRes.stderr.trim() || ghRes.stdout.trim()}`,
+                });
+              }
+              const normalizedPrUrl = normalizePrUrlForOrigin(
+                ghRes.stdout || ghRes.stderr,
+                repoGitMeta.originUrl,
+              );
+              return {
+                alreadyUpToDate: false as const,
+                commitSha: prCommitSha,
+                prUrl: normalizedPrUrl || null,
+              };
+            } finally {
+              await runGitCmd(
+                ["worktree", "remove", "--force", wtDir],
+                repoGitMeta.gitRoot,
+                true,
+              ).catch(() => undefined);
+              await removeInternalCachePath(wtDir).catch(() => undefined);
+              await runGitCmd(["worktree", "prune"], repoGitMeta.gitRoot, true).catch(
+                () => undefined,
+              );
+              if (createdLocalBranch) {
+                await runGitCmd(["branch", "-D", prBranch], repoGitMeta.gitRoot, true).catch(
+                  () => undefined,
+                );
+              }
+            }
+          },
+          catch: (e) =>
+            e instanceof ConfigError ||
+            e instanceof ConflictError ||
+            e instanceof UpstreamError ||
+            e instanceof StoreError
+              ? e
+              : new UpstreamError({ url: repoGitMeta.originUrl, message: String(e) }),
+        });
+
+        return {
+          dryRun: false,
+          toRepoDir: repoGitMeta.gitRoot,
+          targetSourceId: matchedSource?.id ?? null,
+          targetSourceName:
+            matchedSource?.name ??
+            (args.sourceQuery?.trim() || nodePath.basename(repoGitMeta.gitRoot)),
+          createdSource: false,
+          committedAndPushed: !prOutcome.alreadyUpToDate,
+          commitSha: prOutcome.commitSha,
+          reboundInNotion: false,
+          pushedOldRepoCommit: null,
+          prMode: true,
+          prBranch,
+          prBase,
+          prUrl: prOutcome.prUrl,
+          alreadyUpToDate: prOutcome.alreadyUpToDate,
+          items: prepared.map((p) => ({
+            skillId: p.skill.id,
+            skillName: p.skill.name,
+            transition: p.transition,
+            destRelPath: p.destRelPath,
+            destAbsDir: p.destAbsDir,
+            fileCount: p.tree.size,
+            bakedLocalPatch: p.bakedLocalPatch,
+            oldSourceId: p.skill.originSourceId,
+            oldSourcePath: p.skill.sourcePath,
+            removedOldRepoDir: null,
           })),
         } satisfies MigrateSkillsReport;
       }

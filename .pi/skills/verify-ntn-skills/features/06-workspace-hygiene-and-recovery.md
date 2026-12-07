@@ -7,7 +7,7 @@ Covers the day-2 operational and recovery CLI subcommands: inspecting and cleani
 - `ntn-skills edit <name>` -> `work list` -> `abort <workdir>` -> `work clean --days 7`
 - `ntn-skills pull <name> <target-dir> --clean [--bake-patch]`
 - `ntn-skills reset-overlay <name> [<path>]`
-- `ntn-skills source list`, `source add`, `source set`, `source sync [--include-retired]`
+- `ntn-skills source list`, `source add [--profiles <p1,p2>]`, `source set`, `source sync [--include-retired] [--profiles <p1,p2>]` (plus automatic uniform `childSkills` profile inheritance on `source sync` & `upstream apply`)
 - `ntn-skills rm <name>` (soft archive tombstone)
 - `ntn-skills status [--days 30]` & `ntn-skills telemetry [--hours 24]`
 

@@ -4,11 +4,11 @@ Covers read-only agent consumption surfaces (`ntn-skills mcp` JSON-RPC stdio ser
 
 ## Sub-features
 
-- `ntn-skills find [<query>] [--source <source>]`, `ntn-skills info <name-or-source/name> [--path]`, `ntn-skills load <name-or-source/name> [--path-only]` & `ntn-skills pack <name-or-source/name> [-o <archive>]`
+- `ntn-skills find [<query>] [--source <source>] [--profile <p> | --all-profiles]`, `ntn-skills info <name-or-source/name> [--path]`, `ntn-skills load <name-or-source/name> [--path-only]` & `ntn-skills pack <name-or-source/name> [-o <archive>]` (including cross-profile exact-name/slug fallback into read-only `store/` & `by-name/` without polluting host `exports`)
 - `ntn-skills mcp` (`initialize`, `tools/list`, `skill_find`, `skill_load`)
 - Auto-synthesized `skill-catalog/SKILL.md` + `references/<scene>.md` & `references/sources/<source>.md` pointing to `by-name/<slug>/SKILL.md` & `by-source/<source>/<slug>/SKILL.md`
 - `NTN_SKILLS_TEST_ONLY=1 bun run check` (`governance:verify` + `lint` + `typecheck` + `build+pack:verify` + `test`)
-- `verification/run-tlc.sh` (6 TLA+ models + 15 single-fault counterexamples: `SyncOverlapWindow.tla`, `ImmutableStorePublish.tla`, `PiPrefetchInFlight.tla`, `ProvenanceCausalMigrate.tla`, `PushOrderedCrashRecovery.tla`, `ExportCoexistenceAndCopyGuard.tla`)
+- `verification/run-tlc.sh` (6 TLA+ models + 19 single-fault counterexamples: `SyncOverlapWindow.tla`, `ImmutableStorePublish.tla`, `PiPrefetchInFlight.tla`, `ProvenanceCausalMigrate.tla`, `PushOrderedCrashRecovery.tla`, `ExportCoexistenceAndCopyGuard.tla`)
 
 ## How to get to it (user POV)
 

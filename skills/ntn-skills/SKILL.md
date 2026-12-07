@@ -29,16 +29,16 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 # 打印随当前已安装 CLI 二进制内置的最新权威手册（或一键安装内置技能软链）
 ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall] [--json] </dev/null
 
-# 搜索本地目录缓存（零网络请求）
-ntn-skills find [query] [--scene <scene>] [--source <source>] [--visibility always|discoverable|manual] [--json] </dev/null
+# 搜索本地目录缓存（零网络请求；默认严格按本机 config.profiles 过滤，显式传 --profile <p> 或 --all-profiles 可离线跨 Profile 检视全库启用技能）
+ntn-skills find [query] [--scene <scene>] [--source <source>] [--visibility always|discoverable|manual] [--profile <p> | --all-profiles] [--json] </dev/null
 
-# 查看单个 Skill 详情、真实 Store 路径与软链路径（未物化时默认自动物化；传 --no-materialize 可纯离线只看元数据，传 --path 单行输出真实目录）
+# 查看单个 Skill 详情、真实 Store 路径与软链路径（支持跨 Profile 启用技能按精确名/slug 回退查询；未物化时默认自动物化到 store/ 与 by-name/，不污染宿主 exports；传 --no-materialize 纯离线只看元数据，传 --path 单行输出真实目录）
 ntn-skills info <name-or-source/name> [--path] [--no-materialize] [--json] </dev/null
 
-# 按需物化单个 Skill 到只读 store（同步建立 by-name/<name> 与 by-source/<source>/<name> 软链；仅拿目录路径可加 --path-only）
+# 按需物化单个 Skill（含非本机默认 Profile 的启用技能及其 Requires 闭包）到只读 store（同步建立 by-name/<name> 与 by-source/<source>/<name> 软链，绝不污染宿主 exports；仅拿目录路径可加 --path-only）
 ntn-skills load <name-or-source/name> [--refresh] [--path-only] [--json] </dev/null
 
-# 一键打包单个 Skill 为可分享压缩包（顶层目录自动规范化为 <slug>/，烘焙 Local Patch 并剥离本机路径；支持 .zip / .tar.gz 与 --with-requires）
+# 一键打包单个 Skill（含非本机默认 Profile 的启用技能）为可分享压缩包（顶层目录自动规范化为 <slug>/，烘焙 Local Patch 并剥离本机路径；支持 .zip / .tar.gz 与 --with-requires）
 ntn-skills pack <name-or-source/name> [-o|--out <file-or-dir>] [--format zip|tar.gz] [--with-requires] [--path-only] [--refresh] [--json] </dev/null
 
 # 增量同步（默认 2 分钟重叠窗口）、全量对账（--full）或零磁盘写入预演（--dry-run）
@@ -129,13 +129,13 @@ ntn-skills set [<name...>] [--source <source-name-or-id>] \
   [--description <text> | --reset-description] \
   [--patch <rules> | --clear-patch] </dev/null
 
-# 一键归属迁移 / 草稿毕业 / 补丁回流 / 跨仓搬家（严格保证 Skill ID、Visibility、Profiles、Scenes、Requires 不断链；Repo A -> Repo B 先原子改绑新仓再清理 --from-repo 老仓目录，防止误触发 retired）
-ntn-skills migrate <name...> --to-repo <local-git-repo> [--source <source-name>] [--subdir skills] [--from-repo <old-git-repo>] [--push] [--message "<msg>"] [--no-bake-patch] [--dry-run] [--json] </dev/null
-ntn-skills graduate <name...> --to-repo <local-git-repo> [--push] [--dry-run] </dev/null
+# 一键归属迁移 / 草稿毕业 / 补丁回流 / 跨仓搬家（严格保证 Skill ID、Visibility、Profiles、Scenes、Requires 不断链；支持直推 --push 或受保护分支/AGS 零污染隔离 Worktree PR 模式 --pr）
+ntn-skills migrate <name...> --to-repo <local-git-repo> [--source <source-name>] [--subdir skills] [--from-repo <old-git-repo>] [--push | --pr [--branch <branch>] [--base <base-ref>] [--title "<title>"] [--body "<body>"]] [--message "<msg>"] [--no-bake-patch] [--dry-run] [--json] </dev/null
+ntn-skills graduate <name...> --to-repo <local-git-repo> [--push | --pr [--branch <branch>] [--base <base-ref>] [--title "<title>"] [--body "<body>"]] [--dry-run] </dev/null
 
-# 手动分步导出与批量挂接（--bake-patch 可将 Local Patch 烘焙进导出 SKILL.md；attach --all-matching 可单次扫树批量认领该源下所有同名无源草稿）
+# 手动分步导出、批量挂接与跨仓收编清理老仓（attach 支持 --rm-from-repo [--push] [--dry-run]，严格在 Notion Origin 改绑成功后才将老仓旧目录移入废纸篓并提交推送）
 ntn-skills pull <name> <git-repo-skill-dir> --clean [--bake-patch] </dev/null
-ntn-skills attach [<name...>] --source <source-name-or-id> [--path <repo-relative-dir>] [--all-matching] [--clear-patches] </dev/null
+ntn-skills attach [<name...>] --source <source-name-or-id> [--path <repo-relative-dir>] [--all-matching] [--clear-patches] [--rm-from-repo <old-git-repo> [--push] [--message "<msg>"]] [--dry-run] [--json] </dev/null
 
 # 回退上游 Skill 的局部魔改，恢复跟随干净上游：
 #   - 传 <path>（如 references/guide.md 或 SKILL.md）仅回退该单文件/预览漂移
@@ -157,7 +157,8 @@ ntn-skills rm <name> </dev/null
   - **文件级覆盖 / 全文接管**：对附属脚本跑 `edit -> 修改/新增/删除 -> push`（写入 `Files` 表 `override | delete`）；仅当需整篇接管 `SKILL.md` 时修改主文置 `Custom Main = true`，不理想用 `reset-overlay` 秒退。
 - **阶段 ③ 全向归属流转（入仓毕业 / 补丁回流 / 跨仓搬家 / 脱离回炉）**：
   - **一键入仓、回流与同源子目录迁移**：执行 `ntn-skills migrate <name...> --to-repo <repo-dir> [--subdir <dir>] --push </dev/null`（或 `graduate`）。前置校验目标/旧子目录无未提交脏文件（`dirty_worktree`）且无父子嵌套兄弟 `SKILL.md`（`nested_skill_overlap`，违规退出 `2`）；未传 `--push` 时仅在目标目录写出预览文件，绝不删除旧目录；传 `--push` 时自动 `git pull --ff-only`、支持 APFS 仅大小写变更重命名与事务级暂存（若远端 `git push` 失败自动回滚提交并恢复旧目录），成功后原地更新 Notion `Origin`/`Source Path` 并清零已吸收的 Overlay、`Local Patch` 与描述锁。
-  - **跨仓无损搬家（`Repo A -> Repo B`）**：执行 `ntn-skills migrate <name...> --to-repo <repo-B> --source <source-B> --from-repo <repo-A> --push </dev/null`，严格按「推新仓 -> 改绑 Notion `Origin` -> 废纸篓清理老仓并提交」顺序执行，杜绝后台 `upstream apply` 误判删除退役。
+  - **受保护分支与 Forgejo/AGS 仓库 PR 模式（`--pr`）**：当目标仓禁止直推 `main`/`master`（如 `https://ags-*.ts.net/...` 或受保护 GitHub 仓）时，执行 `ntn-skills migrate <name...> --to-repo <repo-dir> --pr [--branch <branch>] [--base <base>] [--title "..."] </dev/null`。内核在 `<gitDir>/ntn-pr-worktree-*` 建立零污染临时隔离 worktree（完全不触碰 `--to-repo` 当前工作树；对 `.ts.net` 自动绕过代理、自动注入 `GH_HOST` 并将返回 PR 链接归一化为 `https://`；若与 `origin/<base>` 无差异则自动跳过空推送与空 PR）。因 PR 尚未合入基线（且 `--rebase` 合入会改写 SHA），`--pr` 模式严格保持 `reboundInNotion=false` 且禁止同时传 `--from-repo`：待 PR 合入后，同源已有技能跑 `ntn-skills upstream apply "<source>" </dev/null` 自动消解 overlay，新草稿或跨仓技能跑 `ntn-skills attach <names> --source "<source>" --clear-patches [--rm-from-repo <old-repo> --push] </dev/null` 原子收口。
+  - **跨仓无损搬家与已入仓技能收编（`Repo A -> Repo B`）**：可直推时执行 `ntn-skills migrate <name...> --to-repo <repo-B> --source <source-B> --from-repo <repo-A> --push </dev/null`；若目标代码已在 `Repo B` 合入，直接执行 `ntn-skills attach <name...> --source <source-B> --clear-patches --rm-from-repo <repo-A> --push </dev/null`。两者均严格按「确认新仓落定并改绑 Notion `Origin` -> 废纸篓清理老仓并提交」因果顺序执行，杜绝后台 `upstream apply` 误判删除退役。
   - **脱离回炉纯 Notion**：执行 `ntn-skills detach <name...> [--rm-from-repo <repo-dir> --push] </dev/null`。
 
 ---
@@ -167,14 +168,14 @@ ntn-skills rm <name> </dev/null
 ### 5.1 接入与更新上游 Git 源
 ```bash
 # 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 仅扫指定子目录，自动跳过 dist/skill-snapshots 等历史产物目录）
-# 注：即使传入 --discoverable（或 --visibility always）整仓导入，含 disable-model-invocation: true 的子技能也会自动归入 manual
-ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--scenes ops,coding] </dev/null
+# 注：支持 --profiles <p1,p2> 指定初始 Profile（如 --profiles company）；含 disable-model-invocation: true 的子技能会自动归入 manual
+ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--profiles company] [--scenes ops,coding] </dev/null
 
 # 调整已有上游源的策略、分支或启停状态
 ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [--enable | --disable] </dev/null
 
-# 扫描已有上游源补注册缺失的 SKILL.md 并修复空 Source Path（默认跳过同源 retired/停用墓碑，传 --include-retired 可原地恢复；可加 --update-pinned 同步最新 HEAD）
-ntn-skills source sync <source> [--root <subdir>] [--update-pinned] [--include-retired] [--json] </dev/null
+# 扫描已有上游源补注册缺失的 SKILL.md 并修复空 Source Path（未显式传 --profiles 时，若该源现有启用子技能 Profiles 集合非空且一致如 ["company"]，新增技能与 upstream apply 均自动继承该 Profiles！）
+ntn-skills source sync <source> [--root <subdir>] [--update-pinned] [--include-retired] [--profiles <p1,p2>] [--json] </dev/null
 
 # 只读检查 track 源（或指定源）是否有新 commit
 ntn-skills upstream check [<source>] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null

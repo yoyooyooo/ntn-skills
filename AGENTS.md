@@ -25,7 +25,7 @@
 - `packages/cli/src`: CLI commands, pure release semver state machine (`release-policy.ts`), bundled self-contained `ntn-skills` guide (`assets/ntn-skills/SKILL.md`), and stdio MCP server (`mcp-server.ts`).
 - `packages/pi-extension/src`: Thin Pi extension (`$skill` inline injection + `skill_find` / `skill_load`).
 - `ops/dagu/`: Reference Dagu DAG template exported by `ntn-skills schedule export --target dagu`.
-- `verification/`: 6 TLA+ formal models, 18 single-fault counterexample configs, `/statechart` views (`verification/views/*.view.mjs`), and code-sync manifest (`verification/manifest.json`).
+- `verification/`: 6 TLA+ formal models, 19 single-fault counterexample configs, `/statechart` views (`verification/views/*.view.mjs`), and code-sync manifest (`verification/manifest.json`).
 - `.pi/skills/` (mirrored at `.cursor/skills/`):
   - `verify-ntn-skills`: End-to-end CLI & 7-card feature map verification skill (offline loopback `--twin` mode or live Notion test library).
   - `verify-ntn-skills-formal`: Formal TLA+ & `/statechart` verification skill (`verification/run-tlc.sh`).

@@ -45,6 +45,7 @@ import {
   markdownToBlocks,
   migrateSkillsCommand,
   moveToSystemTrash,
+  packSkillCommand,
   parseSkillFrontmatter,
   publishExportTarget,
   pushOverwriteDirectoryCommand,
@@ -58,6 +59,7 @@ import {
   resolveCanonicalSkillName,
   resolveConfiguredExports,
   resolveExportSelection,
+  resolveInheritedSourceProfiles,
   resolveStorePaths,
   scanLocalSkillDirectory,
   setSkillMetaCommand,
@@ -700,6 +702,234 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
           expect(mockViews.get(customViewId)?.filter).toBeNull();
           expect(mockDs.get(boot1.binding.skills_ds)?.Kind).toBeUndefined();
         }
+      });
+    },
+  );
+
+  test.concurrent(
+    "38. source add/sync --profiles + upstream apply automatic profile inheritance & cross-profile find/load/pack isolation",
+    async () => {
+      // Pure helper checks: explicit override > uniform childSkills profiles > default fallback
+      expect(
+        resolveInheritedSourceProfiles(["company", "pro"], [{ profiles: ["default"] }]),
+      ).toEqual(["company", "pro"]);
+      expect(
+        resolveInheritedSourceProfiles(undefined, [
+          { profiles: ["company"] },
+          { profiles: ["company"] },
+        ]),
+      ).toEqual(["company"]);
+      expect(
+        resolveInheritedSourceProfiles(undefined, [
+          { profiles: ["company"] },
+          { profiles: ["pro"] },
+        ]),
+      ).toEqual(["default"]);
+      expect(resolveInheritedSourceProfiles(undefined, [])).toEqual(["default"]);
+
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, homeDir, exportDir, fakeNotion, fakeUpstream, runWithFake } = __sb;
+        const enc = (s: string) => new TextEncoder().encode(s);
+
+        // Initialize host as devSpace-pro (`profiles: ["default", "pro"]`)
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+            profiles: ["default", "pro"],
+          }),
+        );
+
+        // Seed a personal skill (`profiles: ["default"]`)
+        const personalDir = nodePath.join(tmpRoot, "personal-note");
+        await fsp.mkdir(personalDir, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(personalDir, "SKILL.md"),
+          '---\nname: "personal-note"\ndescription: "Personal workflow skill"\n---\n# Personal Note\n',
+          "utf8",
+        );
+        await runWithFake(
+          createNewSkillCommand({
+            dir: personalDir,
+            visibility: "always",
+            profiles: ["default"],
+          }),
+        );
+
+        // 1) `source add --profiles company` registers company skills under Profiles=["company"]
+        const agsRepoUrl = "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git";
+        const commit1 = "1111111111111111111111111111111111111111";
+        fakeUpstream.setRepo(agsRepoUrl, "master", commit1, [
+          {
+            path: "skills/imile-helper/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-helper"\ndescription: "Company shared deployment helper"\n---\n# iMile Helper\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/imile-deploy/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-deploy"\ndescription: "Company production deployment workflow"\n---\n# iMile Deploy\n',
+            ),
+            executable: false,
+          },
+        ]);
+
+        const addedSrc = await runWithFake(
+          addSourceCommand({
+            repoUrl: agsRepoUrl,
+            name: "ags-team-docs",
+            ref: "master",
+            visibility: "always",
+            profiles: ["company"],
+          }),
+        );
+        expect(addedSrc.registeredSkills.sort()).toEqual(["imile-deploy", "imile-helper"]);
+
+        // Wire Requires: imile-deploy -> imile-helper (both are Profiles=["company"])
+        await runWithFake(
+          setSkillMetaCommand({
+            names: ["imile-deploy"],
+            requireNames: ["imile-helper"],
+          }),
+        );
+
+        // 2) Upstream adds `imile-audit` in commit2 -> `upstream apply` automatically inherits Profiles=["company"]!
+        const commit2 = "2222222222222222222222222222222222222222";
+        fakeUpstream.setRepo(agsRepoUrl, "master", commit2, [
+          {
+            path: "skills/imile-helper/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-helper"\ndescription: "Company shared deployment helper"\n---\n# iMile Helper\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/imile-deploy/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-deploy"\ndescription: "Company production deployment workflow"\n---\n# iMile Deploy\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/imile-audit/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-audit"\ndescription: "Company compliance audit skill"\n---\n# iMile Audit\n',
+            ),
+            executable: false,
+          },
+        ]);
+        const upApply = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "ags-team-docs" }),
+        );
+        expect(upApply.sources[0]?.addedSkills).toEqual(["imile-audit"]);
+        const auditRec = [...fakeNotion.skills.values()].find((s) => s.name === "imile-audit")!;
+        expect(auditRec.profiles).toEqual(["company"]);
+
+        // 3) Upstream adds `imile-oncall` in commit3 -> `source sync --update-pinned` (without --profiles) ALSO inherits ["company"]!
+        const commit3 = "3333333333333333333333333333333333333333";
+        fakeUpstream.setRepo(agsRepoUrl, "master", commit3, [
+          {
+            path: "skills/imile-helper/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-helper"\ndescription: "Company shared deployment helper"\n---\n# iMile Helper\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/imile-deploy/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-deploy"\ndescription: "Company production deployment workflow"\n---\n# iMile Deploy\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/imile-audit/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-audit"\ndescription: "Company compliance audit skill"\n---\n# iMile Audit\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/imile-oncall/SKILL.md",
+            bytes: enc(
+              '---\nname: "imile-oncall"\ndescription: "Company oncall runbook"\n---\n# iMile Oncall\n',
+            ),
+            executable: false,
+          },
+        ]);
+        const srcSync = await runWithFake(
+          syncSourceSkillsCommand({ sourceQuery: "ags-team-docs", updatePinned: true }),
+        );
+        expect(srcSync.registeredSkills).toEqual(["imile-oncall"]);
+        const oncallRec = [...fakeNotion.skills.values()].find((s) => s.name === "imile-oncall")!;
+        expect(oncallRec.profiles).toEqual(["company"]);
+
+        // 4) Strict profile isolation: default `findSkillsCommand({})` and host `exportDir` contain ZERO company skills!
+        const defaultFind = await runWithFake(findSkillsCommand({}));
+        expect(defaultFind.map((e) => e.name)).toEqual(["personal-note"]);
+        const exportedNames = await fsp.readdir(exportDir);
+        expect(exportedNames).toContain("personal-note");
+        expect(exportedNames).not.toContain("imile-deploy");
+        expect(exportedNames).not.toContain("imile-helper");
+
+        // 5) Explicit cross-profile search (`--profile company` & `--all-profiles`, mutually exclusive) works 100% offline
+        const errBoth = await runWithFake(
+          Effect.result(findSkillsCommand({ profile: "company", allProfiles: true })),
+        );
+        expect(errBoth._tag).toBe("Failure");
+
+        const companyFind = await runWithFake(
+          findSkillsCommand({ query: "imile", profile: "company" }),
+        );
+        expect(companyFind.map((e) => e.name).sort()).toEqual([
+          "imile-audit",
+          "imile-deploy",
+          "imile-helper",
+          "imile-oncall",
+        ]);
+        const allProfilesFind = await runWithFake(findSkillsCommand({ allProfiles: true }));
+        expect(allProfilesFind.map((e) => e.name).sort()).toEqual([
+          "imile-audit",
+          "imile-deploy",
+          "imile-helper",
+          "imile-oncall",
+          "personal-note",
+        ]);
+
+        // 6) On-demand cross-profile `load` & `pack` materialize closure into store/ & by-name/ WITHOUT polluting exports or default catalog!
+        const loadedDeploy = await runWithFake(loadSkillCommand({ name: "imile-deploy" }));
+        expect(loadedDeploy.skillMarkdown).toContain("# iMile Deploy");
+        expect(loadedDeploy.requiresPaths["imile-helper"]).toBeTruthy();
+        expect(
+          await fsp.readFile(nodePath.join(homeDir, "by-name", "imile-deploy", "SKILL.md"), "utf8"),
+        ).toContain("# iMile Deploy");
+
+        // Hot second load succeeds cleanly
+        const loadedHot = await runWithFake(
+          loadSkillCommand({ name: "ags-team-docs/imile-deploy" }),
+        );
+        expect(loadedHot.storeDir).toBe(loadedDeploy.storeDir);
+
+        // Pack cross-profile skill with Requires
+        const archiveOut = nodePath.join(tmpRoot, "imile-deploy-bundle.tar.gz");
+        const packed = await runWithFake(
+          packSkillCommand({
+            name: "imile-deploy",
+            outPath: archiveOut,
+            includeRequires: true,
+          }),
+        );
+        expect(packed.bundledSkills).toEqual(["imile-deploy", "imile-helper"]);
+
+        // Re-verify default `find` & `exportDir` remain 100% clean of company skills!
+        expect((await runWithFake(findSkillsCommand({}))).map((e) => e.name)).toEqual([
+          "personal-note",
+        ]);
+        const exportedAfterLoad = await fsp.readdir(exportDir);
+        expect(exportedAfterLoad).not.toContain("imile-deploy");
+        expect(exportedAfterLoad).not.toContain("imile-helper");
       });
     },
   );

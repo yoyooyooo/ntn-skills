@@ -7,7 +7,7 @@ Covers creating a Notion-native draft (`Origin = null`), iterating via `edit -> 
 - `ntn-skills init --root <page-id> [--export <dir[:copy]>]` (bootstrapped idempotently by `setup-sandbox.sh`)
 - `ntn-skills new <dir> [--always|--discoverable] [--no-adopt]` (including supporting scripts & sensitive-file blocking)
 - `ntn-skills edit <name>` -> `diff --remote` -> `push`
-- `ntn-skills migrate <name...> --to-repo <work-a> --source <src> --push` (`graduate` transition & `roundtrip` transition)
+- `ntn-skills migrate <name...> --to-repo <work-a> --source <src> [--push | --pr [--branch <branch>] [--base <base>]]` (`graduate` transition, `roundtrip` transition, and zero-pollution isolated worktree PR mode for protected branches / Forgejo / AGS repos)
 - `ntn-skills attach --source <src> --all-matching` (claiming orphan Notion drafts after manual `git push`)
 
 ## How to get to it (user POV)

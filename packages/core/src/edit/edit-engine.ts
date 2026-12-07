@@ -200,6 +200,7 @@ export interface UpstreamCommandOptions {
   readonly timeoutSec?: number;
   readonly reportFile?: string;
   readonly strictDrift?: boolean;
+  readonly profiles?: ReadonlyArray<string>;
   readonly libraryId?: string;
 }
 
@@ -213,6 +214,42 @@ const UPSTREAM_SKILL_CONCURRENCY = 3;
 export function normalizeSourcePathKey(raw: string): string {
   const cleaned = raw.trim().replace(/^\.\/+|^\/+|\/+$/g, "");
   return cleaned === "" ? "." : cleaned;
+}
+
+function normalizeProfileList(profiles?: ReadonlyArray<string>): string[] {
+  return [...new Set((profiles ?? []).map((p) => p.trim()).filter(Boolean))];
+}
+
+export function resolveInheritedSourceProfiles(
+  explicitProfiles: ReadonlyArray<string> | undefined,
+  childSkills: ReadonlyArray<Pick<SkillRecord, "profiles">>,
+): string[] {
+  const explicit = normalizeProfileList(explicitProfiles);
+  if (explicit.length > 0) return explicit;
+  if (childSkills.length > 0) {
+    let canonicalKey: string | null = null;
+    let canonicalProfiles: string[] | null = null;
+    let allConsistent = true;
+    for (const sk of childSkills) {
+      const pList = normalizeProfileList(sk.profiles);
+      if (pList.length === 0) {
+        allConsistent = false;
+        break;
+      }
+      const key = [...pList].sort().join("\0");
+      if (canonicalKey === null) {
+        canonicalKey = key;
+        canonicalProfiles = pList;
+      } else if (canonicalKey !== key) {
+        allConsistent = false;
+        break;
+      }
+    }
+    if (allConsistent && canonicalProfiles && canonicalProfiles.length > 0) {
+      return [...canonicalProfiles];
+    }
+  }
+  return ["default"];
 }
 
 export function makeRevisionStamp(subtreeDigest?: string | null): string {
@@ -2062,6 +2099,7 @@ export function addSourceCommand(args: {
   readonly policy?: SourcePolicy;
   readonly rootPrefix?: string;
   readonly visibility?: SkillVisibility;
+  readonly profiles?: ReadonlyArray<string>;
   readonly scenes?: ReadonlyArray<string>;
   readonly libraryId?: string;
 }): Effect.Effect<
@@ -2082,6 +2120,8 @@ export function addSourceCommand(args: {
     const ref = args.ref ?? "main";
     const policy: SourcePolicy = args.policy ?? "track";
     const cleanUrl = args.repoUrl.trim();
+    const explicitProfiles = normalizeProfileList(args.profiles);
+    const initialProfiles = explicitProfiles.length > 0 ? explicitProfiles : ["default"];
     const commitSha = yield* upstream.resolveHeadCommit(cleanUrl, ref);
     const discovered = yield* upstream.scanRepoSkills({
       repoUrl: cleanUrl,
@@ -2130,7 +2170,7 @@ export function addSourceCommand(args: {
             description: d.description,
             enabled: true,
             visibility: resolveImportedSkillVisibility(d.disableModelInvocation, args.visibility),
-            profiles: ["default"],
+            profiles: initialProfiles,
             scenes: args.scenes ? [...args.scenes] : [],
             requiresIds: [],
             originSourceId: createdSource.id,
@@ -2254,6 +2294,7 @@ export function syncSourceSkillsCommand(args: {
   readonly rootPrefix?: string;
   readonly updatePinned?: boolean;
   readonly includeRetired?: boolean;
+  readonly profiles?: ReadonlyArray<string>;
   readonly libraryId?: string;
 }): Effect.Effect<
   {
@@ -2303,6 +2344,9 @@ export function syncSourceSkillsCommand(args: {
     const discoveredByName = new Map(discovered.map((d) => [d.name.toLowerCase(), d]));
     const allLibSkills = Object.values(libState.skills);
     const existingSkills = allLibSkills.filter((s) => s.enabled);
+    const sourceEnabledChildSkills = existingSkills.filter((s) => s.originSourceId === src.id);
+    const explicitProfiles = normalizeProfileList(args.profiles);
+    const targetProfiles = resolveInheritedSourceProfiles(args.profiles, sourceEnabledChildSkills);
     const existingByName = new Map(existingSkills.map((s) => [s.name.toLowerCase(), s]));
     for (const s of existingSkills) {
       const slug = normalizeSkillSlug(s.name);
@@ -2431,6 +2475,7 @@ export function syncSourceSkillsCommand(args: {
             status: "active",
             visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
             sourcePath: d.sourcePath,
+            ...(explicitProfiles.length > 0 ? { profiles: explicitProfiles } : {}),
             ...(nextDesc !== undefined ? { description: nextDesc } : {}),
             ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
             revision: makeRevisionStamp(subDigest),
@@ -2457,7 +2502,7 @@ export function syncSourceSkillsCommand(args: {
             description: d.description,
             enabled: true,
             visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
-            profiles: ["default"],
+            profiles: targetProfiles,
             scenes: [],
             requiresIds: [],
             originSourceId: src.id,
@@ -3178,6 +3223,7 @@ export function upstreamCheckOrApplyCommand(
             return true;
           });
 
+          const inheritedAddedProfiles = resolveInheritedSourceProfiles(args.profiles, childSkills);
           yield* Effect.forEach(
             toAddSkills,
             (d) =>
@@ -3195,7 +3241,7 @@ export function upstreamCheckOrApplyCommand(
                   description: d.description,
                   enabled: true,
                   visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
-                  profiles: ["default"],
+                  profiles: inheritedAddedProfiles,
                   scenes: [],
                   requiresIds: [],
                   originSourceId: src.id,

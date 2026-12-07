@@ -160,7 +160,7 @@ export function sanitizePackedSkillMarkdown(
 ): string {
   const normalized = markdown.replace(/\r\n/g, "\n");
   const match = normalized.match(
-    /^(---\n[\s\S]*?\n---\n)(?:\nRequires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)?([\s\S]*)$/,
+    /^(---\n[\s\S]*?\n---\n)(?:\n?Requires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)?([\s\S]*)$/,
   );
   if (!match) return normalized;
   const frontmatter = match[1]!;
