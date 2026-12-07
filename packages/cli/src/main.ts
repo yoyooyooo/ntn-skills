@@ -1615,7 +1615,7 @@ const attachCmd = Command.make(
     rmFromRepo: Flag.String("rm-from-repo").pipe(
       Flag.optional,
       Flag.withDescription(
-        "Move the skill's old subdirectory in this local Git checkout to OS Trash AFTER Notion Origin rebinds to --source",
+        "Remove the skill's clean Git-tracked old subdirectory from this local checkout AFTER Notion Origin rebinds to --source",
       ),
     ),
     push: Flag.Boolean("push").pipe(
@@ -1700,7 +1700,7 @@ const detachCmd = Command.make(
     rmFromRepo: Flag.String("rm-from-repo").pipe(
       Flag.optional,
       Flag.withDescription(
-        "Move the skill's old subdirectory in this local Git checkout to OS Trash after Notion detach succeeds",
+        "Remove the skill's clean Git-tracked old subdirectory from this local checkout after Notion detach succeeds",
       ),
     ),
     push: Flag.Boolean("push").pipe(
@@ -2044,7 +2044,7 @@ const rmCmd = Command.make(
         : `Processed removal for ${batchRes.items.length} skill(s)${commitsSummary ? ` (pushedCommit=${commitsSummary})` : ""}:`;
       const rows = batchRes.items.map(
         (it) =>
-          `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.skillName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, repoDir->Trash=${it.removedRepoDir}` : ""}`,
+          `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.skillName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, removedRepoDir=${it.removedRepoDir}` : ""}`,
       );
       const hintRows = batchRes.ownedRepoHints.map(
         (h) =>

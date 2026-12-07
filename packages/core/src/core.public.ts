@@ -188,7 +188,9 @@ export {
   detachSkillsBatchCommand,
   migrateSkillsCommand,
   normalizePrUrlForOrigin,
+  normalizeRepoIdentity,
   parseGitRemoteForPr,
+  removeGitTrackedSubdirSafely,
   removeSkillsBatchCommand,
   resolveOwnedRepoCheckoutForSource,
 } from "./edit/provenance-migrate.ts";

@@ -265,9 +265,15 @@ export function parseGitHubRepo(
   if (httpsMatch) {
     return { owner: httpsMatch[1]!, repo: httpsMatch[2]! };
   }
-  const sshMatch = cleaned.match(/^git@github\.com:([^/]+)\/([^/]+)$/i);
+  const sshMatch = cleaned.match(/^(?:[^@\s]+@)?github\.com:([^/]+)\/([^/]+)$/i);
   if (sshMatch) {
     return { owner: sshMatch[1]!, repo: sshMatch[2]! };
+  }
+  const sshUrlMatch = cleaned.match(
+    /^ssh:\/\/(?:[^@\s]+@)?github\.com(?::\d+)?\/([^/]+)\/([^/]+)$/i,
+  );
+  if (sshUrlMatch) {
+    return { owner: sshUrlMatch[1]!, repo: sshUrlMatch[2]! };
   }
   return null;
 }
@@ -963,22 +969,26 @@ export function makeUpstreamLiveLayer(options?: {
               }
               const gh = parseGitHubRepo(repoUrl);
               if (gh) {
-                const token = await resolveGitHubToken(store.paths.configPath);
-                const headers: Record<string, string> = {
-                  Accept: "application/vnd.github+json",
-                  "User-Agent": "ntn-skills-v2",
-                };
-                if (token) headers.Authorization = `Bearer ${token}`;
-                const res = await fetchWithSafeAuthRedirect(
-                  doFetch,
-                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(cleanRef)}`,
-                  { headers, signal: AbortSignal.timeout(15_000) },
-                ).catch(() => null);
-                if (res?.ok) {
-                  const json = (await res.json()) as { sha?: string };
-                  if (json.sha && /^[0-9a-f]{40}$/i.test(json.sha)) {
-                    return json.sha.toLowerCase();
+                try {
+                  const token = await resolveGitHubToken(store.paths.configPath);
+                  const headers: Record<string, string> = {
+                    Accept: "application/vnd.github+json",
+                    "User-Agent": "ntn-skills-v2",
+                  };
+                  if (token) headers.Authorization = `Bearer ${token}`;
+                  const res = await fetchWithSafeAuthRedirect(
+                    doFetch,
+                    `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(cleanRef)}`,
+                    { headers, signal: AbortSignal.timeout(15_000) },
+                  ).catch(() => null);
+                  if (res?.ok) {
+                    const json = (await res.json().catch(() => null)) as { sha?: string } | null;
+                    if (json?.sha && /^[0-9a-f]{40}$/i.test(json.sha)) {
+                      return json.sha.toLowerCase();
+                    }
                   }
+                } catch {
+                  // Fall back to git ls-remote when GitHub API stream times out or resets
                 }
               }
 

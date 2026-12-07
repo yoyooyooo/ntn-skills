@@ -187,32 +187,63 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
     return;
   }
 
+  const moveToXdgTrash = async (): Promise<void> => {
+    const xdgData = process.env.XDG_DATA_HOME || nodePath.join(currentHomeDir(), ".local", "share");
+    const trashFiles = nodePath.join(xdgData, "Trash", "files");
+    await fsp.mkdir(trashFiles, { recursive: true });
+    const dest = nodePath.join(
+      trashFiles,
+      `${nodePath.basename(resolved)}.${Date.now()}-${randomUUID().slice(0, 8)}`,
+    );
+    try {
+      await fsp.rename(resolved, dest);
+    } catch (err: any) {
+      if (err?.code === "EXDEV") {
+        await fsp.cp(resolved, dest, { recursive: true, verbatimSymlinks: true });
+        await removeInternalCachePath(resolved);
+      } else {
+        throw err;
+      }
+    }
+  };
+
   await makeDirectoriesWritableBestEffort(resolved);
-  if (process.platform === "darwin") {
-    await new Promise<void>((resolve, reject) => {
+  const isHeadlessDaemon =
+    process.env.NTN_SKILLS_HEADLESS === "1" || Boolean(process.env.NTN_SKILLS_CALLER?.trim());
+  if (process.platform === "darwin" && !isHeadlessDaemon) {
+    const darwinTrashOk = await new Promise<boolean>((resolve) => {
       const child = spawn("/usr/bin/trash", [resolved], { stdio: ["ignore", "pipe", "pipe"] });
-      let stderr = "";
-      child.stderr.on("data", (d) => {
-        stderr += String(d);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          resolve(false);
+        }
+      }, 4_000);
+      timer.unref?.();
+      child.on("error", () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
       });
-      child.on("error", (err) => reject(err));
       child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`/usr/bin/trash exited ${code}: ${stderr.trim()}`));
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(code === 0);
+        }
       });
     });
-    return;
+    if (darwinTrashOk) return;
   }
 
-  // Linux / POSIX XDG Trash specification fallback (zero permanent deletion!)
-  const xdgData = process.env.XDG_DATA_HOME || nodePath.join(currentHomeDir(), ".local", "share");
-  const trashFiles = nodePath.join(xdgData, "Trash", "files");
-  await fsp.mkdir(trashFiles, { recursive: true });
-  const dest = nodePath.join(
-    trashFiles,
-    `${nodePath.basename(resolved)}.${Date.now()}-${randomUUID().slice(0, 8)}`,
-  );
-  await fsp.rename(resolved, dest);
+  // Headless macOS TCC-safe fallback & Linux / POSIX XDG Trash specification (zero permanent deletion!)
+  await moveToXdgTrash();
 }
 
 async function makeDirectoriesWritableBestEffort(targetPath: string): Promise<void> {

@@ -18,8 +18,10 @@ import {
   loadSkillCommand,
   migrateSkillsCommand,
   normalizePrUrlForOrigin,
+  normalizeRepoIdentity,
   parseGitRemoteForPr,
   pushWorkdirCommand,
+  removeGitTrackedSubdirSafely,
   removeSkillCommand,
   removeSkillsBatchCommand,
   resolveInheritedSourceProfiles,
@@ -282,8 +284,9 @@ describe("ntn-skills core: full-direction provenance state machine (CoW Git fixt
             "utf8",
           );
           expect(matAfterDet).toContain("Run `scripts/run.sh` in DetachedNativeAgent.");
+          // Headless TCC safety: Git repo removals use lstat+realpath+fsp.rm after Git clean check (ZERO ~/.Trash calls!)
           const trashedItems = await fsp.readdir(trashBucketDir).catch(() => [] as string[]);
-          expect(trashedItems.length).toBeGreaterThan(0);
+          expect(trashedItems).toEqual([]);
         },
       );
     },
@@ -885,8 +888,9 @@ console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42
         expect(fakeNotion.sources.get(oldMySkillsSourceId)?.pinnedCommit).toBe(
           attachLive.pushedOldRepoCommit!,
         );
+        // Headless TCC safety: attach --rm-from-repo uses lstat+realpath+fsp.rm (ZERO ~/.Trash calls!)
         const trashed = await fsp.readdir(trashBucketDir).catch(() => [] as string[]);
-        expect(trashed.length).toBeGreaterThan(0);
+        expect(trashed).toEqual([]);
 
         // Subsequent upstream apply across all sources keeps alpha-flow 100% active on team-docs with baked patch!
         const upCheck = await runLiveGit(upstreamCheckOrApplyCommand({ apply: true }));
@@ -1261,5 +1265,264 @@ console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42
         false,
       );
     });
+  });
+
+  test("36g. R3 adversarial audit regressions: zero-Trash TCC safety, push-failure transactional rollback, branch/archive anti-resurrection guards, bidirectional URL normalization & desktop local_upstreams coexistence", async () => {
+    // 1. Bidirectional URL normalization across SSH SCP, ssh://, https://, trailing .git/ & self-hosted .ts.net
+    const ghScp = normalizeRepoIdentity("git@github.com:yoyooyooo/my-skills.git");
+    const ghHttps = normalizeRepoIdentity("https://github.com/yoyooyooo/my-skills");
+    const ghHttpsGitSlash = normalizeRepoIdentity("https://github.com/Yoyooyooo/My-Skills.git/");
+    const ghSshUrl = normalizeRepoIdentity("ssh://git@github.com/yoyooyooo/my-skills.git");
+    expect(ghScp).toBe("github.com/yoyooyooo/my-skills");
+    expect(ghHttps).toBe(ghScp);
+    expect(ghHttpsGitSlash).toBe(ghScp);
+    expect(ghSshUrl).toBe(ghScp);
+
+    const tsScp = normalizeRepoIdentity("git@git-internal.tailnet-demo.ts.net:acme/team-docs.git");
+    const tsHttps = normalizeRepoIdentity(
+      "https://git-internal.tailnet-demo.ts.net/acme/team-docs",
+    );
+    const tsHttpPort = normalizeRepoIdentity(
+      "http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs.git/",
+    );
+    expect(tsScp).toBe("git-internal.tailnet-demo.ts.net/acme/team-docs");
+    expect(tsHttps).toBe(tsScp);
+    expect(tsHttpPort).toBe(tsScp);
+
+    await withCoreSandbox(
+      async ({ tmpRoot, homeDir, configPath, exportDir, trashBucketDir, fakeNotion }) => {
+        const { runLiveGit, workA, bareA, workB, bareB } = await setupLiveGitEnv({
+          tmpRoot,
+          homeDir,
+          configPath,
+          exportDir,
+          fakeNotion,
+        });
+        const bareAUrl = nodePath.isAbsolute(bareA) ? `file://${bareA}` : bareA;
+        const bareBUrl = nodePath.isAbsolute(bareB) ? `file://${bareB}` : bareB;
+
+        // 2. Seed removeGitTrackedSubdirSafely symlink & escape red-line tests
+        const outsideDir = nodePath.join(tmpRoot, "outside-secret");
+        await fsp.mkdir(outsideDir, { recursive: true });
+        await fsp.writeFile(nodePath.join(outsideDir, "secret.txt"), "keep\n", "utf8");
+        const symInRepo = nodePath.join(workA, "skills/sym-escape");
+        await fsp.mkdir(nodePath.join(workA, "skills"), { recursive: true });
+        await fsp.symlink(outsideDir, symInRepo);
+        await expect(removeGitTrackedSubdirSafely(workA, "skills/sym-escape")).rejects.toThrow(
+          /symlink/i,
+        );
+        await expect(removeGitTrackedSubdirSafely(workA, ".")).rejects.toThrow(/root-level/i);
+        await expect(removeGitTrackedSubdirSafely(workA, "../outside-secret")).rejects.toThrow();
+        await expect(removeGitTrackedSubdirSafely(workA, ".git/refs")).rejects.toThrow();
+        await fsp.unlink(symInRepo);
+        expect(await fsp.readFile(nodePath.join(outsideDir, "secret.txt"), "utf8")).toBe("keep\n");
+
+        // 3. Seed owned repo workA (context-router + lark-router) & third-party repo workB (pstack-keep)
+        for (const slug of ["context-router", "lark-router"]) {
+          await fsp.mkdir(nodePath.join(workA, `skills/${slug}`), { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(workA, `skills/${slug}/SKILL.md`),
+            `---\nname: "${slug}"\ndescription: "Owned ${slug}"\n---\n# ${slug}\n`,
+            "utf8",
+          );
+        }
+        await runTestGitAsync(workA, ["add", "-A"]);
+        await runTestGitAsync(workA, ["commit", "-q", "-m", "seed owned skills"]);
+        await runTestGitAsync(workA, ["push", "-q", "origin", "HEAD"]);
+        const mySkillsSrc = await runLiveGit(
+          addSourceCommand({
+            repoUrl: bareAUrl,
+            name: "my-skills",
+            ref: "main",
+            rootPrefix: "skills",
+            policy: "track",
+            visibility: "discoverable",
+          }),
+        );
+
+        await fsp.mkdir(nodePath.join(workB, "skills/pstack-keep"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(workB, "skills/pstack-keep/SKILL.md"),
+          '---\nname: "pstack-keep"\ndescription: "Third party skill"\n---\n# Pstack Keep\n',
+          "utf8",
+        );
+        await runTestGitAsync(workB, ["add", "-A"]);
+        await runTestGitAsync(workB, ["commit", "-q", "-m", "seed pstack-keep"]);
+        await runTestGitAsync(workB, ["push", "-q", "origin", "HEAD"]);
+        await runLiveGit(
+          addSourceCommand({
+            repoUrl: bareBUrl,
+            name: "Pstack",
+            ref: "main",
+            rootPrefix: "skills",
+            policy: "track",
+            visibility: "discoverable",
+          }),
+        );
+
+        // 4. Desktop single-skill local_upstreams coexistence alongside source-bound Git local_upstreams
+        const desktopSkillDir = nodePath.join(tmpRoot, "desktop-single-skill");
+        await fsp.mkdir(desktopSkillDir, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(desktopSkillDir, "SKILL.md"),
+          '---\nname: "desktop-app-helper"\ndescription: "v1 desktop skill"\n---\n# V1\n',
+          "utf8",
+        );
+        const desktopCreated = await runLiveGit(
+          createNewSkillCommand({ dir: desktopSkillDir, visibility: "discoverable", adopt: false }),
+        );
+        const cfg = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfg.local_upstreams = [
+          { dir: workA, source: "my-skills" },
+          { dir: desktopSkillDir, to: "desktop-app-helper" },
+        ];
+        await fsp.writeFile(configPath, JSON.stringify(cfg, null, 2), "utf8");
+
+        // Update desktop single-skill directory and run upstream apply -> desktop skill updates cleanly while my-skills stays Git-Source managed!
+        await fsp.writeFile(
+          nodePath.join(desktopSkillDir, "SKILL.md"),
+          '---\nname: "desktop-app-helper"\ndescription: "v2 desktop skill updated"\n---\n# V2 Updated\n',
+          "utf8",
+        );
+        const upCoexist = await runLiveGit(
+          upstreamCheckOrApplyCommand({ apply: true, includeManual: true }),
+        );
+        expect(upCoexist.failed).toBe(0);
+        expect(fakeNotion.skills.get(desktopCreated.skillId)?.description).toBe(
+          "v2 desktop skill updated",
+        );
+
+        // Missing-origin local_upstreams entry MUST be rejected even when source: "my-skills" is set
+        const noOriginRepo = nodePath.join(tmpRoot, "no-origin-git");
+        await fsp.mkdir(noOriginRepo, { recursive: true });
+        await runTestGitAsync(noOriginRepo, ["init", "-q"]);
+        cfg.local_upstreams = [{ dir: noOriginRepo, source: "my-skills" }];
+        await fsp.writeFile(configPath, JSON.stringify(cfg, null, 2), "utf8");
+        const noOriginBlocked = await runLiveGit(
+          Effect.result(removeSkillsBatchCommand({ names: ["lark-router"], rmFromRepo: true })),
+        );
+        expect(noOriginBlocked._tag).toBe("Failure");
+
+        // Restore valid local_upstreams
+        cfg.local_upstreams = [
+          { dir: workA, source: "my-skills" },
+          { dir: desktopSkillDir, to: "desktop-app-helper" },
+        ];
+        await fsp.writeFile(configPath, JSON.stringify(cfg, null, 2), "utf8");
+
+        // 5. Anti-resurrection --archive guards:
+        // 5a. --rm-from-repo + --archive WITHOUT --push -> blocked
+        const rmArchiveNoPush = await runLiveGit(
+          Effect.result(
+            removeSkillsBatchCommand({
+              names: ["lark-router"],
+              rmFromRepo: true,
+              archive: true,
+              push: false,
+            }),
+          ),
+        );
+        expect(rmArchiveNoPush._tag).toBe("Failure");
+
+        // 5b. Standalone `rm pstack-keep --archive` while pstack-keep still exists at Pstack HEAD -> blocked!
+        await runLiveGit(removeSkillsBatchCommand({ names: ["pstack-keep"] })); // soft retire tombstone
+        const tombstoneEraseBlocked = await runLiveGit(
+          Effect.result(removeSkillsBatchCommand({ names: ["pstack-keep"], archive: true })),
+        );
+        expect(tombstoneEraseBlocked._tag).toBe("Failure");
+        if (tombstoneEraseBlocked._tag === "Failure") {
+          expect(String(tombstoneEraseBlocked.failure.message)).toContain(
+            "anti-reimport tombstone",
+          );
+        }
+
+        // 5c. Once upstream Pstack genuinely deletes pstack-keep at HEAD, `rm pstack-keep --archive` succeeds!
+        await runTestGitAsync(workB, ["rm", "-rf", "-q", "skills/pstack-keep"]);
+        await runTestGitAsync(workB, ["commit", "-q", "-m", "upstream deletes pstack-keep"]);
+        await runTestGitAsync(workB, ["push", "-q", "origin", "HEAD"]);
+        const obsoleteTombstoneArchived = await runLiveGit(
+          removeSkillsBatchCommand({ names: ["pstack-keep"], archive: true }),
+        );
+        expect(obsoleteTombstoneArchived.items[0]?.action).toBe("archived");
+
+        // 6. Dirty worktree guard on `rm --rm-from-repo` EVEN WITHOUT `--push`!
+        const dirtyDraft = nodePath.join(workA, "skills/lark-router/LOCAL_WIP.md");
+        await fsp.writeFile(dirtyDraft, "unsaved draft\n", "utf8");
+        const dirtyNoPushBlocked = await runLiveGit(
+          Effect.result(
+            removeSkillsBatchCommand({ names: ["lark-router"], rmFromRepo: true, push: false }),
+          ),
+        );
+        expect(dirtyNoPushBlocked._tag).toBe("Failure");
+        expect(await fsp.readFile(dirtyDraft, "utf8")).toBe("unsaved draft\n");
+        await fsp.rm(dirtyDraft, { force: true });
+
+        // 7. Tracked branch mismatch guard: local repo on feature branch != Source.ref ('main') -> blocked!
+        await runTestGitAsync(workA, ["checkout", "-q", "-b", "wip/wrong-branch"]);
+        const wrongBranchBlocked = await runLiveGit(
+          Effect.result(
+            removeSkillsBatchCommand({ names: ["lark-router"], rmFromRepo: true, push: true }),
+          ),
+        );
+        expect(wrongBranchBlocked._tag).toBe("Failure");
+        if (wrongBranchBlocked._tag === "Failure") {
+          expect(String(wrongBranchBlocked.failure.message)).toContain("does not match Source");
+        }
+        await runTestGitAsync(workA, ["checkout", "-q", "main"]);
+        await runTestGitAsync(workA, ["branch", "-D", "wip/wrong-branch"]);
+
+        // 8. Transactional rollback on `git push` failure (offline / broken remote):
+        // Neither Notion Pinned Commit nor Notion Skill page may change, AND local workA HEAD + files MUST roll back cleanly!
+        const savedOrigin = (await runTestGitAsync(workA, ["remote", "get-url", "origin"])).trim();
+        const preHeadSha = (await runTestGitAsync(workA, ["rev-parse", "HEAD"])).trim();
+        const preNotionPin = fakeNotion.sources.get(mySkillsSrc.source.id)!.pinnedCommit;
+        const larkSkillEntry = [...fakeNotion.skills.values()].find(
+          (s) => s.name === "lark-router",
+        )!;
+        await runTestGitAsync(workA, [
+          "remote",
+          "set-url",
+          "origin",
+          nodePath.join(tmpRoot, "offline-nonexistent-remote.git"),
+        ]);
+
+        const pushFail = await runLiveGit(
+          Effect.result(
+            removeSkillsBatchCommand({ names: ["lark-router"], rmFromRepo: true, push: true }),
+          ),
+        );
+        expect(pushFail._tag).toBe("Failure");
+
+        // Verify 100% Notion & Git rollback atomicity!
+        expect(fakeNotion.sources.get(mySkillsSrc.source.id)!.pinnedCommit).toBe(preNotionPin);
+        expect(fakeNotion.skills.get(larkSkillEntry.id)?.enabled).toBe(true);
+        expect((await runTestGitAsync(workA, ["rev-parse", "HEAD"])).trim()).toBe(preHeadSha);
+        expect((await runTestGitAsync(workA, ["status", "--porcelain"])).trim()).toBe("");
+        expect(
+          await fsp
+            .stat(nodePath.join(workA, "skills/lark-router/SKILL.md"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(true);
+
+        // Restore remote and run bilateral rm --rm-from-repo --push -> succeeds with ZERO Trash bucket entries!
+        await runTestGitAsync(workA, ["remote", "set-url", "origin", savedOrigin]);
+        await fsp.rm(trashBucketDir, { recursive: true, force: true }).catch(() => undefined);
+
+        const okBi = await runLiveGit(
+          removeSkillsBatchCommand({ names: ["lark-router"], rmFromRepo: true, push: true }),
+        );
+        expect(okBi.items[0]?.action).toBe("archived");
+        expect(fakeNotion.skills.has(larkSkillEntry.id)).toBe(false);
+        const postTrashEntries = await fsp.readdir(trashBucketDir).catch(() => [] as string[]);
+        expect(postTrashEntries).toEqual([]);
+        // Full recovery remains intact in Git history!
+        const gitRecovered = await runTestGitAsync(workA, [
+          "show",
+          "HEAD~1:skills/lark-router/SKILL.md",
+        ]);
+        expect(gitRecovered).toContain('name: "lark-router"');
+      },
+    );
   });
 });
