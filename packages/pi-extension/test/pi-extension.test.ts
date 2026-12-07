@@ -25,7 +25,7 @@ import {
   registerNtnSkillsExtension,
   stripCatalogSkillFromSystemPrompt,
 } from "../src/index.ts";
-import { visibleCellWidth } from "../src/tui-view.ts";
+import { renderLoadedSkillBox, visibleCellWidth } from "../src/tui-view.ts";
 
 function makeSampleEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
   return {
@@ -768,6 +768,8 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         limit: 5,
       });
       expect(byQuery.content[0].text).toContain("ops-manual");
+      const byNativeSource = await findTool.execute("t3b", { source: "native" });
+      expect(byNativeSource.content[0].text).toContain("ops-disc");
 
       // 4) skill_load (cached + refresh=true)
       const loaded1 = await loadTool.execute("t4", { name: "ops-manual" });
@@ -863,4 +865,243 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       );
     },
   );
+
+  test("10. two-stage `$source/` autocomplete, 42-member non-truncation, same-name `$firecrawl` vs `$firecrawl/` disambiguation & `[source]` TUI box", async () => {
+    const firecrawlEntries: CatalogEntry[] = [
+      makeSampleEntry({
+        skillId: "fc-main",
+        name: "firecrawl",
+        description: "Any live-web task via the Firecrawl CLI",
+        originSourceId: "src-firecrawl",
+        originSourceName: "Firecrawl",
+        originSourceSlug: "firecrawl",
+        originRepoUrl: "https://github.com/firecrawl/skills.git",
+        visibility: "manual",
+        scenes: [],
+      }),
+      ...Array.from({ length: 41 }, (_, idx) => {
+        const num = String(idx + 1).padStart(2, "0");
+        return makeSampleEntry({
+          skillId: `fc-sub-${num}`,
+          name: `firecrawl-tool-${num}`,
+          description: `Firecrawl specialized sub-skill #${num}`,
+          originSourceId: "src-firecrawl",
+          originSourceName: "Firecrawl",
+          originSourceSlug: "firecrawl",
+          originRepoUrl: "https://github.com/firecrawl/skills.git",
+          visibility: "manual",
+          scenes: [],
+        });
+      }),
+    ];
+    const pstackEntries: CatalogEntry[] = [
+      makeSampleEntry({
+        skillId: "ps-arch",
+        name: "architect",
+        description: "Sketch types, signatures, and module boundaries",
+        originSourceId: "src-pstack",
+        originSourceName: "Pstack",
+        originSourceSlug: "pstack",
+        originRepoUrl: "https://github.com/cursor/plugins",
+        visibility: "manual",
+        scenes: ["pstack"],
+      }),
+      makeSampleEntry({
+        skillId: "ps-mode",
+        name: "create-mode",
+        description: "Create a custom workflow mode",
+        originSourceId: "src-pstack",
+        originSourceName: "Pstack",
+        originSourceSlug: "pstack",
+        originRepoUrl: "https://github.com/cursor/plugins",
+        visibility: "discoverable",
+        scenes: [],
+      }),
+      makeSampleEntry({
+        skillId: "ps-arena",
+        name: "arena",
+        description: "Spawn N parallel candidates",
+        originSourceId: "src-pstack",
+        originSourceName: "Pstack",
+        originSourceSlug: "pstack",
+        originRepoUrl: "https://github.com/cursor/plugins",
+        visibility: "manual",
+        scenes: [],
+      }),
+    ];
+    const allCatalog = [...firecrawlEntries, ...pstackEntries];
+    const prefetchedNames: string[] = [];
+    let syncCalls = 0;
+
+    const runner: PrefetchRunner = {
+      load: async (name) => {
+        prefetchedNames.push(name);
+        const hit = allCatalog.find((e) => e.name === name) ?? allCatalog[0]!;
+        return {
+          entry: hit,
+          storeDir: `/store/${hit.name}`,
+          skillMarkdownPath: `/store/${hit.name}/SKILL.md`,
+          skillMarkdown: `# Loaded ${hit.name}`,
+          requiresPaths: {},
+        };
+      },
+      syncIncremental: async () => {
+        syncCalls++;
+      },
+      readCatalogEntries: async () => ({
+        updatedAt: new Date().toISOString(),
+        catalogEntries: allCatalog,
+        localSkillDirs: new Map([["local-only-skill", "/tmp/local-only-skill"]]),
+      }),
+    };
+
+    const harness = makeMockPiHarness();
+    registerNtnSkillsExtension(harness.pi, runner);
+    let provider: any;
+    const notifications: string[] = [];
+    const tuiCtx: any = {
+      mode: "tui",
+      hasUI: true,
+      cwd: "/tmp/nonexistent-project",
+      ui: {
+        addAutocompleteProvider: (factory: any) => {
+          provider = factory({
+            triggerCharacters: [],
+            getSuggestions: async () => null,
+            applyCompletion: (lines: string[]) => ({ lines, cursorLine: 0, cursorCol: 0 }),
+          });
+        },
+        onTerminalInput: () => () => undefined,
+        setWidget: () => undefined,
+        setStatus: () => undefined,
+        notify: (m: string) => notifications.push(m),
+      },
+      sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+    };
+
+    await harness.handlers.get("session_start")![0]!({}, tuiCtx);
+
+    // 1) Stage 1 `$firecrawl`: Row 0 is `$firecrawl/` [source · 42 skills], Row 1 is `$firecrawl` [skill · firecrawl]
+    const stage1 = await provider.getSuggestions(["use $firecrawl"], 0, 14, {});
+    expect(stage1.items[0].label).toBe("$firecrawl/");
+    expect(stage1.items[0].description).toContain("[source · 42 skills]");
+    expect(stage1.items[1].label).toBe("$firecrawl");
+    expect(stage1.items[1].description).toContain("[skill · firecrawl]");
+    const stage1Empty = await provider.getSuggestions(["$"], 0, 1, {});
+    expect(
+      stage1Empty.items.some(
+        (i: any) => i.label === "$local-only-skill" && i.description.includes("[local]"),
+      ),
+    ).toBe(true);
+    const stage1Prefix = await provider.getSuggestions(["$psta"], 0, 5, {});
+    expect(stage1Prefix.items[0].label).toBe("$pstack/");
+    const stage1Contains = await provider.getSuggestions(["$stack"], 0, 6, {});
+    expect(stage1Contains.items[0].label).toBe("$pstack/");
+
+    // Selecting `$firecrawl/` inserts NO trailing space so user can drill into Stage 2 or press Space
+    const completedDir = provider.applyCompletion(["use $fire"], 0, 9, stage1.items[0], "$fire");
+    expect(completedDir.lines[0]).toBe("use $firecrawl/");
+
+    // Selecting `$firecrawl` leaf inserts trailing space and prefetches `firecrawl`
+    const completedLeaf = provider.applyCompletion(["use $fire"], 0, 9, stage1.items[1], "$fire");
+    expect(completedLeaf.lines[0]).toBe("use $firecrawl ");
+
+    // 2) Stage 2 `$firecrawl/`: returns `$firecrawl/*` + ALL 42 members (43 total, zero 30-item truncation!)
+    expect(provider.shouldTriggerFileCompletion(["use $firecrawl/"], 0, 15)).toBe(true);
+    const stage2 = await provider.getSuggestions(["use $firecrawl/"], 0, 15, { force: true });
+    expect(stage2.items.length).toBe(43);
+    expect(stage2.items[0].label).toBe("$firecrawl/*");
+    expect(stage2.items[0].description).toContain("[source index · 42 skills]");
+
+    const completedIndex = provider.applyCompletion(
+      ["use $firecrawl/"],
+      0,
+      15,
+      stage2.items[0],
+      "$firecrawl/",
+    );
+    expect(completedIndex.lines[0]).toBe("use $firecrawl/* ");
+
+    const tool35Item = stage2.items.find((i: any) => i.label === "$firecrawl/firecrawl-tool-35")!;
+    expect(tool35Item).toBeDefined();
+    const completedScoped = provider.applyCompletion(
+      ["use $firecrawl/35"],
+      0,
+      17,
+      tool35Item,
+      "$firecrawl/35",
+    );
+    expect(completedScoped.lines[0]).toBe("use $firecrawl/firecrawl-tool-35 ");
+    const stage2Filtered = await provider.getSuggestions(["use $pstack/arch"], 0, 16, {});
+    expect(stage2Filtered.items[0].label).toBe("$pstack/architect");
+    const stage2Missing = await provider.getSuggestions(["use $unknown-src/"], 0, 17, {});
+    expect(stage2Missing).toBeNull();
+
+    // 3) Submission semantics: bare `$firecrawl` -> Skill; `$firecrawl/` & `$firecrawl/*` -> Source card; bare `$pstack` -> fallback Source card; `$pstack/create-mode` -> Skill
+    const inputFn = harness.handlers.get("input")![0]!;
+    const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+
+    await inputFn({ type: "input", text: "scrape with $firecrawl", source: "interactive" }, tuiCtx);
+    const resSkill = await beforeStartFn({ prompt: "scrape with $firecrawl" }, tuiCtx);
+    expect(resSkill?.message?.content).toContain('<skill name="firecrawl"');
+    expect(resSkill?.message?.content).not.toContain("<skill-source");
+
+    await inputFn(
+      { type: "input", text: "pick from $firecrawl/ and $pstack", source: "interactive" },
+      tuiCtx,
+    );
+    const resSources = await beforeStartFn({ prompt: "pick from $firecrawl/ and $pstack" }, tuiCtx);
+    expect(syncCalls).toBe(0);
+    expect(resSources?.message?.content).toContain(
+      '<skill-source name="firecrawl" title="Firecrawl" skills="42"',
+    );
+    expect(resSources?.message?.content).toContain(
+      '<skill-source name="pstack" title="Pstack" skills="3"',
+    );
+    expect(resSources?.message?.details.entries[0]?.kind).toBe("source");
+
+    // Verify TUI green box renders `[source] firecrawl (42 skills)` cleanly
+    const plainTheme: any = {
+      fg: (_t: string, s: string) => s,
+      bg: (_t: string, s: string) => s,
+      bold: (s: string) => s,
+    };
+    const renderedCollapsed = renderLoadedSkillBox(
+      resSources!.message!,
+      { expanded: false },
+      plainTheme,
+    )
+      .render(90)
+      .join("\n");
+    expect(renderedCollapsed).toContain("[source]");
+    expect(renderedCollapsed).toContain("firecrawl (42 skills)");
+
+    await inputFn(
+      { type: "input", text: "apply $pstack/create-mode now", source: "interactive" },
+      tuiCtx,
+    );
+    const resScopedSkill = await beforeStartFn({ prompt: "apply $pstack/create-mode now" }, tuiCtx);
+    expect(resScopedSkill?.message?.content).toContain("# Loaded create-mode");
+    expect(prefetchedNames).toContain("firecrawl");
+
+    // 4) Missing source `$no-such-source/` & missing scoped member `$pstack/no-such-skill` trigger cold sync & notify cleanly
+    const blockedMissingSource = await inputFn(
+      { type: "input", text: "try $no-such-source/ here", source: "interactive" },
+      tuiCtx,
+    );
+    expect(blockedMissingSource?.action).toBe("handled");
+    expect(notifications.some((n) => n.includes("Source '$no-such-source/' not found"))).toBe(true);
+
+    const blockedMissingMember = await inputFn(
+      { type: "input", text: "try $pstack/no-such-skill here", source: "interactive" },
+      tuiCtx,
+    );
+    expect(blockedMissingMember?.action).toBe("handled");
+    expect(
+      notifications.some((n) =>
+        n.includes("Skill '$no-such-skill' not found under source 'pstack'"),
+      ),
+    ).toBe(true);
+    expect(syncCalls).toBeGreaterThanOrEqual(2);
+  });
 });

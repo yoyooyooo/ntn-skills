@@ -11,6 +11,7 @@ import {
   formatSkillFindResults,
   loadSkillCommand,
   matchesAllowedScenes,
+  matchesSourceFilter,
   normalizeSkillSlug,
   syncCommand,
 } from "@ntn-skills/core";
@@ -92,17 +93,22 @@ function buildToolDefinitions(allowedScenes: ReadonlyArray<string>) {
   return [
     {
       name: "skill_find",
-      description: `Search the local skills catalog by keyword query and/or scene (returns top ranked matches; omit all filters to view scene summary). Call skill_load(name) to read a matched skill.${scopeSuffix}`,
+      description: `Search the local skills catalog by keyword query, scene, and/or upstream source (returns top ranked matches; omit all filters to view scene & source summary). Call skill_load(name) to read a matched skill.${scopeSuffix}`,
       inputSchema: {
         type: "object",
         properties: {
           query: {
             type: "string",
-            description: "Keywords matching skill name, description, or scene",
+            description: "Keywords matching skill name, description, upstream source, or scene",
           },
           scene: {
             type: "string",
             description: "Exact scene filter (e.g. ops, coding)",
+          },
+          source: {
+            type: "string",
+            description:
+              "Upstream Origin Source name or slug filter (e.g. pstack, lark, firecrawl, or 'native')",
           },
           visibility: {
             type: "string",
@@ -124,13 +130,14 @@ function buildToolDefinitions(allowedScenes: ReadonlyArray<string>) {
     },
     {
       name: "skill_load",
-      description: `Load one skill by canonical name (or hyphenated slug) and return its SKILL.md content, local directory path, and Requires paths.${scopeSuffix}`,
+      description: `Load one skill by canonical name, hyphenated slug, or '<source>/<skill>' and return its SKILL.md content, local directory path, and Requires paths.${scopeSuffix}`,
       inputSchema: {
         type: "object",
         properties: {
           name: {
             type: "string",
-            description: "Exact skill name or hyphenated slug to materialize and read",
+            description:
+              "Exact skill name, hyphenated slug, or '<source>/<skill>' to materialize and read",
           },
           refresh: {
             type: "boolean",
@@ -155,12 +162,13 @@ export function createMcpMessageHandler(options: McpServerOptions) {
   const queryCatalogWithColdSync = async (args: {
     readonly query?: string;
     readonly scene?: string;
+    readonly source?: string;
     readonly visibility?: SkillVisibility;
   }): Promise<ReadonlyArray<CatalogEntry>> => {
     const queryArgs = { ...args, ...libOpt };
     try {
       const items = await options.runCore(findSkillsCommand(queryArgs));
-      if (items.length > 0 || args.query || args.scene || args.visibility) {
+      if (items.length > 0 || args.query || args.scene || args.source || args.visibility) {
         return items;
       }
       await options
@@ -176,6 +184,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
   const handleSkillFind = async (rawArgs: Record<string, unknown>) => {
     const query = typeof rawArgs.query === "string" ? rawArgs.query.trim() : "";
     const scene = typeof rawArgs.scene === "string" ? rawArgs.scene.trim() : "";
+    const source = typeof rawArgs.source === "string" ? rawArgs.source.trim() : "";
     const rawVis = rawArgs.visibility;
     const rawLimit = rawArgs.limit;
 
@@ -184,6 +193,9 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     }
     if (rawArgs.scene !== undefined && typeof rawArgs.scene !== "string") {
       return makeToolResult("Invalid argument 'scene': expected string.", true);
+    }
+    if (rawArgs.source !== undefined && typeof rawArgs.source !== "string") {
+      return makeToolResult("Invalid argument 'source': expected string.", true);
     }
     let visibility: SkillVisibility | undefined;
     if (rawVis !== undefined) {
@@ -205,6 +217,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
 
     const hasQuery = query.length > 0;
     const hasScene = scene.length > 0;
+    const hasSource = source.length > 0;
     const hasVis = visibility !== undefined;
 
     if (hasScene && allowedSceneLower.size > 0 && !allowedSceneLower.has(scene.toLowerCase())) {
@@ -213,7 +226,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       );
     }
 
-    if (!hasQuery && !hasScene && !hasVis) {
+    if (!hasQuery && !hasScene && !hasSource && !hasVis) {
       const all = await queryCatalogWithColdSync({});
       const scoped =
         allowedScenes.length > 0
@@ -224,11 +237,12 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     }
 
     const effectiveVisibility: SkillVisibility | undefined =
-      hasScene && !hasQuery && !hasVis ? "discoverable" : visibility;
+      hasScene && !hasSource && !hasQuery && !hasVis ? "discoverable" : visibility;
 
     const rawItems = await queryCatalogWithColdSync({
       ...(hasQuery ? { query } : {}),
       ...(hasScene ? { scene } : {}),
+      ...(hasSource ? { source } : {}),
       ...(effectiveVisibility ? { visibility: effectiveVisibility } : {}),
     });
     const scopedItems =
@@ -237,7 +251,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
         : rawItems;
 
     let omittedManualCount = 0;
-    if (hasScene && !hasQuery && !hasVis) {
+    if (hasScene && !hasSource && !hasQuery && !hasVis) {
       const manualItems = await options
         .runCore(findSkillsCommand({ scene, visibility: "manual", ...libOpt }))
         .catch(() => [] as ReadonlyArray<CatalogEntry>);
@@ -251,6 +265,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       items: scopedItems,
       ...(limit !== undefined ? { limit } : {}),
       hasSceneFilter: hasScene,
+      hasSourceFilter: hasSource,
       ...(omittedManualCount > 0 && hasScene ? { omittedManualCount, sceneName: scene } : {}),
     });
     return makeToolResult(formatted.text);
@@ -272,11 +287,15 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       const all = await options
         .runCore(findSkillsCommand({ ...libOpt }))
         .catch(() => [] as ReadonlyArray<CatalogEntry>);
-      const lower = name.toLowerCase();
-      const slug = normalizeSkillSlug(name);
+      const slashIdx = name.indexOf("/");
+      const scopedSrc = slashIdx > 0 ? name.slice(0, slashIdx).trim() : "";
+      const skillPart = slashIdx > 0 ? name.slice(slashIdx + 1).trim() : name;
+      const lower = skillPart.toLowerCase();
+      const slug = normalizeSkillSlug(skillPart);
+      const pool = scopedSrc ? all.filter((e) => matchesSourceFilter(e, scopedSrc)) : all;
       const localMatch =
-        all.find((e) => e.name.toLowerCase() === lower) ??
-        (slug ? all.find((e) => normalizeSkillSlug(e.name) === slug) : undefined);
+        pool.find((e) => e.name.toLowerCase() === lower) ??
+        (slug ? pool.find((e) => normalizeSkillSlug(e.name) === slug) : undefined);
       if (localMatch && !matchesAllowedScenes(localMatch.scenes, allowedScenes)) {
         return makeToolResult(
           `Skill '${localMatch.name}' is outside allowed scenes (${allowedScenes.join(", ")}).`,

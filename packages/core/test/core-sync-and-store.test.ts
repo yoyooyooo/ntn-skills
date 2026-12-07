@@ -2018,4 +2018,156 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
       });
     },
   );
+
+  test.concurrent(
+    "39. first-class Source addressing: by-source symlinks, unscened skill-catalog Sources buckets, source-qualified find/load, and legacy catalog hydration",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const {
+          homeDir,
+          exportDir,
+          fakeUpstream,
+          runWithFake,
+          seedFakeSource,
+          seedFakeSkill,
+          mutateFakeSkill,
+        } = __sb;
+
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        const enc = (s: string) => new TextEncoder().encode(s);
+        const pstackCommit = "7777777777777777777777777777777777777777";
+        fakeUpstream.setRepo("https://github.com/cursor/plugins", "main", pstackCommit, [
+          {
+            path: "pstack/skills/architect/SKILL.md",
+            bytes: enc(
+              '---\nname: "architect"\ndescription: "Sketch types and module boundaries"\n---\n# Architect\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "pstack/skills/create-mode/SKILL.md",
+            bytes: enc(
+              '---\nname: "create-mode"\ndescription: "Create a custom workflow mode"\n---\n# Create Mode\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "pstack/skills/arena/SKILL.md",
+            bytes: enc(
+              '---\nname: "arena"\ndescription: "Spawn N parallel candidates"\n---\n# Arena\n',
+            ),
+            executable: false,
+          },
+        ]);
+
+        const srcPstack = seedFakeSource({
+          name: "Pstack",
+          repoUrl: "https://github.com/cursor/plugins",
+          ref: "main",
+          pinnedCommit: pstackCommit,
+          policy: "track",
+        });
+        const skArch = seedFakeSkill({
+          name: "architect",
+          description: "Sketch types and module boundaries",
+          visibility: "discoverable",
+          scenes: [],
+          originSourceId: srcPstack.id,
+          sourcePath: "pstack/skills/architect",
+          markdownBody:
+            '---\nname: "architect"\ndescription: "Sketch types and module boundaries"\n---\n# Architect\n',
+        });
+        seedFakeSkill({
+          name: "create-mode",
+          description: "Create a custom workflow mode",
+          visibility: "discoverable",
+          scenes: [],
+          originSourceId: srcPstack.id,
+          sourcePath: "pstack/skills/create-mode",
+          markdownBody:
+            '---\nname: "create-mode"\ndescription: "Create a custom workflow mode"\n---\n# Create Mode\n',
+        });
+        seedFakeSkill({
+          name: "arena",
+          description: "Spawn N parallel candidates",
+          visibility: "manual",
+          scenes: [],
+          originSourceId: srcPstack.id,
+          sourcePath: "pstack/skills/arena",
+          markdownBody:
+            '---\nname: "arena"\ndescription: "Spawn N parallel candidates"\n---\n# Arena\n',
+        });
+
+        await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+        // 1) Materialized discoverable members exist under by-source/pstack/<skill>/SKILL.md
+        const bySourcePstack = nodePath.join(homeDir, "by-source", "pstack");
+        const archMd = await fsp.readFile(
+          nodePath.join(bySourcePstack, "architect", "SKILL.md"),
+          "utf8",
+        );
+        expect(archMd).toContain("# Architect");
+        const createMd = await fsp.readFile(
+          nodePath.join(bySourcePstack, "create-mode", "SKILL.md"),
+          "utf8",
+        );
+        expect(createMd).toContain("# Create Mode");
+
+        // 2) skill-catalog groups unscened upstream discoverable skills under ## Sources -> references/sources/pstack.md
+        const catDir = nodePath.join(exportDir, "skill-catalog");
+        const catMain = await fsp.readFile(nodePath.join(catDir, "SKILL.md"), "utf8");
+        expect(catMain).toContain("## Sources");
+        expect(catMain).toContain("`references/sources/pstack.md` (2): architect, create-mode");
+        const pstackRef = await fsp.readFile(
+          nodePath.join(catDir, "references", "sources", "pstack.md"),
+          "utf8",
+        );
+        expect(pstackRef).toContain("# Pstack (2)");
+        expect(pstackRef).toContain(
+          `${nodePath.join(homeDir, "by-source")}/pstack/<name>/SKILL.md`,
+        );
+
+        // 3) Keyword search & explicit source filter find all 3 members even when skill names lack 'pstack'
+        const byKeyword = await runWithFake(findSkillsCommand({ query: "pstack" }));
+        expect(byKeyword.map((e) => e.name).sort()).toEqual(["architect", "arena", "create-mode"]);
+        const bySourceFilter = await runWithFake(findSkillsCommand({ source: "Pstack" }));
+        expect(bySourceFilter.map((e) => e.name)).toEqual(["architect", "arena", "create-mode"]);
+
+        // 4) Source-qualified on-demand load ('pstack/arena') materializes manual skill & updates by-source symlink
+        const loadedArena = await runWithFake(loadSkillCommand({ name: "pstack/arena" }));
+        expect(loadedArena.skillMarkdown).toContain("# Arena");
+        const arenaBySource = await fsp.readFile(
+          nodePath.join(bySourcePstack, "arena", "SKILL.md"),
+          "utf8",
+        );
+        expect(arenaBySource).toContain("# Arena");
+
+        // 5) Legacy catalog.json without originSourceName/originSourceSlug hydrates seamlessly
+        const catalogPath = nodePath.join(homeDir, "catalog.json");
+        const rawCat = JSON.parse(await fsp.readFile(catalogPath, "utf8"));
+        for (const e of rawCat.entries) {
+          e.originSourceName = undefined;
+          e.originSourceSlug = undefined;
+        }
+        await fsp.writeFile(catalogPath, JSON.stringify(rawCat, null, 2), "utf8");
+        const hydratedFind = await runWithFake(findSkillsCommand({ source: "pstack" }));
+        expect(hydratedFind.length).toBe(3);
+        expect(hydratedFind[0]?.originSourceSlug).toBe("pstack");
+
+        // 6) Disabling/retiring a skill removes its stale by-source symlink on next sync
+        mutateFakeSkill(skArch.id, { enabled: false });
+        await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        const afterDisable = await fsp
+          .lstat(nodePath.join(bySourcePstack, "architect"))
+          .catch(() => null);
+        expect(afterDisable).toBeNull();
+      });
+    },
+  );
 });

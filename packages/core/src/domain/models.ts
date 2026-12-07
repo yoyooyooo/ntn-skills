@@ -159,6 +159,8 @@ export const CatalogEntrySchema = Schema.Struct({
   scenes: Schema.Array(Schema.String),
   requiresIds: Schema.Array(Schema.String),
   originSourceId: Schema.NullOr(Schema.String),
+  originSourceName: Schema.optional(Schema.NullOr(Schema.String)),
+  originSourceSlug: Schema.optional(Schema.NullOr(Schema.String)),
   originRepoUrl: Schema.NullOr(Schema.String),
   originRef: Schema.NullOr(Schema.String),
   originPinnedCommit: Schema.NullOr(Schema.String),
@@ -258,6 +260,8 @@ export interface SkillManifestItem {
   readonly requires: ReadonlyArray<string>;
   readonly effectiveRev: string;
   readonly materializedPath: string | null;
+  readonly originSourceName?: string | null;
+  readonly originSourceSlug?: string | null;
   readonly originRepoUrl: string | null;
   readonly originCommit: string | null;
   readonly sourcePath: string;

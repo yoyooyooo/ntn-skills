@@ -30,13 +30,13 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uninstall] [--json] </dev/null
 
 # 搜索本地目录缓存（零网络请求）
-ntn-skills find [query] [--scene <scene>] [--visibility always|discoverable|manual] [--json] </dev/null
+ntn-skills find [query] [--scene <scene>] [--source <source>] [--visibility always|discoverable|manual] [--json] </dev/null
 
-# 查看单个 Skill 详情（Skill ID、Effective Rev、Origin、Custom Main、Overlays、本地 Store Path）
-ntn-skills info <name> [--json] </dev/null
+# 查看单个 Skill 详情（支持 <name> 或 <source>/<name>）
+ntn-skills info <name-or-source/name> [--json] </dev/null
 
-# 按需物化单个 Skill 到只读 store（仅拿目录路径可加 --path-only）
-ntn-skills load <name> [--refresh] [--path-only] [--json] </dev/null
+# 按需物化单个 Skill 到只读 store（同步建立 by-name/<name> 与 by-source/<source>/<name> 软链；仅拿目录路径可加 --path-only）
+ntn-skills load <name-or-source/name> [--refresh] [--path-only] [--json] </dev/null
 
 # 增量同步（默认 2 分钟重叠窗口）、全量对账（--full）或零磁盘写入预演（--dry-run）
 # 注：sync 严格单向只读 Notion，绝不静默向 Notion 回推本地改动；--dry-run 严格零磁盘变更并预览 pulled、plannedMaterializations、plannedExports、plannedPrunes 与 localPending

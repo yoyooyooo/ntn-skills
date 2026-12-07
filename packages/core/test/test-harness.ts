@@ -87,6 +87,10 @@ export interface CoreTestSandbox {
     readonly visibility?: "always" | "discoverable" | "manual";
     readonly markdownBody: string;
     readonly enabled?: boolean;
+    readonly scenes?: ReadonlyArray<string>;
+    readonly originSourceId?: string | null;
+    readonly sourcePath?: string;
+    readonly customMain?: boolean;
   }) => SkillRecord;
   readonly mutateFakeSkill: (
     skillId: string,
@@ -145,11 +149,11 @@ export async function withCoreSandbox<T>(fn: (sb: CoreTestSandbox) => Promise<T>
       enabled: args.enabled ?? true,
       visibility: args.visibility ?? "always",
       profiles: ["default"],
-      scenes: [],
+      scenes: [...(args.scenes ?? [])],
       requiresIds: [],
-      originSourceId: null,
-      sourcePath: "",
-      customMain: false,
+      originSourceId: args.originSourceId ?? null,
+      sourcePath: args.sourcePath ?? "",
+      customMain: args.customMain ?? false,
       revision: "rev-seed",
       previewHash: "",
       lastEditedTime: iso,

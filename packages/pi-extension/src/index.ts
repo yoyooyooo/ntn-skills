@@ -4,16 +4,21 @@ import * as nodePath from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type CatalogEntry,
+  type LibrarySnapshotState,
   type LoadedSkillResult,
   type SkillVisibility,
   findSkillsCommand,
   formatLoadedSkillBlock,
+  formatLoadedSourceBlock,
   formatSkillCatalogOverview,
   formatSkillFindResults,
+  hydrateCatalogEntrySource,
   loadSkillCommand,
   makeCoreLiveLayer,
+  matchesSourceFilter,
   normalizeSkillSlug,
   normalizeUuid,
+  resolveEntrySourceInfo,
   resolveStorePaths,
   sha256Hex,
   syncCommand,
@@ -63,9 +68,52 @@ type ResolvedItem = {
   identity: string;
   name: string;
   filePath: string;
+  kind?: "skill" | "source";
   block?: string;
   alreadyLoaded: boolean;
 };
+
+interface SourceGroup {
+  readonly libraryId: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly repoUrl: string | null;
+  readonly members: CatalogEntry[];
+}
+
+function buildSourceGroups(entries: ReadonlyArray<CatalogEntry>): Map<string, SourceGroup> {
+  const groups = new Map<string, SourceGroup>();
+  for (const e of entries) {
+    if (!e.enabled) continue;
+    const info = resolveEntrySourceInfo(e);
+    if (!info.sourceSlug) continue;
+    const existing = groups.get(info.sourceSlug);
+    if (existing) {
+      existing.members.push(e);
+    } else {
+      groups.set(info.sourceSlug, {
+        libraryId: e.libraryId,
+        slug: info.sourceSlug,
+        name: info.sourceName ?? info.sourceSlug,
+        repoUrl: e.originRepoUrl,
+        members: [e],
+      });
+    }
+  }
+  for (const g of groups.values()) {
+    g.members.sort((a, b) => a.name.localeCompare(b.name));
+  }
+  return groups;
+}
+
+function formatSkillSuggestionBadge(entry: CatalogEntry): string {
+  const srcSlug = resolveEntrySourceInfo(entry).sourceSlug;
+  const originLabel = srcSlug ? `skill · ${srcSlug}` : "skill · native";
+  const extraScenes = entry.scenes.filter((s) => normalizeSkillSlug(s) !== srcSlug);
+  return extraScenes.length > 0
+    ? `[${originLabel} · ${extraScenes.join(",")}] `
+    : `[${originLabel}] `;
+}
 
 export function makeInFlightKey(libraryId: string, skillId: string, effectiveRev: string): string {
   return `${normalizeUuid(libraryId)}:${normalizeUuid(skillId)}:${effectiveRev}`;
@@ -249,7 +297,8 @@ export function stripCatalogSkillFromSystemPrompt(
 
 export function extractDollarSkillTokens(text: string): ReadonlyArray<string> {
   const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
-  const re = /(?:^|(?<=\s))\$([a-z][a-z0-9]*(?:-[a-z0-9]+)*)(?=\s|$|[.,;:!?])/g;
+  const re =
+    /(?:^|(?<=\s))\$([a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\/(?:\*|[a-z][a-z0-9]*(?:-[a-z0-9]+)*)?)?)(?=\s|$|[.,;:!?])/g;
   const found = new Set<string>();
   for (const m of stripped.matchAll(re)) if (m[1]) found.add(m[1]);
   return [...found];
@@ -287,11 +336,18 @@ function makeDefaultRunner(): PrefetchRunner {
       const localSkillDirs = await scanLocalSkillDirs(cwd);
       const raw = await fsp.readFile(resolveStorePaths().catalogPath, "utf8").catch(() => "");
       const doc = raw
-        ? (JSON.parse(raw) as { updatedAt?: string; entries?: CatalogEntry[] })
+        ? (JSON.parse(raw) as {
+            updatedAt?: string;
+            libraries?: Record<string, LibrarySnapshotState>;
+            entries?: CatalogEntry[];
+          })
         : null;
+      const hydratedEntries = (doc?.entries ?? []).map((e) =>
+        hydrateCatalogEntrySource(e, doc?.libraries?.[e.libraryId]?.sources),
+      );
       return {
         updatedAt: doc?.updatedAt ?? null,
-        catalogEntries: doc?.entries ?? [],
+        catalogEntries: hydratedEntries,
         localSkillDirs,
       };
     },
@@ -372,9 +428,9 @@ export function registerNtnSkillsExtension(
     const names = extractDollarSkillTokens(text);
     if (names.length === 0) return { ok: true as const, items: [] as ResolvedItem[] };
     const isTui = interactive && ctx.mode === "tui";
-    const showPending = (n: string, stage: string) =>
+    const showPending = (n: string, stage: string, kind: "skill" | "source" = "skill") =>
       isTui &&
-      ctx.ui.setWidget?.(PENDING_WIDGET_KEY, (_t, th) => renderPendingSkillBox(n, stage, th));
+      ctx.ui.setWidget?.(PENDING_WIDGET_KEY, (_t, th) => renderPendingSkillBox(n, stage, th, kind));
     const clearPending = () => {
       if (!isTui) return;
       ctx.ui.setWidget?.(PENDING_WIDGET_KEY, undefined);
@@ -384,10 +440,159 @@ export function registerNtnSkillsExtension(
     const turnToken = Symbol("ntn-skill-turn");
     const activeIds = getActiveLoadedIdentities(ctx);
     let snap = await runner.readCatalogEntries(ctx.cwd);
+    let sourceGroups = buildSourceGroups(snap.catalogEntries);
     const items: ResolvedItem[] = [];
+
+    const resolveSourceGroupItem = (group: SourceGroup): ResolvedItem => {
+      const revSignature = sha256Hex(
+        group.members.map((m) => `${m.skillId}:${m.effectiveRev}`).join("|"),
+      ).slice(0, 16);
+      const identity = `source:${normalizeUuid(group.libraryId)}:${group.slug}:${revSignature}`;
+      const bySourceDir = nodePath.join(resolveStorePaths().bySourceRoot, group.slug);
+      const displayName = `${group.slug} (${group.members.length} skill${group.members.length === 1 ? "" : "s"})`;
+      if (activeIds.has(identity)) {
+        return {
+          identity,
+          name: displayName,
+          filePath: bySourceDir,
+          kind: "source",
+          alreadyLoaded: true,
+        };
+      }
+      const block = formatLoadedSourceBlock({
+        sourceSlug: group.slug,
+        sourceName: group.name,
+        repoUrl: group.repoUrl,
+        bySourceDir,
+        members: group.members,
+      });
+      return {
+        identity,
+        name: displayName,
+        filePath: bySourceDir,
+        kind: "source",
+        block,
+        alreadyLoaded: false,
+      };
+    };
+
+    const findSourceGroup = (rawSource: string): SourceGroup | undefined => {
+      const qLower = rawSource.trim().toLowerCase();
+      const qSlug = normalizeSkillSlug(rawSource);
+      return (
+        sourceGroups.get(qLower) ??
+        (qSlug ? sourceGroups.get(qSlug) : undefined) ??
+        [...sourceGroups.values()].find(
+          (g) => g.name.toLowerCase() === qLower || normalizeSkillSlug(g.name) === qSlug,
+        )
+      );
+    };
+
+    const loadCatalogEntry = async (
+      ce: CatalogEntry,
+      rawTokenLabel: string,
+    ): Promise<ResolvedItem | null> => {
+      const identity = makeInFlightKey(ce.libraryId, ce.skillId, ce.effectiveRev);
+      if (activeIds.has(identity)) {
+        const fp = ce.materializedPath ? nodePath.join(ce.materializedPath, "SKILL.md") : "";
+        return { identity, name: ce.name, filePath: fp, kind: "skill", alreadyLoaded: true };
+      }
+      const handle = coordinator.awaitSkill(ce, turnToken);
+      let unsubEsc: (() => void) | undefined;
+      if (isTui) {
+        showPending(ce.name, "fetching…", "skill");
+        unsubEsc = ctx.ui.onTerminalInput((d) => {
+          if (d !== "\x1b") return undefined;
+          handle.cancelWaiter();
+          return { consume: true };
+        });
+      }
+      try {
+        const r = await handle.promise;
+        const id = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
+        const reqs = r.requiresPaths as Record<string, string>;
+        const block = formatSkillBlock(r.entry.name, r.storeDir, r.skillMarkdown, reqs);
+        return {
+          identity: id,
+          name: r.entry.name,
+          filePath: r.skillMarkdownPath,
+          kind: "skill",
+          block,
+          alreadyLoaded: activeIds.has(id),
+        };
+      } catch (err) {
+        clearPending();
+        if (isTui) {
+          const isEsc = err instanceof EscapeCancelledError;
+          ctx.ui.notify(
+            isEsc ? err.message : `Failed loading '$${rawTokenLabel}': ${String(err)}`,
+            isEsc ? "warning" : "error",
+          );
+        }
+        return null;
+      } finally {
+        unsubEsc?.();
+      }
+    };
 
     try {
       for (const name of names) {
+        // 1) Explicit Source reference: `$source/` or `$source/*`
+        if (name.endsWith("/") || name.endsWith("/*")) {
+          const srcKey = name.replace(/\/\*?$/, "");
+          let group = findSourceGroup(srcKey);
+          if (!group) {
+            showPending(srcKey, "syncing catalog…", "source");
+            await runner.syncIncremental(true).catch(() => undefined);
+            snap = await runner.readCatalogEntries(ctx.cwd);
+            sourceGroups = buildSourceGroups(snap.catalogEntries);
+            group = findSourceGroup(srcKey);
+          }
+          if (!group) {
+            clearPending();
+            if (isTui) {
+              ctx.ui.notify(`Source '$${name}' not found in local skills catalog.`, "error");
+            }
+            return { ok: false as const };
+          }
+          items.push(resolveSourceGroupItem(group));
+          continue;
+        }
+
+        // 2) Scoped member Skill reference: `$source/skill`
+        if (name.includes("/")) {
+          const slashIdx = name.indexOf("/");
+          const srcPart = name.slice(0, slashIdx);
+          const skillPart = name.slice(slashIdx + 1);
+          const findScoped = () =>
+            snap.catalogEntries.find(
+              (e) =>
+                matchesSourceFilter(e, srcPart) &&
+                (e.name.toLowerCase() === skillPart.toLowerCase() ||
+                  normalizeSkillSlug(e.name) === normalizeSkillSlug(skillPart)),
+            );
+          let ce = findScoped();
+          if (!ce) {
+            showPending(name, "syncing catalog…", "skill");
+            await runner.syncIncremental(true).catch(() => undefined);
+            snap = await runner.readCatalogEntries(ctx.cwd);
+            sourceGroups = buildSourceGroups(snap.catalogEntries);
+            ce = findScoped();
+          }
+          if (!ce) {
+            clearPending();
+            if (isTui) {
+              ctx.ui.notify(`Skill '$${skillPart}' not found under source '${srcPart}'.`, "error");
+            }
+            return { ok: false as const };
+          }
+          const loadedItem = await loadCatalogEntry(ce, name);
+          if (!loadedItem) return { ok: false as const };
+          items.push(loadedItem);
+          continue;
+        }
+
+        // 3) Bare `$name`: exact local/catalog Skill wins; falls back to Source index card if no same-name Skill exists
         const hiDirs = [
           nodePath.join(ctx.cwd, ".pi/skills", name),
           nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills", name),
@@ -404,69 +609,46 @@ export function registerNtnSkillsExtension(
             e.name.toLowerCase() === name.toLowerCase() ||
             normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
         );
-        if (!ce) {
+        let lDir = !ce ? snap.localSkillDirs.get(name) : undefined;
+        let lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
+        if (lItem) {
+          items.push(lItem);
+          continue;
+        }
+        let fallbackGroup = !ce ? findSourceGroup(name) : undefined;
+        if (!ce && !fallbackGroup) {
           showPending(name, "syncing catalog…");
           await runner.syncIncremental(true).catch(() => undefined);
           snap = await runner.readCatalogEntries(ctx.cwd);
+          sourceGroups = buildSourceGroups(snap.catalogEntries);
           ce = snap.catalogEntries.find(
             (e) =>
               e.name.toLowerCase() === name.toLowerCase() ||
               normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
           );
+          if (!ce) {
+            lDir = snap.localSkillDirs.get(name);
+            lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
+            if (lItem) {
+              items.push(lItem);
+              continue;
+            }
+            fallbackGroup = findSourceGroup(name);
+          }
+        }
+        if (!ce && fallbackGroup) {
+          items.push(resolveSourceGroupItem(fallbackGroup));
+          continue;
         }
         if (!ce) {
-          const lDir = snap.localSkillDirs.get(name);
-          const lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
-          if (lItem) {
-            items.push(lItem);
-            continue;
-          }
           clearPending();
           if (isTui)
             ctx.ui.notify(`Skill '$${name}' not found in local directories or catalog.`, "error");
           return { ok: false as const };
         }
-        const identity = makeInFlightKey(ce.libraryId, ce.skillId, ce.effectiveRev);
-        if (activeIds.has(identity)) {
-          const fp = ce.materializedPath ? nodePath.join(ce.materializedPath, "SKILL.md") : "";
-          items.push({ identity, name: ce.name, filePath: fp, alreadyLoaded: true });
-          continue;
-        }
-        const handle = coordinator.awaitSkill(ce, turnToken);
-        let unsubEsc: (() => void) | undefined;
-        if (isTui) {
-          showPending(ce.name, "fetching…");
-          unsubEsc = ctx.ui.onTerminalInput((d) => {
-            if (d !== "\x1b") return undefined;
-            handle.cancelWaiter();
-            return { consume: true };
-          });
-        }
-        try {
-          const r = await handle.promise;
-          const id = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
-          const reqs = r.requiresPaths as Record<string, string>;
-          const block = formatSkillBlock(r.entry.name, r.storeDir, r.skillMarkdown, reqs);
-          items.push({
-            identity: id,
-            name: r.entry.name,
-            filePath: r.skillMarkdownPath,
-            block,
-            alreadyLoaded: activeIds.has(id),
-          });
-        } catch (err) {
-          clearPending();
-          if (isTui) {
-            const isEsc = err instanceof EscapeCancelledError;
-            ctx.ui.notify(
-              isEsc ? err.message : `Failed loading '$${name}': ${String(err)}`,
-              isEsc ? "warning" : "error",
-            );
-          }
-          return { ok: false as const };
-        } finally {
-          unsubEsc?.();
-        }
+        const loadedItem = await loadCatalogEntry(ce, name);
+        if (!loadedItem) return { ok: false as const };
+        items.push(loadedItem);
       }
       return { ok: true as const, items };
     } finally {
@@ -478,13 +660,21 @@ export function registerNtnSkillsExtension(
     name: "skill_find",
     label: "Find Skills",
     description:
-      "Search the local skills catalog by keyword query and/or scene (returns top ranked matches; omit all filters to view scene summary). Call skill_load(name) to read a matched skill.",
-    promptSnippet: "Search the local skills catalog by keyword query or scene",
+      "Search the local skills catalog by keyword query, scene, and/or upstream source (returns top ranked matches; omit all filters to view scene & source summary). Call skill_load(name) to read a matched skill.",
+    promptSnippet: "Search the local skills catalog by keyword query, scene, or source",
     parameters: Type.Object({
       query: Type.Optional(
-        Type.String({ description: "Keywords matching skill name, description, or scene" }),
+        Type.String({
+          description: "Keywords matching skill name, description, upstream source, or scene",
+        }),
       ),
       scene: Type.Optional(Type.String({ description: "Exact scene filter (e.g. ops, coding)" })),
+      source: Type.Optional(
+        Type.String({
+          description:
+            "Upstream Origin Source name or slug filter (e.g. pstack, lark, firecrawl, or 'native')",
+        }),
+      ),
       visibility: Type.Optional(
         Type.Union([Type.Literal("always"), Type.Literal("discoverable"), Type.Literal("manual")], {
           description:
@@ -499,9 +689,10 @@ export function registerNtnSkillsExtension(
     async execute(_id, p) {
       const hasQuery = Boolean(p.query?.trim());
       const hasScene = Boolean(p.scene?.trim());
+      const hasSource = Boolean(p.source?.trim());
       const hasVis = Boolean(p.visibility);
 
-      if (!hasQuery && !hasScene && !hasVis) {
+      if (!hasQuery && !hasScene && !hasSource && !hasVis) {
         let all = await runCore(findSkillsCommand({})).catch(async () => {
           await runner.syncIncremental(true);
           return runCore(findSkillsCommand({}));
@@ -518,12 +709,13 @@ export function registerNtnSkillsExtension(
       }
 
       const defaultSceneVis: SkillVisibility | undefined =
-        hasScene && !hasQuery && !hasVis
+        hasScene && !hasSource && !hasQuery && !hasVis
           ? "discoverable"
           : (p.visibility as SkillVisibility | undefined);
       const q = {
         ...(hasQuery ? { query: p.query!.trim() } : {}),
         ...(hasScene ? { scene: p.scene!.trim() } : {}),
+        ...(hasSource ? { source: p.source!.trim() } : {}),
         ...(defaultSceneVis ? { visibility: defaultSceneVis } : {}),
       };
       const items = await runCore(findSkillsCommand(q)).catch(async () => {
@@ -532,7 +724,7 @@ export function registerNtnSkillsExtension(
       });
 
       let omittedManualCount = 0;
-      if (hasScene && !hasQuery && !hasVis) {
+      if (hasScene && !hasSource && !hasQuery && !hasVis) {
         const manualInScene = await runCore(
           findSkillsCommand({ scene: p.scene!.trim(), visibility: "manual" }),
         ).catch(() => [] as ReadonlyArray<CatalogEntry>);
@@ -542,6 +734,7 @@ export function registerNtnSkillsExtension(
         items,
         ...(p.limit !== undefined ? { limit: p.limit } : {}),
         hasSceneFilter: hasScene,
+        hasSourceFilter: hasSource,
         ...(omittedManualCount > 0 && hasScene
           ? { omittedManualCount, sceneName: p.scene!.trim() }
           : {}),
@@ -557,10 +750,12 @@ export function registerNtnSkillsExtension(
     name: "skill_load",
     label: "Load Skill",
     description:
-      "Load one skill by exact name (or hyphenated slug) and return its SKILL.md content and directory path.",
+      "Load one skill by exact name, hyphenated slug, or '<source>/<skill>' and return its SKILL.md content and directory path.",
     promptSnippet: "Load a skill by name and read its SKILL.md and directory path",
     parameters: Type.Object({
-      name: Type.String({ description: "Exact skill name to materialize" }),
+      name: Type.String({
+        description: "Exact skill name, hyphenated slug, or '<source>/<skill>' to materialize",
+      }),
       refresh: Type.Optional(Type.Boolean({ description: "Force sync before loading" })),
     }),
     annotations: { readOnlyHint: true },
@@ -610,38 +805,266 @@ export function registerNtnSkillsExtension(
       tuiAutocompleteInstalled = true;
       ctx.ui.addAutocompleteProvider((current) => ({
         triggerCharacters: [...new Set([...(current.triggerCharacters ?? []), "$"])],
+        shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
+          const prefixLine = (lines[cursorLine] ?? "").slice(0, cursorCol);
+          if (/(?:^|\s)\$([a-z0-9._/*-]*)$/i.test(prefixLine)) return true;
+          return current.shouldTriggerFileCompletion
+            ? current.shouldTriggerFileCompletion(lines, cursorLine, cursorCol)
+            : true;
+        },
         async getSuggestions(lines, cursorLine, cursorCol, options) {
           const prefixLine = (lines[cursorLine] ?? "").slice(0, cursorCol);
-          const m = prefixLine.match(/(?:^|\s)\$([a-z0-9._-]*)$/i);
+          const m = prefixLine.match(/(?:^|\s)\$([a-z0-9._/*-]*)$/i);
           if (!m) return current.getSuggestions(lines, cursorLine, cursorCol, options);
-          const q = (m[1] ?? "").toLowerCase();
+          const rawToken = m[1] ?? "";
           const snap = await runner.readCatalogEntries(ctx.cwd);
-          const byName = new Map<string, { label: string; description: string }>();
-          for (const [n, dir] of snap.localSkillDirs)
-            byName.set(n, { label: `$${n}`, description: `[local] ${dir}` });
-          for (const ce of snap.catalogEntries) {
-            const tag = ce.scenes.length > 0 ? `[${ce.scenes.join(",")}] ` : "";
-            const desc = `${tag}${ce.description}`.slice(0, 90);
-            byName.set(ce.name, { label: `$${ce.name}`, description: desc });
+          const sourceGroups = buildSourceGroups(snap.catalogEntries);
+
+          // Stage 2: `$source/<memberQuery>` -> scoped member list (up to 100 items, no 30-item truncation)
+          if (rawToken.includes("/")) {
+            const slashIdx = rawToken.indexOf("/");
+            const srcRaw = rawToken.slice(0, slashIdx);
+            const memberQuery = rawToken.slice(slashIdx + 1).toLowerCase();
+            const memberSlugQuery = normalizeSkillSlug(memberQuery);
+            const srcSlugQuery = normalizeSkillSlug(srcRaw);
+            const group =
+              sourceGroups.get(srcRaw.toLowerCase()) ??
+              (srcSlugQuery ? sourceGroups.get(srcSlugQuery) : undefined) ??
+              [...sourceGroups.values()].find(
+                (g) =>
+                  g.name.toLowerCase() === srcRaw.toLowerCase() ||
+                  normalizeSkillSlug(g.name) === srcSlugQuery,
+              );
+            if (!group) return null;
+
+            const scopedItems: Array<{
+              value: string;
+              label: string;
+              description: string;
+              tier: number;
+            }> = [];
+            if (!memberQuery || "*".startsWith(memberQuery)) {
+              scopedItems.push({
+                value: `${group.slug}/*`,
+                label: `$${group.slug}/*`,
+                description: `[source index · ${group.members.length} skill${group.members.length === 1 ? "" : "s"}] ${group.name} — inject lightweight repo router card`,
+                tier: -1,
+              });
+            }
+            for (const ce of group.members) {
+              const memberSlug = normalizeSkillSlug(ce.name) || ce.name;
+              const nameLower = ce.name.toLowerCase();
+              const descLower = ce.description.toLowerCase();
+              const sceneHit = ce.scenes.some((s) => s.toLowerCase().includes(memberQuery));
+              let tier = 4;
+              if (!memberQuery) {
+                tier = 1;
+              } else if (
+                nameLower === memberQuery ||
+                (memberSlugQuery && memberSlug === memberSlugQuery)
+              ) {
+                tier = 0;
+              } else if (
+                nameLower.startsWith(memberQuery) ||
+                (memberSlugQuery && memberSlug.startsWith(memberSlugQuery))
+              ) {
+                tier = 1;
+              } else if (
+                nameLower.includes(memberQuery) ||
+                (memberSlugQuery && memberSlug.includes(memberSlugQuery))
+              ) {
+                tier = 2;
+              } else if (sceneHit || descLower.includes(memberQuery)) {
+                tier = 3;
+              } else {
+                continue;
+              }
+              const desc = `${formatSkillSuggestionBadge(ce)}${ce.description}`.slice(0, 96);
+              scopedItems.push({
+                value: `${group.slug}/${memberSlug}`,
+                label: `$${group.slug}/${memberSlug}`,
+                description: desc,
+                tier,
+              });
+            }
+            scopedItems.sort((a, b) => a.tier - b.tier || a.label.localeCompare(b.label));
+            const finalScoped = scopedItems
+              .slice(0, 100)
+              .map(({ value, label, description }) => ({ value, label, description }));
+            return finalScoped.length > 0 ? { items: finalScoped, prefix: `$${rawToken}` } : null;
           }
-          const matchQ = (n: string, d: string) =>
-            !q || n.toLowerCase().includes(q) || d.toLowerCase().includes(q);
-          const items = [...byName.entries()]
-            .filter(([n, i]) => matchQ(n, i.description))
-            .sort(([a], [b]) => a.localeCompare(b))
-            .slice(0, 30)
-            .map(([value, i]) => ({ value, label: i.label, description: i.description }));
-          return items.length > 0 ? { items, prefix: `$${m[1] ?? ""}` } : null;
+
+          // Stage 1: `$q` -> distinguish `$source/` containers from `$skill` leaves cleanly before completion
+          const q = rawToken.toLowerCase();
+          const qSlug = normalizeSkillSlug(q);
+          const candidates: Array<{
+            value: string;
+            label: string;
+            description: string;
+            tier: number;
+            sortKey: string;
+          }> = [];
+
+          for (const group of sourceGroups.values()) {
+            // Skip redundant `$source/` container in Stage 1 when a 1-skill repo has the exact same slug as its sole skill
+            if (
+              group.members.length === 1 &&
+              (normalizeSkillSlug(group.members[0]!.name) || group.members[0]!.name) === group.slug
+            ) {
+              continue;
+            }
+            const gNameLower = group.name.toLowerCase();
+            let tier = -1;
+            if (!q) {
+              tier = 5;
+            } else if (group.slug === q || (qSlug && group.slug === qSlug) || gNameLower === q) {
+              tier = 0;
+            } else if (
+              group.slug.startsWith(q) ||
+              (qSlug && group.slug.startsWith(qSlug)) ||
+              gNameLower.startsWith(q)
+            ) {
+              tier = 2;
+            } else if (
+              group.slug.includes(q) ||
+              (qSlug && group.slug.includes(qSlug)) ||
+              gNameLower.includes(q)
+            ) {
+              tier = 4;
+            }
+            if (tier >= 0) {
+              candidates.push({
+                value: `${group.slug}/`,
+                label: `$${group.slug}/`,
+                description:
+                  `[source · ${group.members.length} skill${group.members.length === 1 ? "" : "s"}] ${group.name} — Tab/type to pick member, Space to cite repo`.slice(
+                    0,
+                    96,
+                  ),
+                tier,
+                sortKey: `0:${group.slug}`,
+              });
+            }
+          }
+
+          const catalogNamesLower = new Set<string>();
+          for (const ce of snap.catalogEntries) {
+            if (!ce.enabled) continue;
+            const nameLower = ce.name.toLowerCase();
+            const nameSlug = normalizeSkillSlug(ce.name) || ce.name;
+            catalogNamesLower.add(nameLower);
+            catalogNamesLower.add(nameSlug);
+            const srcInfo = resolveEntrySourceInfo(ce);
+            const srcSlug = srcInfo.sourceSlug ?? "";
+            const srcNameLower = (srcInfo.sourceName ?? "").toLowerCase();
+            const descLower = ce.description.toLowerCase();
+            const sceneMatch = ce.scenes.some((s) => s.toLowerCase().includes(q));
+            let tier = -1;
+            if (!q) {
+              tier = ce.visibility === "always" ? 4 : ce.visibility === "discoverable" ? 5 : 6;
+            } else if (nameLower === q || (qSlug && nameSlug === qSlug)) {
+              tier = 1;
+            } else if (nameLower.startsWith(q) || (qSlug && nameSlug.startsWith(qSlug))) {
+              tier = 3;
+            } else if (nameLower.includes(q) || (qSlug && nameSlug.includes(qSlug))) {
+              tier = 5;
+            } else if (
+              (srcSlug && (srcSlug.includes(q) || (qSlug && srcSlug.includes(qSlug)))) ||
+              srcNameLower?.includes(q) ||
+              sceneMatch
+            ) {
+              tier = 6;
+            } else if (descLower.includes(q)) {
+              tier = 7;
+            }
+            if (tier >= 0) {
+              const desc = `${formatSkillSuggestionBadge(ce)}${ce.description}`.slice(0, 96);
+              candidates.push({
+                value: ce.name,
+                label: `$${ce.name}`,
+                description: desc,
+                tier,
+                sortKey: `1:${nameSlug}`,
+              });
+            }
+          }
+
+          for (const [n, dir] of snap.localSkillDirs) {
+            const nLower = n.toLowerCase();
+            const nSlug = normalizeSkillSlug(n) || n;
+            if (catalogNamesLower.has(nLower) || catalogNamesLower.has(nSlug)) continue;
+            let tier = -1;
+            if (!q) tier = 4;
+            else if (nLower === q || (qSlug && nSlug === qSlug)) tier = 1;
+            else if (nLower.startsWith(q) || (qSlug && nSlug.startsWith(qSlug))) tier = 3;
+            else if (nLower.includes(q) || dir.toLowerCase().includes(q)) tier = 5;
+            if (tier >= 0) {
+              candidates.push({
+                value: n,
+                label: `$${n}`,
+                description: `[local] ${dir}`.slice(0, 96),
+                tier,
+                sortKey: `1:${nSlug}`,
+              });
+            }
+          }
+
+          candidates.sort((a, b) => a.tier - b.tier || a.sortKey.localeCompare(b.sortKey));
+          const items = candidates
+            .slice(0, 40)
+            .map(({ value, label, description }) => ({ value, label, description }));
+          return items.length > 0 ? { items, prefix: `$${rawToken}` } : null;
         },
         applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
           if (!prefix.startsWith("$"))
             return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+          const line = lines[cursorLine] ?? "";
+          const col = Math.max(0, cursorCol - prefix.length);
+
+          // 1) Source container `$source/` -> NO trailing space so user can keep drilling down (or press Space to cite repo)
+          if (item.value.endsWith("/")) {
+            const srcSlug = normalizeSkillSlug(item.value.slice(0, -1)) || item.value.slice(0, -1);
+            const rep = `$${srcSlug}/`;
+            const next = [...lines];
+            next[cursorLine] = line.slice(0, col) + rep + line.slice(cursorCol);
+            return { lines: next, cursorLine, cursorCol: col + rep.length };
+          }
+
+          // 2) Whole-repo index `$source/*` -> trailing space, no single-skill prefetch needed
+          if (item.value.endsWith("/*")) {
+            const srcSlug = normalizeSkillSlug(item.value.slice(0, -2)) || item.value.slice(0, -2);
+            const rep = `$${srcSlug}/* `;
+            const next = [...lines];
+            next[cursorLine] = line.slice(0, col) + rep + line.slice(cursorCol);
+            return { lines: next, cursorLine, cursorCol: col + rep.length };
+          }
+
+          // 3) Scoped member skill `$source/member` -> trailing space + background prefetch
+          if (item.value.includes("/")) {
+            const slashIdx = item.value.indexOf("/");
+            const srcSlug =
+              normalizeSkillSlug(item.value.slice(0, slashIdx)) || item.value.slice(0, slashIdx);
+            const rawMember = item.value.slice(slashIdx + 1);
+            const memberSlug = normalizeSkillSlug(rawMember) || rawMember;
+            void runner.readCatalogEntries(ctx.cwd).then((snap) => {
+              const ce = snap.catalogEntries.find(
+                (e) =>
+                  matchesSourceFilter(e, srcSlug) &&
+                  (e.name === rawMember || (normalizeSkillSlug(e.name) || e.name) === memberSlug),
+              );
+              if (ce) coordinator.prefetch(ce);
+            });
+            const rep = `$${srcSlug}/${memberSlug} `;
+            const next = [...lines];
+            next[cursorLine] = line.slice(0, col) + rep + line.slice(cursorCol);
+            return { lines: next, cursorLine, cursorCol: col + rep.length };
+          }
+
+          // 4) Leaf skill `$skill` -> trailing space + background prefetch
           void runner.readCatalogEntries(ctx.cwd).then((snap) => {
             const ce = snap.catalogEntries.find((e) => e.name === item.value);
             if (ce) coordinator.prefetch(ce);
           });
-          const line = lines[cursorLine] ?? "";
-          const col = Math.max(0, cursorCol - prefix.length);
           const canonicalToken = normalizeSkillSlug(item.value) || item.value;
           const rep = `$${canonicalToken} `;
           const next = [...lines];
@@ -694,7 +1117,7 @@ export function registerNtnSkillsExtension(
           details: {
             identities: string[];
             skills: string[];
-            entries: Array<{ name: string; filePath: string }>;
+            entries: Array<{ name: string; filePath: string; kind?: "skill" | "source" }>;
           };
         }
       | undefined;
@@ -708,7 +1131,11 @@ export function registerNtnSkillsExtension(
         ctx.ui.notify(`ntn-skills: already in context — ${names}`, "info");
       }
       if (toInject.length > 0) {
-        const entries = toInject.map((i) => ({ name: i.name, filePath: i.filePath }));
+        const entries = toInject.map((i) => ({
+          name: i.name,
+          filePath: i.filePath,
+          ...(i.kind ? { kind: i.kind } : {}),
+        }));
         const identities = toInject.map((i) => i.identity);
         const skills = toInject.map((i) => i.name);
         const content = toInject.map((i) => i.block!).join("\n\n");

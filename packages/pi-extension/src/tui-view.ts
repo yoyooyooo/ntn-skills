@@ -6,6 +6,7 @@ import type { MessageRenderOptions, PiComponent, PiTheme } from "@earendil-works
 export interface LoadedSkillDisplayEntry {
   readonly name: string;
   readonly filePath: string;
+  readonly kind?: "skill" | "source";
 }
 
 export function shortenHomePath(rawPath: string): string {
@@ -107,12 +108,18 @@ export function makeShadedBox(
   };
 }
 
-export function renderPendingSkillBox(name: string, stage: string, theme: PiTheme): PiComponent {
+export function renderPendingSkillBox(
+  name: string,
+  stage: string,
+  theme: PiTheme,
+  kind: "skill" | "source" = "skill",
+): PiComponent {
+  const tag = kind === "source" ? "[source]" : "[skill]";
   return makeShadedBox(
     "toolPendingBg",
     1,
     () => [
-      `${theme.fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ")}${theme.fg("customMessageText", name)}${theme.fg("dim", ` · ${stage} (Esc to cancel)`)}`,
+      `${theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m `)}${theme.fg("customMessageText", name)}${theme.fg("dim", ` · ${stage} (Esc to cancel)`)}`,
     ],
     theme,
   );
@@ -139,11 +146,12 @@ export function renderLoadedSkillBox(
     (contentW) => {
       if (!options.expanded) {
         return entries.map((e, idx) => {
-          const headPlain = `[skill] ${e.name}`;
+          const tag = e.kind === "source" ? "[source]" : "[skill]";
+          const headPlain = `${tag} ${e.name}`;
           const hintPlain = idx === 0 ? ` (${expandKey} to expand)` : "";
           const budget = contentW - visibleCellWidth(headPlain) - visibleCellWidth(hintPlain) - 1;
           const fitPath = e.filePath ? middleEllipsisPath(shortenHomePath(e.filePath), budget) : "";
-          const head = `${theme.fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ")}${theme.fg("customMessageText", e.name)}`;
+          const head = `${theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m `)}${theme.fg("customMessageText", e.name)}`;
           const loc = fitPath ? theme.fg("dim", ` ${fitPath}`) : "";
           const hint = hintPlain ? theme.fg("dim", hintPlain) : "";
           return `${head}${loc}${hint}`;
@@ -151,7 +159,8 @@ export function renderLoadedSkillBox(
       }
       const headerRows = entries.map((e) => {
         const target = shortenHomePath(e.filePath || e.name);
-        return `${theme.fg("toolTitle", theme.bold("read"))} ${theme.fg("accent", target)}`;
+        const verb = e.kind === "source" ? "index" : "read";
+        return `${theme.fg("toolTitle", theme.bold(verb))} ${theme.fg("accent", target)}`;
       });
       const rawText = typeof message.content === "string" ? message.content : "";
       const bodyRows = rawText

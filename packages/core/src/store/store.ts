@@ -21,6 +21,7 @@ export interface StorePaths {
   readonly manifestPath: string;
   readonly storeRoot: string;
   readonly byNameRoot: string;
+  readonly bySourceRoot: string;
   readonly reposRoot: string;
   readonly assetsRoot: string;
   readonly workRoot: string;
@@ -91,6 +92,7 @@ export function resolveStorePaths(overrides?: {
     manifestPath: nodePath.join(homeDir, "manifest.json"),
     storeRoot: nodePath.join(homeDir, "store"),
     byNameRoot: nodePath.join(homeDir, "by-name"),
+    bySourceRoot: nodePath.join(homeDir, "by-source"),
     reposRoot: nodePath.join(homeDir, "repos"),
     assetsRoot: nodePath.join(homeDir, "assets"),
     workRoot: nodePath.join(homeDir, "work"),
