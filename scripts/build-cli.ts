@@ -57,5 +57,10 @@ for (const doc of ["README.md", "README.zh-CN.md"]) {
 for (const doc of ["INSTALL.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md"]) {
   await copyFile(path.join(repoRoot, doc), path.join(cliDir, doc));
 }
+await mkdir(path.join(cliDir, "assets/ntn-skills"), { recursive: true });
+await copyFile(
+  path.join(repoRoot, "skills/ntn-skills/SKILL.md"),
+  path.join(cliDir, "assets/ntn-skills/SKILL.md"),
+);
 
 console.log("[build-cli] Built standalone Node/Bun ESM CLI at packages/cli/dist/bin.js");

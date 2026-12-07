@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "6b6414a0b328b5607a6be2ed9937afbba6d0f2e9",
+  "baseCommit": "20142d0710cc0fed0decec89b6297e5cae26e3ce",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -22,7 +22,7 @@
       "coveredFileDigests": {
         "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810",
         "packages/core/src/domain/policy.ts": "aa6539b40bb7323a61e2d6fa126b62a1d4e41351ec7f9e0f8398a4f55d9e4db0",
-        "packages/core/src/notion/notion-client.ts": "7e5116da2b3fe41e9e1fd49263099a7832abddd223537631c2311a9dea4c7c0b"
+        "packages/core/src/notion/notion-client.ts": "c0bcfc2cdc22f7764ef6b3dc43653ba3c81982f942af6b4a0c276fc2cf11da89"
       }
     },
     {
@@ -127,7 +127,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/edit/edit-engine.ts": "9e71e6bd2f2a3aebb06cac2879a0665bdffc59800d8e98c299c7e06b8344115a",
-        "packages/core/src/notion/notion-client.ts": "7e5116da2b3fe41e9e1fd49263099a7832abddd223537631c2311a9dea4c7c0b"
+        "packages/core/src/notion/notion-client.ts": "c0bcfc2cdc22f7764ef6b3dc43653ba3c81982f942af6b4a0c276fc2cf11da89"
       }
     },
     {

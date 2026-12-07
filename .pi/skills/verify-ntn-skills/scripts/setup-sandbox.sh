@@ -40,12 +40,49 @@ if [[ "$USE_TWIN" -eq 0 ]]; then
 fi
 
 API_BASE_EXPORT=""
+TWIN_PID=""
 if [[ "$USE_TWIN" -eq 1 ]]; then
   printf 'NOTION_TOKEN=ntn_wire_twin_token\n' > "$VERIFY_ROOT/config/credentials.env"
   chmod 600 "$VERIFY_ROOT/config/credentials.env"
   bun "$SCRIPT_DIR/wire-twin-server.ts" "$VERIFY_ROOT/twin.url" "$TEST_LIB_ID" </dev/null >/dev/null 2>&1 &
   TWIN_PID="$!"
   printf '%s\n' "$TWIN_PID" > "$VERIFY_ROOT/twin.pid"
+fi
+
+# Provision two real bare Git remotes (repo-a.git & repo-b.git) + working clones concurrently while Wire-Twin boots
+GIT_PIDS=()
+for pair in "repo-a.git:work-a" "repo-b.git:work-b"; do
+  (
+    bare_name="${pair%%:*}"
+    work_name="${pair##*:}"
+    bare_dir="$VERIFY_ROOT/remotes/$bare_name"
+    work_dir="$VERIFY_ROOT/$work_name"
+
+    git init --bare -q -b main "$bare_dir"
+    cat >> "$bare_dir/config" <<GCFG
+[uploadpack]
+	allowReachableSHA1InWant = true
+	allowAnySHA1InWant = true
+GCFG
+
+    git init -q -b main "$work_dir"
+    cat >> "$work_dir/.git/config" <<WCFG
+[user]
+	name = ntn-verify
+	email = verify@ntn-skills.local
+[remote "origin"]
+	url = file://$bare_dir
+	fetch = +refs/heads/*:refs/remotes/origin/*
+WCFG
+    printf '# %s\n' "$work_name" > "$work_dir/README.md"
+    git -C "$work_dir" add README.md
+    git -C "$work_dir" -c gc.auto=0 commit -q -m "chore: init $work_name"
+    git -C "$work_dir" -c gc.auto=0 push -q -u origin main
+  ) &
+  GIT_PIDS+=("$!")
+done
+
+if [[ "$USE_TWIN" -eq 1 ]]; then
   for _ in $(seq 1 50); do
     [[ -s "$VERIFY_ROOT/twin.url" ]] && break
     sleep 0.02
@@ -58,27 +95,6 @@ if [[ "$USE_TWIN" -eq 1 ]]; then
   TWIN_URL="$(tr -d '\r\n' < "$VERIFY_ROOT/twin.url")"
   API_BASE_EXPORT="export NTN_SKILLS_NOTION_API_BASE=\"$TWIN_URL\""
 fi
-
-# Provision two real bare Git remotes (repo-a.git & repo-b.git) + working clones (work-a & work-b)
-for pair in "repo-a.git:work-a" "repo-b.git:work-b"; do
-  bare_name="${pair%%:*}"
-  work_name="${pair##*:}"
-  bare_dir="$VERIFY_ROOT/remotes/$bare_name"
-  work_dir="$VERIFY_ROOT/$work_name"
-
-  git init --bare -b main "$bare_dir" >/dev/null
-  git -C "$bare_dir" config uploadpack.allowReachableSHA1InWant true
-  git -C "$bare_dir" config uploadpack.allowAnySHA1InWant true
-
-  git init -b main "$work_dir" >/dev/null
-  git -C "$work_dir" config user.name "ntn-verify"
-  git -C "$work_dir" config user.email "verify@ntn-skills.local"
-  git -C "$work_dir" remote add origin "file://$bare_dir"
-  printf '# %s\n' "$work_name" > "$work_dir/README.md"
-  git -C "$work_dir" add README.md
-  git -C "$work_dir" commit -m "chore: init $work_name" >/dev/null
-  git -C "$work_dir" push -u origin main >/dev/null 2>&1
-done
 
 cat > "$VERIFY_ROOT/env.sh" <<EOF
 export REPO_ROOT="$REPO_ROOT"
@@ -104,5 +120,9 @@ if [[ -s "$VERIFY_ROOT/config/credentials.env" ]]; then
     --export "$VERIFY_ROOT/export-copy:copy" \
     --json </dev/null > "$EVIDENCE_DIR/00-init.json"
 fi
+
+for gp in "${GIT_PIDS[@]}"; do
+  wait "$gp"
+done
 
 printf '%s\n' "$VERIFY_ROOT"
