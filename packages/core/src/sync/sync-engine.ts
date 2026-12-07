@@ -2857,7 +2857,6 @@ export function syncCommand(
               message: `Failed writing manifest.json: ${String(err)}`,
             }),
         });
-        yield* store.writeCatalog(nextCatalog);
         yield* Effect.tryPromise({
           try: () =>
             reconcileByNameDirectory({
@@ -2885,6 +2884,7 @@ export function syncCommand(
               message: `Failed reconciling by-source links: ${String(err)}`,
             }),
         });
+        yield* store.writeCatalog(nextCatalog);
       }
 
       // Publish (or plan in dryRun) each configured export target with per-entry conflict isolation and target-level fault isolation
@@ -3268,8 +3268,7 @@ export function loadSkillCommand(args: {
         .map((e) => hydrateCatalogEntrySource(e, sourcesRecord));
       if (args.skillId?.trim()) {
         const targetId = normalizeUuid(args.skillId.trim());
-        const byId = libHydrated.find((e) => normalizeUuid(e.skillId) === targetId);
-        if (byId) return byId;
+        return libHydrated.find((e) => normalizeUuid(e.skillId) === targetId);
       }
       const { scopedSource, skillName: targetName } = splitScopedSkillTarget(args.name);
       if (!targetName) return undefined;
@@ -3345,13 +3344,16 @@ export function loadSkillCommand(args: {
         catch: (e) => new StoreError({ path: mdPath, message: String(e) }),
       });
       const reqPaths: Record<string, string> = {};
+      const realDirByCid = new Map<string, string>([[entry.skillId, storeDir]]);
       for (const cid of closureIds) {
         if (cid === entry.skillId) continue;
         const ce = entryById.get(cid)!;
-        reqPaths[ce.name] = yield* Effect.tryPromise({
+        const realReqDir = yield* Effect.tryPromise({
           try: () => fsp.realpath(hotDirs.get(cid)!),
           catch: (e) => new StoreError({ message: String(e) }),
         });
+        realDirByCid.set(cid, realReqDir);
+        reqPaths[ce.name] = realReqDir;
       }
       yield* Effect.tryPromise(async () => {
         if (entry!.enabled) {
@@ -3366,7 +3368,7 @@ export function loadSkillCommand(args: {
         for (const cid of closureIds) {
           if (cid === entry!.skillId) continue;
           const reqCe = entryById.get(cid);
-          const reqDir = reqCe ? reqPaths[reqCe.name] : undefined;
+          const reqDir = realDirByCid.get(cid);
           if (reqCe && reqDir) {
             await upsertByNameSymlink(store.paths.byNameRoot, reqCe.name, reqDir);
             await upsertBySourceSymlink(
@@ -3505,7 +3507,9 @@ export function loadSkillCommand(args: {
             const matDir = matDirs.get(cid);
             if (sk?.enabled && matDir) {
               await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
-              const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+              const src = sk.originSourceId
+                ? (workingLib.sources[sk.originSourceId] ?? null)
+                : null;
               const srcSlug = src
                 ? resolveEntrySourceInfo(
                     {
@@ -3514,7 +3518,7 @@ export function loadSkillCommand(args: {
                       originSourceSlug: null,
                       originRepoUrl: src.repoUrl,
                     },
-                    sourcesById,
+                    workingLib.sources,
                   ).sourceSlug
                 : null;
               await upsertBySourceSymlink(store.paths.bySourceRoot, srcSlug, sk.name, matDir);
@@ -4153,8 +4157,18 @@ export function exportCommand(
       }
 
       const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
+      const hydratedAllEntriesById = new Map<string, CatalogEntry>();
+      for (const [id, ce] of entryCacheById) {
+        hydratedAllEntriesById.set(id, hydrateCatalogEntrySource(ce, sourcesById));
+      }
       const discoverableEntries = selection.discoverable
-        .map((s) => entryCacheById.get(s.id) ?? (isDryRun ? buildDryRunPlannedEntry(s) : undefined))
+        .map(
+          (s) =>
+            hydratedAllEntriesById.get(s.id) ??
+            (isDryRun
+              ? hydrateCatalogEntrySource(buildDryRunPlannedEntry(s), sourcesById)
+              : undefined),
+        )
         .filter((e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()));
 
       let routerEntry: CatalogEntry | null = null;
@@ -4170,7 +4184,7 @@ export function exportCommand(
         const synth = synthesizeSkillCatalogPackage({
           routerName,
           discoverableEntries,
-          allEntriesById: entryCacheById,
+          allEntriesById: hydratedAllEntriesById,
           byNameRoot: store.paths.byNameRoot,
           bySourceRoot: store.paths.bySourceRoot,
           cliCommand,

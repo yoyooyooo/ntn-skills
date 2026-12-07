@@ -5,7 +5,7 @@ import { Effect } from "effect";
 import {
   type AuthError,
   ConfigError,
-  type ConflictError,
+  ConflictError,
   type NotFoundError,
   type NotionApiError,
   StoreError,
@@ -63,6 +63,47 @@ const INTERNAL_PACK_EXCLUDED_FILES = new Set([
 const FIXED_ARCHIVE_EPOCH_SEC = Math.floor(Date.UTC(2026, 0, 1, 0, 0, 0) / 1000);
 const FIXED_DOS_TIME = 0;
 const FIXED_DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1;
+
+let crc32LookupTable: Uint32Array | null = null;
+function computeCrc32(bytes: Uint8Array): number {
+  const nativeCrc = (zlib as { readonly crc32?: (data: Uint8Array) => number }).crc32;
+  if (typeof nativeCrc === "function") {
+    return nativeCrc(bytes) >>> 0;
+  }
+  if (!crc32LookupTable) {
+    const table = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) {
+        c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+      }
+      table[i] = c >>> 0;
+    }
+    crc32LookupTable = table;
+  }
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.byteLength; i++) {
+    crc = crc32LookupTable[(crc ^ bytes[i]!) & 0xff]! ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function toSafeArchiveFolderSlug(rawName: string, fallbackSeed: string): string {
+  const normalized = normalizeSkillSlug(rawName);
+  if (normalized) return normalized;
+  const cleaned = Array.from(rawName.trim())
+    .map((ch) => {
+      const code = ch.charCodeAt(0);
+      return code <= 0x1f || code === 0x7f || ch === "/" || ch === "\\" || ch === ":" ? "-" : ch;
+    })
+    .join("")
+    .replace(/-+/g, "-")
+    .replace(/^\.+$/, "");
+  if (cleaned && cleaned !== "." && cleaned !== "..") {
+    return cleaned;
+  }
+  return `skill-${sha256Hex(fallbackSeed || rawName).slice(0, 8)}`;
+}
 
 export async function resolveSkillLocalPaths(
   storePaths: StorePaths,
@@ -189,7 +230,7 @@ export function buildZipArchive(entries: ReadonlyArray<ArchiveFileEntry>): Buffe
   for (const entry of entries) {
     const nameBuf = Buffer.from(entry.archivePath, "utf8");
     const rawBuf = Buffer.from(entry.bytes);
-    const crc = zlib.crc32(rawBuf) >>> 0;
+    const crc = computeCrc32(rawBuf);
     const deflated =
       rawBuf.byteLength > 0 ? zlib.deflateRawSync(rawBuf, { level: 9 }) : Buffer.alloc(0);
     const useDeflate = rawBuf.byteLength > 0 && deflated.byteLength < rawBuf.byteLength;
@@ -400,9 +441,10 @@ export function packSkillCommand(
       ...(options.libraryId ? { libraryId: options.libraryId } : {}),
     });
 
-    const rootSlug = normalizeSkillSlug(loaded.entry.name) || loaded.entry.name.trim();
+    const rootSlug = toSafeArchiveFolderSlug(loaded.entry.name, loaded.entry.skillId);
     const reqEntries = Object.entries(loaded.requiresPaths).map(([reqName, reqStoreDir]) => ({
-      slug: normalizeSkillSlug(reqName) || reqName.trim(),
+      name: reqName,
+      slug: toSafeArchiveFolderSlug(reqName, `${reqName}:${reqStoreDir}`),
       storeDir: reqStoreDir,
     }));
     reqEntries.sort((a, b) => a.slug.localeCompare(b.slug));
@@ -437,10 +479,17 @@ export function packSkillCommand(
         allArchiveEntries.push(...rootFiles);
 
         if (includeReqs) {
-          const seenSlugs = new Set<string>([rootSlug]);
+          const seenSlugDirs = new Map<string, string>([[rootSlug, loaded.storeDir]]);
           for (const req of reqEntries) {
-            if (seenSlugs.has(req.slug)) continue;
-            seenSlugs.add(req.slug);
+            const existingDir = seenSlugDirs.get(req.slug);
+            if (existingDir) {
+              if (existingDir === req.storeDir) continue;
+              throw new ConflictError({
+                kind: "duplicate_name",
+                message: `Archive folder collision on '${req.slug}' while packing '${loaded.entry.name}' (dependency '${req.name}' maps to the same archive directory as another bundled skill).`,
+              });
+            }
+            seenSlugDirs.set(req.slug, req.storeDir);
             bundledSkills.push(req.slug);
             const reqFiles = await collectSkillArchiveEntries({
               storeDir: req.storeDir,
@@ -473,10 +522,12 @@ export function packSkillCommand(
         };
       },
       catch: (err) =>
-        new StoreError({
-          path: dest.archivePath,
-          message: `Failed writing skill archive to '${dest.archivePath}': ${String(err)}`,
-        }),
+        err instanceof ConflictError
+          ? err
+          : new StoreError({
+              path: dest.archivePath,
+              message: `Failed writing skill archive to '${dest.archivePath}': ${String(err)}`,
+            }),
     });
   });
 }

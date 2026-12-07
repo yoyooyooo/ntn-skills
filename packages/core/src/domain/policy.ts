@@ -147,15 +147,15 @@ export function buildDisambiguatedSourceSlugMap(
     byBase.set(base, bucket);
   }
 
-  const taken = new Set<string>();
+  const taken = new Set<string>(["native"]);
   for (const [base, bucket] of byBase) {
-    if (bucket.length === 1) {
+    if (bucket.length === 1 && !taken.has(base)) {
       out.set(bucket[0]!.id, base);
       taken.add(base);
     }
   }
   for (const [base, bucket] of byBase) {
-    if (bucket.length <= 1) continue;
+    if (bucket.length === 1 && out.has(bucket[0]!.id)) continue;
     const ownerCandidates = bucket.map((src) => {
       const owner = extractRepoOwnerSlug(src.repoUrl);
       return owner && owner !== base ? `${owner}-${base}` : null;
@@ -165,13 +165,20 @@ export function buildDisambiguatedSourceSlugMap(
       if (c) candidateCounts.set(c, (candidateCounts.get(c) ?? 0) + 1);
     }
     bucket.forEach((src, idx) => {
+      const cleanId = normalizeUuid(src.id).replace(/-/g, "");
       const ownerCand = ownerCandidates[idx];
-      let chosen =
-        ownerCand && candidateCounts.get(ownerCand) === 1 && !taken.has(ownerCand)
-          ? ownerCand
-          : `${base}-${normalizeUuid(src.id).slice(0, 6)}`;
-      if (taken.has(chosen)) {
-        chosen = `${base}-${normalizeUuid(src.id).slice(0, 8)}`;
+      const fallbacks = [
+        ownerCand && candidateCounts.get(ownerCand) === 1 ? ownerCand : null,
+        `${base}-${cleanId.slice(0, 6)}`,
+        `${base}-${cleanId.slice(0, 8)}`,
+        `${base}-${cleanId.slice(0, 12)}`,
+        `${base}-${idx + 1}`,
+      ];
+      let chosen = fallbacks.find((c): c is string => Boolean(c) && !taken.has(c!));
+      if (!chosen) {
+        let n = 2;
+        while (taken.has(`${base}-${n}`)) n++;
+        chosen = `${base}-${n}`;
       }
       taken.add(chosen);
       out.set(src.id, chosen);
@@ -194,9 +201,16 @@ export function disambiguateCatalogEntriesSourceSlugs(
   if (hasAuthoritativeSources) {
     return hydrated;
   }
+  const sourceIdsPerStoredSlug = new Map<string, Set<string>>();
   const synthSources = new Map<string, SourceRecord>();
   for (const e of hydrated) {
     if (!e.originSourceId) continue;
+    const storedSlug = e.originSourceSlug?.trim();
+    if (storedSlug) {
+      const ids = sourceIdsPerStoredSlug.get(storedSlug) ?? new Set<string>();
+      ids.add(e.originSourceId);
+      sourceIdsPerStoredSlug.set(storedSlug, ids);
+    }
     if (!synthSources.has(e.originSourceId)) {
       synthSources.set(e.originSourceId, {
         id: e.originSourceId,
@@ -215,6 +229,14 @@ export function disambiguateCatalogEntriesSourceSlugs(
   const slugMap = buildDisambiguatedSourceSlugMap(synthSources);
   return hydrated.map((e) => {
     if (!e.originSourceId) return e;
+    const storedSlug = e.originSourceSlug?.trim();
+    if (
+      storedSlug &&
+      storedSlug !== "native" &&
+      (sourceIdsPerStoredSlug.get(storedSlug)?.size ?? 0) <= 1
+    ) {
+      return e;
+    }
     const disambiguated = slugMap.get(e.originSourceId);
     if (!disambiguated || disambiguated === e.originSourceSlug) return e;
     return { ...e, originSourceSlug: disambiguated };
@@ -308,7 +330,12 @@ export function matchesSourceFilter(
     const repoCmp = normalizeRepoComparable(entry.originRepoUrl);
     const qCmp = normalizeRepoComparable(q);
     if (repoCmp.full && qCmp.full && repoCmp.full === qCmp.full) return true;
-    if (repoCmp.ownerRepo && (repoCmp.ownerRepo === q || repoCmp.ownerRepo === qCmp.ownerRepo)) {
+    const qHasExplicitHost = /^[a-z][a-z0-9+.-]*:\/\//i.test(q) || /^git@[^:/\s]+:/i.test(q);
+    if (
+      !qHasExplicitHost &&
+      repoCmp.ownerRepo &&
+      (repoCmp.ownerRepo === q || repoCmp.ownerRepo === qCmp.ownerRepo)
+    ) {
       return true;
     }
   }
@@ -1245,8 +1272,9 @@ export function synthesizeSkillCatalogPackage(args: {
   const cliCmd = args.cliCommand?.trim() || "ntn-skills";
   const sorted = [...args.discoverableEntries].sort((a, b) => a.name.localeCompare(b.name));
 
-  const formatEntryBullet = (e: CatalogEntry): string => {
+  const formatEntryBullet = (e: CatalogEntry, sourceSlug?: string): string => {
     const slug = normalizeSkillSlug(e.name) || e.name;
+    const loadTarget = sourceSlug ? `${sourceSlug}/${slug}` : slug;
     const reqNames = e.requiresIds
       .map((id) => {
         const n = args.allEntriesById.get(id)?.name;
@@ -1256,7 +1284,7 @@ export function synthesizeSkillCatalogPackage(args: {
     const desc = summarizeCatalogDescription(e.description, 140);
     const reqSuffix = reqNames.length > 0 ? ` *(requires: ${reqNames.join(", ")})*` : "";
     const unmaterializedSuffix = !e.materializedPath
-      ? ` *(load via \`${cliCmd} load "${slug}" --path-only </dev/null\`)*`
+      ? ` *(load via \`${cliCmd} load "${loadTarget}" --path-only </dev/null\`)*`
       : "";
     return `- **${slug}**: ${desc}${reqSuffix}${unmaterializedSuffix}`;
   };
@@ -1316,7 +1344,7 @@ export function synthesizeSkillCatalogPackage(args: {
       `# ${gk} (${items.length})`,
       sceneLoadLine,
       "",
-      ...items.map(formatEntryBullet),
+      ...items.map((e) => formatEntryBullet(e)),
       "",
     ].join("\n");
     files.push({
@@ -1342,7 +1370,7 @@ export function synthesizeSkillCatalogPackage(args: {
       `# ${group.sourceName} (${group.items.length})`,
       srcLoadLine,
       "",
-      ...group.items.map(formatEntryBullet),
+      ...group.items.map((e) => formatEntryBullet(e, sk)),
       "",
     ].join("\n");
     files.push({
@@ -1558,7 +1586,7 @@ export function formatLoadedSourceBlock(args: {
   });
   return [
     `<skill-source name="${args.sourceSlug}" title="${args.sourceName.replace(/"/g, "'")}" skills="${sorted.length}"${pathAttr}${repoAttr}>`,
-    `Repository skill index for '${args.sourceName}' (${sorted.length} skill${sorted.length === 1 ? "" : "s"}). Call \`skill_load("<skill-name>")\` (or \`skill_load("${args.sourceSlug}/<skill-name>")\`) to load only the specific member skill(s) needed for this task:`,
+    `Repository skill index for '${args.sourceName}' (${sorted.length} skill${sorted.length === 1 ? "" : "s"}). Call \`skill_load("${args.sourceSlug}/<skill-name>")\` to load only the specific member skill(s) needed for this task:`,
     "",
     ...bullets,
     "</skill-source>",

@@ -526,6 +526,13 @@ const infoCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
+      if (cfg.path && cfg.noMaterialize) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine --path with --no-materialize.",
+          }),
+        );
+      }
       const lib = Option.getOrUndefined(cfg.library);
       const store = yield* StorePort;
       const { scopedSource, skillName: skillPart } = splitScopedSkillTarget(cfg.name);
@@ -535,7 +542,7 @@ const infoCmd = Command.make(
         ...(scopedSrc ? { source: scopedSrc } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      const foundExact =
+      let foundExact =
         items.find(
           (i) =>
             i.name.toLowerCase() === skillPart.toLowerCase() &&
@@ -546,6 +553,13 @@ const infoCmd = Command.make(
             normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
             (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
         );
+      if (!foundExact && cfg.path) {
+        const coldLoaded = yield* loadSkillCommand({
+          name: cfg.name,
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        foundExact = coldLoaded.entry;
+      }
       if (!foundExact) {
         yield* Console.error(`Skill '${cfg.name}' not found in local catalog.`);
         process.exitCode = 1;
