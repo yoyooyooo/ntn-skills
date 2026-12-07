@@ -86,6 +86,17 @@ export {
   syncCommand,
 } from "./sync/sync-engine.ts";
 export {
+  type PackArchiveFormat,
+  type PackSkillOptions,
+  type PackSkillResult,
+  type SkillLocalPaths,
+  buildTarGzArchive,
+  buildZipArchive,
+  packSkillCommand,
+  resolveSkillLocalPaths,
+  sanitizePackedSkillMarkdown,
+} from "./sync/pack.ts";
+export {
   type DiffReport,
   type LocalWorkDiffItem,
   type PushReport,

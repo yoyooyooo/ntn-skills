@@ -1,0 +1,473 @@
+import * as fsp from "node:fs/promises";
+import * as nodePath from "node:path";
+import * as zlib from "node:zlib";
+import { Effect } from "effect";
+import {
+  type AuthError,
+  ConfigError,
+  type ConflictError,
+  type NotFoundError,
+  type NotionApiError,
+  StoreError,
+  type UpstreamError,
+} from "../domain/errors.ts";
+import type { CatalogEntry } from "../domain/models.ts";
+import { normalizeSkillSlug, resolveEntrySourceInfo, sha256Hex } from "../domain/policy.ts";
+import type { NotionPort } from "../notion/notion-client.ts";
+import { type StorePaths, type StorePort, resolveHomePath } from "../store/store.ts";
+import type { UpstreamPort } from "../upstream/upstream.ts";
+import { loadSkillCommand } from "./sync-engine.ts";
+
+export type PackArchiveFormat = "zip" | "tar.gz";
+
+export interface SkillLocalPaths {
+  readonly storePath: string | null;
+  readonly byNamePath: string | null;
+  readonly bySourcePath: string | null;
+}
+
+export interface PackSkillOptions {
+  readonly name: string;
+  readonly outPath?: string;
+  readonly format?: PackArchiveFormat;
+  readonly includeRequires?: boolean;
+  readonly refresh?: boolean;
+  readonly libraryId?: string;
+}
+
+export interface PackSkillResult {
+  readonly skillName: string;
+  readonly skillSlug: string;
+  readonly effectiveRev: string;
+  readonly format: PackArchiveFormat;
+  readonly archivePath: string;
+  readonly fileCount: number;
+  readonly byteSize: number;
+  readonly sha256: string;
+  readonly bundledSkills: ReadonlyArray<string>;
+}
+
+interface ArchiveFileEntry {
+  readonly archivePath: string;
+  readonly bytes: Uint8Array;
+  readonly executable: boolean;
+}
+
+const INTERNAL_PACK_EXCLUDED_FILES = new Set([
+  ".ntn-manifest.json",
+  ".ntn-skill.json",
+  ".ntn-managed-copy.json",
+  ".DS_Store",
+]);
+
+const FIXED_ARCHIVE_EPOCH_SEC = Math.floor(Date.UTC(2026, 0, 1, 0, 0, 0) / 1000);
+const FIXED_DOS_TIME = 0;
+const FIXED_DOS_DATE = ((2026 - 1980) << 9) | (1 << 5) | 1;
+
+export async function resolveSkillLocalPaths(
+  storePaths: StorePaths,
+  entry: CatalogEntry,
+): Promise<SkillLocalPaths> {
+  const storePath = entry.materializedPath ?? null;
+  if (!storePath) {
+    return { storePath: null, byNamePath: null, bySourcePath: null };
+  }
+  const slug = normalizeSkillSlug(entry.name) || entry.name.trim();
+  const srcInfo = resolveEntrySourceInfo(entry);
+  const candidateByName = nodePath.join(storePaths.byNameRoot, slug);
+  const byNameExists = await fsp
+    .lstat(candidateByName)
+    .then(() => true)
+    .catch(() => false);
+
+  let bySourcePath: string | null = null;
+  if (srcInfo.sourceSlug) {
+    const candidateBySource = nodePath.join(storePaths.bySourceRoot, srcInfo.sourceSlug, slug);
+    const bySourceExists = await fsp
+      .lstat(candidateBySource)
+      .then(() => true)
+      .catch(() => false);
+    if (bySourceExists) {
+      bySourcePath = candidateBySource;
+    }
+  }
+
+  return {
+    storePath,
+    byNamePath: byNameExists ? candidateByName : null,
+    bySourcePath,
+  };
+}
+
+/**
+ * Strips machine-local `Requires: foo=/Users/...` hints injected into `store/` SKILL.md
+ * so shared archives never leak local filesystem paths. When `portableRequires` is provided
+ * (`--with-requires`), rewrites them to portable relative sibling paths (`../<slug>`).
+ */
+export function sanitizePackedSkillMarkdown(
+  markdown: string,
+  portableRequireSlugs?: ReadonlyArray<string>,
+): string {
+  const normalized = markdown.replace(/\r\n/g, "\n");
+  const match = normalized.match(
+    /^(---\n[\s\S]*?\n---\n)(?:\nRequires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)?([\s\S]*)$/,
+  );
+  if (!match) return normalized;
+  const frontmatter = match[1]!;
+  const rest = match[2]!;
+  if (portableRequireSlugs && portableRequireSlugs.length > 0) {
+    const sorted = [...new Set(portableRequireSlugs)].sort((a, b) => a.localeCompare(b));
+    const relPairs = sorted.map((slug) => `${slug}=../${slug}`).join(", ");
+    return `${frontmatter}\nRequires: ${relPairs}\n${rest}`;
+  }
+  return `${frontmatter}${rest}`;
+}
+
+async function collectSkillArchiveEntries(args: {
+  readonly storeDir: string;
+  readonly topFolderSlug: string;
+  readonly portableRequireSlugs?: ReadonlyArray<string>;
+}): Promise<ReadonlyArray<ArchiveFileEntry>> {
+  const rawEntries: ArchiveFileEntry[] = [];
+
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    const dirents = await fsp.readdir(absDir, { withFileTypes: true });
+    dirents.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of dirents) {
+      if (INTERNAL_PACK_EXCLUDED_FILES.has(d.name) || d.name.startsWith(".ntn-")) continue;
+      const absPath = nodePath.join(absDir, d.name);
+      const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      const lst = await fsp.lstat(absPath);
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        await walk(absPath, relPath);
+        continue;
+      }
+      if (!lst.isFile()) continue;
+      let bytes: Uint8Array = await fsp.readFile(absPath);
+      if (relPath === "SKILL.md") {
+        const cleaned = sanitizePackedSkillMarkdown(
+          new TextDecoder().decode(bytes),
+          args.portableRequireSlugs,
+        );
+        bytes = new TextEncoder().encode(cleaned);
+      }
+      const executable = (lst.mode & 0o111) !== 0 || relPath.toLowerCase().endsWith(".sh");
+      rawEntries.push({
+        archivePath: `${args.topFolderSlug}/${relPath}`,
+        bytes,
+        executable,
+      });
+    }
+  };
+
+  await walk(args.storeDir, "");
+  rawEntries.sort((a, b) => {
+    const aIsMain = a.archivePath === `${args.topFolderSlug}/SKILL.md`;
+    const bIsMain = b.archivePath === `${args.topFolderSlug}/SKILL.md`;
+    if (aIsMain && !bIsMain) return -1;
+    if (!aIsMain && bIsMain) return 1;
+    return a.archivePath.localeCompare(b.archivePath);
+  });
+  return rawEntries;
+}
+
+export function buildZipArchive(entries: ReadonlyArray<ArchiveFileEntry>): Buffer {
+  const localChunks: Buffer[] = [];
+  const centralChunks: Buffer[] = [];
+  let localOffset = 0;
+
+  for (const entry of entries) {
+    const nameBuf = Buffer.from(entry.archivePath, "utf8");
+    const rawBuf = Buffer.from(entry.bytes);
+    const crc = zlib.crc32(rawBuf) >>> 0;
+    const deflated =
+      rawBuf.byteLength > 0 ? zlib.deflateRawSync(rawBuf, { level: 9 }) : Buffer.alloc(0);
+    const useDeflate = rawBuf.byteLength > 0 && deflated.byteLength < rawBuf.byteLength;
+    const method = useDeflate ? 8 : 0;
+    const payload = useDeflate ? deflated : rawBuf;
+
+    const localHeader = Buffer.alloc(30 + nameBuf.byteLength);
+    localHeader.writeUInt32LE(0x04034b50, 0);
+    localHeader.writeUInt16LE(20, 4);
+    localHeader.writeUInt16LE(0x0800, 6);
+    localHeader.writeUInt16LE(method, 8);
+    localHeader.writeUInt16LE(FIXED_DOS_TIME, 10);
+    localHeader.writeUInt16LE(FIXED_DOS_DATE, 12);
+    localHeader.writeUInt32LE(crc, 14);
+    localHeader.writeUInt32LE(payload.byteLength, 18);
+    localHeader.writeUInt32LE(rawBuf.byteLength, 22);
+    localHeader.writeUInt16LE(nameBuf.byteLength, 26);
+    localHeader.writeUInt16LE(0, 28);
+    nameBuf.copy(localHeader, 30);
+
+    const unixMode = entry.executable ? 0o100755 : 0o100644;
+    const extAttr = ((unixMode & 0xffff) << 16) >>> 0;
+    const centralHeader = Buffer.alloc(46 + nameBuf.byteLength);
+    centralHeader.writeUInt32LE(0x02014b50, 0);
+    centralHeader.writeUInt16LE(0x0314, 4);
+    centralHeader.writeUInt16LE(20, 6);
+    centralHeader.writeUInt16LE(0x0800, 8);
+    centralHeader.writeUInt16LE(method, 10);
+    centralHeader.writeUInt16LE(FIXED_DOS_TIME, 12);
+    centralHeader.writeUInt16LE(FIXED_DOS_DATE, 14);
+    centralHeader.writeUInt32LE(crc, 16);
+    centralHeader.writeUInt32LE(payload.byteLength, 20);
+    centralHeader.writeUInt32LE(rawBuf.byteLength, 24);
+    centralHeader.writeUInt16LE(nameBuf.byteLength, 28);
+    centralHeader.writeUInt16LE(0, 30);
+    centralHeader.writeUInt16LE(0, 32);
+    centralHeader.writeUInt16LE(0, 34);
+    centralHeader.writeUInt16LE(0, 36);
+    centralHeader.writeUInt32LE(extAttr, 38);
+    centralHeader.writeUInt32LE(localOffset, 42);
+    nameBuf.copy(centralHeader, 46);
+
+    localChunks.push(localHeader, payload);
+    centralChunks.push(centralHeader);
+    localOffset += localHeader.byteLength + payload.byteLength;
+  }
+
+  const centralBuf = Buffer.concat(centralChunks);
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(0, 4);
+  eocd.writeUInt16LE(0, 6);
+  eocd.writeUInt16LE(entries.length, 8);
+  eocd.writeUInt16LE(entries.length, 10);
+  eocd.writeUInt32LE(centralBuf.byteLength, 12);
+  eocd.writeUInt32LE(localOffset, 16);
+  eocd.writeUInt16LE(0, 20);
+
+  return Buffer.concat([...localChunks, centralBuf, eocd]);
+}
+
+function writeTarOctal(buf: Buffer, offset: number, width: number, value: number): void {
+  const oct = Math.max(0, Math.floor(value))
+    .toString(8)
+    .padStart(width - 1, "0");
+  buf.write(oct.slice(-(width - 1)), offset, width - 1, "ascii");
+  buf[offset + width - 1] = 0;
+}
+
+function makeUstarHeader(args: {
+  readonly name: string;
+  readonly mode: number;
+  readonly size: number;
+  readonly typeflag: string;
+}): Buffer {
+  const header = Buffer.alloc(512, 0);
+  const asciiName = args.name.replace(/[^\x20-\x7e]/g, "_");
+  Buffer.from(asciiName, "ascii").subarray(0, 100).copy(header, 0);
+  writeTarOctal(header, 100, 8, args.mode);
+  writeTarOctal(header, 108, 8, 0);
+  writeTarOctal(header, 116, 8, 0);
+  writeTarOctal(header, 124, 12, args.size);
+  writeTarOctal(header, 136, 12, FIXED_ARCHIVE_EPOCH_SEC);
+  header.fill(0x20, 148, 156);
+  header[156] = args.typeflag.charCodeAt(0);
+  header.write("ustar\0", 257, 6, "ascii");
+  header.write("00", 263, 2, "ascii");
+
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += header[i]!;
+  const chk = sum.toString(8).padStart(6, "0");
+  header.write(chk, 148, 6, "ascii");
+  header[154] = 0;
+  header[155] = 0x20;
+  return header;
+}
+
+function makePaxPathRecord(archivePath: string): Buffer {
+  const suffix = ` path=${archivePath}\n`;
+  const suffixLen = Buffer.byteLength(suffix, "utf8");
+  let totalLen = suffixLen + String(suffixLen).length;
+  while (String(totalLen).length + suffixLen !== totalLen) {
+    totalLen = suffixLen + String(totalLen).length;
+  }
+  return Buffer.from(`${totalLen}${suffix}`, "utf8");
+}
+
+export function buildTarGzArchive(entries: ReadonlyArray<ArchiveFileEntry>): Buffer {
+  const blocks: Buffer[] = [];
+  for (const entry of entries) {
+    const pathBytes = Buffer.from(entry.archivePath, "utf8");
+    const hasNonAscii = /[^\x20-\x7e]/.test(entry.archivePath);
+    if (pathBytes.byteLength > 99 || hasNonAscii) {
+      const paxPayload = makePaxPathRecord(entry.archivePath);
+      blocks.push(
+        makeUstarHeader({
+          name: `PaxHeader/${nodePath.posix.basename(entry.archivePath).slice(0, 64)}`,
+          mode: 0o644,
+          size: paxPayload.byteLength,
+          typeflag: "x",
+        }),
+      );
+      blocks.push(paxPayload);
+      const paxRem = paxPayload.byteLength % 512;
+      if (paxRem !== 0) blocks.push(Buffer.alloc(512 - paxRem, 0));
+    }
+
+    const rawBuf = Buffer.from(entry.bytes);
+    blocks.push(
+      makeUstarHeader({
+        name: entry.archivePath,
+        mode: entry.executable ? 0o755 : 0o644,
+        size: rawBuf.byteLength,
+        typeflag: "0",
+      }),
+    );
+    if (rawBuf.byteLength > 0) {
+      blocks.push(rawBuf);
+      const rem = rawBuf.byteLength % 512;
+      if (rem !== 0) blocks.push(Buffer.alloc(512 - rem, 0));
+    }
+  }
+  blocks.push(Buffer.alloc(1024, 0));
+  return zlib.gzipSync(Buffer.concat(blocks), { level: 9 });
+}
+
+function resolvePackDestination(args: {
+  readonly rootSlug: string;
+  readonly rawOutPath?: string;
+  readonly explicitFormat?: PackArchiveFormat;
+  readonly outIsExistingDir: boolean;
+}): { readonly format: PackArchiveFormat; readonly archivePath: string } {
+  const raw = args.rawOutPath?.trim();
+  let inferredFormat: PackArchiveFormat = args.explicitFormat ?? "zip";
+  if (!args.explicitFormat && raw) {
+    const lower = raw.toLowerCase();
+    if (lower.endsWith(".tar.gz") || lower.endsWith(".tgz")) {
+      inferredFormat = "tar.gz";
+    } else if (lower.endsWith(".zip")) {
+      inferredFormat = "zip";
+    }
+  }
+  const ext = inferredFormat === "tar.gz" ? "tar.gz" : "zip";
+  if (!raw) {
+    return {
+      format: inferredFormat,
+      archivePath: nodePath.resolve(process.cwd(), `${args.rootSlug}.${ext}`),
+    };
+  }
+  const resolved = resolveHomePath(raw);
+  const endsWithSep = raw.endsWith("/") || raw.endsWith(nodePath.sep);
+  if (args.outIsExistingDir || endsWithSep) {
+    return {
+      format: inferredFormat,
+      archivePath: nodePath.join(resolved, `${args.rootSlug}.${ext}`),
+    };
+  }
+  return {
+    format: inferredFormat,
+    archivePath: resolved,
+  };
+}
+
+export function packSkillCommand(
+  options: PackSkillOptions,
+): Effect.Effect<
+  PackSkillResult,
+  | AuthError
+  | ConfigError
+  | ConflictError
+  | NotFoundError
+  | NotionApiError
+  | UpstreamError
+  | StoreError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    const trimmedName = options.name.trim();
+    if (!trimmedName) {
+      return yield* Effect.fail(
+        new ConfigError({ message: "Skill name is required for 'ntn-skills pack <name>'." }),
+      );
+    }
+
+    const loaded = yield* loadSkillCommand({
+      name: trimmedName,
+      ...(options.refresh ? { refresh: true } : {}),
+      ...(options.libraryId ? { libraryId: options.libraryId } : {}),
+    });
+
+    const rootSlug = normalizeSkillSlug(loaded.entry.name) || loaded.entry.name.trim();
+    const reqEntries = Object.entries(loaded.requiresPaths).map(([reqName, reqStoreDir]) => ({
+      slug: normalizeSkillSlug(reqName) || reqName.trim(),
+      storeDir: reqStoreDir,
+    }));
+    reqEntries.sort((a, b) => a.slug.localeCompare(b.slug));
+
+    const includeReqs = Boolean(options.includeRequires && reqEntries.length > 0);
+    const portableReqSlugs = includeReqs ? reqEntries.map((r) => r.slug) : undefined;
+
+    const outIsExistingDir = options.outPath?.trim()
+      ? yield* Effect.promise(() =>
+          fsp
+            .stat(resolveHomePath(options.outPath!.trim()))
+            .then((st) => st.isDirectory())
+            .catch(() => false),
+        )
+      : false;
+    const dest = resolvePackDestination({
+      rootSlug,
+      ...(options.outPath ? { rawOutPath: options.outPath } : {}),
+      ...(options.format ? { explicitFormat: options.format } : {}),
+      outIsExistingDir,
+    });
+
+    return yield* Effect.tryPromise({
+      try: async () => {
+        const allArchiveEntries: ArchiveFileEntry[] = [];
+        const bundledSkills: string[] = [rootSlug];
+        const rootFiles = await collectSkillArchiveEntries({
+          storeDir: loaded.storeDir,
+          topFolderSlug: rootSlug,
+          ...(portableReqSlugs ? { portableRequireSlugs: portableReqSlugs } : {}),
+        });
+        allArchiveEntries.push(...rootFiles);
+
+        if (includeReqs) {
+          const seenSlugs = new Set<string>([rootSlug]);
+          for (const req of reqEntries) {
+            if (seenSlugs.has(req.slug)) continue;
+            seenSlugs.add(req.slug);
+            bundledSkills.push(req.slug);
+            const reqFiles = await collectSkillArchiveEntries({
+              storeDir: req.storeDir,
+              topFolderSlug: req.slug,
+            });
+            allArchiveEntries.push(...reqFiles);
+          }
+        }
+
+        const archiveBuf =
+          dest.format === "tar.gz"
+            ? buildTarGzArchive(allArchiveEntries)
+            : buildZipArchive(allArchiveEntries);
+
+        await fsp.mkdir(nodePath.dirname(dest.archivePath), { recursive: true });
+        const tmpPath = `${dest.archivePath}.tmp-${process.pid}-${Date.now()}`;
+        await fsp.writeFile(tmpPath, archiveBuf);
+        await fsp.rename(tmpPath, dest.archivePath);
+
+        return {
+          skillName: loaded.entry.name,
+          skillSlug: rootSlug,
+          effectiveRev: loaded.entry.effectiveRev,
+          format: dest.format,
+          archivePath: dest.archivePath,
+          fileCount: allArchiveEntries.length,
+          byteSize: archiveBuf.byteLength,
+          sha256: sha256Hex(archiveBuf),
+          bundledSkills,
+        };
+      },
+      catch: (err) =>
+        new StoreError({
+          path: dest.archivePath,
+          message: `Failed writing skill archive to '${dest.archivePath}': ${String(err)}`,
+        }),
+    });
+  });
+}
