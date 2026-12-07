@@ -139,6 +139,7 @@ export async function installBundledSkill(args: {
   const linkPath = nodePath.join(destRoot, BUNDLED_SKILL_NAME);
   const lst = await fsp.lstat(linkPath).catch(() => null);
   const bundledDir = await ensureBundledStoreDir(args.storeRoot, payload);
+  let existingRemoved = false;
 
   if (lst) {
     if (lst.isSymbolicLink()) {
@@ -153,6 +154,7 @@ export async function installBundledSkill(args: {
           });
         }
         await moveToSystemTrash(linkPath);
+        existingRemoved = true;
       } else {
         const isBundled =
           resolved.includes(`${nodePath.sep}_bundled${nodePath.sep}`) ||
@@ -166,7 +168,7 @@ export async function installBundledSkill(args: {
             sha256: payload.sha256,
           };
         }
-        if (resolved === bundledDir) {
+        if ((args.mode ?? "symlink") === "symlink" && resolved === bundledDir) {
           return {
             name: BUNDLED_SKILL_NAME,
             status: "up_to_date",
@@ -192,6 +194,7 @@ export async function installBundledSkill(args: {
           };
         }
         await moveToSystemTrash(linkPath);
+        existingRemoved = true;
       } else if (marker && !args.force) {
         return {
           name: BUNDLED_SKILL_NAME,
@@ -207,6 +210,7 @@ export async function installBundledSkill(args: {
         });
       } else {
         await moveToSystemTrash(linkPath);
+        existingRemoved = true;
       }
     } else if (!args.force) {
       throw new ConflictError({
@@ -215,11 +219,12 @@ export async function installBundledSkill(args: {
       });
     } else {
       await moveToSystemTrash(linkPath);
+      existingRemoved = true;
     }
   }
 
   if ((args.mode ?? "symlink") === "copy") {
-    if (lst?.isSymbolicLink()) {
+    if (!existingRemoved && lst?.isSymbolicLink()) {
       await moveToSystemTrash(linkPath);
     }
     const stageCopy = nodePath.join(
@@ -291,6 +296,18 @@ export async function uninstallBundledSkill(args: {
       `${realStoreRoot}${nodePath.sep}`,
     ];
     if (storePrefixes.some((p) => resolved.startsWith(p))) {
+      return { name: BUNDLED_SKILL_NAME, status: "managed_by_library", linkPath };
+    }
+  } else if (lst.isDirectory()) {
+    const marker = await fsp
+      .readFile(nodePath.join(linkPath, ".ntn-managed-copy.json"), "utf8")
+      .then((raw) => JSON.parse(raw) as { skillId?: string; bundled?: boolean })
+      .catch(() => null);
+    if (marker) {
+      if (marker.skillId === BUNDLED_SKILL_NAME && marker.bundled === true) {
+        await moveToSystemTrash(linkPath);
+        return { name: BUNDLED_SKILL_NAME, status: "removed", linkPath };
+      }
       return { name: BUNDLED_SKILL_NAME, status: "managed_by_library", linkPath };
     }
   }

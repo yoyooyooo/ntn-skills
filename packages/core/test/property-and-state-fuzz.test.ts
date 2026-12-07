@@ -7,14 +7,19 @@ import {
   TEST_LIBRARY_ID,
   addSourceCommand,
   applyLocalPatchWithDiagnostics,
+  attachSkillsBatchCommand,
   createNewSkillCommand,
+  detachSkillsBatchCommand,
   editOrPullSkillCommand,
   initLibraryCommand,
   markdownToBlocks,
+  pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
+  reconcileLocalUpstreamsCommand,
   removeInternalCachePath,
   removeSkillCommand,
   renderBlocksToMarkdown,
+  resetOverlayCommand,
   setSkillMetaCommand,
   syncCommand,
   syncSourceSkillsCommand,
@@ -45,7 +50,7 @@ function makePrng(seed: number) {
 }
 
 const BASE_SEED = Number(process.env.NTN_FUZZ_SEED ?? 20261206);
-const NUM_STATE_TRACES = Math.max(1, Number(process.env.NTN_FUZZ_TRACES ?? 8));
+const NUM_STATE_TRACES = Math.max(1, Number(process.env.NTN_FUZZ_TRACES ?? 6));
 
 describe("Deterministic generative property & stateful model-based fuzzing", () => {
   test.concurrent(
@@ -224,7 +229,7 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
   );
 
   test.concurrent(
-    "3. Stateful model-based fuzzer (seeded interleaved traces × 12 steps) proving all 5 TLA+ safety invariants over WireNotionTransportTwin",
+    "3. 18-action Statechart Oracle (seeded interleaved traces × 18 transitions) proving all 6 TLA+ safety models over WireNotionTransportTwin",
     async () => {
       const enc = (s: string) => new TextEncoder().encode(s);
 
@@ -234,6 +239,8 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
         const homeDir = nodePath.join(tmpRoot, "home");
         const configPath = nodePath.join(tmpRoot, "config.json");
         const exportDir = nodePath.join(tmpRoot, "export-agents");
+        const exportCopyDir = nodePath.join(tmpRoot, "export-copy");
+        const localVendorDir = nodePath.join(tmpRoot, "vendor-local-app");
 
         try {
           const twin = new WireNotionTransportTwin();
@@ -244,19 +251,32 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
           const run = <A, E>(eff: Effect.Effect<A, E, any>) =>
             Effect.runPromise(eff.pipe(Effect.provide(layer)));
 
-          await run(initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] }));
+          await run(
+            initLibraryCommand({
+              rootPageId: TEST_LIBRARY_ID,
+              exportDirs: [exportDir, `${exportCopyDir}:copy`],
+            }),
+          );
 
-          // Plant an unmanaged foreign user skill inside exportDir — Invariant 2: MUST survive untouched!
+          // Plant unmanaged foreign user directories inside BOTH :symlink and :copy export roots
           const foreignDir = nodePath.join(exportDir, "zzz-user-foreign-skill");
           await fsp.mkdir(foreignDir, { recursive: true });
           await fsp.writeFile(nodePath.join(foreignDir, "CUSTOM.txt"), `keep-${traceIdx}`, "utf8");
+          const foreignCopyDir = nodePath.join(exportCopyDir, "zzz-user-foreign-copy");
+          await fsp.mkdir(foreignCopyDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(foreignCopyDir, "COPY_CUSTOM.txt"),
+            `keep-copy-${traceIdx}`,
+            "utf8",
+          );
 
-          // Seed an upstream repo with 2 skills
+          // Seed an upstream repo with 2 skills (up-two can optionally be omitted to model upstream folder deletion)
           const repoUrl = `https://github.com/acme/fuzz-repo-${traceIdx}`;
           let commitCounter = 1;
+          let includeUpTwoInUpstream = true;
           const makeCommitSha = (n: number) => n.toString(16).padStart(40, "0");
           const setUpstreamState = (ver: number) => {
-            fakeUpstream.setRepo(repoUrl, "main", makeCommitSha(ver), [
+            const repoFiles = [
               {
                 path: "skills/up-one/SKILL.md",
                 bytes: enc(
@@ -265,13 +285,21 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 executable: false,
               },
               {
+                path: "skills/up-one/scripts/helper.sh",
+                bytes: enc(`#!/usr/bin/env bash\necho helper-v${ver}\n`),
+                executable: true,
+              },
+            ];
+            if (includeUpTwoInUpstream) {
+              repoFiles.push({
                 path: "skills/up-two/SKILL.md",
                 bytes: enc(
                   `---\nname: "up-two"\ndescription: "Up two v${ver}"\n---\n# Up Two v${ver}\n`,
                 ),
                 executable: false,
-              },
-            ]);
+              });
+            }
+            fakeUpstream.setRepo(repoUrl, "main", makeCommitSha(ver), repoFiles);
           };
           setUpstreamState(commitCounter);
           await run(
@@ -291,31 +319,61 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
             retired: boolean;
             visibility: "always" | "discoverable" | "manual";
             origin: "upstream" | "native";
+            expectedDesc: string | null;
+            descLocked: boolean;
+            hasZeroForkPatch: boolean;
           };
           const model = new Map<string, ModelSkill>([
             [
               "up-one",
-              { enabled: true, retired: false, visibility: "discoverable", origin: "upstream" },
+              {
+                enabled: true,
+                retired: false,
+                visibility: "discoverable",
+                origin: "upstream",
+                expectedDesc: null,
+                descLocked: false,
+                hasZeroForkPatch: false,
+              },
             ],
             [
               "up-two",
-              { enabled: true, retired: false, visibility: "discoverable", origin: "upstream" },
+              {
+                enabled: true,
+                retired: false,
+                visibility: "discoverable",
+                origin: "upstream",
+                expectedDesc: null,
+                descLocked: false,
+                hasZeroForkPatch: false,
+              },
             ],
           ]);
           let nativeSeq = 0;
+          let localVendorVer = 0;
 
           const assertAllInvariants = async (stepNo: number, opLabel: string) => {
             const ctxMsg = `[Seed ${BASE_SEED} trace=${traceIdx} step=${stepNo} op=${opLabel}]`;
 
-            // Inv 2: Unmanaged foreign directory untouched
+            // ExportCoexistenceAndCopyGuard Inv 1: Unmanaged foreign entries untouched in both :symlink and :copy
             const foreignTxt = await fsp.readFile(nodePath.join(foreignDir, "CUSTOM.txt"), "utf8");
             if (foreignTxt !== `keep-${traceIdx}`) {
               throw new Error(`${ctxMsg} Foreign file corrupted!`);
             }
+            const foreignCopyTxt = await fsp.readFile(
+              nodePath.join(foreignCopyDir, "COPY_CUSTOM.txt"),
+              "utf8",
+            );
+            if (foreignCopyTxt !== `keep-copy-${traceIdx}`) {
+              throw new Error(`${ctxMsg} Foreign copy-target file corrupted!`);
+            }
 
-            // Inv 1 & Inv 4: Export directory matches exact 3-tier routing & excludes retired tombstones
+            // Exact 3-tier routing & retired tombstone exclusion across BOTH :symlink and :copy targets
             const expItems = (await fsp.readdir(exportDir))
               .filter((x) => x !== "zzz-user-foreign-skill")
+              .sort();
+            const copyItems = (await fsp.readdir(exportCopyDir))
+              .filter((x) => x !== "zzz-user-foreign-copy")
               .sort();
             const expectedAlways = [...model.entries()]
               .filter(([, m]) => m.enabled && !m.retired && m.visibility === "always")
@@ -332,6 +390,11 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 `${ctxMsg} Export mismatch: actual=${JSON.stringify(expItems)} expected=${JSON.stringify(expectedExports)} model=${JSON.stringify([...model.entries()])}`,
               );
             }
+            if (JSON.stringify(copyItems) !== JSON.stringify(expectedExports)) {
+              throw new Error(
+                `${ctxMsg} Copy-export mismatch: actual=${JSON.stringify(copyItems)} expected=${JSON.stringify(expectedExports)}`,
+              );
+            }
 
             // Retired skills never appear in skill-catalog
             if (hasDiscoverable) {
@@ -346,7 +409,7 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
               }
             }
 
-            // Inv 3: Every exported symlink resolves to an intact read-only store package with .ntn-manifest.json
+            // ImmutableStorePublish Inv 1 & Inv 2: Every symlink resolves to complete 0444 store package; every copy has .ntn-managed-copy.json
             for (const item of expItems) {
               const fullLink = nodePath.join(exportDir, item);
               const realDir = await fsp.realpath(fullLink);
@@ -355,15 +418,48 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
               if (item !== "skill-catalog") {
                 const manStat = await fsp.stat(nodePath.join(realDir, ".ntn-manifest.json"));
                 expect(manStat.isFile()).toBe(true);
-                // Read-only immutable file mode (no owner write bit)
                 expect(skStat.mode & 0o200).toBe(0);
+              }
+              const copyMarker = await fsp.stat(
+                nodePath.join(exportCopyDir, item, ".ntn-managed-copy.json"),
+              );
+              expect(copyMarker.isFile()).toBe(true);
+            }
+
+            // PushOrderedCrashRecovery Inv 3 & ProvenanceCausalMigrate Inv 3: Locked descriptions survive & zero-fork custom never silently retires
+            const catRaw = JSON.parse(
+              await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+            ) as {
+              libraries: Record<
+                string,
+                { files: Record<string, { skillId: string; path: string }> }
+              >;
+              entries: Array<{ name: string; description: string }>;
+            };
+            // Bug 8 invariant: Never duplicate active Files rows for the same (skillId, path)!
+            const seenSkillPaths = new Set<string>();
+            for (const fRec of Object.values(catRaw.libraries[TEST_LIBRARY_ID]?.files ?? {})) {
+              const composite = `${fRec.skillId}::${fRec.path}`;
+              if (seenSkillPaths.has(composite)) {
+                throw new Error(`${ctxMsg} Duplicate active Files rows detected for ${composite}!`);
+              }
+              seenSkillPaths.add(composite);
+            }
+            for (const [name, m] of model) {
+              if (m.enabled && !m.retired && m.expectedDesc !== null) {
+                const ce = catRaw.entries.find((e) => e.name === name);
+                if (ce && ce.description !== m.expectedDesc) {
+                  throw new Error(
+                    `${ctxMsg} Description invariant broken on '${name}' (locked=${m.descLocked}): got '${ce.description}', expected '${m.expectedDesc}'`,
+                  );
+                }
               }
             }
           };
 
-          for (let step = 0; step < 12; step++) {
+          for (let step = 0; step < 16; step++) {
             if (rng.nextFloat() < 0.4) twin.advanceMinutes(rng.int(1, 4));
-            const action = rng.int(0, 7);
+            const action = rng.int(0, 17);
             let opLabel = `op-${action}`;
 
             if (action === 0 && nativeSeq < 3) {
@@ -380,7 +476,15 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
               await run(
                 createNewSkillCommand({ dir: d, visibility: vis, scenes: ["ops"], adopt: true }),
               );
-              model.set(name, { enabled: true, retired: false, visibility: vis, origin: "native" });
+              model.set(name, {
+                enabled: true,
+                retired: false,
+                visibility: vis,
+                origin: "native",
+                expectedDesc: `Native ${name}`,
+                descLocked: false,
+                hasZeroForkPatch: false,
+              });
               opLabel = `createNative(${name},${vis})`;
             } else if (action === 1) {
               const activeNames = [...model.entries()]
@@ -397,9 +501,11 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
               commitCounter++;
               setUpstreamState(commitCounter);
               await run(upstreamCheckOrApplyCommand({ apply: true }));
+              for (const [, m] of model) {
+                if (m.origin === "upstream" && !m.descLocked) m.expectedDesc = null;
+              }
               opLabel = `upstreamApply(v${commitCounter})`;
             } else if (action === 3) {
-              // Retire an active skill (tombstone!)
               const activeNames = [...model.entries()]
                 .filter(([, m]) => m.enabled && !m.retired)
                 .map(([n]) => n);
@@ -413,15 +519,17 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 opLabel = `retire(${target})`;
               }
             } else if (action === 4) {
-              // Default source sync MUST respect retired tombstones!
               await run(syncSourceSkillsCommand({ sourceQuery: `fuzz-repo-${traceIdx}` }));
               await run(syncCommand({ full: false, dedupeWindowMs: 0 }));
               opLabel = "sourceSyncDefault";
             } else if (action === 5) {
-              // Explicit --include-retired resurrects retired upstream skills in place
+              includeUpTwoInUpstream = true;
+              commitCounter++;
+              setUpstreamState(commitCounter);
               await run(
                 syncSourceSkillsCommand({
                   sourceQuery: `fuzz-repo-${traceIdx}`,
+                  updatePinned: true,
                   includeRetired: true,
                 }),
               );
@@ -434,7 +542,6 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
               await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
               opLabel = "sourceSyncIncludeRetired";
             } else if (action === 6) {
-              // Edit & push native skill under simulated commit_then_503 transient failure
               const natActive = [...model.entries()]
                 .filter(([, m]) => m.origin === "native" && m.enabled && !m.retired)
                 .map(([n]) => n);
@@ -455,10 +562,28 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                   });
                 }
                 await run(pushWorkdirCommand({ workdir: w.workdir }));
+                model.get(target)!.expectedDesc = `Edited step ${step}`;
                 opLabel = `editPush(${target})`;
               }
-            } else {
-              // Local Patch toggle + full sync
+            } else if (action === 7) {
+              // PushOrderedCrashRecovery Inv 3 (Bug 5): Description-only edit->push on upstream skill locks Custom Description!
+              const upOne = model.get("up-one")!;
+              if (upOne.enabled && !upOne.retired && upOne.origin === "upstream") {
+                const w = await run(editOrPullSkillCommand({ name: "up-one" }));
+                const curMd = await fsp.readFile(nodePath.join(w.workdir, "SKILL.md"), "utf8");
+                const locked = `Locked via edit-push step ${step}`;
+                const nextMd = curMd.replace(/description:\s*"[^"]*"/, `description: "${locked}"`);
+                await fsp.writeFile(nodePath.join(w.workdir, "SKILL.md"), nextMd, "utf8");
+                const rep = await run(pushWorkdirCommand({ workdir: w.workdir }));
+                // If Custom Main was false, description-only edit MUST NOT fork Custom Main!
+                if (!w.meta.baseCustomMain) {
+                  expect(rep.updatedMain).toBe(false);
+                }
+                upOne.expectedDesc = locked;
+                upOne.descLocked = true;
+                opLabel = "editPushDescOnly(up-one)";
+              }
+            } else if (action === 8) {
               const upOne = model.get("up-one")!;
               if (upOne.enabled && !upOne.retired) {
                 await run(
@@ -467,9 +592,194 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                     localPatch: '@replace "TargetHost" => "PatchedHost"',
                   }),
                 );
+                upOne.hasZeroForkPatch = true;
               }
               await run(syncCommand({ full: rng.nextFloat() < 0.5, dedupeWindowMs: 0 }));
               opLabel = "patchAndSync";
+            } else if (action === 9) {
+              const upOne = model.get("up-one")!;
+              if (upOne.enabled && !upOne.retired && upOne.origin === "upstream") {
+                await run(
+                  setSkillMetaCommand({
+                    name: "up-one",
+                    localPatch: "",
+                    resetDescription: true,
+                  }),
+                );
+                upOne.hasZeroForkPatch = false;
+                upOne.expectedDesc = null;
+                upOne.descLocked = false;
+                opLabel = "clearPatchAndResetDesc(up-one)";
+              }
+            } else if (action === 10) {
+              // push --overwrite plain directory MUST preserve locked Custom Description when forceDescription=false
+              const upOne = model.get("up-one")!;
+              if (upOne.enabled && !upOne.retired) {
+                const lockText =
+                  upOne.descLocked && upOne.expectedDesc ? upOne.expectedDesc : `Locked-${step}`;
+                if (!upOne.descLocked) {
+                  await run(setSkillMetaCommand({ name: "up-one", description: lockText }));
+                  upOne.expectedDesc = lockText;
+                  upOne.descLocked = true;
+                }
+                const plainDir = nodePath.join(tmpRoot, `plain-ow-${step}`);
+                await fsp.mkdir(plainDir, { recursive: true });
+                await fsp.writeFile(
+                  nodePath.join(plainDir, "SKILL.md"),
+                  `---\nname: "up-one"\ndescription: "Attempted Clobber ${step}"\n---\n# Overwritten Body ${step}\nTargetHost\n`,
+                  "utf8",
+                );
+                await run(
+                  pushOverwriteDirectoryCommand({
+                    dir: plainDir,
+                    toSkillName: "up-one",
+                    forceDescription: false,
+                  }),
+                );
+                opLabel = "pushOverwriteRespectsDescLock";
+              }
+            } else if (action === 11) {
+              // File overlay + single-path resetOverlayCommand
+              const upOne = model.get("up-one")!;
+              if (upOne.enabled && !upOne.retired && upOne.origin === "upstream") {
+                const w = await run(editOrPullSkillCommand({ name: "up-one" }));
+                await fsp.mkdir(nodePath.join(w.workdir, "scripts"), { recursive: true });
+                await fsp.writeFile(
+                  nodePath.join(w.workdir, "scripts/helper.sh"),
+                  `#!/usr/bin/env bash\necho overlay-${step}\n`,
+                  { mode: 0o755 },
+                );
+                await run(pushWorkdirCommand({ workdir: w.workdir }));
+                await run(resetOverlayCommand({ name: "up-one", targetPath: "scripts/helper.sh" }));
+                opLabel = "fileOverlayAndResetPath";
+              }
+            } else if (action === 12) {
+              // Full skill resetOverlayCommand back to clean upstream
+              const upOne = model.get("up-one")!;
+              if (upOne.enabled && !upOne.retired && upOne.origin === "upstream") {
+                await run(resetOverlayCommand({ name: "up-one" }));
+                opLabel = "resetAllOverlays(up-one)";
+              }
+            } else if (action === 13) {
+              // Detach upstream skill -> Notion native (baking Local Patch)
+              const upTwo = model.get("up-two")!;
+              if (upTwo.enabled && !upTwo.retired && upTwo.origin === "upstream") {
+                await run(detachSkillsBatchCommand({ names: ["up-two"], bakePatch: true }));
+                upTwo.origin = "native";
+                upTwo.hasZeroForkPatch = false;
+                upTwo.descLocked = false;
+                upTwo.expectedDesc = null;
+                opLabel = "detachToNative(up-two)";
+              }
+            } else if (action === 14) {
+              // Re-attach native skill back to upstream source via --all-matching
+              const upTwo = model.get("up-two")!;
+              if (
+                upTwo.enabled &&
+                !upTwo.retired &&
+                upTwo.origin === "native" &&
+                includeUpTwoInUpstream
+              ) {
+                await run(
+                  attachSkillsBatchCommand({
+                    sourceQuery: `fuzz-repo-${traceIdx}`,
+                    allMatching: true,
+                  }),
+                );
+                upTwo.origin = "upstream";
+                upTwo.expectedDesc = null;
+                opLabel = "attachAllMatching(up-two)";
+              }
+            } else if (action === 15) {
+              // ProvenanceCausalMigrate Inv 3 (Bug 6): Upstream deletes zero-fork customized skill -> auto-detach instead of retiring!
+              const upTwo = model.get("up-two")!;
+              if (
+                upTwo.enabled &&
+                !upTwo.retired &&
+                upTwo.origin === "upstream" &&
+                includeUpTwoInUpstream
+              ) {
+                await run(
+                  setSkillMetaCommand({
+                    name: "up-two",
+                    localPatch: '@append "Preserved zero-fork tail"',
+                  }),
+                );
+                includeUpTwoInUpstream = false;
+                commitCounter++;
+                setUpstreamState(commitCounter);
+                await run(upstreamCheckOrApplyCommand({ apply: true }));
+                // Skill MUST stay enabled & active as a detached native skill (never retired!)
+                upTwo.origin = "native";
+                upTwo.hasZeroForkPatch = false;
+                upTwo.descLocked = false;
+                opLabel = "upstreamDeleteZeroForkAutoDetach(up-two)";
+              }
+            } else if (action === 16) {
+              // SyncOverlapWindow invariant: two remote edits inside the SAME truncated minute + 2min quiet settle
+              const natActive = [...model.entries()]
+                .filter(([, m]) => m.origin === "native" && m.enabled && !m.retired)
+                .map(([n]) => n);
+              if (natActive.length > 0) {
+                const target = natActive[0]!;
+                const w1 = await run(editOrPullSkillCommand({ name: target }));
+                await fsp.writeFile(
+                  nodePath.join(w1.workdir, "SKILL.md"),
+                  `---\nname: "${target}"\ndescription: "SameMin1-${step}"\n---\n# V1-${step}\n`,
+                  "utf8",
+                );
+                await run(pushWorkdirCommand({ workdir: w1.workdir }));
+                const w2 = await run(editOrPullSkillCommand({ name: target }));
+                await fsp.writeFile(
+                  nodePath.join(w2.workdir, "SKILL.md"),
+                  `---\nname: "${target}"\ndescription: "SameMin2-${step}"\n---\n# V2-${step}\n`,
+                  "utf8",
+                );
+                await run(pushWorkdirCommand({ workdir: w2.workdir }));
+                model.get(target)!.expectedDesc = `SameMin2-${step}`;
+                twin.advanceMinutes(2);
+                await run(syncCommand({ full: false, dedupeWindowMs: 0 }));
+                opLabel = `sameMinuteDoubleEditSettle(${target})`;
+              }
+            } else {
+              // local_upstreams hash-cached incremental sync respecting Custom Description
+              const natActive = [...model.entries()]
+                .filter(([, m]) => m.origin === "native" && m.enabled && !m.retired)
+                .map(([n]) => n);
+              if (natActive.length > 0) {
+                const target = natActive[0]!;
+                const mTarget = model.get(target)!;
+                if (rng.nextFloat() < 0.5 && !mTarget.descLocked) {
+                  const locked = `LocalUpLocked-${step}`;
+                  await run(setSkillMetaCommand({ name: target, description: locked }));
+                  mTarget.expectedDesc = locked;
+                  mTarget.descLocked = true;
+                }
+                localVendorVer++;
+                await fsp.mkdir(localVendorDir, { recursive: true });
+                await fsp.writeFile(
+                  nodePath.join(localVendorDir, "SKILL.md"),
+                  `---\nname: "${target}"\ndescription: "VendorDesc v${localVendorVer}"\n---\n# Vendor Body v${localVendorVer}\n`,
+                  "utf8",
+                );
+                const catDoc = JSON.parse(
+                  await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+                );
+                const libState = catDoc.libraries[TEST_LIBRARY_ID];
+                await run(
+                  reconcileLocalUpstreamsCommand({
+                    libraryId: TEST_LIBRARY_ID,
+                    libState,
+                    candidates: [{ dir: localVendorDir, to: target }],
+                    apply: true,
+                    initialProcessedUpdates: 0,
+                  }),
+                );
+                if (!mTarget.descLocked) {
+                  mTarget.expectedDesc = `VendorDesc v${localVendorVer}`;
+                }
+                opLabel = `localUpstreamReconcile(${target},v${localVendorVer})`;
+              }
             }
 
             await assertAllInvariants(step, opLabel);

@@ -123,6 +123,7 @@ export function reconcileLocalUpstreamsCommand(args: {
     const out: UpstreamSourceCheckItem[] = [];
 
     for (const lu of args.candidates) {
+      if (lu.enabled === false) continue;
       const absDir = resolveHomePath(lu.dir);
       const fallbackLabel = `local:${lu.to?.trim() || nodePath.basename(absDir)}`;
       const iterNowMs = yield* Clock.currentTimeMillis;

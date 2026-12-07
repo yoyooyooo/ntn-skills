@@ -4,6 +4,7 @@ Covers creating a Notion-native draft (`Origin = null`), iterating via `edit -> 
 
 ## Sub-features
 
+- `ntn-skills init --root <page-id> [--export <dir[:copy]>]` (bootstrapped idempotently by `setup-sandbox.sh`)
 - `ntn-skills new <dir> [--always|--discoverable] [--no-adopt]` (including supporting scripts & sensitive-file blocking)
 - `ntn-skills edit <name>` -> `diff --remote` -> `push`
 - `ntn-skills migrate <name...> --to-repo <work-a> --source <src> --push` (`graduate` transition & `roundtrip` transition)

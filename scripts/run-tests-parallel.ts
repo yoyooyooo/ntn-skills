@@ -16,15 +16,24 @@ const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArr
       "packages/core/test/test-clock-semantics.test.ts",
       "packages/cli/test/mcp-server.test.ts",
       "packages/cli/test/bundled-skill.test.ts",
+      "packages/cli/test/release-semver-state.test.ts",
     ],
   },
   {
-    name: "wire-fuzz-and-hosts",
+    name: "statechart-oracle-fuzz",
+    files: [
+      "packages/core/test/property-and-state-fuzz.test.ts",
+      "packages/core/test/export-edge-and-bundled.test.ts",
+      "packages/pi-extension/test/pi-extension.test.ts",
+    ],
+  },
+  {
+    name: "wire-upstream-and-schedule",
     files: [
       "packages/core/test/wire-notion-and-upstream.test.ts",
-      "packages/core/test/property-and-state-fuzz.test.ts",
+      "packages/core/test/upstream-git-waterfall.test.ts",
       "packages/core/test/schedule-and-upstream.test.ts",
-      "packages/pi-extension/test/pi-extension.test.ts",
+      "packages/core/test/scheduler-and-release-sync.test.ts",
     ],
   },
   {

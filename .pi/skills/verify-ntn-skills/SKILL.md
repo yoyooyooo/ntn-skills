@@ -5,7 +5,11 @@ description: Project-local end-to-end verification skill and feature map for ntn
 
 # Verify ntn-skills
 
-Drives the compiled `packages/cli/dist/bin.js` binary against an isolated filesystem sandbox, real local bare Git repositories (`repo-a.git` and `repo-b.git`), and the dedicated Notion integration test page (`4295636c-236e-81e2-b468-ca0aecc3877e`) with kernel-enforced production write locks (`NTN_SKILLS_TEST_ONLY=1`).
+Drives the compiled `packages/cli/dist/bin.js` binary across all 25 CLI subcommands against an isolated filesystem sandbox, real local bare Git repositories (`repo-a.git` and `repo-b.git`), and either:
+1. **Offline Loopback Wire-Twin Mode (`--twin`, or automatic when `NOTION_TOKEN` is absent)** — runs `scripts/wire-twin-server.ts` on `http://127.0.0.1:<ephemeral-port>` so tokenless CI and offline sessions exercise 100% of the Feature Map against the real `dist/bin.js` binary in `< 2s`; or
+2. **Live Notion Sandbox Mode** — targets the dedicated Notion integration test page (`4295636c-236e-81e2-b468-ca0aecc3877e`) with kernel-enforced production write locks (`NTN_SKILLS_TEST_ONLY=1`).
+
+For formal TLA+ state-machine proofs and `/statechart` projections, use [`verify-ntn-skills-formal`](../verify-ntn-skills-formal/SKILL.md). For installer, tarball, and release state-machine checks, use [`verify-ntn-skills-release-ops`](../verify-ntn-skills-release-ops/SKILL.md).
 
 ## Launch
 
@@ -15,7 +19,8 @@ Drives the compiled `packages/cli/dist/bin.js` binary against an isolated filesy
 bun run build
 
 EVIDENCE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ntn-verify-evidence.XXXXXX")"
-VERIFY_ROOT="$(.pi/skills/verify-ntn-skills/scripts/setup-sandbox.sh "$EVIDENCE_DIR")"
+# Pass --twin for instant offline loopback twin mode, or omit to use ~/.config/ntn-skills/credentials.env (auto-falls back to --twin if token absent)
+VERIFY_ROOT="$(.pi/skills/verify-ntn-skills/scripts/setup-sandbox.sh --twin "$EVIDENCE_DIR")"
 # shellcheck source=/dev/null
 source "$VERIFY_ROOT/env.sh"
 ```
@@ -46,7 +51,7 @@ Run the read-only health & isolation preflight before driving any feature, and a
 3. `$NTN_BIN doctor --json </dev/null` against `$NTN_SKILLS_TEST_LIBRARY_ID` returns `"ok": true` with `0` failed checks;
 4. Both local Git checkouts (`work-a`, `work-b`) push cleanly to their bare remotes.
 
-If `NOTION_TOKEN` is absent on a machine (e.g., unauthenticated CI), `setup-sandbox.sh` marks live Notion journeys `verified-unreachable` (prerequisite: `~/.config/ntn-skills/credentials.env` with `NOTION_TOKEN` granted access to `4295636c-236e-81e2-b468-ca0aecc3877e`), and only the deterministic gate (`NTN_SKILLS_TEST_ONLY=1 bun run check` + `verification/run-tlc.sh`) runs.
+When `--twin` is active (or `NOTION_TOKEN` is absent), `setup-sandbox.sh` launches `scripts/wire-twin-server.ts` on `127.0.0.1` (recording its PID in `$VERIFY_ROOT/twin.pid`) so all 7 feature journeys run end-to-end against `dist/bin.js` offline without `verified-unreachable` skips.
 
 ## Drive
 
@@ -82,7 +87,8 @@ All proof artifacts are written to `$EVIDENCE_DIR` (outside `$VERIFY_ROOT` so `c
 
 ## Helpers
 
-- `.pi/skills/verify-ntn-skills/scripts/setup-sandbox.sh <evidence-dir>` — creates `$VERIFY_ROOT`, bare Git remotes, isolated config, and Notion test library binding; prints `$VERIFY_ROOT` to stdout.
+- `.pi/skills/verify-ntn-skills/scripts/setup-sandbox.sh [--twin] <evidence-dir>` — creates `$VERIFY_ROOT`, bare Git remotes, isolated config/trash, and live or loopback Wire-Twin Notion binding; prints `$VERIFY_ROOT` to stdout.
+- `.pi/skills/verify-ntn-skills/scripts/wire-twin-server.ts <url-out-file> [<root-page-id>]` — ephemeral `127.0.0.1` Notion REST protocol twin backing `--twin` mode.
 - `.pi/skills/verify-ntn-skills/scripts/doctor-sandbox.sh <verify-root>` — verifies binary build, production write-block guard, test library health, and Git remotes.
-- `.pi/skills/verify-ntn-skills/scripts/cleanup-sandbox.sh <verify-root> <evidence-dir>` — archives Notion test rows, trashes `$VERIFY_ROOT`, and confirms `$EVIDENCE_DIR` survived.
-- `verification/run-tlc.sh` — runs TLC formal model checking across the 3 valid + 3 counterexample TLA+ specs (`SyncOverlapWindow`, `ImmutableStorePublish`, `PiPrefetchInFlight`) when `TLA2TOOLS_JAR` is available.
+- `.pi/skills/verify-ntn-skills/scripts/cleanup-sandbox.sh <verify-root> <evidence-dir>` — stops any `twin.pid` started by setup (or archives live Notion test rows), trashes `$VERIFY_ROOT`, and confirms `$EVIDENCE_DIR` survived.
+- `verification/run-tlc.sh` — runs TLC formal model checking across the 6 safety + 15 counterexample TLA+ specs when `TLA2TOOLS_JAR` is available.

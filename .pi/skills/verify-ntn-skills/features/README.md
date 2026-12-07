@@ -6,8 +6,10 @@ Maintained feature map for `.pi/skills/verify-ntn-skills/SKILL.md` (compatible w
 
 | Feature | File | Primary Surfaces |
 | :--- | :--- | :--- |
-| **1. Incubate, Graduate & Roundtrip** | [`01-incubate-and-graduate.md`](01-incubate-and-graduate.md) | `new`, `edit/diff/push`, `migrate` (`graduate`), `attach --all-matching` |
+| **1. Incubate, Graduate & Roundtrip** | [`01-incubate-and-graduate.md`](01-incubate-and-graduate.md) | `init`, `new`, `edit/diff/push`, `migrate` (`graduate`), `attach --all-matching` |
 | **2. Cross-Repo Migrate & Detach** | [`02-cross-repo-migrate-and-detach.md`](02-cross-repo-migrate-and-detach.md) | `migrate --from-repo --to-repo --push`, `detach --rm-from-repo --push`, `upstream apply` |
 | **3. Zero-Fork Customization & Validation** | [`03-zero-fork-customization.md`](03-zero-fork-customization.md) | `set --description`, `set --patch`, `push --overwrite`, `doctor` (`local_patches`) |
 | **4. Local App Upstreams & Multi-Profile Exports** | [`04-local-upstreams-and-exports.md`](04-local-upstreams-and-exports.md) | `config.local_upstreams`, `upstream check/apply`, `export` (`:symlink` & `:copy`) |
-| **5. Host Consumption & Formal Invariants** | [`05-host-consumption-and-formal-gates.md`](05-host-consumption-and-formal-gates.md) | `mcp` stdio server, `skill-catalog` 2-hop read, Pi extension, TLA+ `verification/` |
+| **5. Host Consumption & Formal Invariants** | [`05-host-consumption-and-formal-gates.md`](05-host-consumption-and-formal-gates.md) | `find`, `load`, `mcp` stdio server, `skill-catalog` 2-hop read, Pi extension |
+| **6. Workspace Hygiene, Sources & Recovery** | [`06-workspace-hygiene-and-recovery.md`](06-workspace-hygiene-and-recovery.md) | `work list/clean`, `abort`, `pull --clean`, `reset-overlay`, `source list/add/set/sync`, `rm`, `status`, `telemetry` |
+| **7. Unattended Schedule & Bundled Guide** | [`07-unattended-schedule-and-skill-guide.md`](07-unattended-schedule-and-skill-guide.md) | `schedule install/status/run/uninstall/export`, `skill --path/--install/--uninstall` |

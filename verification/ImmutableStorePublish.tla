@@ -1,5 +1,5 @@
 ---- MODULE ImmutableStorePublish ----
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals
 
 CONSTANTS
   MaxRev,               \* e.g. 4
@@ -88,8 +88,14 @@ AgeRevisionPast14Days(r) ==
   /\ UNCHANGED <<nextRev, stagingState, storeState, publishedOrder, exportTarget, tmpSymlink>>
 
 \* Retention GC: prune r only if >14 days old, NOT in top KeepRecentCount newest revisions, and NOT active export!
+CountPublishedFrom(r, S) ==
+  LET count[i \in 1..(MaxRev + 1)] ==
+        IF i > MaxRev THEN 0
+        ELSE (IF i >= r /\ i \in S THEN 1 ELSE 0) + count[i + 1]
+  IN count[1]
+
 IsWithinNewestK(r, S) ==
-  Cardinality({x \in S : x >= r}) <= KeepRecentCount
+  CountPublishedFrom(r, S) <= KeepRecentCount
 
 PruneRevision(r) ==
   /\ r \in oldRevs
@@ -99,6 +105,10 @@ PruneRevision(r) ==
   /\ oldRevs' = oldRevs \ {r}
   /\ storeState' = [storeState EXCEPT ![r] = "absent"]
   /\ UNCHANGED <<nextRev, stagingState, exportTarget, tmpSymlink>>
+
+StutterAtEnd ==
+  /\ nextRev > MaxRev
+  /\ UNCHANGED vars
 
 Next ==
   \/ BeginMaterialize
@@ -110,14 +120,14 @@ Next ==
        \/ AgeRevisionPast14Days(r)
        \/ PruneRevision(r)
   \/ CommitExportRename
+  \/ StutterAtEnd
 
-\* Invariant 1: No published store entry or active export is ever half-written ("partial")
+\* Invariant 1: No published store entry is ever half-written ("partial")
 InvNoTornPackage ==
-  /\ \A r \in publishedOrder : storeState[r] = "complete"
-  /\ (exportTarget # 0 => storeState[exportTarget] = "complete")
+  \A r \in publishedOrder : storeState[r] = "complete"
 
-\* Invariant 2: Active export symlink NEVER dangles due to concurrent GC
+\* Invariant 2: Active export symlink NEVER dangles or points to a non-complete package due to concurrent GC
 InvNoDanglingExport ==
-  exportTarget # 0 => exportTarget \in publishedOrder
+  exportTarget # 0 => (exportTarget \in publishedOrder /\ storeState[exportTarget] = "complete")
 
 ====

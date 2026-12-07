@@ -32,47 +32,80 @@ cleanup() {
 trap cleanup EXIT
 
 cd "$SCRIPT_DIR"
-MODELS=(SyncOverlapWindow ImmutableStorePublish PiPrefetchInFlight)
-OK_PIDS=()
-BROKEN_PIDS=()
 
-# Launch all 6 TLC model checks (3 safety proofs + 3 counterexample specs) concurrently
-for m in "${MODELS[@]}"; do
-  "$JAVA_BIN" -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -XX:+UseParallelGC \
-    -cp "$JAR" tlc2.TLC -workers 1 -deadlock \
-    -metadir "$META_ROOT/$m-ok" -config "${m}.cfg" "${m}.tla" \
-    </dev/null > "$META_ROOT/${m}_ok.log" 2>&1 &
-  OK_PIDS+=("$!")
+# Each entry: KIND|SPEC|CFG|EXPECTED_INVARIANT
+CHECKS=(
+  "OK|SyncOverlapWindow|SyncOverlapWindow.cfg|"
+  "BROKEN|SyncOverlapWindow|SyncOverlapWindow_Broken_NoOverlap.cfg|InvSettledMatchesRemote"
+  "BROKEN|SyncOverlapWindow|SyncOverlapWindow_Broken_NoSettledBit.cfg|InvSettledMatchesRemote"
+  "OK|ImmutableStorePublish|ImmutableStorePublish.cfg|"
+  "BROKEN|ImmutableStorePublish|ImmutableStorePublish_Broken_TornPackage.cfg|InvNoTornPackage"
+  "BROKEN|ImmutableStorePublish|ImmutableStorePublish_Broken_DanglingExport.cfg|InvNoDanglingExport"
+  "OK|PiPrefetchInFlight|PiPrefetchInFlight.cfg|"
+  "BROKEN|PiPrefetchInFlight|PiPrefetchInFlight_Broken_StaleVersion.cfg|InvNoStaleVersionDelivered"
+  "BROKEN|PiPrefetchInFlight|PiPrefetchInFlight_Broken_KillPeerWaiter.cfg|InvEscapeNeverKillsPeerWaiter"
+  "OK|ProvenanceCausalMigrate|ProvenanceCausalMigrate.cfg|"
+  "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_CrossOrder.cfg|InvNoFalseRetireDuringCrossMigrate"
+  "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_SameRepoGhost.cfg|InvNoDuplicateRepoSkillPaths"
+  "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_ZeroForkRetire.cfg|InvZeroForkCustomNeverSilentlyRetired"
+  "OK|PushOrderedCrashRecovery|PushOrderedCrashRecovery.cfg|"
+  "BROKEN|PushOrderedCrashRecovery|PushOrderedCrashRecovery_Broken_EarlyTrash.cfg|InvNoLostLocalEditOnCrash"
+  "BROKEN|PushOrderedCrashRecovery|PushOrderedCrashRecovery_Broken_NoSelfHeal.cfg|InvPartialPushSelfHealsWithoutFalseDrift"
+  "BROKEN|PushOrderedCrashRecovery|PushOrderedCrashRecovery_Broken_UnlockedDesc.cfg|InvPushedDescriptionSurvivesUpstreamApply"
+  "OK|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard.cfg|"
+  "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_ForeignClobber.cfg|InvForeignEntryUntouchedBySync"
+  "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_DoubleTrash.cfg|InvNoBundledTransitionCrash"
+  "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_CopyUninstall.cfg|InvBundledCopyCleanUninstall"
+)
 
-  "$JAVA_BIN" -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -XX:+UseParallelGC \
+CPU_CORES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+MAX_PARALLEL="${TLC_MAX_PARALLEL:-$(( CPU_CORES > 8 ? 10 : CPU_CORES * 2 ))}"
+
+PIDS=()
+ACTIVE=0
+for idx in "${!CHECKS[@]}"; do
+  IFS='|' read -r _kind spec cfg _inv <<< "${CHECKS[$idx]}"
+  "$JAVA_BIN" -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xms32m -Xmx256m \
     -cp "$JAR" tlc2.TLC -workers 1 -deadlock \
-    -metadir "$META_ROOT/$m-broken" -config "${m}_Broken.cfg" "${m}.tla" \
-    </dev/null > "$META_ROOT/${m}_broken.log" 2>&1 &
-  BROKEN_PIDS+=("$!")
+    -metadir "$META_ROOT/m-$idx" -config "$cfg" "${spec}.tla" \
+    </dev/null > "$META_ROOT/run-$idx.log" 2>&1 &
+  PIDS[$idx]="$!"
+  ACTIVE=$((ACTIVE + 1))
+  if [ "$ACTIVE" -ge "$MAX_PARALLEL" ]; then
+    wait "${PIDS[$((idx - MAX_PARALLEL + 1))]}" || true
+    ACTIVE=$((ACTIVE - 1))
+  fi
 done
 
-for i in "${!MODELS[@]}"; do
-  m="${MODELS[$i]}"
-  if ! wait "${OK_PIDS[$i]}"; then
-    echo "ERROR: ${m}.cfg failed!" >&2
-    cat "$META_ROOT/${m}_ok.log" >&2
-    exit 1
+OK_COUNT=0
+BROKEN_COUNT=0
+for idx in "${!CHECKS[@]}"; do
+  IFS='|' read -r kind spec cfg expected_inv <<< "${CHECKS[$idx]}"
+  log="$META_ROOT/run-$idx.log"
+  if [ "$kind" = "OK" ]; then
+    if ! wait "${PIDS[$idx]}"; then
+      echo "ERROR: ${cfg} (${spec}.tla) failed!" >&2
+      cat "$log" >&2
+      exit 1
+    fi
+    summary="$(grep -E "states generated, [0-9,]+ distinct states found" "$log" | tail -n 1)"
+    echo ">>> [PASS] ${cfg} — ${summary}"
+    OK_COUNT=$((OK_COUNT + 1))
+  else
+    if wait "${PIDS[$idx]}"; then
+      echo "ERROR: ${cfg} unexpectedly passed without triggering ${expected_inv}!" >&2
+      cat "$log" >&2
+      exit 1
+    fi
+    violation="$(grep -E "Error: Invariant ${expected_inv} is violated" "$log" | head -n 1 || true)"
+    if [ -z "$violation" ]; then
+      echo "ERROR: ${cfg} failed, but did NOT violate expected invariant '${expected_inv}'!" >&2
+      cat "$log" >&2
+      exit 1
+    fi
+    echo ">>> [COUNTEREXAMPLE] ${cfg} — ${violation}"
+    BROKEN_COUNT=$((BROKEN_COUNT + 1))
   fi
-  summary="$(grep -E "states generated, [0-9,]+ distinct states found" "$META_ROOT/${m}_ok.log" | tail -n 1)"
-  echo ">>> [PASS] ${m}.cfg — ${summary}"
-
-  if wait "${BROKEN_PIDS[$i]}"; then
-    echo "ERROR: ${m}_Broken.cfg unexpectedly passed without counterexample!" >&2
-    cat "$META_ROOT/${m}_broken.log" >&2
-    exit 1
-  fi
-  violation="$(grep -E "Error: Invariant .* is violated" "$META_ROOT/${m}_broken.log" | head -n 1)"
-  if [ -z "$violation" ]; then
-    echo "ERROR: ${m}_Broken.cfg failed without an invariant violation!" >&2
-    cat "$META_ROOT/${m}_broken.log" >&2
-    exit 1
-  fi
-  echo ">>> [COUNTEREXAMPLE] ${m}_Broken.cfg — ${violation}"
 done
 
-echo "All 3 TLA+ models + 3 counterexample specifications verified in parallel."
+echo "All ${OK_COUNT} TLA+ safety models + ${BROKEN_COUNT} single-fault counterexample specs verified."

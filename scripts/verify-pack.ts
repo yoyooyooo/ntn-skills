@@ -96,8 +96,8 @@ try {
     NTN_SKILLS_TRASH_DIR: path.join(tmpPackDir, "smoke-trash"),
   };
 
-  // 2. Run tarball audit + 3 standalone Node runtime binary smokes concurrently
-  const [tarballName, verRes, errExitRes, mcpRes] = await Promise.all([
+  // 2. Run tarball audit + 3 standalone Node runtime binary smokes + offline install.sh bare-repo probe concurrently
+  const [tarballName, verRes, errExitRes, mcpRes, installProbeSummary] = await Promise.all([
     (async () => {
       const packDir = path.join(tmpPackDir, "tarball");
       fs.mkdirSync(packDir, { recursive: true });
@@ -164,6 +164,139 @@ try {
         JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
       ].join("\n")}\n`,
     }),
+    (async () => {
+      const instRoot = path.join(tmpPackDir, "installer-probe");
+      const fakeOriginWork = path.join(instRoot, "origin-work");
+      const fakeOriginBare = path.join(instRoot, "origin.git");
+      const fakeUserHome = path.join(instRoot, "user-home");
+      const fakeNtnHome = path.join(fakeUserHome, ".local/share/ntn-skills");
+      const fakeBinDir = path.join(fakeUserHome, ".local/bin");
+      fs.mkdirSync(path.join(fakeOriginWork, "packages/cli/src"), { recursive: true });
+      fs.mkdirSync(path.join(fakeOriginWork, "packages/pi-extension"), { recursive: true });
+      fs.mkdirSync(fakeOriginBare, { recursive: true });
+      fs.mkdirSync(fakeUserHome, { recursive: true });
+
+      const lockContent = "lock-probe-v1\n";
+      const crypto = await import("node:crypto");
+      const lockSha = crypto.createHash("sha256").update(lockContent).digest("hex");
+      fs.writeFileSync(path.join(fakeOriginWork, "bun.lock"), lockContent, "utf8");
+      fs.writeFileSync(
+        path.join(fakeOriginWork, "packages/cli/src/bin.ts"),
+        'if (process.argv.includes("--version")) { console.log("ntn-skills 2.7.0"); process.exit(0); }\nprocess.exit(0);\n',
+        "utf8",
+      );
+      fs.writeFileSync(
+        path.join(fakeOriginWork, "packages/pi-extension/package.json"),
+        '{"name":"@ntn-skills/pi-extension"}\n',
+        "utf8",
+      );
+
+      const gitEnv = {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Verify",
+        GIT_AUTHOR_EMAIL: "verify@ntn-skills.local",
+        GIT_COMMITTER_NAME: "Verify",
+        GIT_COMMITTER_EMAIL: "verify@ntn-skills.local",
+        GIT_CONFIG_NOSYSTEM: "1",
+      };
+      await runAsync("git", ["init", "--bare", "-q", "-b", "main"], {
+        cwd: fakeOriginBare,
+        env: gitEnv,
+      });
+      await runAsync("git", ["init", "-q", "-b", "main"], { cwd: fakeOriginWork, env: gitEnv });
+      await runAsync("git", ["remote", "add", "origin", `file://${fakeOriginBare}`], {
+        cwd: fakeOriginWork,
+        env: gitEnv,
+      });
+      await runAsync("git", ["add", "-A"], { cwd: fakeOriginWork, env: gitEnv });
+      await runAsync("git", ["commit", "-q", "-m", "init"], { cwd: fakeOriginWork, env: gitEnv });
+      await runAsync("git", ["tag", "v2.7.0"], { cwd: fakeOriginWork, env: gitEnv });
+      await runAsync("git", ["push", "-q", "origin", "main", "--tags"], {
+        cwd: fakeOriginWork,
+        env: gitEnv,
+      });
+      await runAsync("git", ["config", "uploadpack.allowReachableSHA1InWant", "true"], {
+        cwd: fakeOriginBare,
+        env: gitEnv,
+      });
+
+      // Mock bun install via a shim on PATH that touches node_modules on first install and fails if called twice!
+      const shimBinDir = path.join(instRoot, "shim-bin");
+      const installCountFile = path.join(instRoot, "bun-install.count");
+      fs.mkdirSync(shimBinDir, { recursive: true });
+      const realBun = process.execPath;
+      fs.writeFileSync(
+        path.join(shimBinDir, "bun"),
+        `#!/usr/bin/env bash\nif [ "$1" = "install" ]; then\n  echo 1 >> "${installCountFile}"\n  mkdir -p "$PWD/node_modules/.installed"\n  exit 0\nfi\nexec "${realBun}" "$@"\n`,
+        { mode: 0o755 },
+      );
+
+      const instScript = path.join(repoRoot, "scripts", "install.sh");
+      const baseInstEnv: NodeJS.ProcessEnv = {
+        ...process.env,
+        HOME: fakeUserHome,
+        NTN_SKILLS_HOME: fakeNtnHome,
+        XDG_BIN_HOME: fakeBinDir,
+        PATH: `${shimBinDir}:${process.env.PATH ?? ""}`,
+      };
+
+      // 2a) Non-git existing release dir MUST fail closed (exit 1)
+      const nonGitHome = path.join(instRoot, "non-git-home");
+      fs.mkdirSync(path.join(nonGitHome, "release"), { recursive: true });
+      const nonGitRes = await runAsync("bash", [instScript, "--repo", `file://${fakeOriginBare}`], {
+        env: { ...baseInstEnv, NTN_SKILLS_HOME: nonGitHome },
+      });
+      if (nonGitRes.code === 0 || !nonGitRes.stderr.includes("not a git repository")) {
+        throw new Error(`install.sh did not reject non-git release dir: ${nonGitRes.stderr}`);
+      }
+
+      // 2b) Fresh offline install (--with-pi) resolves v2.7.0 tag, writes .bun-lock.sha256, links wrapper & Pi ext
+      const firstInst = await runAsync(
+        "bash",
+        [instScript, "--repo", `file://${fakeOriginBare}`, "--with-pi"],
+        { env: baseInstEnv },
+      );
+      if (firstInst.code !== 0 || !firstInst.stdout.includes("ntn-skills 2.7.0")) {
+        throw new Error(
+          `install.sh fresh offline run failed (${firstInst.code}): ${firstInst.stderr || firstInst.stdout}`,
+        );
+      }
+      const stampVal = fs
+        .readFileSync(path.join(fakeNtnHome, "release/.bun-lock.sha256"), "utf8")
+        .trim();
+      if (stampVal !== lockSha) {
+        throw new Error(`install.sh .bun-lock.sha256 mismatch: ${stampVal} != ${lockSha}`);
+      }
+      if (
+        !fs.lstatSync(path.join(fakeUserHome, ".pi/agent/extensions/ntn-skills")).isSymbolicLink()
+      ) {
+        throw new Error("install.sh --with-pi did not create Pi extension symlink");
+      }
+
+      // 2c) Second idempotent upgrade run MUST skip bun install when bun.lock SHA256 is unchanged
+      const secondInst = await runAsync(
+        "bash",
+        [instScript, "--repo", `file://${fakeOriginBare}`, "--with-pi"],
+        { env: baseInstEnv },
+      );
+      if (
+        secondInst.code !== 0 ||
+        !secondInst.stdout.includes("Dependencies up to date (bun.lock unchanged)")
+      ) {
+        throw new Error(`install.sh second run was not idempotent: ${secondInst.stdout}`);
+      }
+      const countLines = fs
+        .readFileSync(installCountFile, "utf8")
+        .trim()
+        .split("\n")
+        .filter(Boolean);
+      if (countLines.length !== 1) {
+        throw new Error(
+          `Expected bun install to run exactly once across 2 install.sh runs, ran ${countLines.length}`,
+        );
+      }
+      return "install.sh(fresh+idempotent+pi)";
+    })(),
   ]);
 
   if (verRes.code !== 0 || !verRes.stdout.includes(expectedVer)) {
@@ -195,7 +328,7 @@ try {
 
   const elapsedMs = Math.round(performance.now() - t0);
   console.log(
-    `[verify-pack] OK (${elapsedMs}ms): ${tarballName} verified + 3 Node binary smokes (--version=${verRes.stdout}, exit=2, mcp stdio)`,
+    `[verify-pack] OK (${elapsedMs}ms): ${tarballName} verified + 3 Node binary smokes (--version=${verRes.stdout}, exit=2, mcp stdio) + ${installProbeSummary}`,
   );
 } finally {
   fs.rmSync(tmpPackDir, { recursive: true, force: true });

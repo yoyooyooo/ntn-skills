@@ -11,6 +11,7 @@
     "test": "bun scripts/run-tests-parallel.ts",
     "test:serial": "bun test --timeout 20000 packages/core/test packages/cli/test packages/pi-extension/test",
     "test:coverage": "bun scripts/verify-coverage.ts",
+    "governance:verify": "bun scripts/verify-governance.ts",
     "pack:verify": "bun scripts/verify-pack.ts",
     "loc": "find packages -path \"*/src/*.ts\" -print0 | xargs -0 wc -l",
     "check": "bun scripts/run-check.ts",

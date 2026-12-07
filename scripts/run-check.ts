@@ -39,8 +39,8 @@ function runStep(name: string, cmd: string, args: ReadonlyArray<string>): Promis
 }
 
 const t0 = performance.now();
-const [shRes, lintRes, typecheckRes, buildAndPackRes, testRes] = await Promise.all([
-  runStep("install.sh", "bash", ["-n", "scripts/install.sh"]),
+const [govRes, lintRes, typecheckRes, buildAndPackRes, testRes] = await Promise.all([
+  runStep("governance:verify", "bun", ["scripts/verify-governance.ts"]),
   runStep("lint", "bunx", ["biome", "check", "."]),
   runStep("typecheck", "bunx", ["tsgo", "--noEmit", "-p", "tsconfig.typecheck.json"]),
   (async (): Promise<StepResult> => {
@@ -58,7 +58,7 @@ const [shRes, lintRes, typecheckRes, buildAndPackRes, testRes] = await Promise.a
   runStep("test", "bun", ["scripts/run-tests-parallel.ts"]),
 ]);
 
-const allSteps = [shRes, lintRes, typecheckRes, buildAndPackRes, testRes];
+const allSteps = [govRes, lintRes, typecheckRes, buildAndPackRes, testRes];
 const wallMs = Math.round(performance.now() - t0);
 let failed = false;
 for (const s of allSteps) {

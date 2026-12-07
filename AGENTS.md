@@ -22,16 +22,37 @@
 ## Repository Layout
 
 - `packages/core/src/{domain,notion,upstream,store,sync,edit,schedule,runtime}`: Effect-based core engine (`core.public.ts` is the sole package barrel).
-- `packages/cli/src`: CLI commands, bundled self-contained `ntn-skills` guide (`assets/ntn-skills/SKILL.md`), unattended `upstream check|apply`, and native OS timer management (`schedule`).
+- `packages/cli/src`: CLI commands, pure release semver state machine (`release-policy.ts`), bundled self-contained `ntn-skills` guide (`assets/ntn-skills/SKILL.md`), and stdio MCP server (`mcp-server.ts`).
 - `packages/pi-extension/src`: Thin Pi extension (`$skill` inline injection + `skill_find` / `skill_load`).
 - `ops/dagu/`: Reference Dagu DAG template exported by `ntn-skills schedule export --target dagu`.
-- `verification/`: Formal TLA+ specifications and counterexample configs (see `.pi/skills/verify-ntn-skills/SKILL.md`).
-- `.pi/skills/verify-ntn-skills/`: Live sandbox verification skill & feature map driving compiled `dist/bin.js`, local bare Git remotes, and the isolated Notion test library (`NTN_SKILLS_TEST_ONLY=1`).
+- `verification/`: 6 TLA+ formal models, 15 single-fault counterexample configs, `/statechart` views (`verification/views/*.view.mjs`), and code-sync manifest (`verification/manifest.json`).
+- `.pi/skills/` (mirrored at `.cursor/skills/`):
+  - `verify-ntn-skills`: End-to-end CLI & 7-card feature map verification skill (offline loopback `--twin` mode or live Notion test library).
+  - `verify-ntn-skills-formal`: Formal TLA+ & `/statechart` verification skill (`verification/run-tlc.sh`).
+  - `verify-ntn-skills-release-ops`: Tarball, `install.sh`, `release.ts`, and scheduler/Dagu verification skill.
+
+## Rule Enforcement Ledger
+
+Every architectural invariant is enforced mechanically before or during CI (`scripts/verify-governance.ts` verifies that every gate below stays present):
+
+| Rule / Mistake Class Prevented | Enforcing Gate(s) |
+| :--- | :--- |
+| Production Notion library never mutated during tests or verification | `packages/core/src/notion/notion-client.ts` (`NTN_SKILLS_TEST_ONLY=1`), `.pi/skills/verify-ntn-skills/scripts/doctor-sandbox.sh` |
+| Sensitive credentials (`credentials.env`, `*.env`, keys, `.npmrc` tokens) & escaping symlinks never uploaded | `packages/core/src/edit/skill-dir-scan.ts`, `packages/core/test/export-edge-and-bundled.test.ts` |
+| Minute-truncated Notion delta sync converges without stale cache misses | `verification/SyncOverlapWindow.tla`, `packages/core/test/property-and-state-fuzz.test.ts` |
+| Immutable `0444/0555` store publish & retention GC never expose torn or dangling exports | `verification/ImmutableStorePublish.tla`, `packages/core/src/store/store.ts` |
+| Cross-repo migration, same-repo subdir relocation & zero-fork customization never falsely retire or duplicate skills | `verification/ProvenanceCausalMigrate.tla`, `packages/core/src/edit/provenance-migrate.ts`, `packages/core/test/core-provenance-migrate.test.ts` |
+| Non-atomic 3-step remote push preserves `<workdir>` on crash, self-heals body-before-props & locks `Custom Description` | `verification/PushOrderedCrashRecovery.tla`, `packages/core/src/edit/edit-engine.ts`, `packages/core/test/property-and-state-fuzz.test.ts` |
+| `:symlink`, `:copy`, `_bundled` & foreign user directories coexist without clobbering or double-trashing | `verification/ExportCoexistenceAndCopyGuard.tla`, `packages/cli/src/bundled-skill.ts`, `packages/core/src/sync/sync-engine.ts` |
+| Pi `$skill` prefetch keys by `effectiveRev` and ref-counts `Escape` cancellation; TUI gated on `ctx.mode === "tui"` | `verification/PiPrefetchInFlight.tla`, `packages/pi-extension/src/index.ts`, `packages/pi-extension/test/pi-extension.test.ts` |
+| Zero wall-clock `setTimeout` flake in core concurrency/backoff/TTL & isolated `TMPDIR`/`NTN_SKILLS_TRASH_DIR` per test run | `packages/core/test/test-clock-semantics.test.ts`, `scripts/run-tests-parallel.ts`, `scripts/verify-coverage.ts` |
+| Tarball dependency hygiene, Node binary smokes, offline `install.sh` idempotency & immutable release tags | `scripts/verify-pack.ts`, `packages/cli/src/release-policy.ts`, `packages/cli/test/release-semver-state.test.ts` |
+| Dagu XDG template, bundled `SKILL.md`, 25 CLI commands, Feature Map & TLA+ code-sync digests never drift | `scripts/verify-governance.ts`, `ops/dagu/ntn-skills-upstream-sync.yaml`, `packages/core/test/scheduler-and-release-sync.test.ts` |
 
 ## Quality Gates
 
 ```bash
-bun run lint
-bun run typecheck
-NTN_SKILLS_TEST_ONLY=1 bun run test
+NTN_SKILLS_TEST_ONLY=1 bun run check
+bun run test:coverage
+bash verification/run-tlc.sh
 ```

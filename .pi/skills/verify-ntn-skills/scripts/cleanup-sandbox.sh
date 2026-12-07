@@ -10,7 +10,15 @@ if [[ -f "$VERIFY_ROOT/env.sh" ]]; then
 fi
 
 EXPECTED_TEST_LIB="4295636c-236e-81e2-b468-ca0aecc3877e"
-if [[ "${NTN_SKILLS_TEST_LIBRARY_ID:-}" == "$EXPECTED_TEST_LIB" && -f "$VERIFY_ROOT/config/config.json" && -s "$VERIFY_ROOT/config/credentials.env" ]]; then
+if [[ -f "$VERIFY_ROOT/twin.pid" ]]; then
+  TWIN_PID="$(tr -d '\r\n' < "$VERIFY_ROOT/twin.pid" || true)"
+  if [[ -n "$TWIN_PID" ]] && kill -0 "$TWIN_PID" 2>/dev/null; then
+    kill "$TWIN_PID" 2>/dev/null || true
+    wait "$TWIN_PID" 2>/dev/null || true
+  fi
+  printf '{\n  "mode": "offline-wire-twin",\n  "testLibraryId": "%s",\n  "twinPidStopped": "%s"\n}\n' \
+    "${NTN_SKILLS_TEST_LIBRARY_ID:-$EXPECTED_TEST_LIB}" "${TWIN_PID:-none}" > "$EVIDENCE_DIR/cleanup-summary.json"
+elif [[ "${NTN_SKILLS_TEST_LIBRARY_ID:-}" == "$EXPECTED_TEST_LIB" && -f "$VERIFY_ROOT/config/config.json" && -s "$VERIFY_ROOT/config/credentials.env" ]]; then
   bun -e '
     import fs from "node:fs";
     const cfg = JSON.parse(fs.readFileSync(process.env.NTN_SKILLS_CONFIG, "utf8"));
@@ -59,7 +67,10 @@ if [[ "${NTN_SKILLS_TEST_LIBRARY_ID:-}" == "$EXPECTED_TEST_LIB" && -f "$VERIFY_R
 fi
 
 if [[ -d "$VERIFY_ROOT" ]]; then
-  if [[ -x /usr/bin/trash ]]; then
+  if [[ -n "${NTN_SKILLS_VERIFY_OUTER_TRASH:-}" ]]; then
+    mkdir -p "$NTN_SKILLS_VERIFY_OUTER_TRASH"
+    mv "$VERIFY_ROOT" "$NTN_SKILLS_VERIFY_OUTER_TRASH/$(basename "$VERIFY_ROOT")-$$"
+  elif [[ -x /usr/bin/trash ]]; then
     /usr/bin/trash "$VERIFY_ROOT"
   elif command -v gio >/dev/null 2>&1; then
     gio trash "$VERIFY_ROOT"
