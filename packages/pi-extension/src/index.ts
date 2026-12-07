@@ -7,12 +7,12 @@ import {
   type LibrarySnapshotState,
   type LoadedSkillResult,
   type SkillVisibility,
+  disambiguateCatalogEntriesSourceSlugs,
   findSkillsCommand,
   formatLoadedSkillBlock,
   formatLoadedSourceBlock,
   formatSkillCatalogOverview,
   formatSkillFindResults,
-  hydrateCatalogEntrySource,
   loadSkillCommand,
   makeCoreLiveLayer,
   matchesSourceFilter,
@@ -21,6 +21,7 @@ import {
   resolveEntrySourceInfo,
   resolveStorePaths,
   sha256Hex,
+  splitScopedSkillTarget,
   syncCommand,
 } from "@ntn-skills/core";
 import { Clock, Effect } from "effect";
@@ -28,8 +29,16 @@ import { Type } from "typebox";
 import { renderLoadedSkillBox, renderPendingSkillBox, skillLoadToolRenderers } from "./tui-view.ts";
 
 const STALE_CATALOG_MS = 10 * 60 * 1000;
+const PREFETCH_SETTLED_TTL_MS = 30_000;
+const PREFETCH_SETTLED_MAX = 64;
 const PENDING_WIDGET_KEY = "ntn-skills-pending";
 export const SKILL_CONTEXT_CUSTOM_TYPE = "ntn-skills-context";
+
+const AUTOCOMPLETE_DOLLAR_RE =
+  /(?:^|[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\$([a-z0-9._/*-]*)$/iu;
+
+const EXTRACT_DOLLAR_TOKEN_RE =
+  /(?:^|(?<=[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]))\$(?![0-9]+(?:[kmbt]|yr|mo|wk|hr|ms|s)(?=$|[^a-z0-9-]))((?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*(?:\/(?:\*|[a-z0-9]+(?:-[a-z0-9]+)*)?)?)(?=$|[\s.,;:!?)\]}>"'’”，。、；：！？）】》」』〉\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
 
 export class EscapeCancelledError extends Error {
   readonly _tag = "EscapeCancelledError";
@@ -48,6 +57,7 @@ export type SkillLoader = (
   name: string,
   lib: string | undefined,
   sig: AbortSignal,
+  skillId?: string,
 ) => Promise<LoadedSkillResult>;
 
 export interface PrefetchRunner {
@@ -82,8 +92,9 @@ interface SourceGroup {
 }
 
 function buildSourceGroups(entries: ReadonlyArray<CatalogEntry>): Map<string, SourceGroup> {
+  const disambiguated = disambiguateCatalogEntriesSourceSlugs(entries);
   const groups = new Map<string, SourceGroup>();
-  for (const e of entries) {
+  for (const e of disambiguated) {
     if (!e.enabled) continue;
     const info = resolveEntrySourceInfo(e);
     if (!info.sourceSlug) continue;
@@ -121,23 +132,48 @@ export function makeInFlightKey(libraryId: string, skillId: string, effectiveRev
 
 export function createPrefetchCoordinator(runner: PrefetchRunner) {
   const inFlight = new Map<string, InFlight>();
+  const settledCache = new Map<string, { result: LoadedSkillResult; expiresAt: number }>();
   const ensureStarted = (e: CatalogEntry): InFlight => {
     const key = makeInFlightKey(e.libraryId, e.skillId, e.effectiveRev);
     const existing = inFlight.get(key);
     if (existing && !existing.settled) return existing;
+    const now = Date.now();
+    const cached = settledCache.get(key);
+    if (cached) {
+      if (cached.expiresAt > now) {
+        return {
+          key,
+          promise: Promise.resolve(cached.result),
+          waiters: new Set(),
+          ac: new AbortController(),
+          settled: true,
+        };
+      }
+      settledCache.delete(key);
+    }
     const ac = new AbortController();
     let promise: Promise<LoadedSkillResult>;
     try {
-      promise = runner.load(e.name, e.libraryId, ac.signal);
+      promise = runner.load(e.name, e.libraryId, ac.signal, e.skillId);
     } catch (err) {
       promise = Promise.reject(err);
     }
     const rec: InFlight = { key, waiters: new Set(), ac, settled: false, promise };
-    const settle = () => {
-      rec.settled = true;
-      inFlight.delete(key);
-    };
-    rec.promise.then(settle, settle);
+    rec.promise.then(
+      (res) => {
+        rec.settled = true;
+        inFlight.delete(key);
+        if (settledCache.size >= PREFETCH_SETTLED_MAX) {
+          const oldest = settledCache.keys().next().value;
+          if (oldest !== undefined) settledCache.delete(oldest);
+        }
+        settledCache.set(key, { result: res, expiresAt: Date.now() + PREFETCH_SETTLED_TTL_MS });
+      },
+      () => {
+        rec.settled = true;
+        inFlight.delete(key);
+      },
+    );
     inFlight.set(key, rec);
     return rec;
   };
@@ -296,11 +332,13 @@ export function stripCatalogSkillFromSystemPrompt(
 }
 
 export function extractDollarSkillTokens(text: string): ReadonlyArray<string> {
-  const stripped = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]*`/g, " ");
-  const re =
-    /(?:^|(?<=\s))\$([a-z][a-z0-9]*(?:-[a-z0-9]+)*(?:\/(?:\*|[a-z][a-z0-9]*(?:-[a-z0-9]+)*)?)?)(?=\s|$|[.,;:!?])/g;
+  if (!text) return [];
+  const stripped = text
+    .replace(/(?:^|\n)[ \t]{0,3}```[\s\S]*?(?:\n[ \t]{0,3}```|$)/g, "\n")
+    .replace(/(?:^|\n)[ \t]{0,3}~~~[\s\S]*?(?:\n[ \t]{0,3}~~~|$)/g, "\n")
+    .replace(/(`+)([^\n]*?)\1/g, " ");
   const found = new Set<string>();
-  for (const m of stripped.matchAll(re)) if (m[1]) found.add(m[1]);
+  for (const m of stripped.matchAll(EXTRACT_DOLLAR_TOKEN_RE)) if (m[1]) found.add(m[1]);
   return [...found];
 }
 
@@ -327,8 +365,14 @@ const defaultRunCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
 
 function makeDefaultRunner(): PrefetchRunner {
   return {
-    load: (name, libraryId) =>
-      defaultRunCore(loadSkillCommand({ name, ...(libraryId ? { libraryId } : {}) })),
+    load: (name, libraryId, _sig, skillId) =>
+      defaultRunCore(
+        loadSkillCommand({
+          name,
+          ...(skillId ? { skillId } : {}),
+          ...(libraryId ? { libraryId } : {}),
+        }),
+      ),
     syncIncremental: async (immediate = false) => {
       await defaultRunCore(syncCommand({ dedupeWindowMs: immediate ? 0 : 5_000 }));
     },
@@ -342,9 +386,19 @@ function makeDefaultRunner(): PrefetchRunner {
             entries?: CatalogEntry[];
           })
         : null;
-      const hydratedEntries = (doc?.entries ?? []).map((e) =>
-        hydrateCatalogEntrySource(e, doc?.libraries?.[e.libraryId]?.sources),
-      );
+      const rawEntries = doc?.entries ?? [];
+      const byLib = new Map<string, CatalogEntry[]>();
+      for (const e of rawEntries) {
+        const bucket = byLib.get(e.libraryId) ?? [];
+        bucket.push(e);
+        byLib.set(e.libraryId, bucket);
+      }
+      const hydratedEntries: CatalogEntry[] = [];
+      for (const [libId, list] of byLib) {
+        hydratedEntries.push(
+          ...disambiguateCatalogEntriesSourceSlugs(list, doc?.libraries?.[libId]?.sources),
+        );
+      }
       return {
         updatedAt: doc?.updatedAt ?? null,
         catalogEntries: hydratedEntries,
@@ -420,9 +474,55 @@ export function registerNtnSkillsExtension(
   const runner = customRunner ?? makeDefaultRunner();
   const coordinator = createPrefetchCoordinator(runner);
   let tuiAutocompleteInstalled = false;
-  let pending: { prompt: string; items: ResolvedItem[] } | null = null;
+  let pending: { tokensKey: string; items: ResolvedItem[] } | null = null;
+  let activeStreamInjections: Array<{
+    tokensKey: string;
+    message: NonNullable<ReturnType<typeof buildCustomInjectionMessage>>;
+  }> = [];
 
   pi.registerMessageRenderer?.(SKILL_CONTEXT_CUSTOM_TYPE, renderLoadedSkillBox);
+
+  const buildCustomInjectionMessage = (
+    items: ReadonlyArray<ResolvedItem>,
+    ctx: ExtensionContext,
+  ) => {
+    if (items.length === 0) return undefined;
+    const active = getActiveLoadedIdentities(ctx);
+    const seenToInject = new Set<string>();
+    const seenLoaded = new Set<string>();
+    const toInject: ResolvedItem[] = [];
+    const loaded: ResolvedItem[] = [];
+    for (const item of items) {
+      if (!item.alreadyLoaded && !active.has(item.identity) && item.block) {
+        if (!seenToInject.has(item.identity)) {
+          seenToInject.add(item.identity);
+          toInject.push(item);
+        }
+      } else if (!seenLoaded.has(item.identity)) {
+        seenLoaded.add(item.identity);
+        loaded.push(item);
+      }
+    }
+    if (ctx.mode === "tui" && loaded.length > 0) {
+      const names = loaded.map((i) => i.name).join(", ");
+      ctx.ui.notify(`ntn-skills: already in context — ${names}`, "info");
+    }
+    if (toInject.length === 0) return undefined;
+    const entries = toInject.map((i) => ({
+      name: i.name,
+      filePath: i.filePath,
+      ...(i.kind ? { kind: i.kind } : {}),
+    }));
+    const identities = toInject.map((i) => i.identity);
+    const skills = toInject.map((i) => i.name);
+    const content = toInject.map((i) => i.block!).join("\n\n");
+    return {
+      customType: SKILL_CONTEXT_CUSTOM_TYPE,
+      content,
+      display: ctx.mode === "tui",
+      details: { identities, skills, entries },
+    };
+  };
 
   const prepareDollarSkills = async (text: string, ctx: ExtensionContext, interactive: boolean) => {
     const names = extractDollarSkillTokens(text);
@@ -440,8 +540,15 @@ export function registerNtnSkillsExtension(
     const turnToken = Symbol("ntn-skill-turn");
     const activeIds = getActiveLoadedIdentities(ctx);
     let snap = await runner.readCatalogEntries(ctx.cwd);
-    let sourceGroups = buildSourceGroups(snap.catalogEntries);
+    let entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+    let sourceGroups = buildSourceGroups(entriesView);
+    const seenTurnIds = new Set<string>();
     const items: ResolvedItem[] = [];
+    const pushUniqueItem = (item: ResolvedItem) => {
+      if (seenTurnIds.has(item.identity)) return;
+      seenTurnIds.add(item.identity);
+      items.push(item);
+    };
 
     const resolveSourceGroupItem = (group: SourceGroup): ResolvedItem => {
       const revSignature = sha256Hex(
@@ -545,27 +652,27 @@ export function registerNtnSkillsExtension(
             showPending(srcKey, "syncing catalog…", "source");
             await runner.syncIncremental(true).catch(() => undefined);
             snap = await runner.readCatalogEntries(ctx.cwd);
-            sourceGroups = buildSourceGroups(snap.catalogEntries);
+            entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+            sourceGroups = buildSourceGroups(entriesView);
             group = findSourceGroup(srcKey);
           }
           if (!group) {
             clearPending();
             if (isTui) {
               ctx.ui.notify(`Source '$${name}' not found in local skills catalog.`, "error");
+              return { ok: false as const };
             }
-            return { ok: false as const };
+            continue;
           }
-          items.push(resolveSourceGroupItem(group));
+          pushUniqueItem(resolveSourceGroupItem(group));
           continue;
         }
 
         // 2) Scoped member Skill reference: `$source/skill`
         if (name.includes("/")) {
-          const slashIdx = name.indexOf("/");
-          const srcPart = name.slice(0, slashIdx);
-          const skillPart = name.slice(slashIdx + 1);
+          const { scopedSource: srcPart, skillName: skillPart } = splitScopedSkillTarget(name);
           const findScoped = () =>
-            snap.catalogEntries.find(
+            entriesView.find(
               (e) =>
                 matchesSourceFilter(e, srcPart) &&
                 (e.name.toLowerCase() === skillPart.toLowerCase() ||
@@ -576,19 +683,25 @@ export function registerNtnSkillsExtension(
             showPending(name, "syncing catalog…", "skill");
             await runner.syncIncremental(true).catch(() => undefined);
             snap = await runner.readCatalogEntries(ctx.cwd);
-            sourceGroups = buildSourceGroups(snap.catalogEntries);
+            entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+            sourceGroups = buildSourceGroups(entriesView);
             ce = findScoped();
           }
           if (!ce) {
-            clearPending();
-            if (isTui) {
-              ctx.ui.notify(`Skill '$${skillPart}' not found under source '${srcPart}'.`, "error");
+            const knownSrc = findSourceGroup(srcPart);
+            if (!knownSrc || !isTui) {
+              continue;
             }
+            clearPending();
+            ctx.ui.notify(`Skill '$${skillPart}' not found under source '${srcPart}'.`, "error");
             return { ok: false as const };
           }
           const loadedItem = await loadCatalogEntry(ce, name);
-          if (!loadedItem) return { ok: false as const };
-          items.push(loadedItem);
+          if (!loadedItem) {
+            if (isTui) return { ok: false as const };
+            continue;
+          }
+          pushUniqueItem(loadedItem);
           continue;
         }
 
@@ -601,10 +714,10 @@ export function registerNtnSkillsExtension(
           (await resolveLocalDir(name, hiDirs[0]!, activeIds)) ??
           (await resolveLocalDir(name, hiDirs[1]!, activeIds));
         if (hi) {
-          items.push(hi);
+          pushUniqueItem(hi);
           continue;
         }
-        let ce = snap.catalogEntries.find(
+        let ce = entriesView.find(
           (e) =>
             e.name.toLowerCase() === name.toLowerCase() ||
             normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
@@ -612,7 +725,7 @@ export function registerNtnSkillsExtension(
         let lDir = !ce ? snap.localSkillDirs.get(name) : undefined;
         let lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
         if (lItem) {
-          items.push(lItem);
+          pushUniqueItem(lItem);
           continue;
         }
         let fallbackGroup = !ce ? findSourceGroup(name) : undefined;
@@ -620,8 +733,9 @@ export function registerNtnSkillsExtension(
           showPending(name, "syncing catalog…");
           await runner.syncIncremental(true).catch(() => undefined);
           snap = await runner.readCatalogEntries(ctx.cwd);
-          sourceGroups = buildSourceGroups(snap.catalogEntries);
-          ce = snap.catalogEntries.find(
+          entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+          sourceGroups = buildSourceGroups(entriesView);
+          ce = entriesView.find(
             (e) =>
               e.name.toLowerCase() === name.toLowerCase() ||
               normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
@@ -630,25 +744,30 @@ export function registerNtnSkillsExtension(
             lDir = snap.localSkillDirs.get(name);
             lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
             if (lItem) {
-              items.push(lItem);
+              pushUniqueItem(lItem);
               continue;
             }
             fallbackGroup = findSourceGroup(name);
           }
         }
         if (!ce && fallbackGroup) {
-          items.push(resolveSourceGroupItem(fallbackGroup));
+          pushUniqueItem(resolveSourceGroupItem(fallbackGroup));
           continue;
         }
         if (!ce) {
           clearPending();
-          if (isTui)
+          if (isTui) {
             ctx.ui.notify(`Skill '$${name}' not found in local directories or catalog.`, "error");
-          return { ok: false as const };
+            return { ok: false as const };
+          }
+          continue;
         }
         const loadedItem = await loadCatalogEntry(ce, name);
-        if (!loadedItem) return { ok: false as const };
-        items.push(loadedItem);
+        if (!loadedItem) {
+          if (isTui) return { ok: false as const };
+          continue;
+        }
+        pushUniqueItem(loadedItem);
       }
       return { ok: true as const, items };
     } finally {
@@ -807,24 +926,26 @@ export function registerNtnSkillsExtension(
         triggerCharacters: [...new Set([...(current.triggerCharacters ?? []), "$"])],
         shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
           const prefixLine = (lines[cursorLine] ?? "").slice(0, cursorCol);
-          if (/(?:^|\s)\$([a-z0-9._/*-]*)$/i.test(prefixLine)) return true;
+          if (AUTOCOMPLETE_DOLLAR_RE.test(prefixLine)) return true;
           return current.shouldTriggerFileCompletion
             ? current.shouldTriggerFileCompletion(lines, cursorLine, cursorCol)
             : true;
         },
         async getSuggestions(lines, cursorLine, cursorCol, options) {
           const prefixLine = (lines[cursorLine] ?? "").slice(0, cursorCol);
-          const m = prefixLine.match(/(?:^|\s)\$([a-z0-9._/*-]*)$/i);
+          const m = prefixLine.match(AUTOCOMPLETE_DOLLAR_RE);
           if (!m) return current.getSuggestions(lines, cursorLine, cursorCol, options);
           const rawToken = m[1] ?? "";
           const snap = await runner.readCatalogEntries(ctx.cwd);
-          const sourceGroups = buildSourceGroups(snap.catalogEntries);
+          const entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+          const sourceGroups = buildSourceGroups(entriesView);
 
           // Stage 2: `$source/<memberQuery>` -> scoped member list (up to 100 items, no 30-item truncation)
           if (rawToken.includes("/")) {
             const slashIdx = rawToken.indexOf("/");
             const srcRaw = rawToken.slice(0, slashIdx);
             const memberQuery = rawToken.slice(slashIdx + 1).toLowerCase();
+            if (!srcRaw || memberQuery.includes("/")) return null;
             const memberSlugQuery = normalizeSkillSlug(memberQuery);
             const srcSlugQuery = normalizeSkillSlug(srcRaw);
             const group =
@@ -947,8 +1068,15 @@ export function registerNtnSkillsExtension(
             }
           }
 
+          const slugCounts = new Map<string, number>();
+          for (const ce of entriesView) {
+            if (!ce.enabled) continue;
+            const sl = normalizeSkillSlug(ce.name) || ce.name.toLowerCase();
+            slugCounts.set(sl, (slugCounts.get(sl) ?? 0) + 1);
+          }
+
           const catalogNamesLower = new Set<string>();
-          for (const ce of snap.catalogEntries) {
+          for (const ce of entriesView) {
             if (!ce.enabled) continue;
             const nameLower = ce.name.toLowerCase();
             const nameSlug = normalizeSkillSlug(ce.name) || ce.name;
@@ -979,12 +1107,15 @@ export function registerNtnSkillsExtension(
             }
             if (tier >= 0) {
               const desc = `${formatSkillSuggestionBadge(ce)}${ce.description}`.slice(0, 96);
+              const isAmbiguousLeaf = (slugCounts.get(nameSlug) ?? 0) > 1 && Boolean(srcSlug);
+              const itemVal = isAmbiguousLeaf ? `${srcSlug}/${nameSlug}` : ce.name;
+              const itemLabel = isAmbiguousLeaf ? `$${srcSlug}/${nameSlug}` : `$${ce.name}`;
               candidates.push({
-                value: ce.name,
-                label: `$${ce.name}`,
+                value: itemVal,
+                label: itemLabel,
                 description: desc,
                 tier,
-                sortKey: `1:${nameSlug}`,
+                sortKey: `1:${nameSlug}:${srcSlug}`,
               });
             }
           }
@@ -1041,13 +1172,12 @@ export function registerNtnSkillsExtension(
 
           // 3) Scoped member skill `$source/member` -> trailing space + background prefetch
           if (item.value.includes("/")) {
-            const slashIdx = item.value.indexOf("/");
-            const srcSlug =
-              normalizeSkillSlug(item.value.slice(0, slashIdx)) || item.value.slice(0, slashIdx);
-            const rawMember = item.value.slice(slashIdx + 1);
+            const { scopedSource, skillName: rawMember } = splitScopedSkillTarget(item.value);
+            const srcSlug = normalizeSkillSlug(scopedSource) || scopedSource;
             const memberSlug = normalizeSkillSlug(rawMember) || rawMember;
             void runner.readCatalogEntries(ctx.cwd).then((snap) => {
-              const ce = snap.catalogEntries.find(
+              const disambiguated = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+              const ce = disambiguated.find(
                 (e) =>
                   matchesSourceFilter(e, srcSlug) &&
                   (e.name === rawMember || (normalizeSkillSlug(e.name) || e.name) === memberSlug),
@@ -1081,12 +1211,93 @@ export function registerNtnSkillsExtension(
 
   pi.on("input", async (event, ctx) => {
     const res = await prepareDollarSkills(event.text, ctx, true);
-    if (!res.ok) return { action: "handled" };
-    if (res.items.length > 0) pending = { prompt: event.text, items: res.items };
+    if (!res.ok) {
+      if (ctx.mode === "tui") ctx.ui.setEditorText?.(event.text);
+      return { action: "handled" };
+    }
+    if (res.items.length > 0) {
+      const stillStreaming =
+        Boolean(event.streamingBehavior) &&
+        (typeof ctx.isIdle === "function" ? !ctx.isIdle() : true);
+      if (stillStreaming) {
+        const msg = buildCustomInjectionMessage(res.items, ctx);
+        if (msg) {
+          activeStreamInjections.push({
+            tokensKey: extractDollarSkillTokens(event.text).join("\u0000"),
+            message: msg,
+          });
+          pi.sendMessage?.(msg, { triggerTurn: false });
+        }
+        return { action: "continue" };
+      }
+      pending = {
+        tokensKey: extractDollarSkillTokens(event.text).join("\u0000"),
+        items: res.items,
+      };
+    }
     return { action: "continue" };
   });
 
+  pi.on("context", (event) => {
+    if (activeStreamInjections.length === 0) return undefined;
+    const presentIds = new Set<string>();
+    for (const m of event.messages) {
+      if (m.role === "custom" && m.customType === SKILL_CONTEXT_CUSTOM_TYPE) {
+        const det = m.details as { identities?: unknown } | undefined;
+        if (Array.isArray(det?.identities)) {
+          for (const id of det.identities) if (typeof id === "string") presentIds.add(id);
+        }
+      }
+    }
+    const extractMsgText = (c: unknown): string => {
+      if (typeof c === "string") return c;
+      if (Array.isArray(c)) {
+        return c
+          .map((b) => (b && typeof b === "object" && "text" in b ? String((b as any).text) : ""))
+          .join("\n");
+      }
+      return "";
+    };
+
+    let mutated: typeof event.messages | null = null;
+    const remaining: typeof activeStreamInjections = [];
+    for (const inj of activeStreamInjections) {
+      const allPresent = inj.message.details.identities.every((id) => presentIds.has(id));
+      if (allPresent) continue;
+      const targetList = mutated ?? event.messages;
+      let matchedUserIdx = -1;
+      for (let i = targetList.length - 1; i >= 0; i--) {
+        const msg = targetList[i]!;
+        if (msg.role !== "user") continue;
+        const tk = extractDollarSkillTokens(extractMsgText(msg.content)).join("\u0000");
+        if (tk && tk === inj.tokensKey) {
+          matchedUserIdx = i;
+          break;
+        }
+      }
+      if (matchedUserIdx >= 0) {
+        if (!mutated) mutated = [...event.messages];
+        mutated.splice(matchedUserIdx, 0, {
+          role: "custom",
+          customType: SKILL_CONTEXT_CUSTOM_TYPE,
+          content: inj.message.content,
+          display: inj.message.display,
+          details: inj.message.details,
+        });
+        for (const id of inj.message.details.identities) presentIds.add(id);
+      }
+      remaining.push(inj);
+    }
+    activeStreamInjections = remaining;
+    return mutated ? { messages: mutated } : undefined;
+  });
+
+  pi.on("agent_end", () => {
+    activeStreamInjections = [];
+  });
+
   pi.on("before_agent_start", async (event, ctx) => {
+    activeStreamInjections = [];
     const rawSystemPrompt = event.systemPrompt;
     const stripped = stripCatalogSkillFromSystemPrompt(rawSystemPrompt);
     const systemPromptChanged = stripped !== undefined && stripped !== rawSystemPrompt;
@@ -1097,56 +1308,23 @@ export function registerNtnSkillsExtension(
       sysOpts.skills = sysOpts.skills.filter((s) => s?.name !== "skill-catalog");
     }
 
+    const promptText = typeof event.prompt === "string" ? event.prompt : "";
+    const promptTokensKey = extractDollarSkillTokens(promptText).join("\u0000");
     let items: ResolvedItem[] = [];
-    if (pending && pending.prompt === event.prompt) {
+    if (pending && promptTokensKey && pending.tokensKey === promptTokensKey) {
       items = pending.items;
       pending = null;
     } else {
       pending = null;
-      const fb = await prepareDollarSkills(event.prompt, ctx, false);
-      if (fb.ok) {
-        items = fb.items;
-      }
-    }
-
-    let message:
-      | {
-          customType: string;
-          content: string;
-          display: boolean;
-          details: {
-            identities: string[];
-            skills: string[];
-            entries: Array<{ name: string; filePath: string; kind?: "skill" | "source" }>;
-          };
+      if (promptText) {
+        const fb = await prepareDollarSkills(promptText, ctx, false);
+        if (fb.ok) {
+          items = fb.items;
         }
-      | undefined;
-
-    if (items.length > 0) {
-      const active = getActiveLoadedIdentities(ctx);
-      const toInject = items.filter((i) => !i.alreadyLoaded && !active.has(i.identity) && i.block);
-      const loaded = items.filter((i) => i.alreadyLoaded || active.has(i.identity));
-      if (ctx.mode === "tui" && loaded.length > 0) {
-        const names = loaded.map((i) => i.name).join(", ");
-        ctx.ui.notify(`ntn-skills: already in context — ${names}`, "info");
-      }
-      if (toInject.length > 0) {
-        const entries = toInject.map((i) => ({
-          name: i.name,
-          filePath: i.filePath,
-          ...(i.kind ? { kind: i.kind } : {}),
-        }));
-        const identities = toInject.map((i) => i.identity);
-        const skills = toInject.map((i) => i.name);
-        const content = toInject.map((i) => i.block!).join("\n\n");
-        message = {
-          customType: SKILL_CONTEXT_CUSTOM_TYPE,
-          content,
-          display: ctx.mode === "tui",
-          details: { identities, skills, entries },
-        };
       }
     }
+
+    const message = buildCustomInjectionMessage(items, ctx);
 
     if (!systemPromptChanged && !message) return undefined;
     return {

@@ -78,29 +78,32 @@ export async function resolveSkillLocalPaths(
   if (!candidateStore || !storeExists) {
     return { storePath: null, byNamePath: null, bySourcePath: null };
   }
+  const realStore = await fsp
+    .realpath(candidateStore)
+    .catch(() => nodePath.resolve(candidateStore));
   const slug = normalizeSkillSlug(entry.name) || entry.name.trim();
   const srcInfo = resolveEntrySourceInfo(entry);
   const candidateByName = nodePath.join(storePaths.byNameRoot, slug);
-  const byNameExists = await fsp
-    .lstat(candidateByName)
-    .then(() => true)
+  const byNameMatches = await fsp
+    .realpath(candidateByName)
+    .then((rp) => rp === realStore)
     .catch(() => false);
 
   let bySourcePath: string | null = null;
   if (srcInfo.sourceSlug) {
     const candidateBySource = nodePath.join(storePaths.bySourceRoot, srcInfo.sourceSlug, slug);
-    const bySourceExists = await fsp
-      .lstat(candidateBySource)
-      .then(() => true)
+    const bySourceMatches = await fsp
+      .realpath(candidateBySource)
+      .then((rp) => rp === realStore)
       .catch(() => false);
-    if (bySourceExists) {
+    if (bySourceMatches) {
       bySourcePath = candidateBySource;
     }
   }
 
   return {
     storePath: candidateStore,
-    byNamePath: byNameExists ? candidateByName : null,
+    byNamePath: byNameMatches ? candidateByName : null,
     bySourcePath,
   };
 }

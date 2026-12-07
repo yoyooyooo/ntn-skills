@@ -49,6 +49,7 @@ import {
   runScheduledJobCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
+  splitScopedSkillTarget,
   statusCommand,
   statusScheduleCommand,
   summarizeTelemetry,
@@ -527,10 +528,8 @@ const infoCmd = Command.make(
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
       const store = yield* StorePort;
-      const rawTarget = cfg.name.trim();
-      const slashIdx = rawTarget.indexOf("/");
-      const scopedSrc = slashIdx > 0 ? rawTarget.slice(0, slashIdx).trim() : undefined;
-      const skillPart = slashIdx > 0 ? rawTarget.slice(slashIdx + 1).trim() : rawTarget;
+      const { scopedSource, skillName: skillPart } = splitScopedSkillTarget(cfg.name);
+      const scopedSrc = scopedSource || undefined;
       const items = yield* findSkillsCommand({
         query: skillPart,
         ...(scopedSrc ? { source: scopedSrc } : {}),
@@ -558,6 +557,7 @@ const infoCmd = Command.make(
       if (!localPaths.storePath && (cfg.path || !cfg.noMaterialize)) {
         const loadEff = loadSkillCommand({
           name: cfg.name,
+          skillId: exact.skillId,
           ...(lib ? { libraryId: lib } : {}),
         });
         if (cfg.path) {

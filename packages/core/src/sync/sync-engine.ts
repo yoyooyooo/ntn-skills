@@ -50,6 +50,7 @@ import {
   resolveEntrySourceInfo,
   resolveExportSelection,
   sha256Hex,
+  splitScopedSkillTarget,
   synthesizeSkillCatalogPackage,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
@@ -2614,6 +2615,19 @@ export function syncCommand(
         mainHashCache: { ...mutableMainCache },
         fileBodyCache: { ...mutableFileBodyCache },
       };
+      const disambiguatedSourceSlugs = new Map<string, string>();
+      for (const [sid, slug] of Object.entries(workingLibState.sources)) {
+        const resolved = resolveEntrySourceInfo(
+          {
+            originSourceId: sid,
+            originSourceName: slug.name,
+            originSourceSlug: null,
+            originRepoUrl: slug.repoUrl,
+          },
+          sourcesById,
+        ).sourceSlug;
+        if (resolved) disambiguatedSourceSlugs.set(sid, resolved);
+      }
 
       const buildCatalogEntryForSkill = (sk: SkillRecord) =>
         Effect.gen(function* () {
@@ -2640,7 +2654,9 @@ export function syncCommand(
             requiresIds: [...sk.requiresIds],
             originSourceId: src?.id ?? null,
             originSourceName: src?.name ?? null,
-            originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+            originSourceSlug: src
+              ? (disambiguatedSourceSlugs.get(src.id) ?? normalizeSourceSlug(src.name, src.repoUrl))
+              : null,
             originRepoUrl: src?.repoUrl ?? null,
             originRef: src?.ref ?? null,
             originPinnedCommit: src
@@ -3220,6 +3236,7 @@ export function findSkillsCommand(args: {
 
 export function loadSkillCommand(args: {
   readonly name: string;
+  readonly skillId?: string;
   readonly libraryId?: string;
   readonly refresh?: boolean;
 }): Effect.Effect<
@@ -3246,16 +3263,20 @@ export function loadSkillCommand(args: {
       entries: ReadonlyArray<CatalogEntry>,
       sourcesRecord?: Readonly<Record<string, SourceRecord>>,
     ): CatalogEntry | undefined => {
-      const rawTarget = args.name.trim();
-      const slashIdx = rawTarget.indexOf("/");
-      const scopedSource = slashIdx > 0 ? rawTarget.slice(0, slashIdx).trim() : "";
-      const targetName = slashIdx > 0 ? rawTarget.slice(slashIdx + 1).trim() : rawTarget;
+      const libHydrated = entries
+        .filter((e) => e.libraryId === libraryId)
+        .map((e) => hydrateCatalogEntrySource(e, sourcesRecord));
+      if (args.skillId?.trim()) {
+        const targetId = normalizeUuid(args.skillId.trim());
+        const byId = libHydrated.find((e) => normalizeUuid(e.skillId) === targetId);
+        if (byId) return byId;
+      }
+      const { scopedSource, skillName: targetName } = splitScopedSkillTarget(args.name);
       if (!targetName) return undefined;
       const targetLower = targetName.toLowerCase();
-      const libEntries = entries
-        .filter((e) => e.libraryId === libraryId)
-        .map((e) => hydrateCatalogEntrySource(e, sourcesRecord))
-        .filter((e) => !scopedSource || matchesSourceFilter(e, scopedSource, sourcesRecord));
+      const libEntries = libHydrated.filter(
+        (e) => !scopedSource || matchesSourceFilter(e, scopedSource, sourcesRecord),
+      );
 
       const exact = libEntries.find((e) => e.name.toLowerCase() === targetLower);
       if (exact) return exact;
@@ -3459,12 +3480,15 @@ export function loadSkillCommand(args: {
           matDirs.set(cid, mat.storeDir);
 
           if (ceIdx >= 0) {
-            updatedEntries[ceIdx] = {
-              ...updatedEntries[ceIdx]!,
-              originPinnedCommit: commitSha,
-              effectiveRev: targetRev,
-              materializedPath: mat.storeDir,
-            };
+            updatedEntries[ceIdx] = hydrateCatalogEntrySource(
+              {
+                ...updatedEntries[ceIdx]!,
+                originPinnedCommit: commitSha,
+                effectiveRev: targetRev,
+                materializedPath: mat.storeDir,
+              },
+              workingLib.sources,
+            );
           }
         }
 
@@ -3482,12 +3506,18 @@ export function loadSkillCommand(args: {
             if (sk?.enabled && matDir) {
               await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
               const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
-              await upsertBySourceSymlink(
-                store.paths.bySourceRoot,
-                src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
-                sk.name,
-                matDir,
-              );
+              const srcSlug = src
+                ? resolveEntrySourceInfo(
+                    {
+                      originSourceId: src.id,
+                      originSourceName: src.name,
+                      originSourceSlug: null,
+                      originRepoUrl: src.repoUrl,
+                    },
+                    sourcesById,
+                  ).sourceSlug
+                : null;
+              await upsertBySourceSymlink(store.paths.bySourceRoot, srcSlug, sk.name, matDir);
             }
           }
         }).pipe(
@@ -3512,9 +3542,10 @@ export function loadSkillCommand(args: {
           const sk = effectiveById.get(cid)!;
           reqPaths[sk.name] = matDirs.get(cid)!;
         }
-        const finalEntry =
+        const rawFinalEntry =
           updatedEntries.find((e) => e.libraryId === libraryId && e.skillId === entry!.skillId) ??
           entry!;
+        const finalEntry = hydrateCatalogEntrySource(rawFinalEntry, workingLib.sources);
 
         yield* Effect.tryPromise(() =>
           appendSkillUsageEvent(
@@ -3669,12 +3700,24 @@ function materializeSkillOutsideCatalog(args: {
           libraries: { ...freshCat.libraries, [args.libraryId]: workingLib },
         });
 
+        const outsideSrcSlug = src
+          ? resolveEntrySourceInfo(
+              {
+                originSourceId: src.id,
+                originSourceName: src.name,
+                originSourceSlug: null,
+                originRepoUrl: src.repoUrl,
+              },
+              args.sourcesById,
+            ).sourceSlug
+          : null;
+
         if (sk.enabled) {
           yield* Effect.tryPromise(async () => {
             await upsertByNameSymlink(store.paths.byNameRoot, sk.name, mat.storeDir);
             await upsertBySourceSymlink(
               store.paths.bySourceRoot,
-              src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+              outsideSrcSlug,
               sk.name,
               mat.storeDir,
             );
@@ -3693,7 +3736,7 @@ function materializeSkillOutsideCatalog(args: {
           requiresIds: [...sk.requiresIds],
           originSourceId: src?.id ?? null,
           originSourceName: src?.name ?? null,
-          originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+          originSourceSlug: outsideSrcSlug,
           originRepoUrl: src?.repoUrl ?? null,
           originRef: src?.ref ?? null,
           originPinnedCommit: commitSha,
@@ -3987,7 +4030,17 @@ export function exportCommand(
         requiresIds: [...sk.requiresIds],
         originSourceId: src?.id ?? null,
         originSourceName: src?.name ?? null,
-        originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+        originSourceSlug: src
+          ? resolveEntrySourceInfo(
+              {
+                originSourceId: src.id,
+                originSourceName: src.name,
+                originSourceSlug: null,
+                originRepoUrl: src.repoUrl,
+              },
+              sourcesById,
+            ).sourceSlug
+          : null,
         originRepoUrl: src?.repoUrl ?? null,
         originRef: src?.ref ?? null,
         originPinnedCommit: commitId,
@@ -4044,7 +4097,7 @@ export function exportCommand(
         }
 
         if (cached) {
-          const loaded = yield* loadSkillCommand({ name: sk.name, libraryId });
+          const loaded = yield* loadSkillCommand({ name: sk.name, skillId: sk.id, libraryId });
           freshCat = yield* store.readCatalog();
           for (const e of freshCat.entries) {
             if (e.libraryId === libraryId) entryCacheById.set(e.skillId, e);

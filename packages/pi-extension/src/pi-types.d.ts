@@ -47,6 +47,7 @@ declare module "@earendil-works/pi-coding-agent" {
   export interface ExtensionUIContext {
     notify(message: string, type?: "info" | "warning" | "error"): void;
     setStatus(key: string, text: string | undefined): void;
+    setEditorText?(text: string): void;
     setWidget?(
       key: string,
       content: string[] | ((tui: unknown, theme: PiTheme) => PiComponent) | undefined,
@@ -74,6 +75,7 @@ declare module "@earendil-works/pi-coding-agent" {
     mode: ExtensionMode;
     hasUI: boolean;
     cwd: string;
+    isIdle?(): boolean;
     sessionManager?: ExtensionSessionManager;
   }
 
@@ -87,6 +89,7 @@ declare module "@earendil-works/pi-coding-agent" {
     text: string;
     images?: unknown[];
     source: "interactive" | "rpc" | "extension";
+    streamingBehavior?: "steer" | "followUp";
   }
 
   export type InputEventResult =
@@ -95,7 +98,8 @@ declare module "@earendil-works/pi-coding-agent" {
     | { action: "handled" };
 
   export interface BeforeAgentStartEvent {
-    prompt: string;
+    prompt?: string;
+    messageType?: "user" | "custom";
     systemPrompt?: string | string[];
   }
 
@@ -160,6 +164,20 @@ declare module "@earendil-works/pi-coding-agent" {
         ctx: ExtensionContext,
       ) => Promise<BeforeAgentStartResult | undefined> | BeforeAgentStartResult | undefined,
     ): () => void;
+    on(
+      event: "context",
+      handler: (
+        event: { type: "context"; messages: SessionContextMessage[] },
+        ctx: ExtensionContext,
+      ) =>
+        | Promise<{ messages?: SessionContextMessage[] } | undefined>
+        | { messages?: SessionContextMessage[] }
+        | undefined,
+    ): () => void;
+    on(
+      event: "agent_end",
+      handler: (event: { type: "agent_end" }, ctx: ExtensionContext) => Promise<void> | void,
+    ): () => void;
     registerMessageRenderer?(
       customType: string,
       renderer: (
@@ -176,6 +194,18 @@ declare module "@earendil-works/pi-coding-agent" {
       options: {
         description?: string;
         handler: (args: string, ctx: ExtensionContext) => Promise<void>;
+      },
+    ): void;
+    sendMessage?(
+      message: {
+        customType: string;
+        content: string;
+        display?: boolean;
+        details?: unknown;
+      },
+      options?: {
+        triggerTurn?: boolean;
+        deliverAs?: "steer" | "followUp" | "nextTurn";
       },
     ): void;
   }

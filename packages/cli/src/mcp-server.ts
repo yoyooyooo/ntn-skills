@@ -13,6 +13,7 @@ import {
   matchesAllowedScenes,
   matchesSourceFilter,
   normalizeSkillSlug,
+  splitScopedSkillTarget,
   syncCommand,
 } from "@ntn-skills/core";
 import type { Effect } from "effect";
@@ -287,9 +288,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       const all = await options
         .runCore(findSkillsCommand({ ...libOpt }))
         .catch(() => [] as ReadonlyArray<CatalogEntry>);
-      const slashIdx = name.indexOf("/");
-      const scopedSrc = slashIdx > 0 ? name.slice(0, slashIdx).trim() : "";
-      const skillPart = slashIdx > 0 ? name.slice(slashIdx + 1).trim() : name;
+      const { scopedSource: scopedSrc, skillName: skillPart } = splitScopedSkillTarget(name);
       const lower = skillPart.toLowerCase();
       const slug = normalizeSkillSlug(skillPart);
       const pool = scopedSrc ? all.filter((e) => matchesSourceFilter(e, scopedSrc)) : all;
