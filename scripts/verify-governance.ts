@@ -88,10 +88,22 @@ if (!fs.existsSync(manifestPath)) {
   }
 
   const registeredSpecs = new Set(manifest.models.map((m) => path.basename(m.specFile)));
+  const registeredBrokenConfigs = new Set(
+    manifest.models.flatMap((m) =>
+      Object.values(m.brokenConfigs)
+        .flat()
+        .map((c) => path.basename(c)),
+    ),
+  );
   for (const f of fs.readdirSync(path.join(repoRoot, "verification"))) {
     if (f.endsWith(".tla") && !f.includes("_TTrace_") && !registeredSpecs.has(f)) {
       errors.push(
         `Unregistered TLA+ spec 'verification/${f}' — add it to verification/manifest.json`,
+      );
+    }
+    if (f.endsWith(".cfg") && f.includes("_Broken") && !registeredBrokenConfigs.has(f)) {
+      errors.push(
+        `Unregistered Broken counterexample config 'verification/${f}' — bind it to an invariant in verification/manifest.json`,
       );
     }
   }
@@ -165,25 +177,34 @@ const allFeaturesMd = fs
   .join("\n");
 
 // Subcommands nested under `work`, `source`, `upstream`, `schedule`
-const NESTED_PARENTS: Record<string, string> = {
-  clean: "work clean",
-  check: "upstream check",
-  apply: "upstream apply",
-  install: "schedule install",
-  uninstall: "schedule uninstall",
-  run: "schedule run",
+const REQUIRED_COMMAND_PHRASES: Record<string, ReadonlyArray<string>> = {
+  list: ["work list", "source list"],
+  clean: ["work clean"],
+  add: ["source add"],
+  set: ["set", "source set"],
+  sync: ["sync", "source sync"],
+  check: ["upstream check"],
+  apply: ["upstream apply"],
+  install: ["schedule install"],
+  status: ["status", "schedule status"],
+  run: ["schedule run"],
+  uninstall: ["schedule uninstall"],
+  export: ["export", "schedule export"],
 };
 
 for (const cmd of [...cliCommands].sort()) {
-  const needle = NESTED_PARENTS[cmd] ?? cmd;
-  const re = new RegExp(`\\b${needle.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&")}\\b`);
-  if (!re.test(rootSkillMd)) {
-    errors.push(`CLI command '${needle}' is missing from skills/ntn-skills/SKILL.md`);
-  }
-  if (!re.test(allFeaturesMd)) {
-    errors.push(
-      `CLI command '${needle}' is unmapped in .pi/skills/verify-ntn-skills/features/*.md — run /maintain-verification-skill`,
-    );
+  const phrases = REQUIRED_COMMAND_PHRASES[cmd] ?? [cmd];
+  for (const needle of phrases) {
+    const escaped = needle.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&").replace(/\s+/g, "[\\s|/]+");
+    const re = new RegExp(`\\b${escaped}\\b`);
+    if (!re.test(rootSkillMd)) {
+      errors.push(`CLI command '${needle}' is missing from skills/ntn-skills/SKILL.md`);
+    }
+    if (!re.test(allFeaturesMd)) {
+      errors.push(
+        `CLI command '${needle}' is unmapped in .pi/skills/verify-ntn-skills/features/*.md — run /maintain-verification-skill`,
+      );
+    }
   }
 }
 
@@ -206,7 +227,8 @@ for (const skName of EXPECTED_VERIFY_SKILLS) {
       `.pi/skills/${skName}/SKILL.md is missing valid YAML frontmatter (name & description)`,
     );
   }
-  if (!fs.existsSync(path.join(cursorLink, "SKILL.md"))) {
+  const cursorLst = fs.lstatSync(cursorLink, { throwIfNoEntry: false });
+  if (!cursorLst?.isSymbolicLink() || !fs.existsSync(path.join(cursorLink, "SKILL.md"))) {
     errors.push(
       `Missing .cursor/skills/${skName} cross-host discovery symlink to .pi/skills/${skName}`,
     );

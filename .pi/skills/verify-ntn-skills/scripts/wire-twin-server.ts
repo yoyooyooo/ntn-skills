@@ -13,6 +13,7 @@ const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
   async fetch(req: Request): Promise<Response> {
+    twin.clockMs = Math.max(twin.clockMs, Date.now());
     const headers: Record<string, string> = {};
     req.headers.forEach((v, k) => {
       headers[k] = v;

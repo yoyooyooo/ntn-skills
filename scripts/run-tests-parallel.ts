@@ -1,9 +1,9 @@
 #!/usr/bin/env -S bun
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "./exec-tmp.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -61,13 +61,9 @@ for (const pkg of ["core", "cli", "pi-extension"]) {
   }
 }
 
-const runTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ntn-test-run-"));
+const runTmpRoot = makeIsolatedExecTmpRoot(repoRoot, "ntn-test-run-");
 const cleanupRunTmp = () => {
-  try {
-    fs.rmSync(runTmpRoot, { recursive: true, force: true });
-  } catch {
-    // ignore cleanup race
-  }
+  removeIsolatedExecTmpRoot(repoRoot, runTmpRoot);
 };
 process.on("SIGINT", () => {
   cleanupRunTmp();

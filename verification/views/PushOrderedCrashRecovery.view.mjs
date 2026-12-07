@@ -11,6 +11,8 @@ export const group = (v) => {
   if (
     (v.pendingEditKind !== "none" && !v.workdirExists) ||
     v.falseDriftAlarm ||
+    v.retrySelfLocked ||
+    (v.upstreamMergedCustomBody && !v.customMain && !v.customDesc && v.remoteDesc !== "up_v2") ||
     (v.pushedUserDescEver && v.remoteDesc !== "user_locked")
   ) {
     return "Broken";
@@ -49,6 +51,8 @@ export const step = (action) => {
       return "crash or 503 before props commit";
     case "PushStep3CommitProps":
       return "push commits props and trashes workdir";
+    case "UpstreamMergeCustomBody":
+      return "upstream merges custom body into v2";
     case "UpstreamApplyPartialBodyWriteCrash":
       return "upstream apply crashes after body write";
     case "UpstreamApplyConvergeV2":

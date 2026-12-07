@@ -1,13 +1,13 @@
 # Feature 06 — Workspace Hygiene, Source Lifecycle, Overlay Reset, Governance Status & Telemetry
 
-Covers the day-2 operational and recovery CLI subcommands: inspecting and cleaning edit workdirs (`work list | clean`, `abort`), pulling clean directories (`pull --clean`), surgical vs full overlay rollback (`reset-overlay`), source lifecycle (`source list | add | set | sync --include-retired`), soft retirement (`rm`), library governance (`status`), and request/usage telemetry (`telemetry`).
+Covers the day-2 operational and recovery CLI subcommands: inspecting and cleaning edit workdirs (`work list`, `work clean`, `abort`), pulling clean directories (`pull --clean`), surgical vs full overlay rollback (`reset-overlay`), source lifecycle (`source list`, `source add`, `source set`, `source sync --include-retired`), soft retirement (`rm`), library governance (`status`), and request/usage telemetry (`telemetry`).
 
 ## Sub-features
 
 - `ntn-skills edit <name>` -> `work list` -> `abort <workdir>` -> `work clean --days 7`
 - `ntn-skills pull <name> <target-dir> --clean [--bake-patch]`
 - `ntn-skills reset-overlay <name> [<path>]`
-- `ntn-skills source list | add | set | sync [--include-retired]`
+- `ntn-skills source list`, `source add`, `source set`, `source sync [--include-retired]`
 - `ntn-skills rm <name>` (soft archive tombstone)
 - `ntn-skills status [--days 30]` & `ntn-skills telemetry [--hours 24]`
 

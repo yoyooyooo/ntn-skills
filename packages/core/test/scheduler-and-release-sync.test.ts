@@ -109,9 +109,15 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
           "packages/cli/assets/ntn-skills",
           "packages/pi-extension/src",
           "skills/ntn-skills",
+          "skills/ntn-skills/scripts",
         ]) {
           await fsp.mkdir(nodePath.join(srcRepo, d), { recursive: true });
         }
+        await fsp.writeFile(
+          nodePath.join(srcRepo, "skills/ntn-skills/scripts/helper.sh"),
+          "#!/bin/sh\necho ok\n",
+          { mode: 0o755 },
+        );
         await fsp.writeFile(nodePath.join(srcRepo, "package.json"), '{"name":"root"}\n', "utf8");
         await fsp.writeFile(nodePath.join(srcRepo, "bun.lock"), lockContent, "utf8");
         await fsp.writeFile(nodePath.join(srcRepo, "tsconfig.base.json"), "{}\n", "utf8");
@@ -209,6 +215,22 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
         expect(
           await fsp
             .stat(nodePath.join(relPlain, "node_modules/.ok"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(true);
+        // Executable bit (0o755) MUST be preserved across release snapshot copy (#9)!
+        const helperStat = await fsp.stat(
+          nodePath.join(relPlain, "skills/ntn-skills/scripts/helper.sh"),
+        );
+        expect(helperStat.mode & 0o111).not.toBe(0);
+
+        // Case C (#9): Pre-existing node_modules WITHOUT .bun-lock.sha256 MUST still run bun install once!
+        const relUnverified = nodePath.join(tmpRoot, "rel-unverified");
+        await fsp.mkdir(nodePath.join(relUnverified, "node_modules/partial"), { recursive: true });
+        await syncReleaseSnapshotIdempotent(srcRepo, relUnverified, mockBun);
+        expect(
+          await fsp
+            .stat(nodePath.join(relUnverified, "node_modules/.ok"))
             .then(() => true)
             .catch(() => false),
         ).toBe(true);

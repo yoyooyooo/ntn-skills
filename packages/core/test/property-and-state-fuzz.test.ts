@@ -294,7 +294,7 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
               repoFiles.push({
                 path: "skills/up-two/SKILL.md",
                 bytes: enc(
-                  `---\nname: "up-two"\ndescription: "Up two v${ver}"\n---\n# Up Two v${ver}\n`,
+                  `---\nname: "up-two"\ndescription: "Up two v${ver}"\nallowed-tools: Bash\n---\n# Up Two v${ver}\n`,
                 ),
                 executable: false,
               });
@@ -419,6 +419,12 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 const manStat = await fsp.stat(nodePath.join(realDir, ".ntn-manifest.json"));
                 expect(manStat.isFile()).toBe(true);
                 expect(skStat.mode & 0o200).toBe(0);
+                const skText = await fsp.readFile(nodePath.join(realDir, "SKILL.md"), "utf8");
+                if (!skText.startsWith("---\nname:")) {
+                  throw new Error(
+                    `${ctxMsg} Exported SKILL.md frontmatter corrupted on '${item}': ${skText.slice(0, 80)}`,
+                  );
+                }
               }
               const copyMarker = await fsp.stat(
                 nodePath.join(exportCopyDir, item, ".ntn-managed-copy.json"),
@@ -434,7 +440,7 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 string,
                 { files: Record<string, { skillId: string; path: string }> }
               >;
-              entries: Array<{ name: string; description: string }>;
+              entries: Array<{ name: string; description: string; materializedPath?: string }>;
             };
             // Bug 8 invariant: Never duplicate active Files rows for the same (skillId, path)!
             const seenSkillPaths = new Set<string>();
@@ -444,6 +450,19 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 throw new Error(`${ctxMsg} Duplicate active Files rows detected for ${composite}!`);
               }
               seenSkillPaths.add(composite);
+            }
+            for (const ce of catRaw.entries) {
+              if (ce.materializedPath) {
+                const matText = await fsp.readFile(
+                  nodePath.join(ce.materializedPath, "SKILL.md"),
+                  "utf8",
+                );
+                if (!matText.startsWith("---\nname:")) {
+                  throw new Error(
+                    `${ctxMsg} Materialized SKILL.md frontmatter corrupted on '${ce.name}': ${matText.slice(0, 80)}`,
+                  );
+                }
+              }
             }
             for (const [name, m] of model) {
               if (m.enabled && !m.retired && m.expectedDesc !== null) {
@@ -702,7 +721,7 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 await run(
                   setSkillMetaCommand({
                     name: "up-two",
-                    localPatch: '@append "Preserved zero-fork tail"',
+                    localPatch: '@prepend "Zero-fork banner"\n@append "Preserved zero-fork tail"',
                   }),
                 );
                 includeUpTwoInUpstream = false;

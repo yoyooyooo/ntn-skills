@@ -192,7 +192,11 @@ export class WireNotionTransportTwin {
       this.requestLog.push({ method, path: fullPath, status: 200 });
       return new Response(JSON.stringify(payload), {
         status: 200,
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          date: new Date(this.clockMs).toUTCString(),
+          "x-notion-server-time-ms": String(this.clockMs),
+        },
       });
     } catch (err: any) {
       const status = typeof err?.status === "number" ? err.status : 400;

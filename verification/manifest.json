@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "e15be2b9f14646c9f120b11588de04e58d97f26c",
+  "baseCommit": "6b6414a0b328b5607a6be2ed9937afbba6d0f2e9",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -14,9 +14,15 @@
           "verification/SyncOverlapWindow_Broken_NoSettledBit.cfg"
         ]
       },
-      "coveredFiles": ["packages/core/src/sync/sync-engine.ts"],
+      "coveredFiles": [
+        "packages/core/src/sync/sync-engine.ts",
+        "packages/core/src/domain/policy.ts",
+        "packages/core/src/notion/notion-client.ts"
+      ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "67c2b730e7d7c70fc896b64c2855e5af4c50f6f5b1428a96bece69c09a8ffed2"
+        "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810",
+        "packages/core/src/domain/policy.ts": "aa6539b40bb7323a61e2d6fa126b62a1d4e41351ec7f9e0f8398a4f55d9e4db0",
+        "packages/core/src/notion/notion-client.ts": "7e5116da2b3fe41e9e1fd49263099a7832abddd223537631c2311a9dea4c7c0b"
       }
     },
     {
@@ -32,7 +38,7 @@
       "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
       "coveredFileDigests": {
         "packages/core/src/store/store.ts": "0149acdaab2fae4337fa5de5b9f9a399486fe11656f7ba3b4d19bc6e9ab59d2e",
-        "packages/core/src/sync/sync-engine.ts": "67c2b730e7d7c70fc896b64c2855e5af4c50f6f5b1428a96bece69c09a8ffed2"
+        "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810"
       }
     },
     {
@@ -60,7 +66,8 @@
       "invariants": [
         "InvNoFalseRetireDuringCrossMigrate",
         "InvNoDuplicateRepoSkillPaths",
-        "InvZeroForkCustomNeverSilentlyRetired"
+        "InvZeroForkCustomNeverSilentlyRetired",
+        "InvSameRepoRelocateConvergesActive"
       ],
       "brokenConfigs": {
         "InvNoFalseRetireDuringCrossMigrate": [
@@ -71,6 +78,9 @@
         ],
         "InvZeroForkCustomNeverSilentlyRetired": [
           "verification/ProvenanceCausalMigrate_Broken_ZeroForkRetire.cfg"
+        ],
+        "InvSameRepoRelocateConvergesActive": [
+          "verification/ProvenanceCausalMigrate_Broken_RelocateRace.cfg"
         ]
       },
       "coveredFiles": [
@@ -78,8 +88,8 @@
         "packages/core/src/edit/edit-engine.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/provenance-migrate.ts": "2df5a5cb9f23f1b8f38d9be6994f05a3f6689a4faaeea9fd130e2a33d5509da9",
-        "packages/core/src/edit/edit-engine.ts": "697bede110896f779ef2589f2df962a81c7e92fb71c73fea7006aa364ebff955"
+        "packages/core/src/edit/provenance-migrate.ts": "bfc81c6a3ea0399b6c151e1ef39fe690bb13c9ca06cf808f985562b2d409c157",
+        "packages/core/src/edit/edit-engine.ts": "9e71e6bd2f2a3aebb06cac2879a0665bdffc59800d8e98c299c7e06b8344115a"
       }
     },
     {
@@ -90,7 +100,9 @@
       "invariants": [
         "InvNoLostLocalEditOnCrash",
         "InvPartialPushSelfHealsWithoutFalseDrift",
-        "InvPushedDescriptionSurvivesUpstreamApply"
+        "InvPushedDescriptionSurvivesUpstreamApply",
+        "InvNoSelfDriftLockOnRetry",
+        "InvAutoResetMainSyncsUpstreamDesc"
       ],
       "brokenConfigs": {
         "InvNoLostLocalEditOnCrash": [
@@ -101,11 +113,21 @@
         ],
         "InvPushedDescriptionSurvivesUpstreamApply": [
           "verification/PushOrderedCrashRecovery_Broken_UnlockedDesc.cfg"
+        ],
+        "InvNoSelfDriftLockOnRetry": [
+          "verification/PushOrderedCrashRecovery_Broken_RetrySelfLock.cfg"
+        ],
+        "InvAutoResetMainSyncsUpstreamDesc": [
+          "verification/PushOrderedCrashRecovery_Broken_StaleDescOnAutoReset.cfg"
         ]
       },
-      "coveredFiles": ["packages/core/src/edit/edit-engine.ts"],
+      "coveredFiles": [
+        "packages/core/src/edit/edit-engine.ts",
+        "packages/core/src/notion/notion-client.ts"
+      ],
       "coveredFileDigests": {
-        "packages/core/src/edit/edit-engine.ts": "697bede110896f779ef2589f2df962a81c7e92fb71c73fea7006aa364ebff955"
+        "packages/core/src/edit/edit-engine.ts": "9e71e6bd2f2a3aebb06cac2879a0665bdffc59800d8e98c299c7e06b8344115a",
+        "packages/core/src/notion/notion-client.ts": "7e5116da2b3fe41e9e1fd49263099a7832abddd223537631c2311a9dea4c7c0b"
       }
     },
     {
@@ -134,8 +156,8 @@
         "packages/cli/src/bundled-skill.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "67c2b730e7d7c70fc896b64c2855e5af4c50f6f5b1428a96bece69c09a8ffed2",
-        "packages/cli/src/bundled-skill.ts": "323fe5ba12a66c940dce3b41bc0588ca1c87e461113682b6d525417445337e46"
+        "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810",
+        "packages/cli/src/bundled-skill.ts": "f31939af0d59d8c94cdd1f6528d48a455bc601e69252ff63a4ada3ff188258a6"
       }
     }
   ]

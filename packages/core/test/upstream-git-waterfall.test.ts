@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
@@ -9,6 +10,7 @@ import {
   UpstreamError,
   UpstreamLiveLayer,
   UpstreamPort,
+  makeUpstreamLiveLayer,
   removeInternalCachePath,
   sha256Hex,
 } from "../src/core.public.ts";
@@ -186,21 +188,42 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
     },
   );
 
-  test("2. GitHub subtree blob fallback (raw 404 -> git/blobs Base64 API), truncated tree fallback, and private GitHub API asset guards", async () => {
-    await withUpstreamSandbox(async ({ runUp }) => {
+  test("2. GitHub subtree blob fallback, cross-origin 302 redirect Authorization strip (#11), and private GitHub API asset guards", async () => {
+    await withUpstreamSandbox(async ({ tmpRoot, homeDir, configPath }) => {
       await withProcessEnvLock(async () => {
         const prevGh = process.env.GITHUB_TOKEN;
         process.env.GITHUB_TOKEN = "ghp_mock_unit_token";
-        const origFetch = globalThis.fetch;
         const sha = "1234567890abcdef1234567890abcdef12345678";
+        const tarSha = "abcdefabcdefabcdefabcdefabcdefabcdefabcd";
         const shScriptB64 = Buffer.from(
           "#!/usr/bin/env bash\necho via-blob-api\n",
           "utf8",
         ).toString("base64");
         const mdContent = '---\nname: "gh-sub"\ndescription: "GH Subtree"\n---\n# GH Sub\n';
 
-        globalThis.fetch = (async (input: any) => {
+        // Build a minimal real .tar.gz fixture to exercise truncated-tree -> codeload 404 -> api.github.com/tarball 302 redirect without leaking Authorization!
+        const tarSrcRoot = nodePath.join(tmpRoot, "tar-build", "acme-priv-tar");
+        await fsp.mkdir(nodePath.join(tarSrcRoot, "skills", "tar-skill"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(tarSrcRoot, "skills", "tar-skill", "SKILL.md"),
+          '---\nname: "tar-skill"\ndescription: "From tarball"\n---\n# Tar Skill\n',
+          "utf8",
+        );
+        const tarFile = nodePath.join(tmpRoot, "repo-fixture.tar.gz");
+        const tarBuild = spawnSync(
+          "tar",
+          ["-czf", tarFile, "-C", nodePath.join(tmpRoot, "tar-build"), "acme-priv-tar"],
+          { stdio: "ignore" },
+        );
+        expect(tarBuild.status).toBe(0);
+        const tarBytes = new Uint8Array(await fsp.readFile(tarFile));
+
+        const observedHeadersByUrl = new Map<string, Headers>();
+
+        const mockFetch = (async (input: any, init?: RequestInit) => {
           const u = String(input);
+          const hdrs = new Headers(init?.headers);
+          observedHeadersByUrl.set(u, hdrs);
           if (
             u ===
             `https://api.github.com/repos/acme/priv/git/trees/${sha}:skills/gh-sub?recursive=1`
@@ -216,6 +239,31 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
               { status: 200, headers: { "content-type": "application/json" } },
             );
           }
+          if (u === `https://api.github.com/repos/acme/priv/git/trees/${tarSha}?recursive=1`) {
+            // Truncated tree forces fallback to extractCommitTree tarball waterfall!
+            return new Response(JSON.stringify({ truncated: true, tree: [] }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          if (u === `https://codeload.github.com/acme/priv/tar.gz/${tarSha}`) {
+            // Private repo returns 404 on unauthenticated codeload
+            return new Response("Not Found", { status: 404 });
+          }
+          if (u === `https://api.github.com/repos/acme/priv/tarball/${tarSha}`) {
+            return new Response(null, {
+              status: 302,
+              headers: {
+                location: `https://codeload.github.com/acme/priv/legacy.tar.gz/${tarSha}?token=signed`,
+              },
+            });
+          }
+          if (u === `https://codeload.github.com/acme/priv/legacy.tar.gz/${tarSha}?token=signed`) {
+            if (hdrs.has("authorization")) {
+              return new Response("Leaked Authorization to codeload!", { status: 400 });
+            }
+            return new Response(tarBytes, { status: 200 });
+          }
           if (u === `https://raw.githubusercontent.com/acme/priv/${sha}/skills/gh-sub/SKILL.md`) {
             return new Response(mdContent, { status: 200 });
           }
@@ -230,14 +278,37 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
             );
           }
           if (u === "https://api.github.com/repos/acme/priv/releases/assets/999") {
+            // Cross-origin 302 redirect to objects.githubusercontent.com MUST strip Authorization!
+            return new Response(null, {
+              status: 302,
+              headers: {
+                location:
+                  "https://objects.githubusercontent.com/github-production-release-asset/999?sig=ok",
+              },
+            });
+          }
+          if (
+            u === "https://objects.githubusercontent.com/github-production-release-asset/999?sig=ok"
+          ) {
+            if (hdrs.has("authorization")) {
+              return new Response("Leaked Authorization header across redirect!", { status: 400 });
+            }
             const payload = new TextEncoder().encode("release-asset-bytes");
             return new Response(payload, { status: 200 });
           }
           return new Response("Unmocked", { status: 500 });
         }) as typeof fetch;
 
+        const storeLayer = StoreLiveLayer({ homeDir, configPath });
+        const injectedLayer = Layer.mergeAll(
+          storeLayer,
+          makeUpstreamLiveLayer({ fetchImpl: mockFetch }).pipe(Layer.provide(storeLayer)),
+        );
+        const runInjected = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(injectedLayer)));
+
         try {
-          const sub = await runUp(
+          const sub = await runInjected(
             Effect.gen(function* () {
               const up = yield* UpstreamPort;
               return yield* up.fetchSubtree({
@@ -253,8 +324,25 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
             new TextDecoder().decode(sub.find((f) => f.path === "bin/check")!.bytes),
           ).toContain("via-blob-api");
 
+          // Truncated tree scan exercises authenticated api.github.com/tarball -> cross-origin 302 codeload without leaking Authorization!
+          const tarScanned = await runInjected(
+            Effect.gen(function* () {
+              const up = yield* UpstreamPort;
+              return yield* up.scanRepoSkills({
+                repoUrl: "https://github.com/acme/priv.git",
+                commitSha: tarSha,
+              });
+            }),
+          );
+          expect(tarScanned.map((s) => s.name)).toEqual(["tar-skill"]);
+          expect(
+            observedHeadersByUrl
+              .get(`https://codeload.github.com/acme/priv/legacy.tar.gz/${tarSha}?token=signed`)
+              ?.has("authorization"),
+          ).toBe(false);
+
           const expectedAssetSha = sha256Hex("release-asset-bytes");
-          const dl = await runUp(
+          const dl = await runInjected(
             Effect.gen(function* () {
               const up = yield* UpstreamPort;
               return yield* up.downloadExternalAsset({
@@ -264,6 +352,18 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
             }),
           );
           expect(new TextDecoder().decode(dl)).toBe("release-asset-bytes");
+          expect(
+            observedHeadersByUrl
+              .get("https://api.github.com/repos/acme/priv/releases/assets/999")
+              ?.get("authorization"),
+          ).toBe("Bearer ghp_mock_unit_token");
+          expect(
+            observedHeadersByUrl
+              .get(
+                "https://objects.githubusercontent.com/github-production-release-asset/999?sig=ok",
+              )
+              ?.has("authorization"),
+          ).toBe(false);
 
           // Missing GITHUB_TOKEN on api.github.com/repos/.../releases/assets/... fails closed with AuthError
           Reflect.deleteProperty(process.env, "GITHUB_TOKEN");
@@ -277,24 +377,7 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
                   return yield* up.downloadExternalAsset({
                     url: "https://api.github.com/repos/acme/priv/releases/assets/1000",
                   });
-                }).pipe(
-                  Effect.provide(
-                    Layer.mergeAll(
-                      StoreLiveLayer({
-                        homeDir: os.tmpdir(),
-                        configPath: nodePath.join(os.tmpdir(), "nonexistent-cfg.json"),
-                      }),
-                      UpstreamLiveLayer.pipe(
-                        Layer.provide(
-                          StoreLiveLayer({
-                            homeDir: os.tmpdir(),
-                            configPath: nodePath.join(os.tmpdir(), "nonexistent-cfg.json"),
-                          }),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
+                }).pipe(Effect.provide(injectedLayer)),
               ),
             );
             // Either AuthError (if gh CLI not used/empty) or HTTP 500 UpstreamError from mock
@@ -308,7 +391,6 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
             if (prevGhTok !== undefined) process.env.GH_TOKEN = prevGhTok;
           }
         } finally {
-          globalThis.fetch = origFetch;
           if (prevGh !== undefined) process.env.GITHUB_TOKEN = prevGh;
           else Reflect.deleteProperty(process.env, "GITHUB_TOKEN");
         }

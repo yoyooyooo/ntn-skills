@@ -418,8 +418,8 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
         const assetPayload = new TextEncoder().encode("verified-binary-asset-v1");
         const assetSha = sha256Hex(assetPayload);
         let assetHits = 0;
-        const origFetch = globalThis.fetch;
-        globalThis.fetch = (async (input: any, init?: any) => {
+        const { makeUpstreamLiveLayer } = await import("../src/core.public.ts");
+        const mockFetch = (async (input: any, init?: any) => {
           const u = String(input);
           if (u === "https://cdn.example.com/tool.bin") {
             assetHits++;
@@ -457,15 +457,17 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
               },
             );
           }
-          return origFetch(input, init);
+          return globalThis.fetch(input, init);
         }) as typeof fetch;
 
-        try {
-          const storeLayer = StoreLiveLayer({ homeDir, configPath });
-          const upLayer = UpstreamLiveLayer.pipe(Layer.provide(storeLayer));
-          const runUp = <A, E>(eff: Effect.Effect<A, E, any>) =>
-            Effect.runPromise(eff.pipe(Effect.provide(Layer.mergeAll(storeLayer, upLayer))));
+        const storeLayer = StoreLiveLayer({ homeDir, configPath });
+        const upLayer = makeUpstreamLiveLayer({ fetchImpl: mockFetch }).pipe(
+          Layer.provide(storeLayer),
+        );
+        const runUp = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(Layer.mergeAll(storeLayer, upLayer))));
 
+        {
           const headSha = await runUp(
             Effect.gen(function* () {
               const up = yield* UpstreamPort;
@@ -538,8 +540,6 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             ),
           );
           expect(privErr._tag).toBe("Failure");
-        } finally {
-          globalThis.fetch = origFetch;
         }
 
         // 3d) local_upstreams edge cases: missing dir, blocked .env, maxSources limit & expired deadline

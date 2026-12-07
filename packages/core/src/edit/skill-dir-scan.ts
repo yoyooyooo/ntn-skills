@@ -29,22 +29,62 @@ const ENV_TEMPLATE_ALLOWLIST = new Set([
 ]);
 
 const ENV_TEMPLATE_SUFFIXES = [
+  ".env.example",
+  ".env.sample",
+  ".env.template",
+  ".env.dist",
   ".example.env",
   ".sample.env",
   ".template.env",
   ".dist.env",
 ] as const;
 
-const PRIVATE_KEY_EXACT_NAMES = new Set(["id_rsa", "id_ed25519", "id_ecdsa"]);
+const PRIVATE_KEY_EXACT_NAMES = new Set(["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"]);
 const PRIVATE_KEY_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"] as const;
 const CREDENTIAL_EXACT_NAMES = new Set([
   "token.json",
+  "credentials.yaml",
+  "credentials.yml",
+  "credentials.toml",
+  "credentials.ini",
+  "secrets.json",
   "secrets.yaml",
   "secrets.yml",
+  "secrets.toml",
+  "secrets.ini",
   ".netrc",
   ".git-credentials",
   ".pypirc",
 ]);
+
+const SAFE_JSON_DESCRIPTOR_SUFFIXES = [
+  ".schema.json",
+  "-schema.json",
+  "-policy.json",
+  ".policy.json",
+  ".example.json",
+  ".sample.json",
+  ".template.json",
+] as const;
+
+const SSH_PRIVATE_KEY_NAME_RE = /^id_(?:rsa|dsa|ecdsa|ed25519)(?:_[a-z0-9._-]+)?$/;
+const PEM_PRIVATE_KEY_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/;
+const EMBEDDED_LIVE_TOKEN_RE =
+  /\b(?:ntn_[A-Za-z0-9]{24,}|secret_[A-Za-z0-9]{28,}|gh[pousr]_[A-Za-z0-9]{28,}|github_pat_[A-Za-z0-9_]{28,}|sk-(?:proj|ant|live)-[A-Za-z0-9_-]{24,}|AKIA[0-9A-Z]{16})\b/;
+const PLACEHOLDER_TOKEN_RE = /(?:xxxx|000000|example|placeholder|dummy|mock|fake|sample)/i;
+
+function detectEmbeddedSecretInBytes(bytes: Uint8Array): string | null {
+  const slice = bytes.byteLength > 262_144 ? bytes.subarray(0, 262_144) : bytes;
+  const text = new TextDecoder("utf-8", { fatal: false }).decode(slice);
+  if (PEM_PRIVATE_KEY_RE.test(text)) {
+    return "embedded private key";
+  }
+  const tokenMatch = text.match(EMBEDDED_LIVE_TOKEN_RE);
+  if (tokenMatch && !PLACEHOLDER_TOKEN_RE.test(tokenMatch[0])) {
+    return "embedded live credential or API token";
+  }
+  return null;
+}
 
 export interface BlockedSkillFile {
   readonly path: string;
@@ -64,28 +104,62 @@ export interface SkillDirectoryScanResult {
  * Never returns or logs file contents.
  */
 export function classifySensitiveFile(relPath: string, bytes?: Uint8Array): string | null {
-  const normalized = relPath.replace(/\\/g, "/");
-  const base = nodePath.posix.basename(normalized).toLowerCase();
+  const normalized = relPath.split("\\").join("/").replace(/^\/+/, "");
+  const lowerPath = normalized.toLowerCase();
+  const base = nodePath.posix.basename(lowerPath);
+
+  if (bytes) {
+    const embeddedReason = detectEmbeddedSecretInBytes(bytes);
+    if (embeddedReason) {
+      return embeddedReason;
+    }
+  }
+
+  if (lowerPath === ".aws/credentials" || lowerPath.endsWith("/.aws/credentials")) {
+    return "credential or secret file";
+  }
 
   const isAllowedEnvTemplate =
     ENV_TEMPLATE_ALLOWLIST.has(base) || ENV_TEMPLATE_SUFFIXES.some((suf) => base.endsWith(suf));
   if (
     base === ".env" ||
+    base === ".envrc" ||
     (base.startsWith(".env.") && !isAllowedEnvTemplate) ||
-    (base.endsWith(".env") && !isAllowedEnvTemplate)
+    (base.endsWith(".env") && !isAllowedEnvTemplate) ||
+    (base.includes(".env.") && !isAllowedEnvTemplate)
   ) {
     return "environment secrets file";
   }
 
   if (
-    PRIVATE_KEY_EXACT_NAMES.has(base) ||
-    PRIVATE_KEY_EXTENSIONS.some((ext) => base.endsWith(ext))
+    !base.endsWith(".pub") &&
+    (PRIVATE_KEY_EXACT_NAMES.has(base) || SSH_PRIVATE_KEY_NAME_RE.test(base))
   ) {
     return "private key or certificate";
   }
 
+  if (PRIVATE_KEY_EXTENSIONS.some((ext) => base.endsWith(ext))) {
+    if (base.endsWith(".key") && bytes) {
+      const hasBinaryNullOrDer =
+        (bytes.byteLength >= 2 && bytes[0] === 0x30 && (bytes[1]! & 0x80) !== 0) ||
+        bytes.subarray(0, Math.min(bytes.byteLength, 4096)).includes(0);
+      const isBenignKeyDescriptor =
+        /(?:^|\/)(?:i18n|l10n|locale|locales|lang|strings|hotkey|hotkeys|shortcut|shortcuts|keymap)[^/]*\.key$/i.test(
+          lowerPath,
+        );
+      if (!hasBinaryNullOrDer && isBenignKeyDescriptor) {
+        return null;
+      }
+    }
+    return "private key or certificate";
+  }
+
+  const isSafeJsonDescriptor =
+    base.endsWith(".json") && SAFE_JSON_DESCRIPTOR_SUFFIXES.some((suf) => base.endsWith(suf));
   if (
-    (base.endsWith(".json") && (base.includes("credentials") || base.includes("secret"))) ||
+    (!isSafeJsonDescriptor &&
+      base.endsWith(".json") &&
+      (base.includes("credentials") || base.includes("secret"))) ||
     CREDENTIAL_EXACT_NAMES.has(base)
   ) {
     return "credential or secret file";
@@ -130,7 +204,7 @@ export function assertNoBlockedSkillFiles(
 /**
  * Recursively scan a local skill directory for uploadable files while enforcing:
  * 1) Fail-closed detection of symlinks that escape the skill root (or are broken);
- * 2) Fail-closed detection of high-risk secret/key/credential files (never printing contents).
+ * 2) Fail-closed detection of high-risk secret/key/credential files and embedded secrets (never printing contents).
  */
 export async function scanLocalSkillDirectory(rootDir: string): Promise<SkillDirectoryScanResult> {
   const absRoot = nodePath.resolve(rootDir);
@@ -175,14 +249,14 @@ export async function scanLocalSkillDirectory(rootDir: string): Promise<SkillDir
         }
         if (targetStat.isFile()) {
           const baseLower = entry.name.toLowerCase();
-          const quickReason = baseLower === ".npmrc" ? null : classifySensitiveFile(childRel);
+          const deferToContent = baseLower === ".npmrc" || baseLower.endsWith(".key");
+          const quickReason = deferToContent ? null : classifySensitiveFile(childRel);
           if (quickReason) {
             blockedFiles.push({ path: childRel, reason: quickReason });
             continue;
           }
           const bytes = new Uint8Array(await fsp.readFile(targetReal));
-          const contentReason =
-            baseLower === ".npmrc" ? classifySensitiveFile(childRel, bytes) : null;
+          const contentReason = classifySensitiveFile(childRel, bytes);
           if (contentReason) {
             blockedFiles.push({ path: childRel, reason: contentReason });
             continue;
@@ -206,15 +280,15 @@ export async function scanLocalSkillDirectory(rootDir: string): Promise<SkillDir
         await walk(fullPath, childRel);
       } else if (entry.isFile()) {
         const baseLower = entry.name.toLowerCase();
-        const quickReason = baseLower === ".npmrc" ? null : classifySensitiveFile(childRel);
+        const deferToContent = baseLower === ".npmrc" || baseLower.endsWith(".key");
+        const quickReason = deferToContent ? null : classifySensitiveFile(childRel);
         if (quickReason) {
           blockedFiles.push({ path: childRel, reason: quickReason });
           continue;
         }
         const [rawBytes, st] = await Promise.all([fsp.readFile(fullPath), fsp.stat(fullPath)]);
         const bytes = new Uint8Array(rawBytes);
-        const contentReason =
-          baseLower === ".npmrc" ? classifySensitiveFile(childRel, bytes) : null;
+        const contentReason = classifySensitiveFile(childRel, bytes);
         if (contentReason) {
           blockedFiles.push({ path: childRel, reason: contentReason });
           continue;
