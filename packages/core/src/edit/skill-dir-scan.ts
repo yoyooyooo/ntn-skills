@@ -22,10 +22,29 @@ const ENV_TEMPLATE_ALLOWLIST = new Set([
   ".env.sample",
   ".env.template",
   ".env.dist",
+  "example.env",
+  "sample.env",
+  "template.env",
+  "dist.env",
 ]);
+
+const ENV_TEMPLATE_SUFFIXES = [
+  ".example.env",
+  ".sample.env",
+  ".template.env",
+  ".dist.env",
+] as const;
 
 const PRIVATE_KEY_EXACT_NAMES = new Set(["id_rsa", "id_ed25519", "id_ecdsa"]);
 const PRIVATE_KEY_EXTENSIONS = [".pem", ".key", ".p12", ".pfx"] as const;
+const CREDENTIAL_EXACT_NAMES = new Set([
+  "token.json",
+  "secrets.yaml",
+  "secrets.yml",
+  ".netrc",
+  ".git-credentials",
+  ".pypirc",
+]);
 
 export interface BlockedSkillFile {
   readonly path: string;
@@ -48,7 +67,13 @@ export function classifySensitiveFile(relPath: string, bytes?: Uint8Array): stri
   const normalized = relPath.replace(/\\/g, "/");
   const base = nodePath.posix.basename(normalized).toLowerCase();
 
-  if (base === ".env" || (base.startsWith(".env.") && !ENV_TEMPLATE_ALLOWLIST.has(base))) {
+  const isAllowedEnvTemplate =
+    ENV_TEMPLATE_ALLOWLIST.has(base) || ENV_TEMPLATE_SUFFIXES.some((suf) => base.endsWith(suf));
+  if (
+    base === ".env" ||
+    (base.startsWith(".env.") && !isAllowedEnvTemplate) ||
+    (base.endsWith(".env") && !isAllowedEnvTemplate)
+  ) {
     return "environment secrets file";
   }
 
@@ -61,10 +86,7 @@ export function classifySensitiveFile(relPath: string, bytes?: Uint8Array): stri
 
   if (
     (base.endsWith(".json") && (base.includes("credentials") || base.includes("secret"))) ||
-    base === "token.json" ||
-    base === "secrets.yaml" ||
-    base === "secrets.yml" ||
-    base === ".netrc"
+    CREDENTIAL_EXACT_NAMES.has(base)
   ) {
     return "credential or secret file";
   }

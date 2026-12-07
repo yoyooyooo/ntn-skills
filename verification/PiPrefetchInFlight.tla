@@ -1,5 +1,5 @@
 ---- MODULE PiPrefetchInFlight ----
-EXTENDS Naturals, FiniteSets
+EXTENDS Naturals
 
 CONSTANTS
   Revs,             \* {1, 2} representing effectiveRev v1 and upgraded v2

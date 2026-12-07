@@ -747,9 +747,31 @@ export const UpstreamLiveLayer = Layer.effect(
                                 );
                               }
                               if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${rawUrl}`);
+                              let blobBytes = new Uint8Array(await r.arrayBuffer());
+                              const ct = (r.headers.get("content-type") ?? "").toLowerCase();
+                              if (ct.includes("application/json")) {
+                                try {
+                                  const parsed = JSON.parse(
+                                    new TextDecoder().decode(blobBytes),
+                                  ) as {
+                                    encoding?: string;
+                                    content?: string;
+                                  };
+                                  if (
+                                    parsed.encoding === "base64" &&
+                                    typeof parsed.content === "string"
+                                  ) {
+                                    blobBytes = new Uint8Array(
+                                      Buffer.from(parsed.content.replace(/\s+/g, ""), "base64"),
+                                    );
+                                  }
+                                } catch {
+                                  // Keep raw bytes if file itself happens to be JSON
+                                }
+                              }
                               const dest = nodePath.join(tmpSub, b.path);
                               await fsp.mkdir(nodePath.dirname(dest), { recursive: true });
-                              await fsp.writeFile(dest, new Uint8Array(await r.arrayBuffer()));
+                              await fsp.writeFile(dest, blobBytes);
                               const isExec =
                                 b.mode === "100755" || b.path.toLowerCase().endsWith(".sh");
                               await fsp.chmod(dest, isExec ? 0o755 : 0o644);

@@ -173,10 +173,12 @@ export {
   classifyErrorExitCode,
   exportScheduleTemplateCommand,
   installScheduleCommand,
+  isMacOsTccProtectedPath,
   parseDailyClock,
   parseDurationSeconds,
   runScheduledJobCommand,
   statusScheduleCommand,
+  syncReleaseSnapshotIdempotent,
   uninstallScheduleCommand,
 } from "./schedule/scheduler.ts";
 

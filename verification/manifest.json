@@ -1,0 +1,142 @@
+{
+  "schemaVersion": 1,
+  "baseCommit": "e15be2b9f14646c9f120b11588de04e58d97f26c",
+  "models": [
+    {
+      "name": "SyncOverlapWindow",
+      "specFile": "verification/SyncOverlapWindow.tla",
+      "configFile": "verification/SyncOverlapWindow.cfg",
+      "viewFile": "verification/views/SyncOverlapWindow.view.mjs",
+      "invariants": ["InvSettledMatchesRemote"],
+      "brokenConfigs": {
+        "InvSettledMatchesRemote": [
+          "verification/SyncOverlapWindow_Broken_NoOverlap.cfg",
+          "verification/SyncOverlapWindow_Broken_NoSettledBit.cfg"
+        ]
+      },
+      "coveredFiles": ["packages/core/src/sync/sync-engine.ts"],
+      "coveredFileDigests": {
+        "packages/core/src/sync/sync-engine.ts": "67c2b730e7d7c70fc896b64c2855e5af4c50f6f5b1428a96bece69c09a8ffed2"
+      }
+    },
+    {
+      "name": "ImmutableStorePublish",
+      "specFile": "verification/ImmutableStorePublish.tla",
+      "configFile": "verification/ImmutableStorePublish.cfg",
+      "viewFile": "verification/views/ImmutableStorePublish.view.mjs",
+      "invariants": ["InvNoTornPackage", "InvNoDanglingExport"],
+      "brokenConfigs": {
+        "InvNoTornPackage": ["verification/ImmutableStorePublish_Broken_TornPackage.cfg"],
+        "InvNoDanglingExport": ["verification/ImmutableStorePublish_Broken_DanglingExport.cfg"]
+      },
+      "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
+      "coveredFileDigests": {
+        "packages/core/src/store/store.ts": "0149acdaab2fae4337fa5de5b9f9a399486fe11656f7ba3b4d19bc6e9ab59d2e",
+        "packages/core/src/sync/sync-engine.ts": "67c2b730e7d7c70fc896b64c2855e5af4c50f6f5b1428a96bece69c09a8ffed2"
+      }
+    },
+    {
+      "name": "PiPrefetchInFlight",
+      "specFile": "verification/PiPrefetchInFlight.tla",
+      "configFile": "verification/PiPrefetchInFlight.cfg",
+      "viewFile": "verification/views/PiPrefetchInFlight.view.mjs",
+      "invariants": ["InvNoStaleVersionDelivered", "InvEscapeNeverKillsPeerWaiter"],
+      "brokenConfigs": {
+        "InvNoStaleVersionDelivered": ["verification/PiPrefetchInFlight_Broken_StaleVersion.cfg"],
+        "InvEscapeNeverKillsPeerWaiter": [
+          "verification/PiPrefetchInFlight_Broken_KillPeerWaiter.cfg"
+        ]
+      },
+      "coveredFiles": ["packages/pi-extension/src/index.ts"],
+      "coveredFileDigests": {
+        "packages/pi-extension/src/index.ts": "12637d6e37f90f5cc392513963dd183c4771e53fa0bc89a09724211a69b661ea"
+      }
+    },
+    {
+      "name": "ProvenanceCausalMigrate",
+      "specFile": "verification/ProvenanceCausalMigrate.tla",
+      "configFile": "verification/ProvenanceCausalMigrate.cfg",
+      "viewFile": "verification/views/ProvenanceCausalMigrate.view.mjs",
+      "invariants": [
+        "InvNoFalseRetireDuringCrossMigrate",
+        "InvNoDuplicateRepoSkillPaths",
+        "InvZeroForkCustomNeverSilentlyRetired"
+      ],
+      "brokenConfigs": {
+        "InvNoFalseRetireDuringCrossMigrate": [
+          "verification/ProvenanceCausalMigrate_Broken_CrossOrder.cfg"
+        ],
+        "InvNoDuplicateRepoSkillPaths": [
+          "verification/ProvenanceCausalMigrate_Broken_SameRepoGhost.cfg"
+        ],
+        "InvZeroForkCustomNeverSilentlyRetired": [
+          "verification/ProvenanceCausalMigrate_Broken_ZeroForkRetire.cfg"
+        ]
+      },
+      "coveredFiles": [
+        "packages/core/src/edit/provenance-migrate.ts",
+        "packages/core/src/edit/edit-engine.ts"
+      ],
+      "coveredFileDigests": {
+        "packages/core/src/edit/provenance-migrate.ts": "2df5a5cb9f23f1b8f38d9be6994f05a3f6689a4faaeea9fd130e2a33d5509da9",
+        "packages/core/src/edit/edit-engine.ts": "697bede110896f779ef2589f2df962a81c7e92fb71c73fea7006aa364ebff955"
+      }
+    },
+    {
+      "name": "PushOrderedCrashRecovery",
+      "specFile": "verification/PushOrderedCrashRecovery.tla",
+      "configFile": "verification/PushOrderedCrashRecovery.cfg",
+      "viewFile": "verification/views/PushOrderedCrashRecovery.view.mjs",
+      "invariants": [
+        "InvNoLostLocalEditOnCrash",
+        "InvPartialPushSelfHealsWithoutFalseDrift",
+        "InvPushedDescriptionSurvivesUpstreamApply"
+      ],
+      "brokenConfigs": {
+        "InvNoLostLocalEditOnCrash": [
+          "verification/PushOrderedCrashRecovery_Broken_EarlyTrash.cfg"
+        ],
+        "InvPartialPushSelfHealsWithoutFalseDrift": [
+          "verification/PushOrderedCrashRecovery_Broken_NoSelfHeal.cfg"
+        ],
+        "InvPushedDescriptionSurvivesUpstreamApply": [
+          "verification/PushOrderedCrashRecovery_Broken_UnlockedDesc.cfg"
+        ]
+      },
+      "coveredFiles": ["packages/core/src/edit/edit-engine.ts"],
+      "coveredFileDigests": {
+        "packages/core/src/edit/edit-engine.ts": "697bede110896f779ef2589f2df962a81c7e92fb71c73fea7006aa364ebff955"
+      }
+    },
+    {
+      "name": "ExportCoexistenceAndCopyGuard",
+      "specFile": "verification/ExportCoexistenceAndCopyGuard.tla",
+      "configFile": "verification/ExportCoexistenceAndCopyGuard.cfg",
+      "viewFile": "verification/views/ExportCoexistenceAndCopyGuard.view.mjs",
+      "invariants": [
+        "InvForeignEntryUntouchedBySync",
+        "InvNoBundledTransitionCrash",
+        "InvBundledCopyCleanUninstall"
+      ],
+      "brokenConfigs": {
+        "InvForeignEntryUntouchedBySync": [
+          "verification/ExportCoexistenceAndCopyGuard_Broken_ForeignClobber.cfg"
+        ],
+        "InvNoBundledTransitionCrash": [
+          "verification/ExportCoexistenceAndCopyGuard_Broken_DoubleTrash.cfg"
+        ],
+        "InvBundledCopyCleanUninstall": [
+          "verification/ExportCoexistenceAndCopyGuard_Broken_CopyUninstall.cfg"
+        ]
+      },
+      "coveredFiles": [
+        "packages/core/src/sync/sync-engine.ts",
+        "packages/cli/src/bundled-skill.ts"
+      ],
+      "coveredFileDigests": {
+        "packages/core/src/sync/sync-engine.ts": "67c2b730e7d7c70fc896b64c2855e5af4c50f6f5b1428a96bece69c09a8ffed2",
+        "packages/cli/src/bundled-skill.ts": "323fe5ba12a66c940dce3b41bc0588ca1c87e461113682b6d525417445337e46"
+      }
+    }
+  ]
+}

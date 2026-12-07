@@ -501,12 +501,28 @@ export async function computeLocalDiff(workdir: string, meta: WorkMeta) {
 
   const mainFile = currentFiles.get("SKILL.md");
   if (!mainFile) throw new Error(`SKILL.md is required in ${workdir}`);
-  const parsedFm = parseSkillFrontmatter(new TextDecoder().decode(mainFile.bytes));
+  const mainText = new TextDecoder().decode(mainFile.bytes);
+  const parsedFm = parseSkillFrontmatter(mainText);
   if (parsedFm.description !== undefined && parsedFm.description !== meta.baseDescription) {
     descriptionChanged = { from: meta.baseDescription, to: parsedFm.description };
   }
   const curMainSha = sha256Hex(mainFile.bytes);
-  if (curMainSha !== meta.baseMainSha256) {
+  let mainContentChanged = curMainSha !== meta.baseMainSha256;
+  if (
+    mainContentChanged &&
+    descriptionChanged !== null &&
+    meta.originSourceId !== null &&
+    !meta.baseCustomMain
+  ) {
+    const cleanCur = prepareSkillMarkdownForNotionBody(mainText).cleanNotionMarkdown;
+    const reappliedBaseDesc = new TextEncoder().encode(
+      applyAuthoritativeFrontmatter(cleanCur, meta.skillName, meta.baseDescription),
+    );
+    if (sha256Hex(reappliedBaseDesc) === meta.baseMainSha256) {
+      mainContentChanged = false;
+    }
+  }
+  if (mainContentChanged) {
     items.push({
       path: "SKILL.md",
       change: "modified",
@@ -766,15 +782,39 @@ export function pushSingleWorkdirInternal(args: {
       let updatedFilesCount = 0;
       const touchedFileIds: string[] = [];
       const archivedFileIds: string[] = [];
+      const nonMainItems = local.items.filter((i) => i.path !== "SKILL.md");
+      const remoteFilesByPath = new Map<string, FileRecord[]>();
+      if (nonMainItems.length > 0) {
+        const existingRemote = yield* notion.getSkillFiles({
+          filesDs: binding.files_ds,
+          skillId: meta.skillId,
+        });
+        for (const rf of existingRemote) {
+          const bucket = remoteFilesByPath.get(rf.path) ?? [];
+          bucket.push(rf);
+          remoteFilesByPath.set(rf.path, bucket);
+        }
+      }
 
       for (const item of local.items) {
         if (item.path === "SKILL.md") continue;
         const baseEntry = meta.baseFiles[item.path];
+        const existingForPath = remoteFilesByPath.get(item.path) ?? [];
+        const primaryExistingId = baseEntry?.pageId ?? existingForPath[0]?.id ?? null;
+        const extraDuplicateIds = existingForPath
+          .map((rf) => rf.id)
+          .filter((id) => id !== primaryExistingId);
 
         if (item.plannedAction === "archive_native_file") {
-          if (baseEntry?.pageId) {
-            yield* notion.archivePage({ libraryId, pageId: baseEntry.pageId });
-            archivedFileIds.push(baseEntry.pageId);
+          const toArchive = [
+            ...(primaryExistingId ? [primaryExistingId] : []),
+            ...extraDuplicateIds,
+          ];
+          for (const pid of toArchive) {
+            yield* notion.archivePage({ libraryId, pageId: pid });
+            archivedFileIds.push(pid);
+          }
+          if (toArchive.length > 0) {
             updatedFilesCount++;
           }
           continue;
@@ -785,7 +825,7 @@ export function pushSingleWorkdirInternal(args: {
             notion.upsertFilePage({
               libraryId,
               filesDs: binding.files_ds,
-              existingPageId: baseEntry?.pageId ?? null,
+              existingPageId: primaryExistingId,
               skillId: meta.skillId,
               path: item.path,
               status: "delete",
@@ -803,6 +843,12 @@ export function pushSingleWorkdirInternal(args: {
               ),
           );
           touchedFileIds.push(delRes.pageId);
+          for (const dupId of extraDuplicateIds) {
+            if (dupId !== delRes.pageId) {
+              yield* notion.archivePage({ libraryId, pageId: dupId });
+              archivedFileIds.push(dupId);
+            }
+          }
           updatedFilesCount++;
           continue;
         }
@@ -818,7 +864,7 @@ export function pushSingleWorkdirInternal(args: {
           notion.upsertFilePage({
             libraryId,
             filesDs: binding.files_ds,
-            existingPageId: baseEntry?.pageId ?? null,
+            existingPageId: primaryExistingId,
             skillId: meta.skillId,
             path: item.path,
             status: "override",
@@ -850,6 +896,12 @@ export function pushSingleWorkdirInternal(args: {
             }),
         );
         touchedFileIds.push(ovRes.pageId);
+        for (const dupId of extraDuplicateIds) {
+          if (dupId !== ovRes.pageId) {
+            yield* notion.archivePage({ libraryId, pageId: dupId });
+            archivedFileIds.push(dupId);
+          }
+        }
         updatedFilesCount++;
       }
 
@@ -884,7 +936,12 @@ export function pushSingleWorkdirInternal(args: {
       yield* notion.updateSkillProps({
         libraryId,
         skillId: meta.skillId,
-        ...(local.descriptionChanged ? { description: local.descriptionChanged.to } : {}),
+        ...(local.descriptionChanged
+          ? {
+              description: local.descriptionChanged.to,
+              ...(meta.originSourceId ? { customDescription: true } : {}),
+            }
+          : {}),
         ...(meta.originSourceId && updatedMain ? { customMain: true } : {}),
         revision: newRevision,
       });
@@ -2598,7 +2655,12 @@ export function upstreamCheckOrApplyCommand(
 
                 // Upstream skill directory or SKILL.md was deleted/moved!
                 if (subtreeOpt === null) {
-                  const hasCustomization = sk.customMain || overrideRows.length > 0;
+                  const hasLocalPatch = Boolean(sk.localPatch?.trim());
+                  const hasCustomization =
+                    sk.customMain ||
+                    Boolean(sk.customDescription) ||
+                    hasLocalPatch ||
+                    overrideRows.length > 0;
                   if (!hasCustomization) {
                     yield* notion.updateSkillProps({
                       libraryId,
@@ -2651,13 +2713,29 @@ export function upstreamCheckOrApplyCommand(
                       if (!sk.customMain) {
                         const oldMain = oldFiles.find((f) => f.path === "SKILL.md");
                         if (oldMain) {
+                          const rawOldMain = new TextDecoder().decode(oldMain.bytes);
+                          const bakedOldMain = hasLocalPatch
+                            ? applyLocalPatchWithDiagnostics(rawOldMain, sk.localPatch!).body
+                            : rawOldMain;
                           yield* notion.writeSkillBody({
                             libraryId,
                             skillId: sk.id,
-                            markdownBody: new TextDecoder().decode(oldMain.bytes),
+                            markdownBody: bakedOldMain,
                             preserveUpstreamChild: false,
                           });
                         }
+                      } else if (hasLocalPatch) {
+                        const liveCustomBody = yield* notion.readSkillBody(sk.id);
+                        const bakedCustomBody = applyLocalPatchWithDiagnostics(
+                          liveCustomBody.rawMarkdown,
+                          sk.localPatch!,
+                        ).body;
+                        yield* notion.writeSkillBody({
+                          libraryId,
+                          skillId: sk.id,
+                          markdownBody: bakedCustomBody,
+                          preserveUpstreamChild: false,
+                        });
                       }
                       yield* notion.updateSkillProps({
                         libraryId,
@@ -2665,6 +2743,8 @@ export function upstreamCheckOrApplyCommand(
                         originSourceId: null,
                         sourcePath: "",
                         customMain: false,
+                        customDescription: false,
+                        ...(hasLocalPatch ? { localPatch: "" } : {}),
                         previewHash: "",
                         revision: makeRevisionStamp(),
                       });
@@ -2675,7 +2755,7 @@ export function upstreamCheckOrApplyCommand(
 
                   previewDriftWarnings.push(
                     detachedFromOld
-                      ? `Skill '${sk.name}': 上游已删除路径 '${sourcePath}'，因存在本地定制（Custom Main / Overlay）已自动保留并转为独立技能，请复核。`
+                      ? `Skill '${sk.name}': 上游已删除路径 '${sourcePath}'，因存在本地定制（Custom Main / Custom Description / Local Patch / Overlay）已自动保留并转为独立技能，请复核。`
                       : `Skill '${sk.name}': 上游已删除路径 '${sourcePath}'，因存在本地定制已跳过删除，请执行 detach 或 rm 复核。`,
                   );
                   return;

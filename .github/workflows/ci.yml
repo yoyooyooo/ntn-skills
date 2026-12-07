@@ -34,9 +34,9 @@ jobs:
             bun-${{ runner.os }}-
       - name: Install dependencies
         run: bun install --frozen-lockfile
-      - name: Parallel static gates & CLI bundle pack verification
+      - name: Parallel governance, static gates, CLI bundle & offline installer verification
         run: |
-          bash -n scripts/install.sh &
+          bun run governance:verify &
           P1=$!
           bun run lint &
           P2=$!
@@ -70,7 +70,7 @@ jobs:
           mkdir -p ~/.cache/tla2tools
           curl -fsSL --retry 3 -o ~/.cache/tla2tools/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - name: Verify 3 TLA+ formal models & 3 counterexample specs in parallel
+      - name: Verify 6 TLA+ formal models & 15 single-fault counterexample specs in parallel
         env:
           TLA2TOOLS_JAR: /home/runner/.cache/tla2tools/tla2tools.jar
         run: bash verification/run-tlc.sh

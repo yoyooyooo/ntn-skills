@@ -3,57 +3,37 @@ import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-
-type Version = { major: bigint; minor: bigint; patch: bigint; prerelease: string[] };
-type PackageFile = {
-  relPath: string;
-  path: string;
-  value: Record<string, unknown> & { version: string };
-};
-type Config = {
-  defaultBranch: string;
-  remote: string;
-  tagPrefix: string;
-  versionFiles: string[];
-  lockfiles: string[];
-  lockfileCommand: string[] | null;
-  checkCommand: string[] | null;
-  localCheckCommand?: string[] | null;
-  commitMessage: string;
-  publishMode: "none" | "npm";
-  publishPackage: string | null;
-  publishRegistry: string;
-  allowPrerelease: boolean;
-  stableDistTag: string;
-  prereleaseDistTag: string;
-  failedTagPolicy: "immutable" | "reuse-unpublished";
-  reuseFailedVersion?: boolean;
-  releaseBranchPrefix: string;
-};
-type Options = {
-  allowBranch: boolean;
-  dryRun: boolean;
-  noPush: boolean;
-  precheck: boolean;
-  replaceFailedTag: boolean;
-  skipLocalCheck: boolean;
-  versionArg: string;
-};
+import {
+  type ReleasePolicyConfig as Config,
+  type ReleaseCliOptions as Options,
+  type PackageFile,
+  assertAlignedVersion,
+  chooseVersion,
+  isVersion,
+  parseReleaseArgs,
+  parseVersion,
+  releaseUsage,
+} from "../packages/cli/src/release-policy.ts";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "..");
 const configPath = resolve(repoRoot, ".github/release.config.json");
-const versionPattern =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$/;
 
-main();
+if (import.meta.main) {
+  main();
+}
 
 function main(): void {
   let originalBranch = "";
   let tempBranch = "";
   try {
+    const rawArgs = process.argv.slice(2);
+    if (rawArgs.includes("--help") || rawArgs.includes("-h")) {
+      console.log(releaseUsage());
+      return;
+    }
     const config = readConfig();
-    const options = parseArgs(process.argv.slice(2));
+    const options = parseReleaseArgs(rawArgs);
     ensureGitBase(config, options);
     if (options.noPush) {
       execCommand("git", ["fetch", config.remote, "--tags", "--prune-tags"], false);
@@ -164,49 +144,6 @@ function readConfig(): Config {
   };
 }
 
-function parseArgs(args: string[]): Options {
-  const options: Options = {
-    allowBranch: false,
-    dryRun: false,
-    noPush: false,
-    precheck: false,
-    replaceFailedTag: true,
-    skipLocalCheck: false,
-    versionArg: "",
-  };
-  const positional: string[] = [];
-  for (const arg of args) {
-    if (arg === "--allow-branch") options.allowBranch = true;
-    else if (arg === "--dry-run") options.dryRun = true;
-    else if (arg === "--no-push") options.noPush = true;
-    else if (arg === "--precheck") options.precheck = true;
-    else if (arg === "--no-replace-failed-tag") options.replaceFailedTag = false;
-    else if (arg === "--skip-local-check") options.skipLocalCheck = true;
-    else if (arg === "--help" || arg === "-h") {
-      console.log(usage());
-      process.exit(0);
-    } else if (arg.startsWith("-")) {
-      fail(`Unknown option: ${arg}\n\n${usage()}`);
-    } else {
-      positional.push(arg);
-    }
-  }
-  if (positional.length !== 1) {
-    fail(`Expected exactly one version argument.\n\n${usage()}`);
-  }
-  options.versionArg = positional[0]!;
-  return options;
-}
-
-function usage(): string {
-  return `Usage:
-  release <patch|minor|major|x.y.z> [--dry-run] [--precheck] [--no-push] [--allow-branch]
-
-Default model:
-  Creates a temporary local release branch, writes version files, commits, tags that commit, pushes tag only.
-  Pushed release tags are immutable by default. A failed publish requires a new version unless config explicitly opts into reuse-unpublished.`;
-}
-
 function ensureGitBase(config: Config, options: Options): void {
   run("git", ["rev-parse", "--is-inside-work-tree"], { quiet: true });
   const status = run("git", ["status", "--porcelain"], { quiet: true });
@@ -247,19 +184,6 @@ function readVersionFiles(paths: string[]): PackageFile[] {
   });
 }
 
-function assertAlignedVersion(packages: PackageFile[]): string {
-  const [first, ...rest] = packages;
-  if (!first) fail("No version files configured.");
-  for (const pkg of rest) {
-    if (pkg.value.version !== first.value.version) {
-      fail(
-        `Version mismatch: ${first.relPath} has ${first.value.version}, ${pkg.relPath} has ${pkg.value.version}`,
-      );
-    }
-  }
-  return first.value.version;
-}
-
 function readPublishedVersions(config: Config): string[] {
   if (
     config.publishMode === "npm" &&
@@ -293,86 +217,6 @@ function readTagVersions(prefix: string): string[] {
     .filter(Boolean)
     .map((tag) => (tag.startsWith(prefix) ? tag.slice(prefix.length) : tag))
     .filter(isVersion);
-}
-
-function chooseVersion(
-  fileVersion: string,
-  publishedVersions: string[],
-  tagVersions: string[],
-  options: Options,
-  config: Config,
-): { next: string; base: string; reason: string; reusingFailedTag: boolean } {
-  const latestPublished = maxVersion(publishedVersions);
-  const latestTag = maxVersion(tagVersions);
-  const latestKnown = maxVersion(
-    [fileVersion, latestPublished, latestTag].filter((value): value is string => value !== null),
-  );
-  const reuseUnpublished =
-    config.failedTagPolicy === "reuse-unpublished" || config.reuseFailedVersion === true;
-  const tagIsUnpublished = latestTag !== null && !publishedVersions.includes(latestTag);
-
-  if (
-    tagIsUnpublished &&
-    reuseUnpublished &&
-    options.replaceFailedTag &&
-    isBumpKind(options.versionArg)
-  ) {
-    return {
-      next: latestTag,
-      base: latestPublished ?? fileVersion,
-      reason: `reuse failed release tag ${config.tagPrefix}${latestTag} because npm does not contain ${latestTag}`,
-      reusingFailedTag: true,
-    };
-  }
-
-  let requested: string;
-  if (isBumpKind(options.versionArg)) {
-    const base = latestKnown ?? fileVersion;
-    const parsedBase = parseVersion(base);
-    if (parsedBase.prerelease.length > 0) {
-      fail(
-        `Cannot infer a ${options.versionArg} bump from prerelease ${base}. Provide an exact version.`,
-      );
-    }
-    requested = formatVersion(bumpVersion(parsedBase, options.versionArg));
-  } else {
-    requested = formatVersion(parseVersion(options.versionArg));
-  }
-
-  const parsedRequested = parseVersion(requested);
-  if (parsedRequested.prerelease.length > 0 && !config.allowPrerelease) {
-    fail(`Prerelease versions are disabled by release config. Got ${requested}.`);
-  }
-  if (publishedVersions.includes(requested)) {
-    fail(
-      `${config.publishPackage ?? "package"}@${requested} already exists on npm. Choose a higher version.`,
-    );
-  }
-  const releaseFloor = maxVersion([latestPublished, latestTag]);
-  if (releaseFloor !== null && compareVersions(requested, releaseFloor) < 0) {
-    fail(
-      `Requested version ${requested} must be greater than published/tagged release ${releaseFloor}.`,
-    );
-  }
-  if (tagVersions.includes(requested)) {
-    if (!reuseUnpublished || !options.replaceFailedTag) {
-      fail(
-        `Tag already exists: ${config.tagPrefix}${requested}. Pushed tags are immutable; choose a higher version.`,
-      );
-    }
-    return {
-      next: requested,
-      base: latestPublished ?? fileVersion,
-      reason: `replace unpublished tag ${config.tagPrefix}${requested}`,
-      reusingFailedTag: true,
-    };
-  }
-  return {
-    next: requested,
-    base: latestPublished ?? fileVersion,
-    reason: `new release from base ${latestPublished ?? fileVersion}`,
-    reusingFailedTag: false,
-  };
 }
 
 function replaceLocalTagIfNeeded(tag: string, replace: boolean): void {
@@ -444,72 +288,6 @@ function execCommand(
   if (logCommand) console.log(`$ ${formatCommand([command, ...args])}`);
   const result = spawnSync(command, args, { cwd: repoRoot, encoding: "utf8" });
   return { exitCode: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
-}
-
-function isBumpKind(value: string): value is "major" | "minor" | "patch" {
-  return value === "major" || value === "minor" || value === "patch";
-}
-
-function isVersion(value: string): boolean {
-  return versionPattern.test(value);
-}
-
-function parseVersion(value: string): Version {
-  const match = value.match(versionPattern);
-  if (match === null)
-    fail(`Expected semver x.y.z or x.y.z-prerelease without build metadata. Got ${value}.`);
-  return {
-    major: BigInt(match[1]),
-    minor: BigInt(match[2]),
-    patch: BigInt(match[3]),
-    prerelease: match[4]?.split(".") ?? [],
-  };
-}
-
-function bumpVersion(version: Version, bump: "major" | "minor" | "patch"): Version {
-  if (bump === "major") return { major: version.major + 1n, minor: 0n, patch: 0n, prerelease: [] };
-  if (bump === "minor")
-    return { major: version.major, minor: version.minor + 1n, patch: 0n, prerelease: [] };
-  return { major: version.major, minor: version.minor, patch: version.patch + 1n, prerelease: [] };
-}
-
-function compareVersions(left: string, right: string): number {
-  const l = parseVersion(left);
-  const r = parseVersion(right);
-  for (const key of ["major", "minor", "patch"] as const) {
-    if (l[key] !== r[key]) return l[key] < r[key] ? -1 : 1;
-  }
-  if (l.prerelease.length === 0) return r.prerelease.length === 0 ? 0 : 1;
-  if (r.prerelease.length === 0) return -1;
-  for (let index = 0; index < Math.max(l.prerelease.length, r.prerelease.length); index += 1) {
-    const leftPart = l.prerelease[index];
-    const rightPart = r.prerelease[index];
-    if (leftPart === undefined) return -1;
-    if (rightPart === undefined) return 1;
-    if (leftPart === rightPart) continue;
-    const leftNumeric = /^\d+$/.test(leftPart);
-    const rightNumeric = /^\d+$/.test(rightPart);
-    if (leftNumeric && rightNumeric) {
-      if (leftPart.length !== rightPart.length) return leftPart.length - rightPart.length;
-      return leftPart < rightPart ? -1 : 1;
-    }
-    if (leftNumeric) return -1;
-    if (rightNumeric) return 1;
-    return leftPart < rightPart ? -1 : 1;
-  }
-  return 0;
-}
-
-function maxVersion(values: (string | null)[]): string | null {
-  const versions = values.filter(
-    (value): value is string => typeof value === "string" && isVersion(value),
-  );
-  return versions.sort(compareVersions).at(-1) ?? null;
-}
-
-function formatVersion(version: Version): string {
-  const core = `${version.major}.${version.minor}.${version.patch}`;
-  return version.prerelease.length > 0 ? `${core}-${version.prerelease.join(".")}` : core;
 }
 
 function formatCommitMessage(template: string, tag: string): string {

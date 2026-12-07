@@ -1168,6 +1168,8 @@ export function migrateSkillsCommand(args: {
         readonly tree: Map<string, MaterializedFile>;
         readonly bakedLocalPatch: boolean;
         readonly candidateOldRemoveDir: string | null;
+        readonly candidateSameRepoOldDir: string | null;
+        readonly sameRepoOldRelPath: string | null;
       }> = [];
 
       for (const sk of targetSkills) {
@@ -1226,6 +1228,21 @@ export function migrateSkillsCommand(args: {
               })()
             : null;
 
+        const oldNormRel = sk.sourcePath ? normalizeSourcePathKey(sk.sourcePath) : "";
+        const isSameRepoRelocation =
+          transition === "roundtrip" &&
+          oldNormRel.length > 0 &&
+          oldNormRel !== normalizeSourcePathKey(destRelPath);
+        const candidateSameRepoOldDir = isSameRepoRelocation
+          ? (() => {
+              try {
+                return assertSafeSubpath(repoGitMeta.gitRoot, oldNormRel);
+              } catch {
+                return null;
+              }
+            })()
+          : null;
+
         prepared.push({
           skill: sk,
           transition,
@@ -1234,6 +1251,8 @@ export function migrateSkillsCommand(args: {
           tree,
           bakedLocalPatch: Boolean(bakePatch && sk.localPatch?.trim()),
           candidateOldRemoveDir,
+          candidateSameRepoOldDir,
+          sameRepoOldRelPath: candidateSameRepoOldDir ? oldNormRel : null,
         });
       }
 
@@ -1261,7 +1280,7 @@ export function migrateSkillsCommand(args: {
             bakedLocalPatch: p.bakedLocalPatch,
             oldSourceId: p.skill.originSourceId,
             oldSourcePath: p.skill.sourcePath,
-            removedOldRepoDir: p.candidateOldRemoveDir,
+            removedOldRepoDir: p.candidateOldRemoveDir ?? p.candidateSameRepoOldDir,
           })),
         } satisfies MigrateSkillsReport;
       }
@@ -1278,7 +1297,27 @@ export function migrateSkillsCommand(args: {
         }
       }
 
+      const removedOldDirBySkillId = new Map<string, string>();
+      const sameRepoRelocatedOldRelPaths: string[] = [];
+
       for (const p of prepared) {
+        if (p.candidateSameRepoOldDir && p.sameRepoOldRelPath) {
+          const oldExists = yield* Effect.promise(() =>
+            fsp
+              .stat(p.candidateSameRepoOldDir!)
+              .then((s) => s.isDirectory())
+              .catch(() => false),
+          );
+          if (oldExists) {
+            yield* Effect.tryPromise(() => moveToSystemTrash(p.candidateSameRepoOldDir!)).pipe(
+              Effect.mapError(
+                (e) => new StoreError({ path: p.candidateSameRepoOldDir!, message: String(e) }),
+              ),
+            );
+            removedOldDirBySkillId.set(p.skill.id, p.candidateSameRepoOldDir);
+            sameRepoRelocatedOldRelPaths.push(p.sameRepoOldRelPath);
+          }
+        }
         yield* Effect.tryPromise(() => writeCleanSkillTreeToDir(p.destAbsDir, p.tree)).pipe(
           Effect.mapError((e) => new StoreError({ path: p.destAbsDir, message: String(e) })),
         );
@@ -1305,7 +1344,7 @@ export function migrateSkillsCommand(args: {
             bakedLocalPatch: p.bakedLocalPatch,
             oldSourceId: p.skill.originSourceId,
             oldSourcePath: p.skill.sourcePath,
-            removedOldRepoDir: null,
+            removedOldRepoDir: removedOldDirBySkillId.get(p.skill.id) ?? null,
           })),
         } satisfies MigrateSkillsReport;
       }
@@ -1313,7 +1352,9 @@ export function migrateSkillsCommand(args: {
       // Step 2: Commit & push target repository FIRST
       const commitSha = (yield* commitAndPushPathsInRepo({
         repoDir: repoGitMeta.gitRoot,
-        relPaths: prepared.map((p) => p.destRelPath),
+        relPaths: [
+          ...new Set([...prepared.map((p) => p.destRelPath), ...sameRepoRelocatedOldRelPaths]),
+        ],
         message:
           args.commitMessage ??
           `feat(skills): sync ${prepared.map((p) => p.skill.name).join(", ")}`,
@@ -1406,7 +1447,6 @@ export function migrateSkillsCommand(args: {
       // Step 4: ONLY AFTER Notion Origin points to target Source, remove old directories from --from-repo!
       const removedOldRelPaths: string[] = [];
       const affectedOldSourceIds = new Set<string>();
-      const removedOldDirBySkillId = new Map<string, string>();
 
       if (fromRepoAbs) {
         for (const p of prepared) {

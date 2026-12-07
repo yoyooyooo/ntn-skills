@@ -3,7 +3,7 @@ import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import { fileURLToPath } from "node:url";
-import { Effect } from "effect";
+import { Clock, Effect } from "effect";
 import {
   AuthError,
   ConfigError,
@@ -290,7 +290,7 @@ export function runScheduledJobCommand(args: {
         : nodePath.join(logsDir, "sync.log");
     const maxBytes = args.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
 
-    const startedMs = Date.now();
+    const startedMs = yield* Clock.currentTimeMillis;
     const prevCaller = process.env.NTN_SKILLS_CALLER;
     process.env.NTN_SKILLS_CALLER = `schedule-${args.job}`;
 
@@ -317,7 +317,7 @@ export function runScheduledJobCommand(args: {
           job: args.job,
           ok: true,
           exitCode: 0 as const,
-          durationMs: Date.now() - startedMs,
+          durationMs: (yield* Clock.currentTimeMillis) - startedMs,
           logFile,
           summary,
         };
@@ -336,7 +336,7 @@ export function runScheduledJobCommand(args: {
           job: args.job,
           ok: true,
           exitCode: 0 as const,
-          durationMs: Date.now() - startedMs,
+          durationMs: (yield* Clock.currentTimeMillis) - startedMs,
           logFile,
           summary,
         };
@@ -356,7 +356,7 @@ export function runScheduledJobCommand(args: {
         job: args.job,
         ok: rep.recommendedExitCode === 0,
         exitCode: rep.recommendedExitCode,
-        durationMs: Date.now() - startedMs,
+        durationMs: (yield* Clock.currentTimeMillis) - startedMs,
         logFile,
         summary,
         upstreamReport: rep,
@@ -373,17 +373,19 @@ export function runScheduledJobCommand(args: {
             | UpstreamError
             | StoreError
             | PreviewDriftError,
-        ) => {
-          const code = classifyErrorExitCode(err);
-          return Effect.succeed<ScheduledRunResult>({
-            job: args.job,
-            ok: false,
-            exitCode: code,
-            durationMs: Date.now() - startedMs,
-            logFile,
-            summary: err.message,
-          });
-        },
+        ) =>
+          Effect.gen(function* () {
+            const code = classifyErrorExitCode(err);
+            const failedAtMs = yield* Clock.currentTimeMillis;
+            return {
+              job: args.job,
+              ok: false,
+              exitCode: code,
+              durationMs: failedAtMs - startedMs,
+              logFile,
+              summary: err.message,
+            } satisfies ScheduledRunResult;
+          }),
       ),
     );
 
@@ -393,10 +395,11 @@ export function runScheduledJobCommand(args: {
       process.env.NTN_SKILLS_CALLER = prevCaller;
     }
 
+    const finishedIso = new Date(yield* Clock.currentTimeMillis).toISOString();
     yield* Effect.promise(() =>
       appendBoundedJobLog(
         logFile,
-        `[${new Date().toISOString()}] ${outcome.ok ? "done" : "error"} job=${args.job} exit=${outcome.exitCode} durationMs=${outcome.durationMs} ${outcome.summary}`,
+        `[${finishedIso}] ${outcome.ok ? "done" : "error"} job=${args.job} exit=${outcome.exitCode} durationMs=${outcome.durationMs} ${outcome.summary}`,
         maxBytes,
       ).catch(() => undefined),
     );
@@ -405,7 +408,7 @@ export function runScheduledJobCommand(args: {
   });
 }
 
-function isMacOsTccProtectedPath(absPath: string, safeHomeDir: string): boolean {
+export function isMacOsTccProtectedPath(absPath: string, safeHomeDir: string): boolean {
   const norm = nodePath.resolve(absPath);
   const normSafe = nodePath.resolve(safeHomeDir);
   if (norm === normSafe || norm.startsWith(`${normSafe}${nodePath.sep}`)) {
@@ -456,7 +459,7 @@ async function listRelativeFilesRecursive(rootDir: string, rel = ""): Promise<st
   return out;
 }
 
-async function syncReleaseSnapshotIdempotent(
+export async function syncReleaseSnapshotIdempotent(
   sourceRepoRoot: string,
   releaseRoot: string,
   bunBin: string,
@@ -523,12 +526,32 @@ async function syncReleaseSnapshotIdempotent(
     }
   }
 
+  // Sync CLI bundled assets (`packages/cli/assets/**`) so `ntn-skills skill` works from snapshot releaseRoot
+  const srcCliAssetsDir = nodePath.join(sourceRepoRoot, "packages", "cli", "assets");
+  const dstCliAssetsDir = nodePath.join(releaseRoot, "packages", "cli", "assets");
+  const wantedAssetRels = new Set(await listRelativeFilesRecursive(srcCliAssetsDir));
+  for (const rel of wantedAssetRels) {
+    const bytes = await fsp.readFile(nodePath.join(srcCliAssetsDir, rel));
+    await writeFileIfChanged(nodePath.join(dstCliAssetsDir, rel), bytes, 0o644);
+  }
+  for (const rel of await listRelativeFilesRecursive(dstCliAssetsDir)) {
+    if (!wantedAssetRels.has(rel)) {
+      await moveToSystemTrash(nodePath.join(dstCliAssetsDir, rel)).catch(() => undefined);
+    }
+  }
+
+  // Only prune legacy non-git snapshot `scripts/` (never dirty a git-backed releaseRoot created by install.sh)
+  const isGitBackedRelease = await fsp
+    .stat(nodePath.join(releaseRoot, ".git"))
+    .then(() => true)
+    .catch(() => false);
   const staleScripts = nodePath.join(releaseRoot, "scripts");
   if (
-    await fsp
+    !isGitBackedRelease &&
+    (await fsp
       .stat(staleScripts)
       .then(() => true)
-      .catch(() => false)
+      .catch(() => false))
   ) {
     await moveToSystemTrash(staleScripts).catch(() => undefined);
   }
@@ -1353,7 +1376,7 @@ export function exportScheduleTemplateCommand(args: {
         "    runs-on: ubuntu-latest",
         "    timeout-minutes: 15",
         "    steps:",
-        "      - uses: actions/checkout@v4",
+        "      - uses: actions/checkout@v7",
         "      - uses: oven-sh/setup-bun@v2",
         "      - run: bun install --frozen-lockfile",
         "      - name: Initialize & apply upstream updates",

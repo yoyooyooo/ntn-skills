@@ -1,5 +1,7 @@
 #!/usr/bin/env -S bun
 import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,40 +9,62 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), ".."
 
 // Hard line-coverage floors protecting core protocol, CLI entrypoint, parser & host adapters from regression
 const REQUIRED_LINE_FLOORS: Record<string, number> = {
-  "All files": 84.0,
+  "All files": 90.0,
   "packages/core/src/notion/notion-client.ts": 85.0,
   "packages/core/src/notion/markdown-blocks.ts": 88.0,
   "packages/core/src/domain/policy.ts": 87.0,
+  "packages/core/src/edit/edit-engine.ts": 88.0,
+  "packages/core/src/edit/provenance-migrate.ts": 80.0,
+  "packages/core/src/edit/local-upstreams.ts": 90.0,
+  "packages/core/src/edit/skill-dir-scan.ts": 90.0,
+  "packages/core/src/sync/sync-engine.ts": 85.0,
+  "packages/core/src/schedule/scheduler.ts": 85.0,
+  "packages/core/src/upstream/upstream.ts": 85.0,
   "packages/cli/src/main.ts": 80.0,
+  "packages/cli/src/bundled-skill.ts": 90.0,
   "packages/cli/src/mcp-server.ts": 85.0,
+  "packages/cli/src/release-policy.ts": 95.0,
   "packages/pi-extension/src/index.ts": 82.0,
 };
 
-const r = spawnSync(
-  "bun",
-  [
-    "test",
-    "--coverage",
-    "--concurrent",
-    "--max-concurrency=16",
-    "--timeout",
-    "20000",
-    "packages/core/test",
-    "packages/cli/test",
-    "packages/pi-extension/test",
-  ],
-  {
-    cwd: repoRoot,
-    stdio: ["ignore", "pipe", "pipe"],
-    encoding: "utf8",
-    env: {
-      ...process.env,
-      NTN_SKILLS_TEST_ONLY: "1",
-      NTN_FUZZ_TRACES: process.env.NTN_FUZZ_TRACES ?? "20",
-      UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "16",
+const covTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ntn-cov-run-"));
+const covTmpDir = path.join(covTmpRoot, "tmp");
+const covTrashDir = path.join(covTmpRoot, "trash");
+fs.mkdirSync(covTmpDir, { recursive: true });
+fs.mkdirSync(covTrashDir, { recursive: true });
+
+let r: ReturnType<typeof spawnSync>;
+try {
+  r = spawnSync(
+    "bun",
+    [
+      "test",
+      "--coverage",
+      "--concurrent",
+      "--max-concurrency=16",
+      "--timeout",
+      "25000",
+      "packages/core/test",
+      "packages/cli/test",
+      "packages/pi-extension/test",
+    ],
+    {
+      cwd: repoRoot,
+      stdio: ["ignore", "pipe", "pipe"],
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        TMPDIR: covTmpDir,
+        NTN_SKILLS_TEST_ONLY: "1",
+        NTN_SKILLS_TRASH_DIR: covTrashDir,
+        NTN_FUZZ_TRACES: process.env.NTN_FUZZ_TRACES ?? "16",
+        UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "16",
+      },
     },
-  },
-);
+  );
+} finally {
+  fs.rmSync(covTmpRoot, { recursive: true, force: true });
+}
 
 const combined = `${r.stdout}\n${r.stderr}`;
 process.stdout.write(r.stdout);

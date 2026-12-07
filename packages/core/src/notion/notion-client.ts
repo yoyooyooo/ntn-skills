@@ -294,7 +294,15 @@ export function makeHttpOrNtnTransport(options?: {
       const normalizedPath = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
 
       if (token && token.trim().length > 0) {
-        const url = `https://api.notion.com${normalizedPath}`;
+        const rawLoopbackBase =
+          process.env.NTN_SKILLS_TEST_ONLY === "1"
+            ? process.env.NTN_SKILLS_NOTION_API_BASE?.trim().replace(/\/+$/, "")
+            : undefined;
+        const apiBase =
+          rawLoopbackBase && /^http:\/\/127\.0\.0\.1:\d+$/.test(rawLoopbackBase)
+            ? rawLoopbackBase
+            : "https://api.notion.com";
+        const url = `${apiBase}${normalizedPath}`;
         const isSafeIdempotent =
           method === "GET" ||
           (method === "DELETE" && normalizedPath.startsWith("/v1/blocks/")) ||
