@@ -63,6 +63,7 @@ declare module "@earendil-works/pi-coding-agent" {
     customType?: string;
     toolName?: string;
     content?: unknown;
+    display?: boolean;
     details?: unknown;
   }
 

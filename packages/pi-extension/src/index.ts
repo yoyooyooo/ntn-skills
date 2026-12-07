@@ -334,9 +334,10 @@ export function stripCatalogSkillFromSystemPrompt(
 export function extractDollarSkillTokens(text: string): ReadonlyArray<string> {
   if (!text) return [];
   const stripped = text
-    .replace(/(?:^|\n)[ \t]{0,3}```[\s\S]*?(?:\n[ \t]{0,3}```|$)/g, "\n")
-    .replace(/(?:^|\n)[ \t]{0,3}~~~[\s\S]*?(?:\n[ \t]{0,3}~~~|$)/g, "\n")
-    .replace(/(`+)([^\n]*?)\1/g, " ");
+    .replace(/(?<!`)(`{1,2})(?!`)([^\n]*?)(?<!`)\1(?!`)/g, " ")
+    .replace(/```[\s\S]*?```/g, " ")
+    .replace(/~~~[\s\S]*?~~~/g, " ")
+    .replace(/(?:^|\n)[ \t]{0,3}(?:```|~~~)[\s\S]*$/g, "\n");
   const found = new Set<string>();
   for (const m of stripped.matchAll(EXTRACT_DOLLAR_TOKEN_RE)) if (m[1]) found.add(m[1]);
   return [...found];
