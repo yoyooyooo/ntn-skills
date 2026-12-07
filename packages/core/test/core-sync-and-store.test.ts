@@ -889,11 +889,11 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
         {
           // 17a. Proxy bypass classifier for Tailscale / LAN vs public GitHub
           expect(
-            shouldBypassProxyForUrl("https://ags-mini.tail9146e0.ts.net/jackie/workos.git"),
+            shouldBypassProxyForUrl("https://git-edge.tailnet-demo.ts.net/acme/workos.git"),
           ).toBe(true);
           expect(shouldBypassProxyForUrl("http://100.88.12.34:8080/repo.git")).toBe(true);
           expect(shouldBypassProxyForUrl("http://192.168.1.50/git/skills.git")).toBe(true);
-          expect(shouldBypassProxyForUrl("git@mini:jackie/skills.git")).toBe(true);
+          expect(shouldBypassProxyForUrl("git@lan-box:acme/skills.git")).toBe(true);
           expect(shouldBypassProxyForUrl("https://github.com/yoyooyooo/ntn-skills.git")).toBe(
             false,
           );
@@ -1185,27 +1185,27 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           );
 
           // Pre-seed two non-managed conflicting entries in exportDir:
-          // 1) external non-managed symlink (`agent-kit -> <external>`)
-          // 2) non-managed plain directory (`imile-deploy/SKILL.md`, no .ntn-managed-copy.json)
-          const externalAgentKitDir = nodePath.join(tmpRoot, "external-agent-kit");
-          await fsp.mkdir(externalAgentKitDir, { recursive: true });
+          // 1) external non-managed symlink (`acme-kit -> <external>`)
+          // 2) non-managed plain directory (`infra-deploy/SKILL.md`, no .ntn-managed-copy.json)
+          const externalAcmeKitDir = nodePath.join(tmpRoot, "external-acme-kit");
+          await fsp.mkdir(externalAcmeKitDir, { recursive: true });
           const externalAgentKitBody = "# External Agent Kit (Untouched)\n";
           await fsp.writeFile(
-            nodePath.join(externalAgentKitDir, "SKILL.md"),
+            nodePath.join(externalAcmeKitDir, "SKILL.md"),
             externalAgentKitBody,
             "utf8",
           );
-          const conflictSymlinkPath = nodePath.join(exportDir, "agent-kit");
-          await fsp.symlink(externalAgentKitDir, conflictSymlinkPath);
+          const conflictSymlinkPath = nodePath.join(exportDir, "acme-kit");
+          await fsp.symlink(externalAcmeKitDir, conflictSymlinkPath);
 
-          const conflictDirPath = nodePath.join(exportDir, "imile-deploy");
+          const conflictDirPath = nodePath.join(exportDir, "infra-deploy");
           await fsp.mkdir(conflictDirPath, { recursive: true });
-          const conflictDirBody = "# Local Unmanaged Imile Deploy (Untouched)\n";
+          const conflictDirBody = "# Local Unmanaged Infra Deploy (Untouched)\n";
           await fsp.writeFile(nodePath.join(conflictDirPath, "SKILL.md"), conflictDirBody, "utf8");
 
           // Advance Notion server clock and stage remote changes directly in FakeNotionBackend:
           // - Demote `stale-always` -> discoverable (should be reaped from exportDir)
-          // - Add conflicting `always` skills (`agent-kit`, `imile-deploy`)
+          // - Add conflicting `always` skills (`acme-kit`, `infra-deploy`)
           // - Add healthy `always` skill (`healthy-always`)
           // - Add new `discoverable` skill (`new-skill`)
           fakeNotion.clockMs += 180_000;
@@ -1254,16 +1254,16 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           };
 
           addRemoteSkill({
-            name: "agent-kit",
-            description: "Notion agent-kit conflicting with external symlink",
+            name: "acme-kit",
+            description: "Notion acme-kit conflicting with external symlink",
             visibility: "always",
             body: "# Notion Agent Kit\n",
           });
           addRemoteSkill({
-            name: "imile-deploy",
-            description: "Notion imile-deploy conflicting with unmanaged directory",
+            name: "infra-deploy",
+            description: "Notion infra-deploy conflicting with unmanaged directory",
             visibility: "always",
-            body: "# Notion Imile Deploy\n",
+            body: "# Notion Infra Deploy\n",
           });
           addRemoteSkill({
             name: "healthy-always",
@@ -1283,9 +1283,9 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           const syncReport = await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
           expect(syncReport.coalesced).toBe(false);
           expect(syncReport.pulled.added).toEqual([
-            "agent-kit",
+            "acme-kit",
             "healthy-always",
-            "imile-deploy",
+            "infra-deploy",
             "new-skill",
           ]);
 
@@ -1315,9 +1315,9 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           // 3. Non-conflicting `healthy-always` and `skill-catalog` exported; stale managed `stale-always` reaped
           const exportNames = (await fsp.readdir(exportDir)).sort();
           expect(exportNames).toEqual([
-            "agent-kit",
+            "acme-kit",
             "healthy-always",
-            "imile-deploy",
+            "infra-deploy",
             "skill-catalog",
           ]);
           expect(
@@ -1341,8 +1341,8 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
 
           // 4. Both non-managed conflicting entries remain completely untouched (0 overwrite)
           expect((await fsp.lstat(conflictSymlinkPath)).isSymbolicLink()).toBe(true);
-          expect(await fsp.readlink(conflictSymlinkPath)).toBe(externalAgentKitDir);
-          expect(await fsp.readFile(nodePath.join(externalAgentKitDir, "SKILL.md"), "utf8")).toBe(
+          expect(await fsp.readlink(conflictSymlinkPath)).toBe(externalAcmeKitDir);
+          expect(await fsp.readFile(nodePath.join(externalAcmeKitDir, "SKILL.md"), "utf8")).toBe(
             externalAgentKitBody,
           );
 
@@ -1358,14 +1358,14 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
 
           // 5. SyncReport.warnings clearly reports both skipped conflicts with paths and details
           const symlinkWarn = syncReport.warnings.find(
-            (w) => w.includes("agent-kit") && w.includes("non-managed symlink"),
+            (w) => w.includes("acme-kit") && w.includes("non-managed symlink"),
           );
           const dirWarn = syncReport.warnings.find(
-            (w) => w.includes("imile-deploy") && w.includes("non-managed directory"),
+            (w) => w.includes("infra-deploy") && w.includes("non-managed directory"),
           );
           expect(symlinkWarn).toBeDefined();
           expect(symlinkWarn).toContain(conflictSymlinkPath);
-          expect(symlinkWarn).toContain(externalAgentKitDir);
+          expect(symlinkWarn).toContain(externalAcmeKitDir);
           expect(dirWarn).toBeDefined();
           expect(dirWarn).toContain(conflictDirPath);
 
@@ -1374,8 +1374,8 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           expect(doctorReport.ok).toBe(true);
           const expCheck = doctorReport.checks.find((c) => c.name === `export:${exportDir}`);
           expect(expCheck?.status).toBe("warn");
-          expect(expCheck?.detail).toContain("agent-kit");
-          expect(expCheck?.detail).toContain("imile-deploy");
+          expect(expCheck?.detail).toContain("acme-kit");
+          expect(expCheck?.detail).toContain("infra-deploy");
 
           // 7. publishExportTarget keeps strict default ("error") while returning structured skippedConflicts in "skip" mode
           const alwaysEntries = catalog.entries.filter((e) => e.visibility === "always");
@@ -1398,8 +1398,8 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
             }),
           );
           expect(skippedResult.skippedConflicts.map((c) => `${c.name}:${c.kind}`).sort()).toEqual([
-            "agent-kit:foreign_symlink",
-            "imile-deploy:foreign_directory",
+            "acme-kit:foreign_symlink",
+            "infra-deploy:foreign_directory",
           ]);
           expect(skippedResult.warnings).toHaveLength(2);
           expect(skippedResult.exportedDirs).toEqual([nodePath.join(exportDir, "healthy-always")]);

@@ -44,6 +44,7 @@ import {
   parseLocalPatch,
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
+  resolveEntrySourceInfo,
   sha256Hex,
   splitScopedSkillTarget,
   validateLocalPatchSyntax,
@@ -230,34 +231,37 @@ function normalizeProfileList(profiles?: ReadonlyArray<string>): string[] {
   return [...new Set((profiles ?? []).map((p) => p.trim()).filter(Boolean))];
 }
 
+function intersectSkillProfileSets(
+  skills: ReadonlyArray<Pick<SkillRecord, "profiles">>,
+): string[] | null {
+  if (skills.length === 0) return null;
+  let intersection: string[] | null = null;
+  for (const sk of skills) {
+    const pList = normalizeProfileList(sk.profiles);
+    if (pList.length === 0) return null;
+    if (intersection === null) {
+      intersection = [...pList];
+    } else {
+      const allowed = new Set(pList);
+      intersection = intersection.filter((p) => allowed.has(p));
+      if (intersection.length === 0) return null;
+    }
+  }
+  return intersection && intersection.length > 0 ? intersection : null;
+}
+
 export function resolveInheritedSourceProfiles(
   explicitProfiles: ReadonlyArray<string> | undefined,
   childSkills: ReadonlyArray<Pick<SkillRecord, "profiles">>,
+  retiredChildSkills?: ReadonlyArray<Pick<SkillRecord, "profiles">>,
 ): string[] {
   const explicit = normalizeProfileList(explicitProfiles);
   if (explicit.length > 0) return explicit;
-  if (childSkills.length > 0) {
-    let canonicalKey: string | null = null;
-    let canonicalProfiles: string[] | null = null;
-    let allConsistent = true;
-    for (const sk of childSkills) {
-      const pList = normalizeProfileList(sk.profiles);
-      if (pList.length === 0) {
-        allConsistent = false;
-        break;
-      }
-      const key = [...pList].sort().join("\0");
-      if (canonicalKey === null) {
-        canonicalKey = key;
-        canonicalProfiles = pList;
-      } else if (canonicalKey !== key) {
-        allConsistent = false;
-        break;
-      }
-    }
-    if (allConsistent && canonicalProfiles && canonicalProfiles.length > 0) {
-      return [...canonicalProfiles];
-    }
+  const activeIntersection = intersectSkillProfileSets(childSkills);
+  if (activeIntersection) return activeIntersection;
+  if (childSkills.length === 0 && retiredChildSkills && retiredChildSkills.length > 0) {
+    const retiredIntersection = intersectSkillProfileSets(retiredChildSkills);
+    if (retiredIntersection) return retiredIntersection;
   }
   return ["default"];
 }
@@ -473,11 +477,50 @@ export function loadTableMetadataLibrary(explicitLibraryId?: string) {
   });
 }
 
+export function formatQualifiedSkillCandidate(
+  sk: SkillRecord,
+  sourcesById: Readonly<Record<string, SourceRecord>>,
+): string {
+  if (!sk.originSourceId) return `native/${sk.name}`;
+  const src = sourcesById[sk.originSourceId];
+  const slug =
+    resolveEntrySourceInfo(
+      {
+        originSourceId: sk.originSourceId,
+        originSourceName: src?.name ?? null,
+        originSourceSlug: null,
+        originRepoUrl: src?.repoUrl ?? null,
+      },
+      sourcesById,
+    ).sourceSlug ?? sk.originSourceId;
+  return `${slug}/${sk.name}`;
+}
+
+export function isSkillAndSourceEnabled(
+  sk: SkillRecord,
+  sourcesById: Readonly<Record<string, SourceRecord>>,
+): boolean {
+  if (!sk.enabled) return false;
+  if (sk.originSourceId) {
+    const src = sourcesById[sk.originSourceId];
+    if (!src || !src.enabled) return false;
+  }
+  return true;
+}
+
 export function findSkillOrFail(
   libState: LibrarySnapshotState,
   name: string,
-): Effect.Effect<SkillRecord, NotFoundError> {
-  const { scopedSource, skillName } = splitScopedSkillTarget(name);
+  opts?: { readonly includeDisabled?: boolean },
+): Effect.Effect<SkillRecord, ConfigError | NotFoundError | ConflictError> {
+  const { scopedSource, skillName, invalid } = splitScopedSkillTarget(name);
+  if (invalid) {
+    return Effect.fail(
+      new ConfigError({
+        message: `Invalid skill target '${name}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
+      }),
+    );
+  }
   if (!skillName) {
     return Effect.fail(
       new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
@@ -485,33 +528,76 @@ export function findSkillOrFail(
   }
   const needle = skillName.toLowerCase();
   const needleSlug = normalizeSkillSlug(skillName);
-  const candidates = Object.values(libState.skills)
-    .filter(
-      (s) =>
-        (s.name.toLowerCase() === needle ||
-          (needleSlug.length > 0 && normalizeSkillSlug(s.name) === needleSlug)) &&
-        (!scopedSource ||
-          matchesSourceFilter(
-            {
-              originSourceId: s.originSourceId,
-              originRepoUrl: s.originSourceId
-                ? (libState.sources[s.originSourceId]?.repoUrl ?? null)
-                : null,
-            },
-            scopedSource,
-            libState.sources,
-          )),
-    )
-    .sort(
-      (a, b) =>
-        Number(b.enabled) - Number(a.enabled) || b.lastEditedTime.localeCompare(a.lastEditedTime),
+  const matchesScope = (s: SkillRecord): boolean =>
+    !scopedSource ||
+    matchesSourceFilter(
+      {
+        originSourceId: s.originSourceId,
+        originRepoUrl: s.originSourceId
+          ? (libState.sources[s.originSourceId]?.repoUrl ?? null)
+          : null,
+      },
+      scopedSource,
+      libState.sources,
     );
-  const found = candidates[0];
-  return found
-    ? Effect.succeed(found)
-    : Effect.fail(
-        new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
+
+  const allMatchingScope = Object.values(libState.skills).filter(matchesScope);
+  const activePool = allMatchingScope.filter((s) => isSkillAndSourceEnabled(s, libState.sources));
+
+  const resolveFromPool = (
+    pool: ReadonlyArray<SkillRecord>,
+    checkAmbiguity: boolean,
+  ): Effect.Effect<SkillRecord | null, ConflictError> => {
+    const exact = pool.filter((s) => s.name.toLowerCase() === needle);
+    if (exact.length > 1 && checkAmbiguity) {
+      const labels = exact.map((s) => formatQualifiedSkillCandidate(s, libState.sources)).sort();
+      return Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple active skills match '${name}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
+        }),
       );
+    }
+    if (exact.length >= 1) {
+      const sorted = [...exact].sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
+      return Effect.succeed(sorted[0]!);
+    }
+    if (!needleSlug) return Effect.succeed(null);
+    const bySlug = pool.filter((s) => normalizeSkillSlug(s.name) === needleSlug);
+    if (bySlug.length > 1 && checkAmbiguity) {
+      const labels = bySlug.map((s) => formatQualifiedSkillCandidate(s, libState.sources)).sort();
+      return Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple active skills match '${name}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
+        }),
+      );
+    }
+    if (bySlug.length >= 1) {
+      const sorted = [...bySlug].sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
+      return Effect.succeed(sorted[0]!);
+    }
+    return Effect.succeed(null);
+  };
+
+  return Effect.gen(function* () {
+    const activeFound = yield* resolveFromPool(activePool, !scopedSource);
+    if (activeFound) return activeFound;
+    if (opts?.includeDisabled) {
+      const disabledPool = allMatchingScope
+        .filter((s) => !isSkillAndSourceEnabled(s, libState.sources))
+        .sort(
+          (a, b) =>
+            Number(b.enabled) - Number(a.enabled) ||
+            b.lastEditedTime.localeCompare(a.lastEditedTime),
+        );
+      const disabledFound = yield* resolveFromPool(disabledPool, false);
+      if (disabledFound) return disabledFound;
+    }
+    return yield* Effect.fail(
+      new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
+    );
+  });
 }
 
 export function withRetryableReadback<A, R>(
@@ -557,52 +643,26 @@ export function editOrPullSkillCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
-    const { libraryId, binding, catalog, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
 
-    const { scopedSource, skillName: targetName } = splitScopedSkillTarget(args.name);
-    const targetLower = targetName.toLowerCase();
-    const targetSlug = normalizeSkillSlug(targetName);
-    const entry = catalog.entries.find(
-      (e) =>
-        e.libraryId === libraryId &&
-        Boolean(targetName) &&
-        (!scopedSource ||
-          matchesSourceFilter(
-            hydrateCatalogEntrySource(e, libState.sources),
-            scopedSource,
-            libState.sources,
-          )) &&
-        (e.name.toLowerCase() === targetLower ||
-          (targetSlug.length > 0 && normalizeSkillSlug(e.name) === targetSlug)),
+    const resolvedSkillId = yield* findSkillOrFail(libState, args.name).pipe(
+      Effect.map((sk) => sk.id),
+      Effect.catchTag("NotFoundError", () =>
+        Effect.fail(
+          new NotFoundError({
+            entity: "skill",
+            target: args.name,
+            message: `Skill '${args.name}' not found in library ${libraryId}.`,
+          }),
+        ),
+      ),
     );
-    const resolvedSkillId = entry
-      ? entry.skillId
-      : yield* findSkillOrFail(libState, args.name).pipe(
-          Effect.filterOrFail(
-            (sk) => sk.enabled,
-            () =>
-              new NotFoundError({
-                entity: "skill",
-                target: args.name,
-                message: `Skill '${args.name}' is disabled or deleted in Notion.`,
-              }),
-          ),
-          Effect.map((sk) => sk.id),
-          Effect.catchTag("NotFoundError", (err) =>
-            err.message.includes("disabled or deleted")
-              ? Effect.fail(err)
-              : Effect.fail(
-                  new NotFoundError({
-                    entity: "skill",
-                    target: args.name,
-                    message: `Skill '${args.name}' not found in library ${libraryId}.`,
-                  }),
-                ),
-          ),
-        );
 
     const liveSkill = yield* notion.getSkillRecord(resolvedSkillId);
-    if (!liveSkill || !liveSkill.enabled) {
+    const liveSrc = liveSkill?.originSourceId
+      ? (libState.sources[liveSkill.originSourceId] ?? null)
+      : null;
+    if (!liveSkill || !liveSkill.enabled || (liveSkill.originSourceId && !liveSrc?.enabled)) {
       return yield* Effect.fail(
         new NotFoundError({
           entity: "skill",
@@ -1722,7 +1782,9 @@ export function setSkillMetaCommand(args: {
       }
     }
     for (const nm of requestedNames) {
-      const sk = yield* findSkillOrFail(libState, nm);
+      const sk = yield* findSkillOrFail(libState, nm, {
+        includeDisabled: args.enable !== undefined,
+      });
       targetsMap.set(sk.id, sk);
     }
 
@@ -2267,7 +2329,7 @@ export function removeSkillCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const { libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
-    const sk = yield* findSkillOrFail(libState, args.name);
+    const sk = yield* findSkillOrFail(libState, args.name, { includeDisabled: true });
     yield* notion.updateSkillProps({
       libraryId,
       skillId: sk.id,
@@ -2649,8 +2711,15 @@ export function syncSourceSkillsCommand(args: {
     const allLibSkills = Object.values(libState.skills);
     const existingSkills = allLibSkills.filter((s) => s.enabled);
     const sourceEnabledChildSkills = existingSkills.filter((s) => s.originSourceId === src.id);
+    const sourceRetiredChildSkills = allLibSkills.filter(
+      (s) => !s.enabled && s.originSourceId === src.id,
+    );
     const explicitProfiles = normalizeProfileList(args.profiles);
-    const targetProfiles = resolveInheritedSourceProfiles(args.profiles, sourceEnabledChildSkills);
+    const targetProfiles = resolveInheritedSourceProfiles(
+      args.profiles,
+      sourceEnabledChildSkills,
+      sourceRetiredChildSkills,
+    );
     const filesBySkillId = new Map<string, FileRecord[]>();
     for (const f of Object.values(libState.files)) {
       const arr = filesBySkillId.get(f.skillId) ?? [];
@@ -3772,7 +3841,14 @@ export function upstreamCheckOrApplyCommand(
           // 2) Auto-discover genuinely newly added SKILL.md entries on upstream
           const { toAddSkills, unattachedDraftMatches } = computeToAddSkills();
 
-          const inheritedAddedProfiles = resolveInheritedSourceProfiles(args.profiles, childSkills);
+          const retiredSiblings = allLibSkills.filter(
+            (s) => !s.enabled && s.originSourceId === src.id,
+          );
+          const inheritedAddedProfiles = resolveInheritedSourceProfiles(
+            args.profiles,
+            childSkills,
+            retiredSiblings,
+          );
           yield* Effect.forEach(
             toAddSkills,
             (d) =>

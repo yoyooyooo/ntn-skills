@@ -16,7 +16,6 @@ import {
   type UpstreamPort,
   abortWorkdirCommand,
   addSourceCommand,
-  attachSkillCommand,
   attachSkillsBatchCommand,
   classifyErrorExitCode,
   cleanWorkdirsCommand,
@@ -551,7 +550,14 @@ const infoCmd = Command.make(
       }
       const lib = Option.getOrUndefined(cfg.library);
       const store = yield* StorePort;
-      const { scopedSource, skillName: skillPart } = splitScopedSkillTarget(cfg.name);
+      const { scopedSource, skillName: skillPart, invalid } = splitScopedSkillTarget(cfg.name);
+      if (invalid) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Invalid skill target '${cfg.name}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
+          }),
+        );
+      }
       const scopedSrc = scopedSource || undefined;
       const findExactInPool = (pool: ReadonlyArray<(typeof items)[number]>) =>
         pool.find(
@@ -1544,27 +1550,6 @@ const attachCmd = Command.make(
       const msg = Option.getOrUndefined(cfg.message);
       const lib = Option.getOrUndefined(cfg.library);
       const nameList = splitMulti(cfg.names);
-      if (
-        !cfg.allMatching &&
-        !cfg.clearPatches &&
-        !rmRepo &&
-        !cfg.push &&
-        !cfg.dryRun &&
-        nameList.length === 1
-      ) {
-        const res = yield* attachSkillCommand({
-          name: nameList[0]!,
-          sourceQuery: cfg.source,
-          ...(sp ? { sourcePath: sp } : {}),
-          ...(lib ? { libraryId: lib } : {}),
-        });
-        yield* printOut(
-          cfg.json,
-          res,
-          `Attached '${res.skillName}' (${res.skillId}) -> ${res.sourceName}:${res.sourcePath} @ ${res.commitSha.slice(0, 12)} (archivedFiles=${res.archivedFiles}, remainingOverrides=${res.remainingOverrides}, customMain=${res.customMain}).`,
-        );
-        return;
-      }
       const batchRes = yield* attachSkillsBatchCommand({
         names: nameList,
         sourceQuery: cfg.source,
@@ -1577,6 +1562,23 @@ const attachCmd = Command.make(
         dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
+      if (
+        !cfg.allMatching &&
+        !cfg.clearPatches &&
+        !rmRepo &&
+        !cfg.push &&
+        !cfg.dryRun &&
+        nameList.length === 1 &&
+        batchRes.attached.length === 1
+      ) {
+        const single = batchRes.attached[0]!;
+        yield* printOut(
+          cfg.json,
+          single,
+          `Attached '${single.skillName}' (${single.skillId}) -> ${single.sourceName}:${single.sourcePath} @ ${single.commitSha.slice(0, 12)} (archivedFiles=${single.archivedFiles}, remainingOverrides=${single.remainingOverrides}, customMain=${single.customMain}).`,
+        );
+        return;
+      }
       const isDry = Boolean(batchRes.dryRun);
       const lines =
         batchRes.attached.length === 0
@@ -1710,7 +1712,7 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
       ),
       pr: Flag.Boolean("pr").pipe(
         Flag.withDescription(
-          "Push synthesized skill tree from a temporary isolated git worktree to a working branch and open a Pull Request via gh pr create (for protected branches & Forgejo/AGS repos)",
+          "Push synthesized skill tree from a temporary isolated git worktree to a working branch and open a Pull Request via gh pr create (for protected branches & self-hosted Forgejo/Gitea/GHE repos)",
         ),
         Flag.withDefault(false),
       ),

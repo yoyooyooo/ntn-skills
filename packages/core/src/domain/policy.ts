@@ -301,16 +301,35 @@ export function disambiguateCatalogEntriesSourceSlugs(
 export function splitScopedSkillTarget(rawTarget: string): {
   readonly scopedSource: string;
   readonly skillName: string;
+  readonly invalid?: boolean;
 } {
-  const trimmed = rawTarget.trim();
-  const slashIdx = trimmed.lastIndexOf("/");
-  if (slashIdx <= 0) {
-    return { scopedSource: "", skillName: trimmed };
+  let trimmed = rawTarget.trim();
+  if (!trimmed) {
+    return { scopedSource: "", skillName: "" };
   }
-  return {
-    scopedSource: trimmed.slice(0, slashIdx).trim(),
-    skillName: trimmed.slice(slashIdx + 1).trim(),
-  };
+  if (trimmed.startsWith("$")) {
+    const afterDollar = trimmed.slice(1);
+    if (!afterDollar || afterDollar.startsWith("/") || afterDollar.startsWith("$")) {
+      return { scopedSource: "", skillName: "", invalid: true };
+    }
+    trimmed = afterDollar.trim();
+  }
+  if (trimmed.startsWith("/") || trimmed.endsWith("/")) {
+    return { scopedSource: "", skillName: "", invalid: true };
+  }
+  const parts = trimmed.split("/");
+  if (parts.length === 1) {
+    return { scopedSource: "", skillName: parts[0]!.trim() };
+  }
+  if (parts.length === 2) {
+    const scopedSource = parts[0]!.trim();
+    const skillName = parts[1]!.trim();
+    if (!scopedSource || !skillName) {
+      return { scopedSource: "", skillName: "", invalid: true };
+    }
+    return { scopedSource, skillName };
+  }
+  return { scopedSource: "", skillName: "", invalid: true };
 }
 
 export function resolveEntrySourceInfo(

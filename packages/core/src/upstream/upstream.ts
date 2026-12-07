@@ -734,7 +734,7 @@ export function makeUpstreamLiveLayer(options?: {
             }
           }
 
-          // 2) Fallback to shallow git fetch + archive (supports AGS, private Forgejo/GitLab, SSH)
+          // 2) Fallback to shallow git fetch + archive (supports self-hosted Forgejo/Gitea/GitLab/GHE & SSH)
           if (!extractedRoot) {
             const bypassProxy = shouldBypassProxyForUrl(repoUrl);
             const repoLockKey = repoGitCacheKey(repoUrl);

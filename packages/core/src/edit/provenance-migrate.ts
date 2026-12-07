@@ -155,13 +155,14 @@ export function parseGitRemoteForPr(rawUrl: string): ParsedGitPrRemote | null {
     try {
       const u = new URL(trimmed);
       const scheme = u.protocol.toLowerCase() === "https:" ? "https" : "http";
-      const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const hostOnly = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const host = u.port ? `${hostOnly}:${u.port}` : hostOnly;
       const segs = u.pathname
         .replace(/\/+$/, "")
         .replace(/\.git$/i, "")
         .split("/")
         .filter(Boolean);
-      if (!host || segs.length < 2) return null;
+      if (!hostOnly || segs.length < 2) return null;
       return { scheme, host, originOrigin: u.origin, ownerRepo: segs.join("/") };
     } catch {
       return null;
@@ -177,7 +178,7 @@ export function parseGitRemoteForPr(rawUrl: string): ParsedGitPrRemote | null {
         .split("/")
         .filter(Boolean);
       if (!host || segs.length < 2) return null;
-      return { scheme: "ssh", host, originOrigin: null, ownerRepo: segs.join("/") };
+      return { scheme: "ssh", host, originOrigin: `https://${host}`, ownerRepo: segs.join("/") };
     } catch {
       return null;
     }
@@ -207,7 +208,7 @@ export function parseGitRemoteForPr(rawUrl: string): ParsedGitPrRemote | null {
       .split("/")
       .filter(Boolean);
     if (!host || segs.length < 2) return null;
-    return { scheme: "ssh", host, originOrigin: null, ownerRepo: segs.join("/") };
+    return { scheme: "ssh", host, originOrigin: `https://${host}`, ownerRepo: segs.join("/") };
   }
   return null;
 }
@@ -218,7 +219,7 @@ export function normalizePrUrlForOrigin(rawGhOutput: string, originUrl: string):
   if (!extracted) return "";
   const parsedRemote = parseGitRemoteForPr(originUrl);
   if (
-    parsedRemote?.scheme === "https" &&
+    (parsedRemote?.scheme === "https" || parsedRemote?.scheme === "ssh") &&
     parsedRemote.originOrigin &&
     /^http:\/\//i.test(extracted)
   ) {
@@ -357,14 +358,22 @@ function synthesizeCleanSkillTree(args: {
 async function writeCleanSkillTreeToDir(
   destDir: string,
   tree: ReadonlyMap<string, MaterializedFile>,
+  opts?: { readonly ephemeralWorktree?: boolean },
 ): Promise<number> {
   let removedStale = 0;
+  const removeStalePath = async (absPath: string): Promise<void> => {
+    if (opts?.ephemeralWorktree) {
+      await fsp.rm(absPath, { recursive: true, force: true });
+    } else {
+      await moveToSystemTrash(absPath);
+    }
+  };
   const st = await fsp.stat(destDir).catch(() => null);
   if (st?.isDirectory()) {
     const existingScan = await scanLocalSkillDirectory(destDir);
     for (const oldRel of existingScan.files.keys()) {
       if (!tree.has(oldRel)) {
-        await moveToSystemTrash(nodePath.join(destDir, oldRel));
+        await removeStalePath(nodePath.join(destDir, oldRel));
         removedStale++;
       }
     }
@@ -375,7 +384,7 @@ async function writeCleanSkillTreeToDir(
         .then(() => true)
         .catch(() => false)
     ) {
-      await moveToSystemTrash(workMeta);
+      await removeStalePath(workMeta);
     }
   }
   await fsp.mkdir(destDir, { recursive: true });
@@ -481,20 +490,26 @@ export function attachSkillsBatchCommand(args: {
       );
     }
 
+    let oldRepoGitMeta: { readonly gitRoot: string; readonly originUrl: string } | null = null;
     if (resolvedOldRepo) {
       const oldGitInfo = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
-      if (args.push && (!oldGitInfo || !oldGitInfo.originUrl)) {
+      if (!oldGitInfo) {
         return yield* Effect.fail(
           new ConfigError({
             path: resolvedOldRepo,
-            message: `Git repository '${resolvedOldRepo}' has no 'origin' remote configured; cannot --push.`,
+            message: `--rm-from-repo '${resolvedOldRepo}' is not inside a Git working tree.`,
           }),
         );
       }
-      if (
-        oldGitInfo?.originUrl &&
-        normalizeRepoIdentity(oldGitInfo.originUrl) === normalizeRepoIdentity(src.repoUrl)
-      ) {
+      if (!oldGitInfo.originUrl) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: resolvedOldRepo,
+            message: `Git repository '${resolvedOldRepo}' has no 'origin' remote configured; cannot verify repository identity for --rm-from-repo.`,
+          }),
+        );
+      }
+      if (normalizeRepoIdentity(oldGitInfo.originUrl) === normalizeRepoIdentity(src.repoUrl)) {
         return yield* Effect.fail(
           new ConfigError({
             path: resolvedOldRepo,
@@ -502,6 +517,7 @@ export function attachSkillsBatchCommand(args: {
           }),
         );
       }
+      oldRepoGitMeta = { gitRoot: oldGitInfo.gitRoot, originUrl: oldGitInfo.originUrl };
     }
 
     const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
@@ -535,9 +551,22 @@ export function attachSkillsBatchCommand(args: {
         try: () => {
           const oldSourceId = sk.originSourceId;
           const oldSourcePath = sk.sourcePath;
+          if (oldRepoGitMeta && oldSourceId && oldSourceId !== src.id) {
+            const oldSrc = libState.sources[oldSourceId];
+            if (
+              !oldSrc ||
+              normalizeRepoIdentity(oldRepoGitMeta.originUrl) !==
+                normalizeRepoIdentity(oldSrc.repoUrl)
+            ) {
+              throw new ConfigError({
+                path: oldRepoGitMeta.gitRoot,
+                message: `--rm-from-repo '${oldRepoGitMeta.gitRoot}' (origin '${oldRepoGitMeta.originUrl}') does not match skill '${sk.name}' current Origin '${oldSrc?.repoUrl ?? oldSourceId}'.`,
+              });
+            }
+          }
           const candidateOldRemoveDir =
-            resolvedOldRepo && oldSourceId && oldSourceId !== src.id && oldSourcePath
-              ? assertSafeSubpath(resolvedOldRepo, oldSourcePath)
+            oldRepoGitMeta && oldSourceId && oldSourceId !== src.id && oldSourcePath
+              ? assertSafeSubpath(oldRepoGitMeta.gitRoot, oldSourcePath)
               : null;
           return {
             skill: sk,
@@ -564,7 +593,7 @@ export function attachSkillsBatchCommand(args: {
       }
     }
     for (const nm of requestedNames) {
-      const sk = yield* findSkillOrFail(libState, nm);
+      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
       if (targets.some((t) => t.skill.id === sk.id)) continue;
       if (args.sourcePath) {
         targets.push(yield* buildTarget(sk, normalizeSourcePathKey(args.sourcePath)));
@@ -829,7 +858,7 @@ export function attachSkillsBatchCommand(args: {
 
       for (const r of rebindResults) {
         let actualRemovedOldDir: string | null = null;
-        if (r.candidateOldRemoveDir && resolvedOldRepo) {
+        if (r.candidateOldRemoveDir && oldRepoGitMeta) {
           const exists = yield* Effect.promise(() =>
             fsp
               .stat(r.candidateOldRemoveDir!)
@@ -1677,6 +1706,40 @@ export function migrateSkillsCommand(args: {
       );
     }
 
+    let fromRepoGitMeta: { readonly gitRoot: string; readonly originUrl: string } | null = null;
+    if (fromRepoAbs) {
+      const oldInfo = yield* Effect.promise(() => inspectGitRepoFast(fromRepoAbs));
+      if (!oldInfo) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: fromRepoAbs,
+            message: `--from-repo '${fromRepoAbs}' is not inside a Git working tree.`,
+          }),
+        );
+      }
+      if (!oldInfo.originUrl) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: fromRepoAbs,
+            message: `Git repository '${fromRepoAbs}' has no 'origin' remote configured; cannot verify repository identity for --from-repo.`,
+          }),
+        );
+      }
+      if (
+        oldInfo.gitRoot === repoGitMeta.gitRoot ||
+        (repoGitMeta.originUrl &&
+          normalizeRepoIdentity(oldInfo.originUrl) === normalizeRepoIdentity(repoGitMeta.originUrl))
+      ) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: fromRepoAbs,
+            message: `--from-repo '${fromRepoAbs}' points to the same repository as --to-repo '${repoGitMeta.gitRoot}'. Omit --from-repo for same-repository migrations.`,
+          }),
+        );
+      }
+      fromRepoGitMeta = { gitRoot: oldInfo.gitRoot, originUrl: oldInfo.originUrl };
+    }
+
     const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
     const targetSkills: SkillRecord[] = [];
     for (const nm of requestedNames) {
@@ -1714,7 +1777,7 @@ export function migrateSkillsCommand(args: {
           try: async () => {
             const resolvedBranch =
               args.prBranch?.trim() ||
-              `feat/ntn-skills-sync-${formatCompactUtcTimestamp(new Date())}`;
+              `feat/ntn-skills-sync-${formatCompactUtcTimestamp(new Date())}-${randomUUID().slice(0, 6)}`;
             await assertValidGitBranchRef(resolvedBranch, repoGitMeta.gitRoot, "--branch");
             const explicitBase = args.prBase?.trim();
             const remoteDefault = explicitBase
@@ -1798,11 +1861,27 @@ export function migrateSkillsCommand(args: {
           totalBytes,
         });
 
+        if (transition === "cross_repo" && fromRepoGitMeta && sk.originSourceId) {
+          const oldSrc = libState.sources[sk.originSourceId];
+          if (
+            !oldSrc ||
+            normalizeRepoIdentity(fromRepoGitMeta.originUrl) !==
+              normalizeRepoIdentity(oldSrc.repoUrl)
+          ) {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: fromRepoGitMeta.gitRoot,
+                message: `--from-repo '${fromRepoGitMeta.gitRoot}' (origin '${fromRepoGitMeta.originUrl}') does not match skill '${sk.name}' current Origin '${oldSrc?.repoUrl ?? sk.originSourceId}'.`,
+              }),
+            );
+          }
+        }
+
         const candidateOldRemoveDir =
-          transition === "cross_repo" && fromRepoAbs && sk.sourcePath
+          transition === "cross_repo" && fromRepoGitMeta && sk.sourcePath
             ? (() => {
                 try {
-                  return assertSafeSubpath(fromRepoAbs, sk.sourcePath);
+                  return assertSafeSubpath(fromRepoGitMeta.gitRoot, sk.sourcePath);
                 } catch {
                   return null;
                 }
@@ -1940,6 +2019,35 @@ export function migrateSkillsCommand(args: {
         const bypassProxy = shouldBypassProxyForUrl(repoGitMeta.originUrl);
         const prOutcome = yield* Effect.tryPromise({
           try: async () => {
+            // Prune any orphaned temporary PR worktrees left behind by dead PIDs (e.g. SIGKILL)
+            const gitDirEntries = await fsp.readdir(repoGitMeta.gitDir).catch(() => [] as string[]);
+            let prunedDeadWt = false;
+            for (const entryName of gitDirEntries) {
+              const m = entryName.match(/^ntn-pr-worktree-(\d+)-[0-9a-f-]+$/i);
+              if (!m?.[1]) continue;
+              const pidNum = Number.parseInt(m[1], 10);
+              let alive = false;
+              if (Number.isFinite(pidNum) && pidNum > 0) {
+                try {
+                  process.kill(pidNum, 0);
+                  alive = true;
+                } catch (err: unknown) {
+                  alive = (err as NodeJS.ErrnoException)?.code === "EPERM";
+                }
+              }
+              if (!alive) {
+                await removeInternalCachePath(nodePath.join(repoGitMeta.gitDir, entryName)).catch(
+                  () => undefined,
+                );
+                prunedDeadWt = true;
+              }
+            }
+            if (prunedDeadWt) {
+              await runGitCmd(["worktree", "prune"], repoGitMeta.gitRoot, true).catch(
+                () => undefined,
+              );
+            }
+
             const branchExistsRes = await runGitCmd(
               ["show-ref", "--verify", "--quiet", `refs/heads/${prBranch}`],
               repoGitMeta.gitRoot,
@@ -2005,7 +2113,7 @@ export function migrateSkillsCommand(args: {
                   wtRelPathsSet.add(p.sameRepoOldRelPath);
                 }
                 const destInWt = assertSafeSubpath(wtDir, p.destRelPath);
-                await writeCleanSkillTreeToDir(destInWt, p.tree);
+                await writeCleanSkillTreeToDir(destInWt, p.tree, { ephemeralWorktree: true });
                 wtRelPathsSet.add(p.destRelPath);
               }
 
@@ -2062,11 +2170,20 @@ export function migrateSkillsCommand(args: {
                 });
               }
 
-              const pushRes = await runGitCmd(
-                ["push", "-q", "origin", `HEAD:refs/heads/${prBranch}`],
-                wtDir,
-                bypassProxy,
-              );
+              const pushArgs = ["push", "-q"];
+              if (args.prBranch?.trim()) {
+                const lsRemoteBranch = await runGitCmd(
+                  ["ls-remote", "--heads", "origin", `refs/heads/${prBranch}`],
+                  wtDir,
+                  bypassProxy,
+                );
+                const existingRemoteSha = lsRemoteBranch.stdout.trim().split(/\s+/)[0] ?? "";
+                if (/^[0-9a-f]{40}$/i.test(existingRemoteSha)) {
+                  pushArgs.push(`--force-with-lease=refs/heads/${prBranch}:${existingRemoteSha}`);
+                }
+              }
+              pushArgs.push("origin", `HEAD:refs/heads/${prBranch}`);
+              const pushRes = await runGitCmd(pushArgs, wtDir, bypassProxy);
               if (pushRes.code !== 0) {
                 throw new UpstreamError({
                   url: repoGitMeta.originUrl,
@@ -2444,7 +2561,7 @@ export function migrateSkillsCommand(args: {
       const removedOldRelPaths: string[] = [];
       const affectedOldSourceIds = new Set<string>();
 
-      if (fromRepoAbs) {
+      if (fromRepoGitMeta && fromRepoGitMeta.gitRoot !== repoGitMeta.gitRoot) {
         for (const p of prepared) {
           if (!p.candidateOldRemoveDir) continue;
           const exists = yield* Effect.promise(() =>
@@ -2468,9 +2585,13 @@ export function migrateSkillsCommand(args: {
 
       let pushedOldRepoCommit: string | null = null;
       const touchedSourceIds: string[] = [activeTargetSource.id];
-      if (fromRepoAbs && removedOldRelPaths.length > 0) {
+      if (
+        fromRepoGitMeta &&
+        fromRepoGitMeta.gitRoot !== repoGitMeta.gitRoot &&
+        removedOldRelPaths.length > 0
+      ) {
         pushedOldRepoCommit = yield* commitAndPushPathsInRepo({
-          repoDir: fromRepoAbs,
+          repoDir: fromRepoGitMeta.gitRoot,
           relPaths: removedOldRelPaths,
           message: `chore(skills): migrate ${prepared.map((p) => p.skill.name).join(", ")} to ${activeTargetSource.name}`,
         });

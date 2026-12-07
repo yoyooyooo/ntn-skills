@@ -23,6 +23,7 @@ import {
   filterCatalogSkills,
   filterEffectiveSkills,
   isValidSkillSlug,
+  matchesSourceFilter,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
@@ -30,6 +31,7 @@ import {
   resolveCanonicalSkillName,
   resolveExportSelection,
   sha256Hex,
+  splitScopedSkillTarget,
 } from "../domain/policy.ts";
 import {
   decodeSupportingFilePayload,
@@ -50,6 +52,8 @@ import {
   type PushReport,
   type PushSingleWorkdirInternalResult,
   encodeSupportingFileEffect,
+  formatQualifiedSkillCandidate,
+  isSkillAndSourceEnabled,
   loadTableMetadataLibrary,
   makeRevisionStamp,
   pushSingleWorkdirInternal,
@@ -1094,19 +1098,60 @@ export function pushOverwriteDirectoryCommand(
 
     // Resolve target active skill in Notion (read-only metadata query, zero disk writes)
     const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
-    const activeSkills = Object.values(libState.skills).filter((s) => s.enabled);
-    const queryLower = targetQuery.toLowerCase();
-    const querySlug = normalizeSkillSlug(targetQuery);
+    const {
+      scopedSource,
+      skillName: parsedTargetName,
+      invalid,
+    } = splitScopedSkillTarget(targetQuery);
+    if (invalid || !parsedTargetName) {
+      return yield* Effect.fail(
+        new ConfigError({
+          path: absDir,
+          message: `Invalid target skill specifier '${targetQuery}'. Expected '<skill>' or '<source>/<skill>'.`,
+        }),
+      );
+    }
+    const activeSkills = Object.values(libState.skills).filter(
+      (s) =>
+        isSkillAndSourceEnabled(s, libState.sources) &&
+        (!scopedSource ||
+          matchesSourceFilter(
+            {
+              originSourceId: s.originSourceId,
+              originRepoUrl: s.originSourceId
+                ? (libState.sources[s.originSourceId]?.repoUrl ?? null)
+                : null,
+            },
+            scopedSource,
+            libState.sources,
+          )),
+    );
+    const queryLower = parsedTargetName.toLowerCase();
+    const querySlug = normalizeSkillSlug(parsedTargetName);
 
     const exactMatches = activeSkills.filter((s) => s.name.toLowerCase() === queryLower);
+    if (exactMatches.length > 1 && !scopedSource) {
+      const labels = exactMatches
+        .map((s) => formatQualifiedSkillCandidate(s, libState.sources))
+        .sort();
+      return yield* Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple active skills match '${targetQuery}' (${labels.join(", ")}); specify --to '<source>/<skill>'.`,
+        }),
+      );
+    }
     let targetSkill: SkillRecord | undefined = exactMatches[0];
     if (!targetSkill && querySlug) {
       const slugMatches = activeSkills.filter((s) => normalizeSkillSlug(s.name) === querySlug);
       if (slugMatches.length > 1) {
+        const labels = slugMatches
+          .map((s) => formatQualifiedSkillCandidate(s, libState.sources))
+          .sort();
         return yield* Effect.fail(
           new ConflictError({
             kind: "duplicate_name",
-            message: `Multiple active skills match slug '${querySlug}' (${slugMatches.map((s) => s.name).join(", ")}); specify the exact canonical name with --to.`,
+            message: `Multiple active skills match slug '${querySlug}' (${labels.join(", ")}); specify --to '<source>/<skill>'.`,
           }),
         );
       }
