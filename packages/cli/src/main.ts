@@ -42,7 +42,7 @@ import {
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   resetOverlayCommand,
   resolveEntrySourceInfo,
   resolveSkillLocalPaths,
@@ -1961,24 +1961,102 @@ const resetOverlayCmd = Command.make(
 const rmCmd = Command.make(
   "rm",
   {
-    name: Argument.String("name"),
+    names: Argument.String("name").pipe(Argument.atLeast(1)),
+    rmFromRepo: Flag.Boolean("rm-from-repo").pipe(
+      Flag.withDescription(
+        "Also remove skill directory from owned local Git checkout (resolved via config.json local_upstreams or --from-repo)",
+      ),
+      Flag.withDefault(false),
+    ),
+    fromRepo: Flag.String("from-repo").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Explicit local Git repository checkout matching the skill's Source.repoUrl (implies --rm-from-repo)",
+      ),
+    ),
+    push: Flag.Boolean("push").pipe(
+      Flag.withDescription(
+        "Commit & push directory removal in owned repo, advance Source Pinned Commit, and move Notion page to Trash",
+      ),
+      Flag.withDefault(false),
+    ),
+    message: Flag.String("message").pipe(
+      Flag.optional,
+      Flag.withDescription("Custom Git commit message when --push is used"),
+    ),
+    archive: Flag.Boolean("archive").pipe(
+      Flag.withDescription(
+        "Move the skill page (and supporting Files rows) to Notion Trash instead of keeping an unarchived retired tombstone",
+      ),
+      Flag.withDefault(false),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
-      yield* removeSkillCommand({
-        name: cfg.name,
+      const fromRepo = Option.getOrUndefined(cfg.fromRepo);
+      const msg = Option.getOrUndefined(cfg.message);
+      const nameList = splitMulti(cfg.names);
+      const isSimpleSingle =
+        nameList.length === 1 &&
+        !cfg.rmFromRepo &&
+        !fromRepo &&
+        !cfg.push &&
+        !cfg.archive &&
+        !cfg.dryRun;
+
+      const batchRes = yield* removeSkillsBatchCommand({
+        names: nameList,
+        rmFromRepo: cfg.rmFromRepo,
+        ...(fromRepo ? { fromRepoDir: fromRepo } : {}),
+        push: cfg.push,
+        ...(msg ? { commitMessage: msg } : {}),
+        archive: cfg.archive,
+        dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(
-        cfg.json,
-        { removed: cfg.name },
-        `Retired skill '${cfg.name}' and withdrew local exports.`,
+
+      if (isSimpleSingle) {
+        const one = batchRes.items[0]!;
+        const hint = batchRes.ownedRepoHints[0];
+        const hintText = hint
+          ? `\nHint: '${one.skillName}' belongs to your owned local upstream repository '${hint.sourceName}' (${hint.localRepoDir}). Run 'ntn-skills rm "${one.skillName}" --rm-from-repo --push' to delete it from Git and Notion Trash in one step.`
+          : "";
+        yield* printOut(
+          cfg.json,
+          {
+            removed: one.skillName,
+            ...(hint ? { ownedRepoHint: hint } : {}),
+          },
+          `Retired skill '${one.skillName}' and withdrew local exports.${hintText}`,
+        );
+        return;
+      }
+
+      const commitsSummary = Object.values(batchRes.pushedRepoCommits)
+        .map((sha) => sha.slice(0, 12))
+        .join(", ");
+      const header = batchRes.dryRun
+        ? `[dry-run] Remove preview for ${batchRes.items.length} skill(s):`
+        : `Processed removal for ${batchRes.items.length} skill(s)${commitsSummary ? ` (pushedCommit=${commitsSummary})` : ""}:`;
+      const rows = batchRes.items.map(
+        (it) =>
+          `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.skillName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, repoDir->Trash=${it.removedRepoDir}` : ""}`,
       );
+      const hintRows = batchRes.ownedRepoHints.map(
+        (h) =>
+          `  Hint: '${h.skillName}' belongs to owned repo '${h.sourceName}' (${h.localRepoDir}); add '--rm-from-repo --push' for bilateral Git + Notion Trash removal.`,
+      );
+      yield* printOut(cfg.json, batchRes, [header, ...rows, ...hintRows].join("\n"));
     }),
-).pipe(Command.withDescription("Soft-disable/retire a skill in Notion and withdraw local exports"));
+).pipe(
+  Command.withDescription(
+    "Soft-retire skill(s) in Notion, or bilaterally remove from owned Git repo (--rm-from-repo --push) and Notion Trash (--archive)",
+  ),
+);
 
 // 16. source list | add
 const sourceListCmd = Command.make(

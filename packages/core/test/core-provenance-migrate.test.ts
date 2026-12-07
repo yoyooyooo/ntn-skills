@@ -12,6 +12,7 @@ import {
   attachSkillsBatchCommand,
   createNewSkillCommand,
   detachSkillsBatchCommand,
+  doctorCommand,
   editOrPullSkillCommand,
   initLibraryCommand,
   loadSkillCommand,
@@ -20,9 +21,11 @@ import {
   parseGitRemoteForPr,
   pushWorkdirCommand,
   removeSkillCommand,
+  removeSkillsBatchCommand,
   resolveInheritedSourceProfiles,
   setSkillMetaCommand,
   splitScopedSkillTarget,
+  syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
 } from "../src/core.public.ts";
 import type { FakeNotionBackend } from "./fakes.ts";
@@ -1015,5 +1018,248 @@ console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42
         ).toBe("Failure");
       },
     );
+  });
+
+  test("36f. Owned-repo bilateral rm (--rm-from-repo / --from-repo / --push / --archive), third-party repo guard, local_upstreams source binding & context-router preservation", async () => {
+    await withCoreSandbox(async ({ tmpRoot, homeDir, configPath, exportDir, fakeNotion }) => {
+      const { runLiveGit, workA, bareA, workB, bareB } = await setupLiveGitEnv({
+        tmpRoot,
+        homeDir,
+        configPath,
+        exportDir,
+        fakeNotion,
+      });
+      const bareAUrl = nodePath.isAbsolute(bareA) ? `file://${bareA}` : bareA;
+      const bareBUrl = nodePath.isAbsolute(bareB) ? `file://${bareB}` : bareB;
+
+      // 1. Seed external third-party repo (workB -> bareBUrl, NOT registered in local_upstreams)
+      await fsp.mkdir(nodePath.join(workB, "skills/ext-arena"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(workB, "skills/ext-arena/SKILL.md"),
+        '---\nname: "ext-arena"\ndescription: "External open-source skill"\n---\n# Ext Arena\n',
+        "utf8",
+      );
+      await runTestGitAsync(workB, ["add", "-A"]);
+      await runTestGitAsync(workB, ["commit", "-q", "-m", "seed ext-arena"]);
+      await runTestGitAsync(workB, ["push", "-q", "origin", "HEAD"]);
+      await runLiveGit(
+        addSourceCommand({
+          repoUrl: bareBUrl,
+          name: "ExtOpenSource",
+          ref: "main",
+          policy: "manual",
+        }),
+      );
+
+      // 2. Seed owned repo (workA -> bareAUrl) with context-router (must keep!) + firecrawl-router + opencli-router
+      for (const slug of ["context-router", "firecrawl-router", "opencli-router"]) {
+        await fsp.mkdir(nodePath.join(workA, `skills/${slug}`), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(workA, `skills/${slug}/SKILL.md`),
+          `---\nname: "${slug}"\ndescription: "Router ${slug}"\n---\n# ${slug}\n`,
+          "utf8",
+        );
+      }
+      await runTestGitAsync(workA, ["add", "-A"]);
+      await runTestGitAsync(workA, ["commit", "-q", "-m", "seed my-skills routers"]);
+      await runTestGitAsync(workA, ["push", "-q", "origin", "HEAD"]);
+      const mySkillsSrc = await runLiveGit(
+        addSourceCommand({
+          repoUrl: bareAUrl,
+          name: "my-skills",
+          ref: "main",
+          rootPrefix: "skills",
+          policy: "track",
+          visibility: "discoverable",
+        }),
+      );
+
+      // 3. Seed pure Notion-native skill with a supporting file
+      const nativeDir = nodePath.join(tmpRoot, "subagent-mode-router");
+      await fsp.mkdir(nodePath.join(nativeDir, "references"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(nativeDir, "SKILL.md"),
+        '---\nname: "subagent-mode-router"\ndescription: "Native router"\n---\n# Subagent Mode Router\n',
+        "utf8",
+      );
+      await fsp.writeFile(nodePath.join(nativeDir, "references/note.md"), "legacy note\n", "utf8");
+      const nativeCreated = await runLiveGit(
+        createNewSkillCommand({ dir: nativeDir, visibility: "manual", adopt: false }),
+      );
+
+      // 4. Register owned repo workA in config.json local_upstreams with source: "my-skills"
+      const rawCfg = JSON.parse(await fsp.readFile(configPath, "utf8"));
+      rawCfg.local_upstreams = [{ dir: workA, source: "my-skills" }];
+      await fsp.writeFile(configPath, JSON.stringify(rawCfg, null, 2), "utf8");
+
+      // Verify doctor passes on source-bound local_upstreams (does NOT demand root SKILL.md)
+      const doc = await runLiveGit(doctorCommand({}));
+      expect(doc.checks.find((c) => c.name === "local_upstreams")?.status).toBe("pass");
+
+      // Verify upstream check skips source-bound local_upstreams in local dir scanner without error
+      const upCheck0 = await runLiveGit(
+        upstreamCheckOrApplyCommand({ apply: false, includeManual: true }),
+      );
+      expect(upCheck0.failed).toBe(0);
+
+      // 5. Ownership boundary guards: reject --rm-from-repo on external open-source repo & mismatched --from-repo
+      const emptyErr = await runLiveGit(Effect.result(removeSkillsBatchCommand({ names: [] })));
+      expect(emptyErr._tag).toBe("Failure");
+
+      const pushNoRmErr = await runLiveGit(
+        Effect.result(removeSkillsBatchCommand({ names: ["firecrawl-router"], push: true })),
+      );
+      expect(pushNoRmErr._tag).toBe("Failure");
+
+      const extBlocked = await runLiveGit(
+        Effect.result(removeSkillsBatchCommand({ names: ["ext-arena"], rmFromRepo: true })),
+      );
+      expect(extBlocked._tag).toBe("Failure");
+      if (extBlocked._tag === "Failure") {
+        expect(String(extBlocked.failure.message)).toContain("external third-party repository");
+      }
+
+      const mismatchBlocked = await runLiveGit(
+        Effect.result(
+          removeSkillsBatchCommand({
+            names: ["ext-arena"],
+            fromRepoDir: workA,
+          }),
+        ),
+      );
+      expect(mismatchBlocked._tag).toBe("Failure");
+      if (mismatchBlocked._tag === "Failure") {
+        expect(String(mismatchBlocked.failure.message)).toContain("does not match Source");
+      }
+
+      const nativeRmRepoBlocked = await runLiveGit(
+        Effect.result(
+          removeSkillsBatchCommand({ names: ["subagent-mode-router"], rmFromRepo: true }),
+        ),
+      );
+      expect(nativeRmRepoBlocked._tag).toBe("Failure");
+
+      // Plain rm on external skill soft-retires & keeps tombstone in Notion (no ownedRepoHints)
+      const extSoft = await runLiveGit(removeSkillsBatchCommand({ names: ["ext-arena"] }));
+      expect(extSoft.items[0]?.action).toBe("retired");
+      expect(extSoft.ownedRepoHints).toEqual([]);
+      expect(fakeNotion.skills.get(extSoft.items[0]!.skillId)?.enabled).toBe(false);
+
+      // 6. Plain rm on owned-repo skill soft-retires AND emits friendly ownedRepoHints!
+      const ownedSoft = await runLiveGit(removeSkillsBatchCommand({ names: ["firecrawl-router"] }));
+      expect(ownedSoft.items[0]?.action).toBe("retired");
+      expect(ownedSoft.ownedRepoHints.length).toBe(1);
+      expect(ownedSoft.ownedRepoHints[0]?.sourceName).toBe("my-skills");
+      expect(ownedSoft.ownedRepoHints[0]?.localRepoDir).toBe(nodePath.resolve(workA));
+
+      // Nested sibling guard: reject if someone nests another SKILL.md inside target dir
+      const nestedFile = nodePath.join(workA, "skills/opencli-router/sub-child/SKILL.md");
+      await fsp.mkdir(nodePath.dirname(nestedFile), { recursive: true });
+      await fsp.writeFile(nestedFile, "---\nname: sub\ndescription: sub\n---\n", "utf8");
+      const nestedErr = await runLiveGit(
+        Effect.result(removeSkillsBatchCommand({ names: ["opencli-router"], rmFromRepo: true })),
+      );
+      expect(nestedErr._tag).toBe("Failure");
+      await fsp.rm(nodePath.join(workA, "skills/opencli-router/sub-child"), {
+        recursive: true,
+        force: true,
+      });
+
+      // 7. Dry-run bilateral rm previews removal without touching disk or Notion
+      const dryBi = await runLiveGit(
+        removeSkillsBatchCommand({
+          names: ["firecrawl-router", "opencli-router"],
+          rmFromRepo: true,
+          push: true,
+          dryRun: true,
+        }),
+      );
+      expect(dryBi.dryRun).toBe(true);
+      expect(dryBi.items.map((i) => i.action)).toEqual(["archived", "archived"]);
+      expect(
+        await fsp
+          .stat(nodePath.join(workA, "skills/firecrawl-router/SKILL.md"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(true);
+
+      // 8. Live bilateral rm --rm-from-repo --push (covers 1 already-retired + 1 active skill, plus overlay cleanup!)
+      // Add a file overlay on opencli-router to verify child Files archival too
+      const editOpen = await runLiveGit(editOrPullSkillCommand({ name: "opencli-router" }));
+      await fsp.writeFile(nodePath.join(editOpen.workdir, "extra.txt"), "temp overlay\n", "utf8");
+      await runLiveGit(pushWorkdirCommand({ workdir: editOpen.workdir }));
+
+      const oldPin = fakeNotion.sources.get(mySkillsSrc.source.id)!.pinnedCommit;
+      const liveBi = await runLiveGit(
+        removeSkillsBatchCommand({
+          names: ["firecrawl-router", "opencli-router"],
+          rmFromRepo: true,
+          push: true,
+        }),
+      );
+      expect(liveBi.dryRun).toBe(false);
+      expect(liveBi.items.map((i) => i.action)).toEqual(["archived", "archived"]);
+      expect(
+        liveBi.items.find((i) => i.skillName === "opencli-router")?.archivedSupportingFiles,
+      ).toBe(1);
+      const newPin = fakeNotion.sources.get(mySkillsSrc.source.id)!.pinnedCommit;
+      expect(newPin).not.toBe(oldPin);
+      expect(Object.values(liveBi.pushedRepoCommits)[0]).toBe(newPin);
+
+      // Deleted from workA AND archived from Notion (zero tombstones left!)
+      for (const it of liveBi.items) {
+        expect(fakeNotion.skills.has(it.skillId)).toBe(false);
+        expect(
+          await fsp
+            .stat(nodePath.join(workA, `skills/${it.skillName}`))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+      }
+
+      // context-router MUST remain untouched in workA, active in Notion, and present in catalog!
+      expect(
+        await fsp
+          .stat(nodePath.join(workA, "skills/context-router/SKILL.md"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(true);
+      const catAfter = await runLiveGit(
+        Effect.gen(function* () {
+          const store = yield* StorePort;
+          return yield* store.readCatalog();
+        }),
+      );
+      expect(catAfter.entries.some((e) => e.name === "context-router" && e.enabled)).toBe(true);
+      expect(catAfter.entries.some((e) => e.name === "firecrawl-router")).toBe(false);
+      expect(catAfter.entries.some((e) => e.name === "opencli-router")).toBe(false);
+
+      // Zero re-import on source sync --dry-run and upstream check!
+      const srcDry = await runLiveGit(
+        syncSourceSkillsCommand({ sourceQuery: "my-skills", dryRun: true }),
+      );
+      expect(srcDry.registeredSkills).toEqual([]);
+      expect(srcDry.retiredSkills).toEqual([]);
+      const upCheckAfter = await runLiveGit(
+        upstreamCheckOrApplyCommand({ apply: false, includeManual: true }),
+      );
+      expect(upCheckAfter.sources.find((s) => s.sourceName === "my-skills")?.status).toBe(
+        "up_to_date",
+      );
+
+      // 9. Standalone rm --archive on pure Notion-native skill archives skill + child Files rows
+      expect([...fakeNotion.files.values()].some((f) => f.skillId === nativeCreated.skillId)).toBe(
+        true,
+      );
+      const nativeArch = await runLiveGit(
+        removeSkillsBatchCommand({ names: ["subagent-mode-router"], archive: true }),
+      );
+      expect(nativeArch.items[0]?.action).toBe("archived");
+      expect(nativeArch.items[0]?.archivedSupportingFiles).toBe(1);
+      expect(fakeNotion.skills.has(nativeCreated.skillId)).toBe(false);
+      expect([...fakeNotion.files.values()].some((f) => f.skillId === nativeCreated.skillId)).toBe(
+        false,
+      );
+    });
   });
 });

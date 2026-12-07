@@ -211,14 +211,9 @@ export class FakeNotionBackend {
           const id = normalizeUuid(pageId);
           self.files.delete(id);
           self.fileBodies.delete(id);
-          const sk = self.skills.get(id);
-          if (sk) {
-            self.skills.set(id, {
-              ...sk,
-              enabled: false,
-              visibility: "manual",
-              lastEditedTime: self.minuteTruncatedIso(),
-            });
+          if (self.skills.has(id)) {
+            self.skills.delete(id);
+            self.skillBodies.delete(id);
           }
         }),
 

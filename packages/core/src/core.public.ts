@@ -167,6 +167,7 @@ export {
   pushWorkdirsBatchCommand,
 } from "./edit/batch-commands.ts";
 export {
+  isGitSourceBoundLocalUpstream,
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
 } from "./edit/local-upstreams.ts";
@@ -178,12 +179,18 @@ export {
   type MigrateSkillItemResult,
   type MigrateSkillsReport,
   type MigrateTransitionKind,
+  type OwnedRepoCheckoutMatch,
+  type OwnedRepoRemovalHint,
   type ParsedGitPrRemote,
+  type RemoveSkillItemResult,
+  type RemoveSkillsBatchReport,
   attachSkillsBatchCommand,
   detachSkillsBatchCommand,
   migrateSkillsCommand,
   normalizePrUrlForOrigin,
   parseGitRemoteForPr,
+  removeSkillsBatchCommand,
+  resolveOwnedRepoCheckoutForSource,
 } from "./edit/provenance-migrate.ts";
 export { type LiveRuntimeOptions, makeCoreLiveLayer } from "./runtime/runtime.ts";
 export {

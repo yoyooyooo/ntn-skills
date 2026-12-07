@@ -18,7 +18,7 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
    - 上游 Git 导入的 Skill 页面第 1 行固定挂载只读子页 `Upstream Files`；当 `Custom Main = false` 时消费端以 Git 正本为准，当 `edit -> push` 修改了 `SKILL.md` 后自动置 `Custom Main = true`。
    - `Files` 表仅存放非 `SKILL.md` 的自有附属文件与局部覆盖（`Status = override` 或屏蔽上游文件的 `Status = delete` 墓碑）。支持 `<= 200 KB` 小二进制文件（如 PNG 图标）Base64 字节无损往返；超出 `200 KB` 二进制或 `512 KB` 文本请挂载 Git Source 或设置 `External URL + SHA256`。
 4. **安全删除与环境隔离**
-   - 严禁物理硬删 Notion 页面（移入 Notion 废纸篓会抹除上游 `Origin` 墓碑，导致后续补扫或上游强推将其重新拉回）或使用 shell `rm`；下线（含剔除上游源中的指定子技能）统一走 `ntn-skills rm <name>`（软标记 `Status=retired, Enabled=false, Visibility=manual`，保留 `Origin` 墓碑并自动撤回本地导出；后续 `upstream apply` 与默认 `source sync` 均自动跳过墓碑）。在本地工作区删除附属文件时，在 macOS 上使用 `/usr/bin/trash <abs-path>`。
+   - **第三方开源仓保留墓碑 vs 自有仓双边彻底移除**：对外部第三方开源仓不想用的子技能，统一走 `ntn-skills rm <name>`（软标记 `Status=retired, Enabled=false, Visibility=manual`，保留 `Origin` 墓碑防回流并撤回本地导出）；对**自有 Git 仓库**（已在 `config.json` `local_upstreams` 绑定 `{"dir": "<repo-dir>", "source": "<source-name>"}` 或显式传 `--from-repo <repo-dir>` 且远端 URL 严格匹配 `Source.repoUrl`），支持一步到位双边清理 `ntn-skills rm <name...> --rm-from-repo --push`（将本地仓子目录移入系统废纸篓、提交推送远端、推进 `Pinned Commit` 并自动将 Notion 页面与附属 `Files` 移入 Notion 回收站 `archived/in_trash=true`；第三方未注册开源仓误传 `--rm-from-repo` 会被内核硬拦截；纯原生或上游已删无回流风险页面亦可显式传 `--archive` 移入 Notion 回收站）。
    - 环境变量 `NTN_SKILLS_CONFIG` / `NTN_SKILLS_HOME`（或 `--library <uuid>`）可切换目标库；开启 `NTN_SKILLS_TEST_ONLY=1`（配合 `NTN_SKILLS_PROTECTED_LIBRARY_IDS` / `NTN_SKILLS_TEST_LIBRARY_ID`）时内核硬拒绝写入受保护生产库。
 
 ---
@@ -147,8 +147,8 @@ ntn-skills reset-overlay <name> [<path>] </dev/null
 # 将一个或多个上游 Git Skill 脱离回纯 Notion 自有 Skill（默认烘焙有效 Local Patch、持久化附属文件并回收 Upstream Files 子页；可选 --rm-from-repo 将老仓子目录移入废纸篓并 --push 提交）
 ntn-skills detach <name...> [--no-bake-patch] [--rm-from-repo <local-git-repo> [--push]] [--dry-run] </dev/null
 
-# 软下线退役 Skill（仅通过 Notion API 更新属性 Enabled=false, Default=false, Status=retired 并撤回本地软链导出，不涉及任何永久删除）
-ntn-skills rm <name> </dev/null
+# 下线或双边移除 Skill：默认软退役保留防回流墓碑；对已在 config.json local_upstreams 绑定的自有仓支持 --rm-from-repo [--from-repo <dir>] --push 双边移除并移入 Notion 回收站（--archive）
+ntn-skills rm <name...> [--rm-from-repo [--from-repo <local-git-repo>] [--push] [--message "<msg>"]] [--archive] [--dry-run] [--json] </dev/null
 ```
 
 ### 4.2 三层演进工作流（草稿孵化 -> Overlay 在线调优 -> 沉淀入自有 Git 仓）

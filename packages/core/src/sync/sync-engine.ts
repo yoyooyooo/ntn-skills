@@ -29,6 +29,7 @@ import {
   type SkillRecord,
   type SkillVisibility,
   type SourceRecord,
+  getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
   type LocalPatchIssue,
@@ -76,6 +77,7 @@ import { UpstreamPort } from "../upstream/upstream.ts";
 export interface ReadYourWritesHint {
   readonly sourceIds?: ReadonlyArray<string>;
   readonly skillIds?: ReadonlyArray<string>;
+  readonly archivedSkillIds?: ReadonlyArray<string>;
   readonly fileIds?: ReadonlyArray<string>;
   readonly archivedFileIds?: ReadonlyArray<string>;
 }
@@ -724,16 +726,36 @@ export function doctorCommand(args: {
         hint: "Check or fix invalid file paths declared in config.json include_exports.",
       });
     }
-    const enabledLocalUpstreams = (cfg.local_upstreams ?? []).filter((u) => u.enabled !== false);
+    const enabledLocalUpstreams = getConfiguredLocalUpstreams(cfg).filter(
+      (u) => u.enabled !== false,
+    );
     if (enabledLocalUpstreams.length > 0) {
       const luProblems = yield* Effect.tryPromise(async () => {
         const probs: string[] = [];
         for (const lu of enabledLocalUpstreams) {
           const abs = resolveHomePath(lu.dir);
+          if (lu.source?.trim()) {
+            const hasGit = await fsp
+              .stat(nodePath.join(abs, ".git"))
+              .then(() => true)
+              .catch(() => false);
+            if (!hasGit) {
+              probs.push(`'${lu.dir}' (source '${lu.source.trim()}') missing .git checkout`);
+            }
+            continue;
+          }
           const mdPath = nodePath.join(abs, "SKILL.md");
           const raw = await fsp.readFile(mdPath, "utf8").catch(() => null);
           if (raw === null) {
-            probs.push(`'${lu.dir}' missing SKILL.md`);
+            const hasGit =
+              !lu.to?.trim() &&
+              (await fsp
+                .stat(nodePath.join(abs, ".git"))
+                .then(() => true)
+                .catch(() => false));
+            if (!hasGit) {
+              probs.push(`'${lu.dir}' missing SKILL.md`);
+            }
             continue;
           }
           const parsed = parseSkillFrontmatter(raw);
@@ -2004,6 +2026,19 @@ export function syncCommand(
           if (liveSk) {
             mergedSkills[liveSk.id] = liveSk;
             rywSkillSet.add(liveSk.id);
+          } else {
+            const normSkId = normalizeUuid(skId);
+            delete mergedSkills[normSkId];
+            for (const [fid, fRec] of Object.entries(mergedFiles)) {
+              if (fRec.skillId === normSkId) delete mergedFiles[fid];
+            }
+          }
+        }
+        for (const asId of ryw.archivedSkillIds ?? []) {
+          const normSkId = normalizeUuid(asId);
+          delete mergedSkills[normSkId];
+          for (const [fid, fRec] of Object.entries(mergedFiles)) {
+            if (fRec.skillId === normSkId) delete mergedFiles[fid];
           }
         }
         for (const fId of ryw.fileIds ?? []) {

@@ -24,6 +24,7 @@ import {
   type WorkBaselineFile,
   type WorkMeta,
   WorkMetaSchema,
+  getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
@@ -74,7 +75,11 @@ import {
   syncCommand,
 } from "../sync/sync-engine.ts";
 import { type DiscoveredRepoSkill, UpstreamPort } from "../upstream/upstream.ts";
-import { matchesLocalUpstreamQuery, reconcileLocalUpstreamsCommand } from "./local-upstreams.ts";
+import {
+  isGitSourceBoundLocalUpstream,
+  matchesLocalUpstreamQuery,
+  reconcileLocalUpstreamsCommand,
+} from "./local-upstreams.ts";
 import { assertNoBlockedSkillFiles, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
 
 function bakeLocalPatchPreservingFrontmatter(rawMarkdown: string, patchSpec: string): string {
@@ -3543,9 +3548,21 @@ export function upstreamCheckOrApplyCommand(
         })
         .sort((a, b) => a.name.localeCompare(b.name));
 
-      const candidateLocalUpstreams = (config.local_upstreams ?? []).filter(
+      const rawLocalUpstreams = getConfiguredLocalUpstreams(config).filter(
         (lu) => lu.enabled !== false && matchesLocalUpstreamQuery(lu, args.sourceQuery),
       );
+      const candidateLocalUpstreams =
+        rawLocalUpstreams.length === 0
+          ? []
+          : yield* Effect.promise(async () => {
+              const out: typeof rawLocalUpstreams = [];
+              for (const lu of rawLocalUpstreams) {
+                if (!(await isGitSourceBoundLocalUpstream(lu))) {
+                  out.push(lu);
+                }
+              }
+              return out;
+            });
 
       if (
         args.sourceQuery &&

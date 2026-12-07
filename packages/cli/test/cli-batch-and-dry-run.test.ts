@@ -676,7 +676,11 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
 
         expect((await invokeCli(["reset-overlay", "up-alpha"], layer)).status).toBe(0);
         expect((await invokeCli(["detach", "up-alpha"], layer)).status).toBe(0);
+        expect((await invokeCli(["rm", "native-two", "--dry-run"], layer)).status).toBe(0);
         expect((await invokeCli(["rm", "native-two"], layer)).status).toBe(0);
+        const rRmArch = await invokeCli(["rm", "native-two", "--archive"], layer);
+        expect(rRmArch.status).toBe(0);
+        expect(rRmArch.stdout).toContain("notion=archived");
 
         const daguAllCli = await invokeCli(["schedule", "export", "dagu"], layer);
         expect(daguAllCli.status).toBe(0);
