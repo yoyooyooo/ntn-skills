@@ -19,6 +19,13 @@
 
 日常业务对话不挂 MCP、不发 Notion 网络请求、不塞爆默认上下文；而你随时可以在 Notion 网页或手机上改分组、调可见性、写草稿，或让 Agent 给任意上游技能打热补丁实测。
 
+<p align="center">
+  <img src="./docs/assets/01-skills-control-plane.png" alt="ntn-skills Notion Skills 主控台 Active 与 Retired 视图" width="100%" />
+</p>
+<p align="center">
+  <sub><b>Skills 日常主控台</b> — <code>Active</code> 与 <code>Retired</code> 归档双视图，一屏统管三档可见性（<code>always</code> / <code>discoverable</code> / <code>manual</code>）、多机与公私 <code>Profiles</code>、领域 <code>Scenes</code>、描述锁与声明式 <code>Local Patch</code> 钩子。</sub>
+</p>
+
 ---
 
 ## 快速开始
@@ -101,6 +108,13 @@ ntn-skills skill                # 直接打印随当前二进制内置的权威 
    - 收藏第三方大仓时默认全进 `manual`（0 上下文负担）；接入你自己的主力技能仓时可设为 `discoverable` 一键编入目录。
    - 隔段时间看一眼 `ntn-skills status`：看近 30 天按需加载热度榜（`Hot Loads`）决定谁该升 `always`，看草稿池（`Draft Buffer`）和热补丁（`Overlays`）决定谁该毕业沉淀进 Git。
 
+<p align="center">
+  <img src="./docs/assets/03-skill-side-peek.png" alt="ntn-skills 单技能 Side Peek 抽屉展示 Upstream Files 子页与 SKILL.md 热补丁正文" width="100%" />
+</p>
+<p align="center">
+  <sub><b>单技能 Side Peek 抽屉与热补丁预览</b> — 展开 <code>k8s-incident-triage</code> 查看 <code>Source Path</code>、<code>Requires</code>、<code>Revision</code>、正文第 1 行只读 <code>Upstream Files</code> 子页及 <code>SKILL.md</code> 定制正文。</sub>
+</p>
+
 ### 二、Agent 的视角（99% 消费态 vs 1% 管理态严格隔离）
 
 | 状态 | 触发时机 | Agent 看到与执行的内容 |
@@ -163,6 +177,13 @@ flowchart LR
 | **`Files`** | 自有技能附属文件与上游技能差异补丁 | `Name`、`Skill`、`Path`、`Status` (`override \| delete`)、`Executable`、`SHA256`、`External URL`、`Attachment` |
 
 > **子树哈希剪枝与零冗余**：未改动的上游技能在 `Files` 表中占 **0 行**（上游文件清单自动展示在技能页第 1 行的只读子页 `Upstream Files` 中）。当多技能上游仓库有新提交时，未改动的同仓其他技能触发 **0 次 Notion 写入**，本地 `effectiveRev` 保持稳定不重物化。
+
+<p align="center">
+  <img src="./docs/assets/02-sources-and-files.png" alt="ntn-skills Sources 与 Files 上下游联动及零冗余差异表" width="100%" />
+</p>
+<p align="center">
+  <sub><b>Sources 与 Files 上下游联动</b> — 支持 <code>track</code> / <code>pinned</code> / <code>manual</code> 策略的 Git 仓库源，搭配零冗余的 <code>Files</code> 差异表（仅存草稿资产与 <code>override | delete</code> 补丁，未改动上游技能占 0 行）。</sub>
+</p>
 
 ### 字段与本机 `config.json` 协同心智（怎么配不打架、不膨胀）
 

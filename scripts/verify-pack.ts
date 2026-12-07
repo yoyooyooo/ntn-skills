@@ -107,8 +107,10 @@ try {
         throw new Error(`Expected exactly 1 .tgz tarball, found ${tarballs.length}`);
       }
       const tarballPath = path.join(packDir, tarballs[0]!);
-      const [packedPkgRaw, tarEntriesRaw] = await Promise.all([
+      const [packedPkgRaw, packedReadmeRaw, packedReadmeZhRaw, tarEntriesRaw] = await Promise.all([
         runOrThrow("tar", ["-xOf", tarballPath, "package/package.json"]),
+        runOrThrow("tar", ["-xOf", tarballPath, "package/README.md"]),
+        runOrThrow("tar", ["-xOf", tarballPath, "package/README.zh-CN.md"]),
         runOrThrow("tar", ["-tf", tarballPath]),
       ]);
       const packedPkg = JSON.parse(packedPkgRaw);
@@ -130,10 +132,20 @@ try {
         "package/dist/bin.js",
         "package/assets/ntn-skills/SKILL.md",
         "package/README.md",
+        "package/README.zh-CN.md",
       ]) {
         if (!tarEntries.includes(requiredFile)) {
           throw new Error(`Packed tarball is missing required file: ${requiredFile}`);
         }
+      }
+      if (tarEntries.some((entry) => entry.startsWith("package/docs/"))) {
+        throw new Error("Packed tarball unexpectedly bundled docs/ assets");
+      }
+      if (
+        packedReadmeRaw.includes("./docs/assets/") ||
+        packedReadmeZhRaw.includes("./docs/assets/")
+      ) {
+        throw new Error("Packed README leaked unrewritten ./docs/assets/ relative URL");
       }
       return tarballs[0]!;
     })(),

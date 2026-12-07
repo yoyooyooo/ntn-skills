@@ -46,6 +46,10 @@ for (const doc of ["README.md", "README.zh-CN.md"]) {
     .replaceAll(
       "](./verification)",
       "](https://github.com/yoyooyooo/ntn-skills/tree/main/verification)",
+    )
+    .replaceAll(
+      "./docs/assets/",
+      "https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/docs/assets/",
     );
   await writeFile(path.join(cliDir, doc), rewritten, "utf8");
 }
