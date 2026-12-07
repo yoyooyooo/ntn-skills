@@ -438,14 +438,14 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           ).status,
         ).toBe(0);
         fakeUpstream.setRepo(
-          "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git",
+          "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git",
           "master",
           "4444444444444444444444444444444444444444",
           [
             {
-              path: "skills/imile-deploy/SKILL.md",
+              path: "skills/infra-deploy/SKILL.md",
               bytes: enc(
-                '---\nname: "imile-deploy"\ndescription: "Company deploy skill"\n---\n# iMile Deploy CLI\n',
+                '---\nname: "infra-deploy"\ndescription: "Company deploy skill"\n---\n# Infra Deploy CLI\n',
               ),
               executable: false,
             },
@@ -455,9 +455,9 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           [
             "source",
             "add",
-            "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git",
+            "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git",
             "--name",
-            "ags-team-docs",
+            "team-docs",
             "--ref",
             "master",
             "--profiles",
@@ -466,42 +466,41 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           layer,
         );
         expect(rAddCompany.status).toBe(0);
-        expect((await invokeCli(["find", "imile-deploy"], layer)).stdout).toContain(
+        expect((await invokeCli(["find", "infra-deploy"], layer)).stdout).toContain(
           "No matching skills",
         );
         expect(
-          (await invokeCli(["find", "imile-deploy", "--profile", "company"], layer)).stdout,
-        ).toContain("imile-deploy");
+          (await invokeCli(["find", "infra-deploy", "--profile", "company"], layer)).stdout,
+        ).toContain("infra-deploy");
         expect(
-          (await invokeCli(["find", "imile-deploy", "--all-profiles"], layer)).stdout,
-        ).toContain("imile-deploy");
+          (await invokeCli(["find", "infra-deploy", "--all-profiles"], layer)).stdout,
+        ).toContain("infra-deploy");
         expect(
           (
             await invokeCli(
-              ["find", "imile-deploy", "--profile", "company", "--all-profiles"],
+              ["find", "infra-deploy", "--profile", "company", "--all-profiles"],
               layer,
             )
           ).status,
         ).toBe(2);
         const rInfoCompanyNoMat = await invokeCli(
-          ["info", "imile-deploy", "--no-materialize"],
+          ["info", "infra-deploy", "--no-materialize"],
           layer,
         );
         expect(rInfoCompanyNoMat.status).toBe(0);
         expect(rInfoCompanyNoMat.stdout).toContain("Profiles:       company");
-        const rInfoCompanyMat = await invokeCli(["info", "imile-deploy", "--path"], layer);
+        const rInfoCompanyMat = await invokeCli(["info", "infra-deploy", "--path"], layer);
         expect(rInfoCompanyMat.status).toBe(0);
         expect(rInfoCompanyMat.stdout.trim().length).toBeGreaterThan(10);
-        const rLoadCompany = await invokeCli(["load", "imile-deploy", "--path-only"], layer);
+        const rLoadCompany = await invokeCli(["load", "infra-deploy", "--path-only"], layer);
         expect(rLoadCompany.status).toBe(0);
         const rPackCompany = await invokeCli(
-          ["pack", "imile-deploy", "-o", packOutDir, "--path-only"],
+          ["pack", "infra-deploy", "-o", packOutDir, "--path-only"],
           layer,
         );
         expect(rPackCompany.status).toBe(0);
         expect(
-          (await invokeCli(["source", "sync", "ags-team-docs", "--profiles", "company"], layer))
-            .status,
+          (await invokeCli(["source", "sync", "team-docs", "--profiles", "company"], layer)).status,
         ).toBe(0);
 
         // CLI migrate --pr (--dry-run & live + no-diff) and attach --rm-from-repo (--dry-run & live) human output
@@ -617,14 +616,19 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           else process.env.NTN_SKILLS_GH_BIN = prevGh;
         }
 
+        spawnSync("git", ["init", "-q", "-b", "main"], { cwd: cliOldRepo, env: gitEnv });
+        spawnSync("git", ["remote", "add", "origin", "https://github.com/acme/cli-suite-skills"], {
+          cwd: cliOldRepo,
+          env: gitEnv,
+        });
         const rAttachDry = await invokeCli(
           [
             "attach",
             "up-alpha",
             "--source",
-            "ags-team-docs",
+            "team-docs",
             "--path",
-            "skills/imile-deploy",
+            "skills/infra-deploy",
             "--rm-from-repo",
             cliOldRepo,
             "--dry-run",

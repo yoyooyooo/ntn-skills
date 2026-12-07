@@ -3459,6 +3459,17 @@ export function loadSkillCommand(args: {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
     }
 
+    if (!args.skillId?.trim()) {
+      const parsedTarget = splitScopedSkillTarget(args.name);
+      if (parsedTarget.invalid) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Invalid skill target '${args.name}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
+          }),
+        );
+      }
+    }
+
     const findEntryByNameOrSlug = (
       entries: ReadonlyArray<CatalogEntry>,
       sourcesRecord?: Readonly<Record<string, SourceRecord>>,
@@ -3553,6 +3564,27 @@ export function loadSkillCommand(args: {
 
     let allHot = !args.refresh && !entry.originPinnedCommit?.startsWith("ref:");
     const hotDirs = new Map<string, string>();
+    const inHostProfileSkillIds = new Set(
+      catalog.entries.filter((e) => e.libraryId === libraryId).map((e) => e.skillId),
+    );
+    const seenClosureSlugs = new Map<string, string>();
+    for (const cid of closureIds) {
+      const ce = entryById.get(cid);
+      if (!ce) continue;
+      const slugKey = normalizeSkillSlug(ce.name) || ce.name.toLowerCase();
+      const prevCid = seenClosureSlugs.get(slugKey);
+      if (prevCid && prevCid !== cid) {
+        const prevCe = entryById.get(prevCid)!;
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "duplicate_name",
+            message: `Dependency slug collision on '${slugKey}' while loading '${entry.name}': '${prevCe.originSourceSlug ?? "native"}/${prevCe.name}' and '${ce.originSourceSlug ?? "native"}/${ce.name}' share the same normalized name.`,
+          }),
+        );
+      }
+      seenClosureSlugs.set(slugKey, cid);
+    }
+
     if (allHot) {
       for (const cid of closureIds) {
         const ce = entryById.get(cid);
@@ -3592,7 +3624,7 @@ export function loadSkillCommand(args: {
         reqPaths[ce.name] = realReqDir;
       }
       yield* Effect.tryPromise(async () => {
-        if (entry!.enabled) {
+        if (entry!.enabled && inHostProfileSkillIds.has(entry!.skillId)) {
           await upsertByNameSymlink(store.paths.byNameRoot, entry!.name, storeDir);
           await upsertBySourceSymlink(
             store.paths.bySourceRoot,
@@ -3605,7 +3637,7 @@ export function loadSkillCommand(args: {
           if (cid === entry!.skillId) continue;
           const reqCe = entryById.get(cid);
           const reqDir = realDirByCid.get(cid);
-          if (reqCe && reqDir) {
+          if (reqCe && reqDir && inHostProfileSkillIds.has(cid)) {
             await upsertByNameSymlink(store.paths.byNameRoot, reqCe.name, reqDir);
             await upsertBySourceSymlink(
               store.paths.bySourceRoot,
@@ -3775,11 +3807,14 @@ export function loadSkillCommand(args: {
           entries: updatedEntries,
         });
 
+        const freshInHostProfileIds = new Set(
+          updatedEntries.filter((e) => e.libraryId === libraryId).map((e) => e.skillId),
+        );
         yield* Effect.tryPromise(async () => {
           for (const cid of closureIds) {
             const sk = effectiveById.get(cid);
             const matDir = matDirs.get(cid);
-            if (sk?.enabled && matDir) {
+            if (sk?.enabled && matDir && freshInHostProfileIds.has(cid)) {
               await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
               const src = sk.originSourceId
                 ? (workingLib.sources[sk.originSourceId] ?? null)
