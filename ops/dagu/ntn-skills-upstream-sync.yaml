@@ -1,15 +1,15 @@
 type: graph
 description: Check or apply upstream Git commits in Notion Sources and refresh row-1 Upstream Files index.
 schedule: "0 */2 * * *"
-timeout_sec: 900
+timeout_sec: 1200
 hist_retention_days: 14
 max_active_runs: 1
 params:
   - MODE: apply
   - LIBRARY: ${NTN_SKILLS_LIBRARY_ID}
   - ALL_SOURCES: "true"
-  - MAX_SOURCES: "10"
-  - TIMEOUT_SEC: "600"
+  - MAX_SOURCES: "0"
+  - TIMEOUT_SEC: "900"
   - STRICT_DRIFT: "false"
   - CONFIG_PATH: ""
   - HOME_DIR: ""

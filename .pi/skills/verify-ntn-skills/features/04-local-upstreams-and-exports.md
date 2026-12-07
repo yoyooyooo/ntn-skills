@@ -5,7 +5,7 @@ Covers tracking closed-source desktop app skill directories via `config.json` `l
 ## Sub-features
 
 - `config.json` `local_upstreams: [{ dir, to, enabled? }]`
-- `ntn-skills upstream check | apply [<local-target>] [--all | --include-manual] [--sync]`
+- `ntn-skills upstream check | apply [<local-target>] [--all | --include-manual] [--sync] [--full]`
 - `ntn-skills sync [--upstream [--all | --include-manual] [--dry-run]]`
 - `ntn-skills export [--to <dir> --skills ... | --spec ... | --dry-run]`
 - Dual `:symlink` (`export-agents`) and `:copy` (`export-copy` with `.ntn-managed-copy.json`) targets

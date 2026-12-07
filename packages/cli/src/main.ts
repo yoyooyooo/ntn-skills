@@ -2352,6 +2352,12 @@ const upstreamApplyCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    full: Flag.Boolean("full").pipe(
+      Flag.withDescription(
+        "Audit and self-heal subtree digests and upstream SKILL.md bodies across all valid tracked skills even when Pinned Commit already equals HEAD",
+      ),
+      Flag.withDefault(false),
+    ),
     concurrency: Flag.Int("concurrency").pipe(
       Flag.withDescription("Concurrent read-only Git/GitHub preflight workers (1..32, default: 6)"),
       Flag.optional,
@@ -2385,6 +2391,7 @@ const upstreamApplyCmd = Command.make(
         dryRun: cfg.dryRun,
         includeManual: cfg.all,
         syncLocal: cfg.sync,
+        fullSync: cfg.full,
         ...(conc !== undefined ? { concurrency: conc } : {}),
         ...(maxS !== undefined ? { maxSources: maxS } : {}),
         ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
@@ -2542,8 +2549,8 @@ const scheduleExportCmd = Command.make(
       Flag.withDefault(false),
     ),
     every: Flag.String("every").pipe(Flag.withDefault("2h")),
-    maxSources: Flag.Int("max-sources").pipe(Flag.withDefault(10)),
-    timeoutSec: Flag.Int("timeout-sec").pipe(Flag.withDefault(600)),
+    maxSources: Flag.Int("max-sources").pipe(Flag.optional),
+    timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -2557,13 +2564,15 @@ const scheduleExportCmd = Command.make(
         );
       }
       const target: ScheduleExportTarget = cfg.target;
+      const maxS = Option.getOrUndefined(cfg.maxSources);
+      const tSec = Option.getOrUndefined(cfg.timeoutSec);
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* exportScheduleTemplateCommand({
         target,
         includeManual: !cfg.trackOnly,
         every: cfg.every,
-        maxSources: cfg.maxSources,
-        timeoutSec: cfg.timeoutSec,
+        ...(maxS !== undefined ? { maxSources: maxS } : {}),
+        ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       yield* printOut(cfg.json, res, res.content.trimEnd());

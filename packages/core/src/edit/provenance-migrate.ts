@@ -45,6 +45,7 @@ import {
   shouldBypassProxyForUrl,
 } from "../upstream/upstream.ts";
 import {
+  advanceSourcePinWithSiblingReconcile,
   encodeSupportingFileEffect,
   findSkillOrFail,
   findSourceOrFail,
@@ -841,13 +842,18 @@ export function attachSkillsBatchCommand(args: {
         };
       }
 
+      const siblingTouchedSkillIds: string[] = [];
       if (commitSha !== src.pinnedCommit) {
-        yield* notion.updateSourceProps({
+        const sibRes = yield* advanceSourcePinWithSiblingReconcile({
           libraryId,
-          sourceId: src.id,
-          pinnedCommit: commitSha,
-          lastCheckedIso: new Date().toISOString(),
+          sourcesDs: binding.sources_ds,
+          source: src,
+          newCommitSha: commitSha,
+          libState,
+          excludedSkillIds: new Set(rebindResults.map((r) => r.item.skillId)),
         });
+        siblingTouchedSkillIds.push(...sibRes.touchedSkillIds);
+        allArchivedFileIds.push(...sibRes.archivedFileIds);
       }
 
       // Step (b): ONLY AFTER Notion Origin rebind succeeds, move old repo subdirectories to OS Trash!
@@ -898,12 +904,16 @@ export function attachSkillsBatchCommand(args: {
           for (const oldSrcId of affectedOldSourceIds) {
             const oldSrc = libState.sources[oldSrcId];
             if (oldSrc?.enabled && oldSrcId !== src.id) {
-              yield* notion.updateSourceProps({
+              const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
-                sourceId: oldSrcId,
-                pinnedCommit: pushedOldRepoCommit,
-                lastCheckedIso: new Date().toISOString(),
+                sourcesDs: binding.sources_ds,
+                source: oldSrc,
+                newCommitSha: pushedOldRepoCommit,
+                libState,
+                excludedSkillIds: new Set(rebindResults.map((r) => r.item.skillId)),
               });
+              siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
+              allArchivedFileIds.push(...oldSibRes.archivedFileIds);
               touchedSourceIds.push(oldSrcId);
             }
           }
@@ -916,7 +926,7 @@ export function attachSkillsBatchCommand(args: {
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
-          skillIds: attachedResults.map((r) => r.skillId),
+          skillIds: [...attachedResults.map((r) => r.skillId), ...siblingTouchedSkillIds],
           archivedFileIds: allArchivedFileIds,
         },
       });
@@ -1149,6 +1159,7 @@ export function detachSkillsBatchCommand(args: {
 
       let pushedOldRepoCommit: string | null = null;
       const touchedSourceIds: string[] = [];
+      const siblingTouchedSkillIds: string[] = [];
       if (args.push && resolvedOldRepo && removedRelPaths.length > 0) {
         pushedOldRepoCommit = yield* commitAndPushPathsInRepo({
           repoDir: resolvedOldRepo,
@@ -1161,12 +1172,16 @@ export function detachSkillsBatchCommand(args: {
           for (const oldSrcId of affectedOldSourceIds) {
             const oldSrc = libState.sources[oldSrcId];
             if (oldSrc?.enabled) {
-              yield* notion.updateSourceProps({
+              const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
-                sourceId: oldSrcId,
-                pinnedCommit: pushedOldRepoCommit,
-                lastCheckedIso: new Date().toISOString(),
+                sourcesDs: binding.sources_ds,
+                source: oldSrc,
+                newCommitSha: pushedOldRepoCommit,
+                libState,
+                excludedSkillIds: new Set(targetSkills.map((s) => s.id)),
               });
+              siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
+              archivedFileIds.push(...oldSibRes.archivedFileIds);
               touchedSourceIds.push(oldSrcId);
             }
           }
@@ -1178,7 +1193,7 @@ export function detachSkillsBatchCommand(args: {
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
-          skillIds: targetSkills.map((s) => s.id),
+          skillIds: [...targetSkills.map((s) => s.id), ...siblingTouchedSkillIds],
           fileIds: touchedFileIds,
           archivedFileIds,
         },
@@ -2548,13 +2563,18 @@ export function migrateSkillsCommand(args: {
         { concurrency: MIGRATE_CONCURRENCY },
       );
 
+      const siblingTouchedSkillIds: string[] = [];
       if (!createdSource && commitSha !== activeTargetSource.pinnedCommit) {
-        yield* notion.updateSourceProps({
+        const targetSibRes = yield* advanceSourcePinWithSiblingReconcile({
           libraryId,
-          sourceId: activeTargetSource.id,
-          pinnedCommit: commitSha,
-          lastCheckedIso: new Date().toISOString(),
+          sourcesDs: binding.sources_ds,
+          source: activeTargetSource,
+          newCommitSha: commitSha,
+          libState,
+          excludedSkillIds: new Set(prepared.map((p) => p.skill.id)),
         });
+        siblingTouchedSkillIds.push(...targetSibRes.touchedSkillIds);
+        allArchivedFileIds.push(...targetSibRes.archivedFileIds);
       }
 
       // Step 4: ONLY AFTER Notion Origin points to target Source, remove old directories from --from-repo!
@@ -2599,12 +2619,16 @@ export function migrateSkillsCommand(args: {
           for (const oldSrcId of affectedOldSourceIds) {
             const oldSrc = libState.sources[oldSrcId];
             if (oldSrc?.enabled && oldSrcId !== activeTargetSource.id) {
-              yield* notion.updateSourceProps({
+              const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
-                sourceId: oldSrcId,
-                pinnedCommit: pushedOldRepoCommit,
-                lastCheckedIso: new Date().toISOString(),
+                sourcesDs: binding.sources_ds,
+                source: oldSrc,
+                newCommitSha: pushedOldRepoCommit,
+                libState,
+                excludedSkillIds: new Set(prepared.map((p) => p.skill.id)),
               });
+              siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
+              allArchivedFileIds.push(...oldSibRes.archivedFileIds);
               touchedSourceIds.push(oldSrcId);
             }
           }
@@ -2617,7 +2641,7 @@ export function migrateSkillsCommand(args: {
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
-          skillIds: prepared.map((p) => p.skill.id),
+          skillIds: [...prepared.map((p) => p.skill.id), ...siblingTouchedSkillIds],
           archivedFileIds: allArchivedFileIds,
         },
       });

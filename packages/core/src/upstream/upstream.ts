@@ -273,7 +273,7 @@ export function parseGitHubRepo(
 }
 
 export function pickCanonicalLsRemoteSha(lsRemoteStdout: string, ref: string): string | null {
-  const cleanRef = ref.trim();
+  const cleanRef = ref.trim() || "HEAD";
   const rows: Array<{ readonly sha: string; readonly refName: string }> = [];
   for (const rawLine of lsRemoteStdout.split(/\r?\n/)) {
     const line = rawLine.trim();
@@ -284,14 +284,19 @@ export function pickCanonicalLsRemoteSha(lsRemoteStdout: string, ref: string): s
     }
   }
   if (rows.length === 0) return null;
-  const candidates = cleanRef.startsWith("refs/")
-    ? [`${cleanRef}^{}`, cleanRef]
-    : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}^{}`, `refs/tags/${cleanRef}`, cleanRef];
+  const candidates =
+    cleanRef === "HEAD"
+      ? ["HEAD"]
+      : cleanRef.startsWith("refs/")
+        ? cleanRef.endsWith("^{}")
+          ? [cleanRef, cleanRef.slice(0, -3)]
+          : [`${cleanRef}^{}`, cleanRef]
+        : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}^{}`, `refs/tags/${cleanRef}`, cleanRef];
   for (const targetRef of candidates) {
     const exact = rows.find((r) => r.refName === targetRef);
     if (exact) return exact.sha;
   }
-  return rows[0]!.sha;
+  return null;
 }
 
 const DEFAULT_INTERNAL_NO_PROXY =
@@ -492,11 +497,96 @@ async function resolveGitHubToken(configPath?: string): Promise<string | null> {
   return cachedGhCliToken;
 }
 
+function normalizeAndValidateSubpath(
+  rawSourcePath: string,
+  repoUrl: string,
+  commitSha: string,
+): { readonly cleanSub: string; readonly segments: ReadonlyArray<string> } {
+  if (rawSourcePath.includes("\0")) {
+    throw new UpstreamError({
+      url: repoUrl,
+      message: `Unsafe null byte in upstream subpath for ${repoUrl}@${commitSha.slice(0, 12)}`,
+    });
+  }
+  const normalized = rawSourcePath
+    .trim()
+    .replace(/\\/g, "/")
+    .replace(/^\.\/+|^\/+|\/+$/g, "");
+  const cleanSub = normalized === "" ? "." : normalized;
+  if (cleanSub === ".") {
+    return { cleanSub: ".", segments: [] };
+  }
+  const segments = cleanSub.split("/").filter(Boolean);
+  if (segments.some((seg) => seg === "." || seg === "..")) {
+    throw new UpstreamError({
+      url: repoUrl,
+      message: `Unsafe traversal in upstream subpath '${rawSourcePath}' (${repoUrl}@${commitSha.slice(0, 12)})`,
+    });
+  }
+  return { cleanSub, segments };
+}
+
+async function resolveVerifiedSubtreeDir(args: {
+  readonly treeRoot: string;
+  readonly rawSourcePath: string;
+  readonly repoUrl: string;
+  readonly commitSha: string;
+}): Promise<string | null> {
+  const { treeRoot, rawSourcePath, repoUrl, commitSha } = args;
+  const { cleanSub, segments } = normalizeAndValidateSubpath(rawSourcePath, repoUrl, commitSha);
+  const rootLst = await fsp.lstat(treeRoot).catch((err: any) => {
+    if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+    throw err;
+  });
+  if (!rootLst) return null;
+  if (rootLst.isSymbolicLink()) {
+    throw new UpstreamError({
+      url: repoUrl,
+      message: `Refusing symlink tree root for ${repoUrl}@${commitSha.slice(0, 12)}`,
+    });
+  }
+  if (!rootLst.isDirectory()) return null;
+  const realTreeRoot = await fsp.realpath(treeRoot);
+
+  let curDir = treeRoot;
+  let curLst = rootLst;
+  for (const seg of segments) {
+    curDir = nodePath.join(curDir, seg);
+    const lst = await fsp.lstat(curDir).catch((err: any) => {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") return null;
+      throw err;
+    });
+    if (!lst) return null;
+    if (lst.isSymbolicLink()) {
+      throw new UpstreamError({
+        url: repoUrl,
+        message: `Refusing symlink in upstream subpath '${rawSourcePath || "."}' (${repoUrl}@${commitSha.slice(0, 12)})`,
+      });
+    }
+    curLst = lst;
+  }
+  if (!curLst.isDirectory()) return null;
+
+  const realTargetDir = await fsp.realpath(curDir);
+  const isContained =
+    cleanSub === "."
+      ? realTargetDir === realTreeRoot
+      : realTargetDir.startsWith(realTreeRoot + nodePath.sep);
+  if (!isContained) {
+    throw new UpstreamError({
+      url: repoUrl,
+      message: `Upstream subpath '${rawSourcePath || "."}' escapes tree root (${repoUrl}@${commitSha.slice(0, 12)})`,
+    });
+  }
+  return realTargetDir;
+}
+
 async function readAllTreeFiles(rootDir: string, currentRel = ""): Promise<MaterializedFile[]> {
   const absDir = currentRel ? nodePath.join(rootDir, currentRel) : rootDir;
   const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
   const out: MaterializedFile[] = [];
   for (const e of entries) {
+    if (e.isSymbolicLink()) continue;
     if (e.name === ".git" || e.name === "node_modules" || e.name === ".DS_Store") continue;
     const rel = currentRel ? `${currentRel}/${e.name}` : e.name;
     const full = nodePath.join(rootDir, rel);
@@ -642,35 +732,27 @@ export function makeUpstreamLiveLayer(options?: {
       };
 
       const readLocalGitRefSha = async (gitDir: string, ref: string): Promise<string | null> => {
-        const cleanRef = ref.trim();
-        const candidates = cleanRef.startsWith("refs/")
-          ? [cleanRef]
-          : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}`];
-        for (const fullRef of candidates) {
-          const loose = (
-            await fsp.readFile(nodePath.join(gitDir, fullRef), "utf8").catch(() => "")
-          ).trim();
-          if (/^[0-9a-f]{40}$/i.test(loose)) return loose.toLowerCase();
-        }
-        const packed = await fsp
-          .readFile(nodePath.join(gitDir, "packed-refs"), "utf8")
-          .catch(() => "");
-        if (packed) {
-          for (const line of packed.split(/\r?\n/)) {
-            if (!line || line.startsWith("#") || line.startsWith("^")) continue;
-            const [sha, name] = line.trim().split(/\s+/);
-            if (sha && name && candidates.includes(name) && /^[0-9a-f]{40}$/i.test(sha)) {
-              return sha.toLowerCase();
-            }
+        const cleanRef = ref.trim() || "HEAD";
+        const specs =
+          cleanRef === "HEAD"
+            ? ["HEAD^{commit}"]
+            : cleanRef.startsWith("refs/")
+              ? [`${cleanRef.replace(/\^\{\}$/, "")}^{commit}`]
+              : [
+                  `refs/heads/${cleanRef}^{commit}`,
+                  `refs/tags/${cleanRef}^{commit}`,
+                  `${cleanRef}^{commit}`,
+                ];
+        for (const spec of specs) {
+          const rev = await runCmd(
+            "git",
+            ["--git-dir", gitDir, "rev-parse", "--verify", "--quiet", spec],
+            { cwd: gitDir, timeoutMs: 10_000 },
+          ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+          const sha = rev.stdout.trim();
+          if (rev.code === 0 && /^[0-9a-f]{40}$/i.test(sha)) {
+            return sha.toLowerCase();
           }
-        }
-        if (cleanRef === "HEAD") {
-          const head = (
-            await fsp.readFile(nodePath.join(gitDir, "HEAD"), "utf8").catch(() => "")
-          ).trim();
-          if (/^[0-9a-f]{40}$/i.test(head)) return head.toLowerCase();
-          const m = head.match(/^ref:\s*(.+)$/);
-          if (m?.[1]) return readLocalGitRefSha(gitDir, m[1].trim());
         }
         return null;
       };
@@ -866,13 +948,18 @@ export function makeUpstreamLiveLayer(options?: {
         resolveHeadCommit: (repoUrl, ref) =>
           Effect.tryPromise({
             try: async () => {
-              if (/^[0-9a-f]{40}$/i.test(ref.trim())) {
-                return ref.trim().toLowerCase();
+              const cleanRef = ref.trim() || "HEAD";
+              if (/^[0-9a-f]{40}$/i.test(cleanRef)) {
+                return cleanRef.toLowerCase();
               }
               const localGitDir = await resolveLocalFileGitDir(repoUrl);
               if (localGitDir) {
-                const localSha = await readLocalGitRefSha(localGitDir, ref);
+                const localSha = await readLocalGitRefSha(localGitDir, cleanRef);
                 if (localSha) return localSha;
+                throw new UpstreamError({
+                  url: repoUrl,
+                  message: `Ref '${cleanRef}' not found in ${repoUrl}`,
+                });
               }
               const gh = parseGitHubRepo(repoUrl);
               if (gh) {
@@ -884,7 +971,7 @@ export function makeUpstreamLiveLayer(options?: {
                 if (token) headers.Authorization = `Bearer ${token}`;
                 const res = await fetchWithSafeAuthRedirect(
                   doFetch,
-                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(ref)}`,
+                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(cleanRef)}`,
                   { headers, signal: AbortSignal.timeout(15_000) },
                 ).catch(() => null);
                 if (res?.ok) {
@@ -895,22 +982,36 @@ export function makeUpstreamLiveLayer(options?: {
                 }
               }
 
-              const ls = await runCmd("git", ["ls-remote", repoUrl, ref], {
+              const lsRemoteRefs =
+                cleanRef === "HEAD"
+                  ? ["HEAD"]
+                  : cleanRef.startsWith("refs/")
+                    ? cleanRef.endsWith("^{}")
+                      ? [cleanRef, cleanRef.slice(0, -3)]
+                      : [cleanRef, `${cleanRef}^{}`]
+                    : [
+                        cleanRef,
+                        `refs/heads/${cleanRef}`,
+                        `refs/tags/${cleanRef}`,
+                        `refs/tags/${cleanRef}^{}`,
+                      ];
+              const ls = await runCmd("git", ["ls-remote", repoUrl, ...lsRemoteRefs], {
                 timeoutMs: 30_000,
                 bypassProxy: shouldBypassProxyForUrl(repoUrl),
               });
-              if (ls.code !== 0 || !ls.stdout.trim()) {
+              if (ls.code !== 0) {
                 throw new UpstreamError({
                   url: repoUrl,
-                  message: `Cannot resolve ref '${ref}' on ${repoUrl}: ${ls.stderr.trim() || "empty ls-remote"}`,
+                  message: `Cannot resolve ref '${cleanRef}' on ${repoUrl}: ${ls.stderr.trim() || `ls-remote exited ${ls.code}`}`,
                 });
               }
-              const resolvedSha = pickCanonicalLsRemoteSha(ls.stdout, ref);
+              const resolvedSha = ls.stdout.trim()
+                ? pickCanonicalLsRemoteSha(ls.stdout, cleanRef)
+                : null;
               if (!resolvedSha) {
-                const firstToken = ls.stdout.trim().split(/\s+/)[0] ?? "";
                 throw new UpstreamError({
                   url: repoUrl,
-                  message: `Unexpected commit SHA '${firstToken}' for ${repoUrl}@${ref}`,
+                  message: `Ref '${cleanRef}' not found in remote ${repoUrl}`,
                 });
               }
               return resolvedSha;
@@ -924,7 +1025,7 @@ export function makeUpstreamLiveLayer(options?: {
         fetchSubtree: ({ repoUrl, commitSha, sourcePath }) =>
           Effect.tryPromise({
             try: async () => {
-              const cleanSub = sourcePath.replace(/^\.\/+|^\/+|\/+$/g, "");
+              const { cleanSub } = normalizeAndValidateSubpath(sourcePath, repoUrl, commitSha);
               const fullTreeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
               const fullTreeDir = nodePath.join(store.paths.reposRoot, "trees", fullTreeKey);
               const fullTreeReady = await fsp
@@ -932,18 +1033,19 @@ export function makeUpstreamLiveLayer(options?: {
                 .then((s) => s.isFile())
                 .catch(() => false);
               if (fullTreeReady) {
-                const targetDir =
-                  cleanSub === "" || cleanSub === "."
-                    ? fullTreeDir
-                    : nodePath.join(fullTreeDir, cleanSub);
-                const stLocal = await fsp.stat(targetDir).catch(() => null);
-                if (stLocal?.isDirectory()) {
-                  return (await readAllTreeFiles(targetDir)).filter(
+                const verifiedCachedDir = await resolveVerifiedSubtreeDir({
+                  treeRoot: fullTreeDir,
+                  rawSourcePath: sourcePath,
+                  repoUrl,
+                  commitSha,
+                });
+                if (verifiedCachedDir) {
+                  return (await readAllTreeFiles(verifiedCachedDir)).filter(
                     (f) => f.path !== ".ntn-tree-ready",
                   );
                 }
               }
-              if (cleanSub !== "" && cleanSub !== ".") {
+              if (cleanSub !== ".") {
                 const subKey = `${sha256Hex(repoUrl.trim()).slice(0, 12)}-${commitSha.slice(0, 16)}-${sha256Hex(cleanSub).slice(0, 12)}`;
                 const subCacheDir = nodePath.join(store.paths.reposRoot, "subtrees", subKey);
                 const subReady = await fsp
@@ -951,9 +1053,17 @@ export function makeUpstreamLiveLayer(options?: {
                   .then((s) => s.isFile())
                   .catch(() => false);
                 if (subReady) {
-                  return (await readAllTreeFiles(subCacheDir)).filter(
-                    (f) => f.path !== ".ntn-tree-ready",
-                  );
+                  const verifiedSubCache = await resolveVerifiedSubtreeDir({
+                    treeRoot: subCacheDir,
+                    rawSourcePath: ".",
+                    repoUrl,
+                    commitSha,
+                  });
+                  if (verifiedSubCache) {
+                    return (await readAllTreeFiles(verifiedSubCache)).filter(
+                      (f) => f.path !== ".ntn-tree-ready",
+                    );
+                  }
                 }
 
                 const gh = parseGitHubRepo(repoUrl);
@@ -975,7 +1085,13 @@ export function makeUpstreamLiveLayer(options?: {
                         truncated?: boolean;
                         tree?: Array<{ path: string; mode: string; type: string; sha: string }>;
                       };
-                      const blobs = (treeJson.tree ?? []).filter((it) => it.type === "blob");
+                      const blobs = (treeJson.tree ?? []).filter(
+                        (it) =>
+                          it.type === "blob" &&
+                          it.mode !== "120000" &&
+                          !it.path.startsWith("/") &&
+                          !it.path.split("/").some((seg) => seg === "." || seg === ".."),
+                      );
                       if (!treeJson.truncated && blobs.length > 0 && blobs.length <= 24) {
                         const tmpSub = nodePath.join(
                           store.paths.reposRoot,
@@ -1163,19 +1279,31 @@ export function makeUpstreamLiveLayer(options?: {
                     const { tmpSub, unpackSub, coCode } = sparseArchive;
                     try {
                       if (coCode === 0) {
-                        const innerDir = nodePath.join(unpackSub, cleanSub);
-                        const stInner = await fsp.stat(innerDir).catch(() => null);
-                        if (stInner?.isDirectory()) {
+                        const verifiedInnerDir = await resolveVerifiedSubtreeDir({
+                          treeRoot: unpackSub,
+                          rawSourcePath: sourcePath,
+                          repoUrl,
+                          commitSha,
+                        });
+                        if (verifiedInnerDir) {
                           await fsp.writeFile(
-                            nodePath.join(innerDir, ".ntn-tree-ready"),
+                            nodePath.join(verifiedInnerDir, ".ntn-tree-ready"),
                             `${commitSha}\n`,
                             "utf8",
                           );
                           await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
-                          await fsp.rename(innerDir, subCacheDir).catch(() => undefined);
-                          return (await readAllTreeFiles(subCacheDir)).filter(
-                            (f) => f.path !== ".ntn-tree-ready",
-                          );
+                          await fsp.rename(verifiedInnerDir, subCacheDir).catch(() => undefined);
+                          const finalSubDir = await resolveVerifiedSubtreeDir({
+                            treeRoot: subCacheDir,
+                            rawSourcePath: ".",
+                            repoUrl,
+                            commitSha,
+                          });
+                          if (finalSubDir) {
+                            return (await readAllTreeFiles(finalSubDir)).filter(
+                              (f) => f.path !== ".ntn-tree-ready",
+                            );
+                          }
                         }
                       }
                     } finally {
@@ -1186,16 +1314,19 @@ export function makeUpstreamLiveLayer(options?: {
               }
 
               const treeRoot = await ensureFullCommitTree(repoUrl, commitSha);
-              const targetDir =
-                cleanSub === "" || cleanSub === "." ? treeRoot : nodePath.join(treeRoot, cleanSub);
-              const st = await fsp.stat(targetDir).catch(() => null);
-              if (!st?.isDirectory()) {
+              const verifiedTargetDir = await resolveVerifiedSubtreeDir({
+                treeRoot,
+                rawSourcePath: sourcePath,
+                repoUrl,
+                commitSha,
+              });
+              if (!verifiedTargetDir) {
                 throw new UpstreamError({
                   url: repoUrl,
                   message: `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
                 });
               }
-              const files = await readAllTreeFiles(targetDir);
+              const files = await readAllTreeFiles(verifiedTargetDir);
               return files.filter((f) => f.path !== ".ntn-tree-ready");
             },
             catch: (err) =>

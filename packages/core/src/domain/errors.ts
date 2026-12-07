@@ -61,3 +61,39 @@ export type NtnSkillsError =
   | NotFoundError
   | PreviewDriftError
   | StoreError;
+
+export function isStoreLockTimeoutError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const tagged = err as { readonly _tag?: string; readonly message?: string };
+  return (
+    tagged._tag === "StoreError" &&
+    /timed out waiting .* for lock/i.test(String(tagged.message ?? ""))
+  );
+}
+
+export function classifyErrorExitCode(err: unknown): 1 | 2 | 3 | 75 {
+  const tagged = err as {
+    readonly _tag?: string;
+    readonly retryable?: boolean;
+    readonly message?: string;
+  } | null;
+  if (!tagged || typeof tagged !== "object") return 1;
+  if (isStoreLockTimeoutError(tagged)) return 75;
+  switch (tagged._tag) {
+    case "ConfigError":
+    case "AuthError":
+    case "NotFoundError":
+    case "ConflictError":
+      return 2;
+    case "PreviewDriftError":
+      return 3;
+    case "NotionApiError":
+      return tagged.retryable ? 75 : 2;
+    case "UpstreamError":
+      return /not found in|unexpected commit sha|http 404/i.test(String(tagged.message ?? ""))
+        ? 2
+        : 75;
+    default:
+      return 1;
+  }
+}

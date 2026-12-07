@@ -678,13 +678,32 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         expect((await invokeCli(["detach", "up-alpha"], layer)).status).toBe(0);
         expect((await invokeCli(["rm", "native-two"], layer)).status).toBe(0);
 
-        for (const tpl of ["dagu", "github-actions", "crontab"] as const) {
-          const rSched = await invokeCli(["schedule", "export", tpl], layer);
-          expect(rSched.status).toBe(0);
-          expect(rSched.stdout.length).toBeGreaterThan(20);
-        }
+        const daguAllCli = await invokeCli(["schedule", "export", "dagu"], layer);
+        expect(daguAllCli.status).toBe(0);
+        expect(daguAllCli.stdout).toContain('ALL_SOURCES: "true"');
+        expect(daguAllCli.stdout).toContain('MAX_SOURCES: "0"');
+        expect(daguAllCli.stdout).toContain("timeout_sec: 1200");
+
+        const daguTrackCli = await invokeCli(["schedule", "export", "dagu", "--track-only"], layer);
+        expect(daguTrackCli.status).toBe(0);
+        expect(daguTrackCli.stdout).toContain('ALL_SOURCES: "false"');
+        expect(daguTrackCli.stdout).toContain('MAX_SOURCES: "10"');
+
+        const ghaAllCli = await invokeCli(["schedule", "export", "github-actions"], layer);
+        expect(ghaAllCli.status).toBe(0);
+        expect(ghaAllCli.stdout).toContain("upstream apply --all");
+        expect(ghaAllCli.stdout).not.toContain("--max-sources");
+
+        const ghaTrackCli = await invokeCli(
+          ["schedule", "export", "github-actions", "--track-only"],
+          layer,
+        );
+        expect(ghaTrackCli.status).toBe(0);
+        expect(ghaTrackCli.stdout).toContain("--max-sources 10");
+
+        expect((await invokeCli(["schedule", "export", "crontab"], layer)).status).toBe(0);
         expect(
-          (await invokeCli(["schedule", "export", "dagu", "--track-only"], layer)).status,
+          (await invokeCli(["upstream", "apply", "--all", "--full", "--sync"], layer)).status,
         ).toBe(0);
         expect((await invokeCli(["schedule", "run", "upstream", "--all"], layer)).status).toBe(0);
       } finally {

@@ -412,12 +412,20 @@ export class FakeUpstreamBackend {
         return UpstreamPort.of({
           resolveHeadCommit: (repoUrl, ref) =>
             Effect.suspend(() => {
-              if (/^[0-9a-f]{40}$/i.test(ref)) return Effect.succeed(ref.toLowerCase());
-              const sha = self.commits.get(`${repoUrl}@${ref}`);
+              const cleanRef = ref.trim() || "HEAD";
+              if (/^[0-9a-f]{40}$/i.test(cleanRef)) return Effect.succeed(cleanRef.toLowerCase());
+              const sha =
+                self.commits.get(`${repoUrl}@${cleanRef}`) ??
+                (cleanRef === "HEAD"
+                  ? (self.commits.get(`${repoUrl}@main`) ?? self.commits.get(`${repoUrl}@master`))
+                  : undefined);
               return sha
                 ? Effect.succeed(sha)
                 : Effect.fail(
-                    new UpstreamError({ url: repoUrl, message: `Unknown ref ${repoUrl}@${ref}` }),
+                    new UpstreamError({
+                      url: repoUrl,
+                      message: `Unknown ref ${repoUrl}@${cleanRef}`,
+                    }),
                   );
             }),
 

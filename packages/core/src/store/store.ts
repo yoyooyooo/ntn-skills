@@ -106,6 +106,43 @@ export function repoGitCacheKey(repoUrl: string): string {
   return sha256Hex(repoUrl.trim()).slice(0, 16);
 }
 
+export async function pruneExpiredRepoTrees(args: {
+  readonly reposRoot: string;
+  readonly activeRepoCommits: ReadonlyArray<{
+    readonly repoUrl: string;
+    readonly commitSha: string;
+  }>;
+  readonly nowMs: number;
+  readonly repoTreeGraceMs?: number;
+  readonly dryRun?: boolean;
+}): Promise<string[]> {
+  const graceMs = args.repoTreeGraceMs ?? 3_600_000;
+  const dryRun = Boolean(args.dryRun);
+  const protectedTreeKeys = new Set<string>();
+  for (const rc of args.activeRepoCommits) {
+    const repoUrl = rc.repoUrl.trim();
+    const commitSha = rc.commitSha.trim();
+    if (repoUrl && commitSha) {
+      protectedTreeKeys.add(sha256Hex(`${repoUrl}@${commitSha}`).slice(0, 24));
+    }
+  }
+  const pruned: string[] = [];
+  const treesRoot = nodePath.join(args.reposRoot, "trees");
+  for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
+    if (name.startsWith(".") || protectedTreeKeys.has(name)) continue;
+    const full = nodePath.join(treesRoot, name);
+    const st = await fsp.lstat(full).catch(() => null);
+    if (!st || (!st.isDirectory() && !st.isSymbolicLink())) continue;
+    if (args.nowMs - st.mtimeMs <= graceMs) continue;
+    const targetToDelete = st.isSymbolicLink()
+      ? nodePath.resolve(full)
+      : await fsp.realpath(full).catch(() => nodePath.resolve(full));
+    if (!dryRun) await removeInternalCachePath(targetToDelete);
+    pruned.push(targetToDelete);
+  }
+  return pruned;
+}
+
 export async function removeInternalCachePath(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
   try {
@@ -653,17 +690,14 @@ export function makeStoreService(overrides?: {
                 }
               }
 
-              const treesRoot = nodePath.join(paths.reposRoot, "trees");
-              for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
-                if (name.startsWith(".") || protectedTreeKeys.has(name)) continue;
-                const full = nodePath.join(treesRoot, name);
-                const st = await fsp.stat(full).catch(() => null);
-                if (!st?.isDirectory()) continue;
-                if (nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
-                const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-                if (!dryRun) await removeInternalCachePath(real);
-                pruned.push(real);
-              }
+              const prunedTrees = await pruneExpiredRepoTrees({
+                reposRoot: paths.reposRoot,
+                activeRepoCommits,
+                nowMs,
+                repoTreeGraceMs,
+                dryRun,
+              });
+              pruned.push(...prunedTrees);
 
               const subtreesRoot = nodePath.join(paths.reposRoot, "subtrees");
               const subRetMs = repoSubtreeRetentionDays * 86_400_000;

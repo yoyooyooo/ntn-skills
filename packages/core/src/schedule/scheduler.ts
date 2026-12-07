@@ -13,6 +13,8 @@ import {
   type PreviewDriftError,
   StoreError,
   type UpstreamError,
+  classifyErrorExitCode,
+  isStoreLockTimeoutError,
 } from "../domain/errors.ts";
 import { sha256Hex } from "../domain/policy.ts";
 import {
@@ -187,31 +189,7 @@ export function parseDailyClock(
   });
 }
 
-export function classifyErrorExitCode(err: unknown): 1 | 2 | 3 | 75 {
-  const tagged = err as {
-    readonly _tag?: string;
-    readonly retryable?: boolean;
-    readonly message?: string;
-  } | null;
-  if (!tagged || typeof tagged !== "object") return 1;
-  switch (tagged._tag) {
-    case "ConfigError":
-    case "AuthError":
-    case "NotFoundError":
-    case "ConflictError":
-      return 2;
-    case "PreviewDriftError":
-      return 3;
-    case "NotionApiError":
-      return tagged.retryable ? 75 : 2;
-    case "UpstreamError":
-      return /not found in|unexpected commit sha|http 404/i.test(String(tagged.message ?? ""))
-        ? 2
-        : 75;
-    default:
-      return 1;
-  }
-}
+export { classifyErrorExitCode, isStoreLockTimeoutError };
 
 export async function appendBoundedJobLog(
   logFile: string,
@@ -1338,15 +1316,15 @@ export function exportScheduleTemplateCommand(args: {
     const everySec = yield* parseDurationSeconds(args.every ?? "2h");
     const cronExpr = durationSecToCronExpr(everySec);
     const includeManual = args.includeManual ?? true;
-    const maxSources = args.maxSources ?? 10;
-    const timeoutSec = args.timeoutSec ?? 600;
+    const maxSources = args.maxSources !== undefined ? args.maxSources : includeManual ? 0 : 10;
+    const timeoutSec = args.timeoutSec ?? (includeManual ? 900 : 600);
 
     if (args.target === "dagu") {
       const content = [
         "type: graph",
         "description: Check or apply upstream Git commits in Notion Sources and refresh row-1 Upstream Files index.",
         `schedule: "${cronExpr}"`,
-        `timeout_sec: ${Math.max(timeoutSec + 120, 900)}`,
+        `timeout_sec: ${Math.max(timeoutSec + 300, includeManual ? 1200 : 900)}`,
         "hist_retention_days: 14",
         "max_active_runs: 1",
         "params:",
@@ -1390,6 +1368,8 @@ export function exportScheduleTemplateCommand(args: {
 
     if (args.target === "github-actions") {
       const allFlag = includeManual ? " --all" : "";
+      const maxFlag = maxSources > 0 ? ` --max-sources ${maxSources}` : "";
+      const timeoutMinutes = Math.max(15, Math.ceil((timeoutSec + 300) / 60));
       const content = [
         "name: ntn-skills Upstream Sync",
         "on:",
@@ -1402,7 +1382,7 @@ export function exportScheduleTemplateCommand(args: {
         "jobs:",
         "  upstream-sync:",
         "    runs-on: ubuntu-latest",
-        "    timeout-minutes: 15",
+        `    timeout-minutes: ${timeoutMinutes}`,
         "    steps:",
         "      - uses: actions/checkout@v7",
         "      - uses: oven-sh/setup-bun@v2",
@@ -1414,7 +1394,7 @@ export function exportScheduleTemplateCommand(args: {
         "          NTN_SKILLS_CALLER: github-actions-upstream",
         "        run: |",
         `          bun packages/cli/src/bin.ts init --root "${libraryId}" --no-default-exports </dev/null`,
-        `          bun packages/cli/src/bin.ts upstream apply${allFlag} --library "${libraryId}" --max-sources ${maxSources} --timeout-sec ${timeoutSec} --report-file ./upstream-report.json </dev/null`,
+        `          bun packages/cli/src/bin.ts upstream apply${allFlag} --library "${libraryId}"${maxFlag} --timeout-sec ${timeoutSec} --report-file ./upstream-report.json </dev/null`,
         "",
       ].join("\n");
       return { target: args.target, libraryId, content };

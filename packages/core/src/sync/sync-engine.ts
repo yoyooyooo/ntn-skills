@@ -87,6 +87,7 @@ export interface SyncOptions {
   readonly dedupeWindowMs?: number;
   readonly readYourWrites?: ReadYourWritesHint;
   readonly nowMs?: number;
+  readonly lockTimeoutMs?: number;
 }
 
 export interface SyncPulledSummary {
@@ -3054,7 +3055,11 @@ export function syncCommand(
 
     return isDryRun
       ? yield* runSync
-      : yield* store.withExclusiveLock(`sync-${libraryId.slice(0, 8)}`, runSync);
+      : yield* store.withExclusiveLock(
+          `sync-${libraryId.slice(0, 8)}`,
+          runSync,
+          options.lockTimeoutMs,
+        );
   });
 }
 

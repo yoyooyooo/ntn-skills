@@ -183,7 +183,7 @@ ntn-skills source sync <source> [--root <subdir>] [--prune] [--dry-run] [--updat
 ntn-skills upstream check [<source>] [--all | --include-manual] [--concurrency 6] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null
 
 # 应用上游新 commit（--all 一次推进全部 track + manual 非 pinned 源至最新 HEAD；遵守 Root Prefix 与测试/镜像目录过滤、跨源重名与同源退役墓碑自动记入 skippedExisting/skippedRetired 安全跳过、子树哈希剪枝未变更项 0 写入、保护 Custom Main/Local Patch/Custom Description/Files Override；传 --sync 确保即使 0 源推进也顺带完成本机落盘同步）
-ntn-skills upstream apply [<source>] [--all | --include-manual] [--sync] [--concurrency 6] [--dry-run] [--max-sources 10] [--timeout-sec 600] [--report-file <path>] [--strict-drift] [--json] </dev/null
+ntn-skills upstream apply [<source>] [--all | --include-manual] [--sync] [--full] [--concurrency 6] [--dry-run] [--max-sources <n>] [--timeout-sec 900] [--report-file <path>] [--strict-drift] [--json] </dev/null
 ```
 
 - **未勾 `Custom Main` 的网页预览漂移告警**：
@@ -212,5 +212,5 @@ ntn-skills schedule run <sync | sync-full | upstream> [--all] [--max-sources <n>
 ntn-skills schedule uninstall </dev/null
 
 # 一键导出标准外部调度配置模板（Dagu YAML / GitHub Actions Workflow / POSIX Crontab）
-ntn-skills schedule export <dagu | github-actions | crontab> [--track-only] [--every 2h] [--max-sources 10] [--timeout-sec 600] [--library <uuid>] </dev/null
+ntn-skills schedule export <dagu | github-actions | crontab> [--track-only] [--every 2h] [--max-sources <n>] [--timeout-sec <sec>] [--library <uuid>] </dev/null
 ```
