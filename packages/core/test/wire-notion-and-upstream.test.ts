@@ -5,6 +5,7 @@ import * as nodePath from "node:path";
 import { Effect, Layer } from "effect";
 import {
   AuthError,
+  ConfigError,
   NotionApiError,
   NotionPort,
   PRODUCTION_LIBRARY_ID,
@@ -13,17 +14,21 @@ import {
   UpstreamError,
   UpstreamLiveLayer,
   UpstreamPort,
+  addSourceCommand,
   appendBoundedTelemetry,
   appendSkillUsageEvent,
   classifyErrorExitCode,
   createNewSkillCommand,
   doctorCommand,
   editOrPullSkillCommand,
+  infoSourceCommand,
   initLibraryCommand,
+  listSourcesCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
   makeHttpOrNtnTransport,
   makeNotionServiceFromTransport,
+  makeUpstreamLiveLayer,
   matchesLocalUpstreamQuery,
   parseGitHubRepo,
   pushWorkdirCommand,
@@ -31,6 +36,7 @@ import {
   removeInternalCachePath,
   removeSkillCommand,
   setSkillMetaCommand,
+  setSourceMetaCommand,
   sha256Hex,
   shouldBypassProxyForUrl,
   summarizeSkillUsage,
@@ -587,6 +593,260 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
         );
         expect(luDeadline[0]?.status).toBe("skipped_deadline");
       });
+    },
+  );
+
+  test.concurrent(
+    "4. Notion Sources Root Prefix schema fallback & auto-provisioning + UpstreamLiveLayer fixture/mirror filtering & canonical precedence",
+    async () => {
+      await withWireSandbox(
+        async ({ tmpRoot, homeDir, configPath, exportDir, twin, fakeUpstream, runWire }) => {
+          twin.strictDataSourceProperties = true;
+          const initRes = await runWire(
+            initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] }),
+          );
+          const sourcesDsObj = twin.dataSources.get(initRes.binding.sources_ds)!;
+          Reflect.deleteProperty(sourcesDsObj.properties, "Root Prefix");
+          expect("Root Prefix" in sourcesDsObj.properties).toBe(false);
+
+          const enc = (s: string) => new TextEncoder().encode(s);
+          const sha = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2";
+          const repoLegacy = "https://github.com/acme/legacy-no-col";
+          const repoMulti = "https://github.com/acme/multi-prefix-repo";
+          fakeUpstream.setRepo(repoLegacy, "main", sha, [
+            {
+              path: "skills/leg-one/SKILL.md",
+              bytes: enc('---\nname: "leg-one"\ndescription: "Leg One"\n---\n# Leg One\n'),
+              executable: false,
+            },
+            {
+              path: "pstack/skills/leg-two/SKILL.md",
+              bytes: enc('---\nname: "leg-two"\ndescription: "Leg Two"\n---\n# Leg Two\n'),
+              executable: false,
+            },
+          ]);
+          fakeUpstream.setRepo(repoMulti, "main", sha, [
+            {
+              path: "artifact-types/docs/SKILL.md",
+              bytes: enc('---\nname: "docs"\ndescription: "Docs"\n---\n# Docs\n'),
+              executable: false,
+            },
+            {
+              path: "plugins/omp/skills/open-artifact/SKILL.md",
+              bytes: enc('---\nname: "open-artifact"\ndescription: "Open"\n---\n# Open\n'),
+              executable: false,
+            },
+            {
+              path: "e2e/fixtures/team-poll/SKILL.md",
+              bytes: enc('---\nname: "team-poll"\ndescription: "Fixture"\n---\n# Poll\n'),
+              executable: false,
+            },
+          ]);
+
+          const addedLegacy = await runWire(
+            addSourceCommand({ repoUrl: repoLegacy, name: "Legacy Src" }),
+          );
+          expect(addedLegacy.source.rootPrefix).toBe("");
+          expect("Root Prefix" in sourcesDsObj.properties).toBe(false);
+
+          const clearedAbsent = await runWire(
+            setSourceMetaCommand({ sourceQuery: "Legacy Src", rootPrefix: "" }),
+          );
+          expect(clearedAbsent.rootPrefix).toBe("");
+          expect("Root Prefix" in sourcesDsObj.properties).toBe(false);
+
+          const setMulti = await runWire(
+            setSourceMetaCommand({
+              sourceQuery: "legacy-src",
+              rootPrefix: " ./pstack/skills/ , skills ",
+            }),
+          );
+          expect(setMulti.rootPrefix).toBe("pstack/skills,skills");
+          expect("Root Prefix" in sourcesDsObj.properties).toBe(true);
+
+          const infoAfterSet = await runWire(infoSourceCommand({ sourceQuery: "Legacy Src" }));
+          expect(infoAfterSet.rootPrefix).toBe("pstack/skills,skills");
+          expect(infoAfterSet.activeSkillsCount).toBe(2);
+
+          const clearedPresent = await runWire(
+            setSourceMetaCommand({ sourceQuery: "Legacy Src", rootPrefix: "" }),
+          );
+          expect(clearedPresent.rootPrefix).toBe("");
+          const listed = await runWire(listSourcesCommand());
+          expect(listed.find((s) => s.name === "Legacy Src")?.rootPrefix).toBe("");
+
+          const twin2 = new WireNotionTransportTwin();
+          twin2.strictDataSourceProperties = true;
+          twin2.seedRootPage(TEST_LIBRARY_ID);
+          const home2 = nodePath.join(tmpRoot, "home2");
+          const cfg2 = nodePath.join(tmpRoot, "cfg2", "config.json");
+          const layer2 = twin2.makeCoreWireLayer({
+            homeDir: home2,
+            configPath: cfg2,
+            fakeUpstream,
+          });
+          const init2 = await Effect.runPromise(
+            initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }).pipe(
+              Effect.provide(layer2),
+            ),
+          );
+          Reflect.deleteProperty(
+            twin2.dataSources.get(init2.binding.sources_ds)!.properties,
+            "Root Prefix",
+          );
+          const addedMulti = await Effect.runPromise(
+            addSourceCommand({
+              repoUrl: repoMulti,
+              name: "BaoyuDesign",
+              rootPrefix: "artifact-types, plugins/omp/skills/",
+            }).pipe(Effect.provide(layer2)),
+          );
+          expect(addedMulti.source.rootPrefix).toBe("artifact-types,plugins/omp/skills");
+          expect(addedMulti.registeredSkills.sort()).toEqual(["docs", "open-artifact"]);
+          expect("Root Prefix" in twin2.dataSources.get(init2.binding.sources_ds)!.properties).toBe(
+            true,
+          );
+
+          const badRoot = await Effect.runPromise(
+            Effect.result(
+              setSourceMetaCommand({
+                sourceQuery: "BaoyuDesign",
+                rootPrefix: "skills,../secrets",
+              }).pipe(Effect.provide(layer2)),
+            ),
+          );
+          expect(badRoot._tag).toBe("Failure");
+          if (badRoot._tag === "Failure") {
+            expect(badRoot.failure).toBeInstanceOf(ConfigError);
+          }
+
+          const treePaths: Record<string, string> = {
+            "test/t1/SKILL.md": '---\nname: "t1"\ndescription: "d"\n---\n',
+            "tests/t2/SKILL.md": '---\nname: "t2"\ndescription: "d"\n---\n',
+            "testdata/t3/SKILL.md": '---\nname: "t3"\ndescription: "d"\n---\n',
+            "__tests__/t4/SKILL.md": '---\nname: "t4"\ndescription: "d"\n---\n',
+            "fixtures/t5/SKILL.md": '---\nname: "t5"\ndescription: "d"\n---\n',
+            "fixture/t6/SKILL.md": '---\nname: "t6"\ndescription: "d"\n---\n',
+            "e2e/fixtures/poll/SKILL.md": '---\nname: "poll"\ndescription: "d"\n---\n',
+            ".agents/skills/impeccable/SKILL.md":
+              '---\nname: "impeccable"\ndescription: "explicit ok"\n---\n',
+            ".agents/skills/impeccable/tests/mock/SKILL.md":
+              '---\nname: "mock"\ndescription: "filtered nested test"\n---\n',
+            ".automations/pr-label/SKILL.md": '---\nname: "pr-label"\ndescription: "d"\n---\n',
+            "harness/pstack/claude-code/skills/no-prose/SKILL.md":
+              '---\nname: "no-prose"\ndescription: "harness mirror"\n---\n',
+            ".claude/skills/no-prose/SKILL.md":
+              '---\nname: "no-prose"\ndescription: "claude mirror"\n---\n',
+            ".cursor/skills/no-prose/SKILL.md":
+              '---\nname: "no-prose"\ndescription: "cursor mirror"\n---\n',
+            "examples/no-prose/SKILL.md":
+              '---\nname: "no-prose"\ndescription: "example mirror"\n---\n',
+            "pstack/skills/no-prose/SKILL.md":
+              '---\nname: "no-prose"\ndescription: "canonical plugin"\n---\n',
+            ".cursor/skills/i-have-adhd/SKILL.md":
+              '---\nname: "i-have-adhd"\ndescription: "cursor copy"\n---\n',
+            "mirror/skills/i-have-adhd/SKILL.md":
+              '---\nname: "i-have-adhd"\ndescription: "mirror copy"\n---\n',
+            "skills/i-have-adhd/SKILL.md":
+              '---\nname: "i-have-adhd"\ndescription: "canonical top skills"\n---\n',
+            ".claude/skills/second-brain/SKILL.md":
+              '---\nname: "second-brain"\ndescription: "sole dot-claude skill"\n---\n',
+            ".pi/skills/verify-ntn-skills/SKILL.md":
+              '---\nname: "verify-ntn-skills"\ndescription: "pi self-verify preserved"\n---\n',
+          };
+
+          const mockGhFetch = (async (input: RequestInfo | URL) => {
+            const u = String(input);
+            if (u.includes("/git/trees/")) {
+              return new Response(
+                JSON.stringify({
+                  truncated: false,
+                  tree: Object.keys(treePaths).map((p, i) => ({
+                    path: p,
+                    type: "blob",
+                    sha: `${i}`.padStart(40, "0"),
+                  })),
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              );
+            }
+            for (const [p, body] of Object.entries(treePaths)) {
+              if (u.endsWith(`/${p}`)) {
+                return new Response(body, { status: 200 });
+              }
+            }
+            return new Response("not found", { status: 404 });
+          }) as typeof fetch;
+
+          const storeLayer = StoreLiveLayer({ homeDir, configPath });
+          const liveUpLayer = makeUpstreamLiveLayer({ fetchImpl: mockGhFetch }).pipe(
+            Layer.provide(storeLayer),
+          );
+          const scanDefault = await Effect.runPromise(
+            Effect.gen(function* () {
+              const up = yield* UpstreamPort;
+              return yield* up.scanRepoSkills({
+                repoUrl: "https://github.com/acme/complex-monorepo",
+                commitSha: sha,
+              });
+            }).pipe(Effect.provide(liveUpLayer)),
+          );
+          expect(scanDefault.map((s) => `${s.name}@${s.sourcePath}`).sort()).toEqual([
+            "i-have-adhd@skills/i-have-adhd",
+            "no-prose@pstack/skills/no-prose",
+            "second-brain@.claude/skills/second-brain",
+            "verify-ntn-skills@.pi/skills/verify-ntn-skills",
+          ]);
+
+          const scanExplicitDotAgents = await Effect.runPromise(
+            Effect.gen(function* () {
+              const up = yield* UpstreamPort;
+              return yield* up.scanRepoSkills({
+                repoUrl: "https://github.com/acme/complex-monorepo",
+                commitSha: sha,
+                rootPrefix: ".agents/skills/impeccable",
+              });
+            }).pipe(Effect.provide(liveUpLayer)),
+          );
+          expect(scanExplicitDotAgents.map((s) => `${s.name}@${s.sourcePath}`)).toEqual([
+            "impeccable@.agents/skills/impeccable",
+          ]);
+
+          const failFetch = (async () => {
+            throw new Error("network should not be hit when commit tree is cached");
+          }) as unknown as typeof fetch;
+          const cachedTreeKey = sha256Hex(`https://github.com/acme/complex-monorepo@${sha}`).slice(
+            0,
+            24,
+          );
+          const cachedTreeDir = nodePath.join(homeDir, "repos", "trees", cachedTreeKey);
+          for (const [rel, txt] of Object.entries(treePaths)) {
+            const fp = nodePath.join(cachedTreeDir, rel);
+            await fsp.mkdir(nodePath.dirname(fp), { recursive: true });
+            await fsp.writeFile(fp, txt, "utf8");
+          }
+          await fsp.writeFile(nodePath.join(cachedTreeDir, ".ntn-tree-ready"), `${sha}\n`, "utf8");
+
+          const offlineUpLayer = makeUpstreamLiveLayer({ fetchImpl: failFetch }).pipe(
+            Layer.provide(storeLayer),
+          );
+          const scanCached = await Effect.runPromise(
+            Effect.gen(function* () {
+              const up = yield* UpstreamPort;
+              return yield* up.scanRepoSkills({
+                repoUrl: "https://github.com/acme/complex-monorepo",
+                commitSha: sha,
+              });
+            }).pipe(Effect.provide(offlineUpLayer)),
+          );
+          expect(scanCached.map((s) => `${s.name}@${s.sourcePath}`).sort()).toEqual([
+            "i-have-adhd@skills/i-have-adhd",
+            "no-prose@pstack/skills/no-prose",
+            "second-brain@.claude/skills/second-brain",
+            "verify-ntn-skills@.pi/skills/verify-ntn-skills",
+          ]);
+        },
+      );
     },
   );
 });

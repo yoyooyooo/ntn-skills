@@ -507,7 +507,11 @@ export function attachSkillsBatchCommand(args: {
     const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
     const discovered: ReadonlyArray<DiscoveredRepoSkill> = args.sourcePath
       ? []
-      : yield* upstream.scanRepoSkills({ repoUrl: src.repoUrl, commitSha });
+      : yield* upstream.scanRepoSkills({
+          repoUrl: src.repoUrl,
+          commitSha,
+          ...(src.rootPrefix ? { rootPrefix: src.rootPrefix } : {}),
+        });
 
     const discoveredByNameOrSlug = new Map<string, DiscoveredRepoSkill>();
     for (const d of discovered) {

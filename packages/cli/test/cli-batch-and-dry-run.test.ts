@@ -347,10 +347,43 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         expect(rSrcAdd.status).toBe(0);
         expect((await invokeCli(["source", "list"], layer)).stdout).toContain("cli-suite-skills");
         expect(
-          (await invokeCli(["source", "set", "cli-suite-skills", "--policy", "track"], layer))
+          (
+            await invokeCli(
+              [
+                "source",
+                "set",
+                "cli-suite-skills",
+                "--policy",
+                "track",
+                "--root",
+                "skills, plugins/extra/",
+              ],
+              layer,
+            )
+          ).status,
+        ).toBe(0);
+        const rSrcListWithRoot = await invokeCli(["source", "list"], layer);
+        expect(rSrcListWithRoot.stdout).toContain("root=skills,plugins/extra");
+        const rSrcInfo = await invokeCli(["source", "info", "cli-suite-skills"], layer);
+        expect(rSrcInfo.status).toBe(0);
+        expect(rSrcInfo.stdout).toContain("Root Prefix:    skills,plugins/extra");
+        const rSrcClearRoot = await invokeCli(
+          ["source", "set", "cli-suite-skills", "--root", ""],
+          layer,
+        );
+        expect(rSrcClearRoot.status).toBe(0);
+        const rSrcInfoCleared = await invokeCli(
+          ["source", "info", "cli-suite-skills", "--json"],
+          layer,
+        );
+        expect(JSON.parse(rSrcInfoCleared.stdout).rootPrefix).toBe("");
+        expect(
+          (await invokeCli(["source", "sync", "cli-suite-skills", "--prune", "--dry-run"], layer))
             .status,
         ).toBe(0);
-        expect((await invokeCli(["source", "sync", "cli-suite-skills"], layer)).status).toBe(0);
+        expect(
+          (await invokeCli(["source", "sync", "cli-suite-skills", "--prune"], layer)).status,
+        ).toBe(0);
         const rFindBySrc = await invokeCli(["find", "--source", "cli-suite-skills"], layer);
         expect(rFindBySrc.status).toBe(0);
         expect(rFindBySrc.stdout).toContain("up-alpha [src:cli-suite-skills]");

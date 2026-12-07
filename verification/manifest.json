@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "15c56ec81469efeceb092a92355bc12dd4c2360a",
+  "baseCommit": "1c8dc6e322f7080b67bf29736d3fbad60fde85bc",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -21,8 +21,8 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/sync/sync-engine.ts": "5d1e226b9e0815cd4231711d534878e2669bbbb8dd49b022f91cb9f07fec22d0",
-        "packages/core/src/domain/policy.ts": "477cfdc5e38b07f5d5d3b5cd89a8f208c6db59b82b8fdff8e8f99fb7779a4745",
-        "packages/core/src/notion/notion-client.ts": "c0bcfc2cdc22f7764ef6b3dc43653ba3c81982f942af6b4a0c276fc2cf11da89"
+        "packages/core/src/domain/policy.ts": "f2063c8ccbc691acb57103be06af80a9fab7250badca3cd8a5d335aad7cec41f",
+        "packages/core/src/notion/notion-client.ts": "705640f5909c9da9a85e156d0681f0aa968e88399c4f4b21022897f9343a2435"
       }
     },
     {
@@ -92,8 +92,8 @@
         "packages/core/src/edit/edit-engine.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/provenance-migrate.ts": "8dfb61dd99df193392c6d971ff5c721d941ed90c875f97e30c25dd0cef529ba8",
-        "packages/core/src/edit/edit-engine.ts": "9e4389cdfb71f63b748a96c25deacc38e426d2b70cd5c5e0be63e9b68027baf6"
+        "packages/core/src/edit/provenance-migrate.ts": "17826b2245d44e7d8bd50e7223601ce0bc739cf8d88cc0dd1df2a660cef8d005",
+        "packages/core/src/edit/edit-engine.ts": "15e52e7e57d14775ae52a14650c2d90bdd8b7f3319882e436c46696a91d4e8e2"
       }
     },
     {
@@ -130,8 +130,8 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/edit-engine.ts": "9e4389cdfb71f63b748a96c25deacc38e426d2b70cd5c5e0be63e9b68027baf6",
-        "packages/core/src/notion/notion-client.ts": "c0bcfc2cdc22f7764ef6b3dc43653ba3c81982f942af6b4a0c276fc2cf11da89"
+        "packages/core/src/edit/edit-engine.ts": "15e52e7e57d14775ae52a14650c2d90bdd8b7f3319882e436c46696a91d4e8e2",
+        "packages/core/src/notion/notion-client.ts": "705640f5909c9da9a85e156d0681f0aa968e88399c4f4b21022897f9343a2435"
       }
     },
     {

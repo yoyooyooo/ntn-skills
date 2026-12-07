@@ -33,8 +33,10 @@ import {
   repoGitCacheKey,
   runScheduledJobCommand,
   setSkillMetaCommand,
+  setSourceMetaCommand,
   statusScheduleCommand,
   syncCommand,
+  syncSourceSkillsCommand,
   uninstallScheduleCommand,
   upstreamCheckOrApplyCommand,
   writeStoredCredentials,
@@ -620,6 +622,216 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
         .readdir(nodePath.join(homeDir, "repos", ".tmp"))
         .catch(() => []);
       expect(remainingTmp).toEqual([]);
+    });
+  });
+
+  test("7. Pinned Commit == HEAD stale/empty-path/out-of-prefix retirement, canonical Source Path relocation, and custom skill protection across upstream & source sync --prune", async () => {
+    await withSchedSandbox(async ({ fakeNotion, fakeUpstream, runWithFake }) => {
+      await runWithFake(
+        initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, addDefaultExports: false }),
+      );
+      const enc = (s: string) => new TextEncoder().encode(s);
+      const sameSha = "7777777777777777777777777777777777777777";
+      const repo = "https://github.com/acme/hygiene-suite";
+
+      fakeUpstream.setRepo(repo, "main", sameSha, [
+        {
+          path: "pstack/skills/no-prose/SKILL.md",
+          bytes: enc(
+            '---\nname: "no-prose"\ndescription: "Canonical No Prose"\n---\n# Canonical\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "skills/keep-ok/SKILL.md",
+          bytes: enc('---\nname: "keep-ok"\ndescription: "Valid"\n---\n# Valid\n'),
+          executable: false,
+        },
+        {
+          path: "skills/empty-recoverable/SKILL.md",
+          bytes: enc(
+            '---\nname: "empty-recoverable"\ndescription: "Recoverable"\n---\n# Recoverable\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "third_party/redocly/skills/redocly/SKILL.md",
+          bytes: enc('---\nname: "redocly"\ndescription: "Outside prefix"\n---\n# Redocly\n'),
+          executable: false,
+        },
+        {
+          path: "third_party/custom-locked/SKILL.md",
+          bytes: enc('---\nname: "custom-locked"\ndescription: "Outside"\n---\n# Locked\n'),
+          executable: false,
+        },
+      ]);
+
+      const added = await runWithFake(
+        addSourceCommand({ repoUrl: repo, name: "HygieneSrc", policy: "track" }),
+      );
+      const srcId = added.source.id;
+      const ts = fakeNotion.minuteTruncatedIso();
+
+      const noProseSk = [...fakeNotion.skills.values()].find((s) => s.name === "no-prose")!;
+      const noProseOrigId = noProseSk.id;
+      fakeNotion.skills.set(noProseOrigId, {
+        ...noProseSk,
+        sourcePath: "harness/pstack/claude-code/skills/no-prose",
+        visibility: "discoverable",
+        scenes: ["pstack"],
+        lastEditedTime: ts,
+      });
+      const recovSk = [...fakeNotion.skills.values()].find((s) => s.name === "empty-recoverable")!;
+      fakeNotion.skills.set(recovSk.id, { ...recovSk, sourcePath: "", lastEditedTime: ts });
+
+      const stubId = fakeNotion.nextId();
+      fakeNotion.skills.set(stubId, {
+        id: stubId,
+        name: "hygiene-stub",
+        description: "v1 stub",
+        enabled: true,
+        visibility: "manual",
+        profiles: ["default"],
+        scenes: [],
+        requiresIds: [],
+        originSourceId: srcId,
+        sourcePath: "",
+        customMain: false,
+        revision: "rev-v1",
+        previewHash: "",
+        lastEditedTime: ts,
+      });
+      const deletedBuildId = fakeNotion.nextId();
+      fakeNotion.skills.set(deletedBuildId, {
+        id: deletedBuildId,
+        name: "firecrawl-build",
+        description: "deleted build skill",
+        enabled: true,
+        visibility: "manual",
+        profiles: ["default"],
+        scenes: [],
+        requiresIds: [],
+        originSourceId: srcId,
+        sourcePath: "skills/build/firecrawl-build",
+        customMain: false,
+        revision: "rev-v1",
+        previewHash: "",
+        lastEditedTime: ts,
+      });
+      await runWithFake(
+        setSkillMetaCommand({
+          name: "custom-locked",
+          description: "User curated description",
+          localPatch: "@append\n## Local rule",
+        }),
+      );
+      await runWithFake(
+        setSourceMetaCommand({
+          sourceQuery: "HygieneSrc",
+          rootPrefix: "pstack/skills,skills",
+        }),
+      );
+
+      expect(fakeNotion.sources.get(srcId)?.pinnedCommit).toBe(sameSha);
+
+      const syncDry = await runWithFake(
+        syncSourceSkillsCommand({
+          sourceQuery: "HygieneSrc",
+          prune: true,
+          dryRun: true,
+        }),
+      );
+      expect(syncDry.rootPrefix).toBe("pstack/skills,skills");
+      expect(syncDry.repairedSourcePaths.sort()).toEqual([
+        "empty-recoverable:skills/empty-recoverable",
+        "no-prose:harness/pstack/claude-code/skills/no-prose->pstack/skills/no-prose",
+      ]);
+      expect(syncDry.toRetire).toEqual(["firecrawl-build", "hygiene-stub", "redocly"]);
+      expect(syncDry.retiredSkills).toEqual(["firecrawl-build", "hygiene-stub", "redocly"]);
+      expect(syncDry.protectedSkills).toEqual(["custom-locked"]);
+      expect(fakeNotion.skills.get(stubId)?.enabled).toBe(true);
+
+      const checkRep = await runWithFake(upstreamCheckOrApplyCommand({ apply: false }));
+      expect(checkRep.updateAvailable).toBe(1);
+      const checkItem = checkRep.sources[0]!;
+      expect(checkItem.status).toBe("update_available");
+      expect(checkItem.currentCommit).toBe(sameSha);
+      expect(checkItem.latestCommit).toBe(sameSha);
+      expect(checkItem.retiredSkills).toEqual(["firecrawl-build", "hygiene-stub", "redocly"]);
+      expect(checkItem.relocatedSkills).toEqual([
+        "empty-recoverable:skills/empty-recoverable",
+        "no-prose:harness/pstack/claude-code/skills/no-prose->pstack/skills/no-prose",
+      ]);
+      expect(checkItem.protectedSkills).toEqual(["custom-locked"]);
+
+      const dryApplyRep = await runWithFake(
+        upstreamCheckOrApplyCommand({ apply: true, dryRun: true }),
+      );
+      expect(dryApplyRep.sources[0]?.status).toBe("dry_run");
+      expect(dryApplyRep.sources[0]?.retiredSkills).toEqual([
+        "firecrawl-build",
+        "hygiene-stub",
+        "redocly",
+      ]);
+      expect(fakeNotion.skills.get(stubId)?.enabled).toBe(true);
+
+      const liveApplyRep = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+      expect(liveApplyRep.applied).toBe(1);
+      const appliedItem = liveApplyRep.sources[0]!;
+      expect(appliedItem.retiredSkills).toEqual(["firecrawl-build", "hygiene-stub", "redocly"]);
+      expect(appliedItem.relocatedSkills).toEqual([
+        "empty-recoverable:skills/empty-recoverable",
+        "no-prose:harness/pstack/claude-code/skills/no-prose->pstack/skills/no-prose",
+      ]);
+      expect(appliedItem.protectedSkills).toEqual(["custom-locked"]);
+      expect(appliedItem.prunedSkills).toEqual(["keep-ok"]);
+      expect(appliedItem.previewDriftWarnings.some((w) => w.includes("custom-locked"))).toBe(true);
+
+      const noProseAfter = fakeNotion.skills.get(noProseOrigId)!;
+      expect(noProseAfter.enabled).toBe(true);
+      expect(noProseAfter.sourcePath).toBe("pstack/skills/no-prose");
+      expect(noProseAfter.visibility).toBe("discoverable");
+      expect(noProseAfter.scenes).toEqual(["pstack"]);
+      expect(fakeNotion.skills.get(recovSk.id)?.sourcePath).toBe("skills/empty-recoverable");
+      expect(fakeNotion.skills.get(stubId)?.enabled).toBe(false);
+      expect(fakeNotion.skills.get(deletedBuildId)?.enabled).toBe(false);
+      const redoclyAfter = [...fakeNotion.skills.values()].find((s) => s.name === "redocly")!;
+      expect(redoclyAfter.enabled).toBe(false);
+      const lockedAfter = [...fakeNotion.skills.values()].find((s) => s.name === "custom-locked")!;
+      expect(lockedAfter.enabled).toBe(true);
+      expect(lockedAfter.originSourceId).toBe(srcId);
+      expect(lockedAfter.customDescription).toBe(true);
+
+      const convergedCheck = await runWithFake(upstreamCheckOrApplyCommand({ apply: false }));
+      expect(convergedCheck.upToDate).toBe(1);
+      expect(convergedCheck.sources[0]?.status).toBe("up_to_date");
+      expect(convergedCheck.sources[0]?.hasUpdate).toBe(false);
+      expect(convergedCheck.sources[0]?.protectedSkills).toEqual(["custom-locked"]);
+
+      const extraStaleId = fakeNotion.nextId();
+      fakeNotion.skills.set(extraStaleId, {
+        id: extraStaleId,
+        name: "manual-stale-stub",
+        description: "stale",
+        enabled: true,
+        visibility: "manual",
+        profiles: ["default"],
+        scenes: [],
+        requiresIds: [],
+        originSourceId: srcId,
+        sourcePath: "",
+        customMain: false,
+        revision: "rev-v1",
+        previewHash: "",
+        lastEditedTime: fakeNotion.minuteTruncatedIso(),
+      });
+      await runWithFake(syncCommand({ full: true, dedupeWindowMs: 0 }));
+      const prunedBySync = await runWithFake(
+        syncSourceSkillsCommand({ sourceQuery: "HygieneSrc", prune: true }),
+      );
+      expect(prunedBySync.retiredSkills).toEqual(["manual-stale-stub"]);
+      expect(prunedBySync.protectedSkills).toEqual(["custom-locked"]);
+      expect(fakeNotion.skills.get(extraStaleId)?.enabled).toBe(false);
     });
   });
 });

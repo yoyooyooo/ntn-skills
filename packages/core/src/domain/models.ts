@@ -14,6 +14,7 @@ export const SourceRecordSchema = Schema.Struct({
   name: Schema.String,
   repoUrl: Schema.String,
   ref: Schema.String,
+  rootPrefix: Schema.optional(Schema.String),
   pinnedCommit: Schema.String,
   policy: Schema.Literals(["track", "pinned", "manual"]),
   enabled: Schema.Boolean,

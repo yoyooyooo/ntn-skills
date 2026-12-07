@@ -62,6 +62,7 @@ export class WireNotionTransportTwin {
   private seq = 1;
   public readonly clock = new AutoAdvanceClock(Date.now());
   public maxPageSize = 2; // Forces multi-page cursor pagination across queries & block lists!
+  public strictDataSourceProperties = false;
   public requestLog: Array<{ method: string; path: string; status: number }> = [];
   public faults: WireFaultRule[] = [];
 
@@ -535,6 +536,19 @@ export class WireNotionTransportTwin {
 
     // 5. Pages POST / GET / PATCH
     if (path === "/v1/pages" && method === "POST") {
+      if (this.strictDataSourceProperties && body?.parent?.type === "data_source_id") {
+        const parentDs = this.dataSources.get(normalizeUuid(body.parent.data_source_id));
+        if (parentDs) {
+          for (const k of Object.keys(body?.properties ?? {})) {
+            if (!(k in parentDs.properties)) {
+              throw Object.assign(
+                new Error(`${k} is not a property that exists on data source ${parentDs.title}.`),
+                { status: 400, code: "validation_error" },
+              );
+            }
+          }
+        }
+      }
       const pid = this.nextUuid("00000000-0000-4705-8000");
       const normProps: Record<string, any> = {};
       for (const [k, v] of Object.entries(body?.properties ?? {})) {
@@ -588,6 +602,21 @@ export class WireNotionTransportTwin {
       if (method === "GET") return page;
       if (method === "PATCH") {
         if (body?.properties) {
+          if (this.strictDataSourceProperties && page.parent?.type === "data_source_id") {
+            const parentDs = this.dataSources.get(normalizeUuid(page.parent.data_source_id));
+            if (parentDs) {
+              for (const k of Object.keys(body.properties)) {
+                if (!(k in parentDs.properties)) {
+                  throw Object.assign(
+                    new Error(
+                      `${k} is not a property that exists on data source ${parentDs.title}.`,
+                    ),
+                    { status: 400, code: "validation_error" },
+                  );
+                }
+              }
+            }
+          }
           for (const [k, v] of Object.entries(body.properties)) {
             page.properties[k] = this.normalizeInputRichText(v);
           }

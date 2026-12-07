@@ -27,14 +27,19 @@ import {
 import {
   applyAuthoritativeFrontmatter,
   applyLocalPatchWithDiagnostics,
+  buildDisambiguatedSourceSlugMap,
   computeSubtreeDigest,
   extractSubtreeDigestFromRevision,
+  hasInvalidRootPrefixTraversal,
   hydrateCatalogEntrySource,
+  isPathWithinRootPrefixes,
   isValidSkillSlug,
   libShortHash,
   matchesSourceFilter,
   normalizeOverlayFiles,
+  normalizeRootPrefixSpec,
   normalizeSkillSlug,
+  normalizeSourceSlug,
   normalizeUuid,
   parseLocalPatch,
   parseSkillFrontmatter,
@@ -59,7 +64,7 @@ import {
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
-import { UpstreamPort } from "../upstream/upstream.ts";
+import { type DiscoveredRepoSkill, UpstreamPort } from "../upstream/upstream.ts";
 import { matchesLocalUpstreamQuery, reconcileLocalUpstreamsCommand } from "./local-upstreams.ts";
 import { assertNoBlockedSkillFiles, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
 
@@ -168,6 +173,8 @@ export interface UpstreamSourceCheckItem {
   readonly updatedSkills: ReadonlyArray<string>;
   readonly addedSkills?: ReadonlyArray<string>;
   readonly retiredSkills?: ReadonlyArray<string>;
+  readonly relocatedSkills?: ReadonlyArray<string>;
+  readonly protectedSkills?: ReadonlyArray<string>;
   readonly prunedSkills?: ReadonlyArray<string>;
   readonly unattachedDraftMatches?: ReadonlyArray<string>;
   readonly previewDriftWarnings: ReadonlyArray<string>;
@@ -253,6 +260,154 @@ export function resolveInheritedSourceProfiles(
     }
   }
   return ["default"];
+}
+
+export function validateRootPrefixOrFail(raw?: string | null): Effect.Effect<string, ConfigError> {
+  if (raw === undefined || raw === null) {
+    return Effect.succeed("");
+  }
+  if (hasInvalidRootPrefixTraversal(raw)) {
+    return Effect.fail(
+      new ConfigError({
+        path: raw,
+        message: `Invalid --root prefix '${raw}': parent traversal ('..') is not allowed.`,
+      }),
+    );
+  }
+  return Effect.succeed(normalizeRootPrefixSpec(raw));
+}
+
+export type InvalidSkillReason =
+  | "empty_source_path"
+  | "outside_root_prefix"
+  | "missing_or_filtered_in_head";
+
+export interface PlannedSkillRelocation {
+  readonly skill: SkillRecord;
+  readonly fromPath: string;
+  readonly toPath: string;
+  readonly discovered: DiscoveredRepoSkill;
+}
+
+export interface PlannedInvalidSkill {
+  readonly skill: SkillRecord;
+  readonly sourcePath: string;
+  readonly reason: InvalidSkillReason;
+  readonly customizationFlags: ReadonlyArray<string>;
+}
+
+export interface SourceSkillHygienePlan {
+  readonly valid: ReadonlyArray<SkillRecord>;
+  readonly toRelocate: ReadonlyArray<PlannedSkillRelocation>;
+  readonly toRetire: ReadonlyArray<PlannedInvalidSkill>;
+  readonly protectedInvalid: ReadonlyArray<PlannedInvalidSkill>;
+}
+
+export function formatRelocationEntry(rel: {
+  readonly skill: { readonly name: string };
+  readonly fromPath: string;
+  readonly toPath: string;
+}): string {
+  return rel.fromPath === ""
+    ? `${rel.skill.name}:${rel.toPath}`
+    : `${rel.skill.name}:${rel.fromPath}->${rel.toPath}`;
+}
+
+export function getSkillCustomizationFlags(
+  sk: SkillRecord,
+  filesBySkillId?: ReadonlyMap<string, ReadonlyArray<FileRecord>>,
+): ReadonlyArray<string> {
+  const flags: string[] = [];
+  if (sk.customMain) flags.push("Custom Main");
+  if (sk.customDescription) flags.push("Custom Description");
+  if (sk.localPatch?.trim()) flags.push("Local Patch");
+  const activeOverlays = normalizeOverlayFiles(filesBySkillId?.get(sk.id) ?? []);
+  if (activeOverlays.some((ov) => ov.status === "override")) {
+    flags.push("Files Override");
+  }
+  return flags;
+}
+
+export function planSourceSkillHygiene(args: {
+  readonly childSkills: ReadonlyArray<SkillRecord>;
+  readonly discovered: ReadonlyArray<DiscoveredRepoSkill>;
+  readonly filesBySkillId?: ReadonlyMap<string, ReadonlyArray<FileRecord>>;
+  readonly rootPrefix?: string | null;
+}): SourceSkillHygienePlan {
+  const discoveredByPath = new Map<string, DiscoveredRepoSkill>();
+  const discoveredByName = new Map<string, DiscoveredRepoSkill>();
+  for (const d of args.discovered) {
+    discoveredByPath.set(normalizeSourcePathKey(d.sourcePath), d);
+    discoveredByName.set(d.name.toLowerCase(), d);
+    const slug = normalizeSkillSlug(d.name);
+    if (slug && !discoveredByName.has(slug)) {
+      discoveredByName.set(slug, d);
+    }
+  }
+
+  const occupiedCanonicalPaths = new Set<string>();
+  for (const sk of args.childSkills) {
+    const trimmed = sk.sourcePath.trim();
+    if (!trimmed) continue;
+    const norm = normalizeSourcePathKey(trimmed);
+    if (discoveredByPath.has(norm)) {
+      occupiedCanonicalPaths.add(norm);
+    }
+  }
+
+  const valid: SkillRecord[] = [];
+  const toRelocate: PlannedSkillRelocation[] = [];
+  const toRetire: PlannedInvalidSkill[] = [];
+  const protectedInvalid: PlannedInvalidSkill[] = [];
+
+  for (const sk of args.childSkills) {
+    const rawTrimmed = sk.sourcePath.trim();
+    const isEmptyPath = rawTrimmed === "";
+    const normPath = isEmptyPath ? "" : normalizeSourcePathKey(rawTrimmed);
+
+    if (!isEmptyPath && discoveredByPath.has(normPath)) {
+      valid.push(sk);
+      continue;
+    }
+
+    const skSlug = normalizeSkillSlug(sk.name);
+    const canonMatch =
+      discoveredByName.get(sk.name.toLowerCase()) ??
+      (skSlug ? discoveredByName.get(skSlug) : undefined);
+    if (canonMatch) {
+      const canonNorm = normalizeSourcePathKey(canonMatch.sourcePath);
+      if (!occupiedCanonicalPaths.has(canonNorm)) {
+        occupiedCanonicalPaths.add(canonNorm);
+        toRelocate.push({
+          skill: sk,
+          fromPath: rawTrimmed,
+          toPath: canonMatch.sourcePath,
+          discovered: canonMatch,
+        });
+        continue;
+      }
+    }
+
+    const reason: InvalidSkillReason = isEmptyPath
+      ? "empty_source_path"
+      : !isPathWithinRootPrefixes(normPath, args.rootPrefix)
+        ? "outside_root_prefix"
+        : "missing_or_filtered_in_head";
+    const customizationFlags = getSkillCustomizationFlags(sk, args.filesBySkillId);
+    const item: PlannedInvalidSkill = {
+      skill: sk,
+      sourcePath: rawTrimmed,
+      reason,
+      customizationFlags,
+    };
+    if (customizationFlags.length > 0) {
+      protectedInvalid.push(item);
+    } else {
+      toRetire.push(item);
+    }
+  }
+
+  return { valid, toRelocate, toRetire, protectedInvalid };
 }
 
 export function makeRevisionStamp(subtreeDigest?: string | null): string {
@@ -2169,6 +2324,7 @@ export function addSourceCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
+    const normRootPrefix = yield* validateRootPrefixOrFail(args.rootPrefix);
     const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
     const ref = args.ref ?? "main";
     const policy: SourcePolicy = args.policy ?? "track";
@@ -2179,7 +2335,7 @@ export function addSourceCommand(args: {
     const discovered = yield* upstream.scanRepoSkills({
       repoUrl: cleanUrl,
       commitSha,
-      ...(args.rootPrefix ? { rootPrefix: args.rootPrefix } : {}),
+      ...(normRootPrefix ? { rootPrefix: normRootPrefix } : {}),
     });
 
     // Commit-after-success: create Source with empty pinnedCommit first, finalize ONLY after all child skills land!
@@ -2189,6 +2345,7 @@ export function addSourceCommand(args: {
       name: args.name ?? cleanUrl.replace(/\.git$/i, "").replace(/^https?:\/\/[^/]+\//i, ""),
       repoUrl: cleanUrl,
       ref,
+      ...(normRootPrefix ? { rootPrefix: normRootPrefix } : {}),
       pinnedCommit: "",
       policy,
       enabled: true,
@@ -2265,6 +2422,7 @@ export function addSourceCommand(args: {
 
     yield* notion.updateSourceProps({
       libraryId,
+      sourcesDs: binding.sources_ds,
       sourceId: createdSource.id,
       pinnedCommit: commitSha,
       lastCheckedIso: new Date().toISOString(),
@@ -2278,8 +2436,26 @@ export function addSourceCommand(args: {
       dedupeWindowMs: 0,
       readYourWrites: { sourceIds: [createdSource.id], skillIds: registeredSkillIds },
     });
-    return { source: { ...createdSource, pinnedCommit: commitSha }, registeredSkills };
+    return {
+      source: { ...createdSource, pinnedCommit: commitSha, rootPrefix: normRootPrefix },
+      registeredSkills,
+    };
   });
+}
+
+function matchesSourceQuery(
+  s: SourceRecord,
+  sourceQuery: string,
+  slugMap: ReadonlyMap<string, string>,
+): boolean {
+  const q = sourceQuery.trim().toLowerCase();
+  if (!q) return false;
+  if (s.name.toLowerCase() === q || s.id === normalizeUuid(q)) return true;
+  const qSlug = normalizeSkillSlug(q);
+  if (!qSlug) return false;
+  const disambig = slugMap.get(s.id);
+  if (disambig === qSlug) return true;
+  return normalizeSourceSlug(s.name, s.repoUrl) === qSlug;
 }
 
 export function findSourceOrFail(
@@ -2287,12 +2463,18 @@ export function findSourceOrFail(
   sourceQuery: string,
 ): Effect.Effect<SourceRecord, NotFoundError> {
   const q = sourceQuery.trim().toLowerCase();
+  const slugMap = buildDisambiguatedSourceSlugMap(libState.sources);
   const candidates = Object.values(libState.sources)
-    .filter((s) => s.name.toLowerCase() === q || s.id === normalizeUuid(q))
-    .sort(
-      (a, b) =>
-        Number(b.enabled) - Number(a.enabled) || b.lastEditedTime.localeCompare(a.lastEditedTime),
-    );
+    .filter((s) => matchesSourceQuery(s, sourceQuery, slugMap))
+    .sort((a, b) => {
+      const aExact = Number(a.name.toLowerCase() === q || a.id === normalizeUuid(q));
+      const bExact = Number(b.name.toLowerCase() === q || b.id === normalizeUuid(q));
+      return (
+        bExact - aExact ||
+        Number(b.enabled) - Number(a.enabled) ||
+        b.lastEditedTime.localeCompare(a.lastEditedTime)
+      );
+    });
   const found = candidates[0];
   return found
     ? Effect.succeed(found)
@@ -2305,14 +2487,63 @@ export function findSourceOrFail(
       );
 }
 
+export interface SourceInfoReport {
+  readonly source: SourceRecord;
+  readonly sourceSlug: string | null;
+  readonly rootPrefix: string;
+  readonly activeSkillsCount: number;
+  readonly retiredSkillsCount: number;
+  readonly activeSkills: ReadonlyArray<string>;
+}
+
+export function infoSourceCommand(args: {
+  readonly sourceQuery: string;
+  readonly libraryId?: string;
+}): Effect.Effect<
+  SourceInfoReport,
+  | ConfigError
+  | NotFoundError
+  | ConflictError
+  | NotionApiError
+  | AuthError
+  | UpstreamError
+  | StoreError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    const { libState } = yield* loadTableMetadataLibrary(args.libraryId);
+    const src = yield* findSourceOrFail(libState, args.sourceQuery);
+    const slugMap = buildDisambiguatedSourceSlugMap(libState.sources);
+    const sourceSlug = slugMap.get(src.id) ?? normalizeSourceSlug(src.name, src.repoUrl);
+    const allSourceSkills = Object.values(libState.skills).filter(
+      (sk) => sk.originSourceId === src.id,
+    );
+    const activeSkills = allSourceSkills
+      .filter((sk) => sk.enabled)
+      .map((sk) => sk.name)
+      .sort((a, b) => a.localeCompare(b));
+    const retiredSkillsCount = allSourceSkills.filter((sk) => !sk.enabled).length;
+    const rootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
+    return {
+      source: { ...src, rootPrefix },
+      sourceSlug,
+      rootPrefix,
+      activeSkillsCount: activeSkills.length,
+      retiredSkillsCount,
+      activeSkills,
+    };
+  });
+}
+
 export function setSourceMetaCommand(args: {
   readonly sourceQuery: string;
   readonly policy?: SourcePolicy;
   readonly ref?: string;
+  readonly rootPrefix?: string;
   readonly enable?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
-  { readonly sourceId: string; readonly sourceName: string },
+  { readonly sourceId: string; readonly sourceName: string; readonly rootPrefix: string },
   | ConfigError
   | NotFoundError
   | ConflictError
@@ -2324,13 +2555,17 @@ export function setSourceMetaCommand(args: {
 > {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
-    const { libraryId, libState } = yield* loadTableMetadataLibrary(args.libraryId);
+    const normRoot =
+      args.rootPrefix !== undefined ? yield* validateRootPrefixOrFail(args.rootPrefix) : undefined;
+    const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
     const src = yield* findSourceOrFail(libState, args.sourceQuery);
     yield* notion.updateSourceProps({
       libraryId,
+      sourcesDs: binding.sources_ds,
       sourceId: src.id,
       ...(args.policy !== undefined ? { policy: args.policy } : {}),
       ...(args.ref !== undefined ? { ref: args.ref } : {}),
+      ...(normRoot !== undefined ? { rootPrefix: normRoot } : {}),
       ...(args.enable !== undefined ? { enabled: args.enable } : {}),
     });
     yield* syncCommand({
@@ -2338,13 +2573,19 @@ export function setSourceMetaCommand(args: {
       dedupeWindowMs: 0,
       readYourWrites: { sourceIds: [src.id] },
     });
-    return { sourceId: src.id, sourceName: src.name };
+    return {
+      sourceId: src.id,
+      sourceName: src.name,
+      rootPrefix: normRoot ?? normalizeRootPrefixSpec(src.rootPrefix),
+    };
   });
 }
 
 export function syncSourceSkillsCommand(args: {
   readonly sourceQuery: string;
   readonly rootPrefix?: string;
+  readonly prune?: boolean;
+  readonly dryRun?: boolean;
   readonly updatePinned?: boolean;
   readonly includeRetired?: boolean;
   readonly profiles?: ReadonlyArray<string>;
@@ -2353,10 +2594,16 @@ export function syncSourceSkillsCommand(args: {
   {
     readonly sourceName: string;
     readonly commitSha: string;
+    readonly rootPrefix: string;
+    readonly dryRun: boolean;
     readonly discoveredCount: number;
     readonly registeredSkills: ReadonlyArray<string>;
     readonly restoredRetired: ReadonlyArray<string>;
     readonly repairedSourcePaths: ReadonlyArray<string>;
+    readonly toRetire: ReadonlyArray<string>;
+    readonly retiredSkills: ReadonlyArray<string>;
+    readonly protectedSkills: ReadonlyArray<string>;
+    readonly warnings: ReadonlyArray<string>;
     readonly skippedExisting: ReadonlyArray<string>;
     readonly skippedRetired: ReadonlyArray<string>;
   },
@@ -2384,6 +2631,11 @@ export function syncSourceSkillsCommand(args: {
       );
     }
 
+    const effectiveRootPrefix =
+      args.rootPrefix !== undefined
+        ? yield* validateRootPrefixOrFail(args.rootPrefix)
+        : normalizeRootPrefixSpec(src.rootPrefix);
+    const isDryRun = Boolean(args.dryRun);
     const shouldResolve = Boolean(args.updatePinned || !src.pinnedCommit);
     const commitSha = shouldResolve
       ? yield* upstream.resolveHeadCommit(src.repoUrl, src.ref)
@@ -2391,15 +2643,30 @@ export function syncSourceSkillsCommand(args: {
     const discovered = yield* upstream.scanRepoSkills({
       repoUrl: src.repoUrl,
       commitSha,
-      ...(args.rootPrefix ? { rootPrefix: args.rootPrefix } : {}),
+      ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
     });
 
-    const discoveredByName = new Map(discovered.map((d) => [d.name.toLowerCase(), d]));
     const allLibSkills = Object.values(libState.skills);
     const existingSkills = allLibSkills.filter((s) => s.enabled);
     const sourceEnabledChildSkills = existingSkills.filter((s) => s.originSourceId === src.id);
     const explicitProfiles = normalizeProfileList(args.profiles);
     const targetProfiles = resolveInheritedSourceProfiles(args.profiles, sourceEnabledChildSkills);
+    const filesBySkillId = new Map<string, FileRecord[]>();
+    for (const f of Object.values(libState.files)) {
+      const arr = filesBySkillId.get(f.skillId) ?? [];
+      arr.push(f);
+      filesBySkillId.set(f.skillId, arr);
+    }
+    const childSkills = existingSkills
+      .filter((sk) => sk.originSourceId === src.id)
+      .sort((a, b) => a.name.localeCompare(b.name));
+    const hygiene = planSourceSkillHygiene({
+      childSkills,
+      discovered,
+      filesBySkillId,
+      rootPrefix: effectiveRootPrefix,
+    });
+
     const existingByName = new Map(existingSkills.map((s) => [s.name.toLowerCase(), s]));
     for (const s of existingSkills) {
       const slug = normalizeSkillSlug(s.name);
@@ -2418,43 +2685,92 @@ export function syncSourceSkillsCommand(args: {
       );
     };
 
-    const toRepair = existingSkills
-      .filter((sk) => sk.originSourceId === src.id && !sk.sourcePath)
-      .map((sk) => ({ sk, match: discoveredByName.get(sk.name.toLowerCase()) }))
-      .filter(
-        (x): x is { sk: SkillRecord; match: (typeof discovered)[number] } => x.match !== undefined,
-      );
-
-    const repairResults = yield* Effect.forEach(
-      toRepair,
-      ({ sk, match }) =>
-        Effect.gen(function* () {
-          const subtreeFiles = yield* upstream.fetchSubtree({
-            repoUrl: src.repoUrl,
-            commitSha,
-            sourcePath: match.sourcePath,
-          });
-          const subDigest = computeSubtreeDigest(subtreeFiles);
-          yield* notion.updateSkillProps({
-            libraryId,
-            skillId: sk.id,
-            sourcePath: match.sourcePath,
-            revision: makeRevisionStamp(subDigest),
-          });
-          yield* notion.syncUpstreamFilesChildPage({
-            libraryId,
-            skillId: sk.id,
-            markdown: upstream.renderUpstreamFilesIndex({
-              repoUrl: src.repoUrl,
-              commitSha,
-              sourcePath: match.sourcePath,
-              files: subtreeFiles,
+    const repairResults = isDryRun
+      ? hygiene.toRelocate.map((rel) => ({
+          id: rel.skill.id,
+          entry: formatRelocationEntry(rel),
+        }))
+      : yield* Effect.forEach(
+          hygiene.toRelocate,
+          (rel) =>
+            Effect.gen(function* () {
+              const sk = rel.skill;
+              const match = rel.discovered;
+              const subtreeFiles = yield* upstream.fetchSubtree({
+                repoUrl: src.repoUrl,
+                commitSha,
+                sourcePath: match.sourcePath,
+              });
+              const subDigest = computeSubtreeDigest(subtreeFiles);
+              yield* notion.syncUpstreamFilesChildPage({
+                libraryId,
+                skillId: sk.id,
+                markdown: upstream.renderUpstreamFilesIndex({
+                  repoUrl: src.repoUrl,
+                  commitSha,
+                  sourcePath: match.sourcePath,
+                  files: subtreeFiles,
+                }),
+              });
+              let nextPreviewHash: string | undefined;
+              let nextDesc: string | undefined;
+              if (!sk.customMain) {
+                const currentBody = yield* notion.readSkillBody(sk.id);
+                const canOverwriteBody =
+                  !sk.previewHash || sha256Hex(currentBody.rawMarkdown) === sk.previewHash;
+                if (canOverwriteBody) {
+                  if (!sk.customDescription && match.description !== sk.description) {
+                    nextDesc = match.description;
+                  }
+                  yield* notion.writeSkillBody({
+                    libraryId,
+                    skillId: sk.id,
+                    markdownBody: match.rawSkillMarkdown,
+                    preserveUpstreamChild: true,
+                  });
+                  const rb = yield* notion.readSkillBody(sk.id);
+                  nextPreviewHash = sha256Hex(rb.rawMarkdown);
+                }
+              }
+              yield* notion.updateSkillProps({
+                libraryId,
+                skillId: sk.id,
+                sourcePath: match.sourcePath,
+                ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+                ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
+                revision: makeRevisionStamp(subDigest),
+              });
+              return { id: sk.id, entry: formatRelocationEntry(rel) };
             }),
-          });
-          return { id: sk.id, entry: `${sk.name}:${match.sourcePath}` };
-        }),
-      { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+          { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+        );
+
+    const toRetireNames = hygiene.toRetire.map((x) => x.skill.name).sort();
+    const protectedSkills = hygiene.protectedInvalid.map((x) => x.skill.name).sort();
+    const warnings = hygiene.protectedInvalid.map(
+      (inv) =>
+        `Skill '${inv.skill.name}': 路径 '${inv.sourcePath || "(empty)"}' 已失效或越出扫描范围（${inv.reason}），因存在本地定制（${inv.customizationFlags.join(", ")}）已保留安全保护，未静默退役。`,
     );
+
+    const prunedResults =
+      args.prune && !isDryRun
+        ? yield* Effect.forEach(
+            hygiene.toRetire,
+            ({ skill: sk }) =>
+              Effect.gen(function* () {
+                yield* notion.updateSkillProps({
+                  libraryId,
+                  skillId: sk.id,
+                  enabled: false,
+                  visibility: "manual",
+                  status: "retired",
+                  revision: makeRevisionStamp(),
+                });
+                return { id: sk.id, name: sk.name };
+              }),
+            { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+          )
+        : [];
 
     const skippedExisting: string[] = [];
     const skippedRetired: string[] = [];
@@ -2486,143 +2802,162 @@ export function syncSourceSkillsCommand(args: {
       return true;
     });
 
-    const restoreResults = yield* Effect.forEach(
-      toRestore,
-      ({ sk, d }) =>
-        Effect.gen(function* () {
-          const subtreeFiles = yield* upstream.fetchSubtree({
-            repoUrl: src.repoUrl,
-            commitSha,
-            sourcePath: d.sourcePath,
-          });
-          const subDigest = computeSubtreeDigest(subtreeFiles);
-          yield* notion.syncUpstreamFilesChildPage({
-            libraryId,
-            skillId: sk.id,
-            markdown: upstream.renderUpstreamFilesIndex({
-              repoUrl: src.repoUrl,
-              commitSha,
-              sourcePath: d.sourcePath,
-              files: subtreeFiles,
+    const restoreResults = isDryRun
+      ? toRestore.map(({ sk }) => ({ id: sk.id, name: sk.name }))
+      : yield* Effect.forEach(
+          toRestore,
+          ({ sk, d }) =>
+            Effect.gen(function* () {
+              const subtreeFiles = yield* upstream.fetchSubtree({
+                repoUrl: src.repoUrl,
+                commitSha,
+                sourcePath: d.sourcePath,
+              });
+              const subDigest = computeSubtreeDigest(subtreeFiles);
+              yield* notion.syncUpstreamFilesChildPage({
+                libraryId,
+                skillId: sk.id,
+                markdown: upstream.renderUpstreamFilesIndex({
+                  repoUrl: src.repoUrl,
+                  commitSha,
+                  sourcePath: d.sourcePath,
+                  files: subtreeFiles,
+                }),
+              });
+              let nextPreviewHash: string | undefined;
+              let nextDesc: string | undefined;
+              if (!sk.customMain) {
+                if (!sk.customDescription && d.description !== sk.description) {
+                  nextDesc = d.description;
+                }
+                yield* notion.writeSkillBody({
+                  libraryId,
+                  skillId: sk.id,
+                  markdownBody: d.rawSkillMarkdown,
+                  preserveUpstreamChild: true,
+                });
+                const rb = yield* notion.readSkillBody(sk.id);
+                nextPreviewHash = sha256Hex(rb.rawMarkdown);
+              }
+              yield* notion.updateSkillProps({
+                libraryId,
+                skillId: sk.id,
+                enabled: true,
+                status: "active",
+                visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
+                sourcePath: d.sourcePath,
+                ...(explicitProfiles.length > 0 ? { profiles: explicitProfiles } : {}),
+                ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+                ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
+                revision: makeRevisionStamp(subDigest),
+              });
+              return { id: sk.id, name: sk.name };
             }),
-          });
-          let nextPreviewHash: string | undefined;
-          let nextDesc: string | undefined;
-          if (!sk.customMain) {
-            if (!sk.customDescription && d.description !== sk.description) {
-              nextDesc = d.description;
-            }
-            yield* notion.writeSkillBody({
-              libraryId,
-              skillId: sk.id,
-              markdownBody: d.rawSkillMarkdown,
-              preserveUpstreamChild: true,
-            });
-            const rb = yield* notion.readSkillBody(sk.id);
-            nextPreviewHash = sha256Hex(rb.rawMarkdown);
-          }
-          yield* notion.updateSkillProps({
-            libraryId,
-            skillId: sk.id,
-            enabled: true,
-            status: "active",
-            visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
-            sourcePath: d.sourcePath,
-            ...(explicitProfiles.length > 0 ? { profiles: explicitProfiles } : {}),
-            ...(nextDesc !== undefined ? { description: nextDesc } : {}),
-            ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
-            revision: makeRevisionStamp(subDigest),
-          });
-          return { id: sk.id, name: sk.name };
-        }),
-      { concurrency: UPSTREAM_SKILL_CONCURRENCY },
-    );
+          { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+        );
 
-    const createResults = yield* Effect.forEach(
-      toRegister,
-      (d) =>
-        Effect.gen(function* () {
-          const subtreeFiles = yield* upstream.fetchSubtree({
-            repoUrl: src.repoUrl,
-            commitSha,
-            sourcePath: d.sourcePath,
-          });
-          const subDigest = computeSubtreeDigest(subtreeFiles);
-          const createdSkill = yield* notion.createSkillPage({
-            libraryId,
-            skillsDs: binding.skills_ds,
-            name: d.name,
-            description: d.description,
-            enabled: true,
-            visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
-            profiles: targetProfiles,
-            scenes: [],
-            requiresIds: [],
-            originSourceId: src.id,
-            sourcePath: d.sourcePath,
-            customMain: false,
-            revision: makeRevisionStamp(subDigest),
-            previewHash: "",
-            markdownBody: "",
-          });
-          yield* notion.syncUpstreamFilesChildPage({
-            libraryId,
-            skillId: createdSkill.id,
-            markdown: upstream.renderUpstreamFilesIndex({
-              repoUrl: src.repoUrl,
-              commitSha,
-              sourcePath: d.sourcePath,
-              files: subtreeFiles,
+    const createResults = isDryRun
+      ? toRegister.map((d) => ({ id: "dry-run", name: d.name }))
+      : yield* Effect.forEach(
+          toRegister,
+          (d) =>
+            Effect.gen(function* () {
+              const subtreeFiles = yield* upstream.fetchSubtree({
+                repoUrl: src.repoUrl,
+                commitSha,
+                sourcePath: d.sourcePath,
+              });
+              const subDigest = computeSubtreeDigest(subtreeFiles);
+              const createdSkill = yield* notion.createSkillPage({
+                libraryId,
+                skillsDs: binding.skills_ds,
+                name: d.name,
+                description: d.description,
+                enabled: true,
+                visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
+                profiles: targetProfiles,
+                scenes: [],
+                requiresIds: [],
+                originSourceId: src.id,
+                sourcePath: d.sourcePath,
+                customMain: false,
+                revision: makeRevisionStamp(subDigest),
+                previewHash: "",
+                markdownBody: "",
+              });
+              yield* notion.syncUpstreamFilesChildPage({
+                libraryId,
+                skillId: createdSkill.id,
+                markdown: upstream.renderUpstreamFilesIndex({
+                  repoUrl: src.repoUrl,
+                  commitSha,
+                  sourcePath: d.sourcePath,
+                  files: subtreeFiles,
+                }),
+              });
+              yield* notion.writeSkillBody({
+                libraryId,
+                skillId: createdSkill.id,
+                markdownBody: d.rawSkillMarkdown,
+                preserveUpstreamChild: true,
+              });
+              const rb = yield* notion.readSkillBody(createdSkill.id);
+              yield* notion.updateSkillProps({
+                libraryId,
+                skillId: createdSkill.id,
+                previewHash: sha256Hex(rb.rawMarkdown),
+              });
+              return { id: createdSkill.id, name: d.name };
             }),
-          });
-          yield* notion.writeSkillBody({
-            libraryId,
-            skillId: createdSkill.id,
-            markdownBody: d.rawSkillMarkdown,
-            preserveUpstreamChild: true,
-          });
-          const rb = yield* notion.readSkillBody(createdSkill.id);
-          yield* notion.updateSkillProps({
-            libraryId,
-            skillId: createdSkill.id,
-            previewHash: sha256Hex(rb.rawMarkdown),
-          });
-          return { id: createdSkill.id, name: d.name };
-        }),
-      { concurrency: UPSTREAM_SKILL_CONCURRENCY },
-    );
+          { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+        );
 
     const repairedSourcePaths = repairResults.map((r) => r.entry);
     const registeredSkills = createResults.map((r) => r.name);
     const restoredRetired = restoreResults.map((r) => r.name);
+    const retiredSkills = args.prune
+      ? isDryRun
+        ? toRetireNames
+        : prunedResults.map((r) => r.name).sort()
+      : [];
     const touchedSkillIds = [
       ...repairResults.map((r) => r.id),
+      ...prunedResults.map((r) => r.id),
       ...restoreResults.map((r) => r.id),
       ...createResults.map((r) => r.id),
     ];
 
-    if (shouldResolve && commitSha !== src.pinnedCommit) {
-      yield* notion.updateSourceProps({
+    if (!isDryRun) {
+      if (shouldResolve && commitSha !== src.pinnedCommit) {
+        yield* notion.updateSourceProps({
+          libraryId,
+          sourcesDs: binding.sources_ds,
+          sourceId: src.id,
+          pinnedCommit: commitSha,
+          lastCheckedIso: new Date().toISOString(),
+        });
+      }
+
+      yield* syncCommand({
         libraryId,
-        sourceId: src.id,
-        pinnedCommit: commitSha,
-        lastCheckedIso: new Date().toISOString(),
+        dedupeWindowMs: 0,
+        readYourWrites: { sourceIds: [src.id], skillIds: touchedSkillIds },
       });
     }
-
-    yield* syncCommand({
-      libraryId,
-      dedupeWindowMs: 0,
-      readYourWrites: { sourceIds: [src.id], skillIds: touchedSkillIds },
-    });
 
     return {
       sourceName: src.name,
       commitSha,
+      rootPrefix: effectiveRootPrefix,
+      dryRun: isDryRun,
       discoveredCount: discovered.length,
       registeredSkills,
       restoredRetired,
       repairedSourcePaths,
+      toRetire: toRetireNames,
+      retiredSkills,
+      protectedSkills,
+      warnings,
       skippedExisting,
       skippedRetired,
     };
@@ -2683,13 +3018,13 @@ export function upstreamCheckOrApplyCommand(
       const rywSourceIds: string[] = [];
       const rywSkillIds: string[] = [];
       const rywArchivedFileIds: string[] = [];
+      const sourceSlugMap = buildDisambiguatedSourceSlugMap(libState.sources);
 
       const candidateSources = Object.values(libState.sources)
         .filter((s) => {
           if (!s.enabled) return false;
           if (args.sourceQuery) {
-            const q = args.sourceQuery.trim().toLowerCase();
-            return s.name.toLowerCase() === q || s.id === normalizeUuid(q);
+            return matchesSourceQuery(s, args.sourceQuery, sourceSlugMap);
           }
           return s.policy === "track";
         })
@@ -2752,8 +3087,13 @@ export function upstreamCheckOrApplyCommand(
           AuthError | NotionApiError | UpstreamError | ConflictError | StoreError
         > = Effect.gen(function* () {
           const latestCommit = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
-          const hasUpdate = latestCommit !== src.pinnedCommit;
-          if (!hasUpdate) {
+          const commitChanged = latestCommit !== src.pinnedCommit;
+          const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
+          const childSkills = allLibSkills
+            .filter((sk) => sk.enabled && sk.originSourceId === src.id)
+            .sort((a, b) => a.name.localeCompare(b.name));
+
+          if (!commitChanged && childSkills.length === 0) {
             return {
               sourceId: src.id,
               sourceName: src.name,
@@ -2768,7 +3108,63 @@ export function upstreamCheckOrApplyCommand(
             };
           }
 
+          const needsScanNow = !commitChanged || args.apply;
+          const preScannedDiscovered: ReadonlyArray<DiscoveredRepoSkill> | null = needsScanNow
+            ? yield* upstream.scanRepoSkills({
+                repoUrl: src.repoUrl,
+                commitSha: latestCommit,
+                ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
+              })
+            : null;
+          const preHygiene: SourceSkillHygienePlan | null = preScannedDiscovered
+            ? planSourceSkillHygiene({
+                childSkills,
+                discovered: preScannedDiscovered,
+                filesBySkillId,
+                rootPrefix: effectiveRootPrefix,
+              })
+            : null;
+          const hasHygieneWork = Boolean(
+            preHygiene && (preHygiene.toRetire.length > 0 || preHygiene.toRelocate.length > 0),
+          );
+          const hasUpdate = commitChanged || hasHygieneWork;
+          const formatProtectedWarnings = (plan: SourceSkillHygienePlan): string[] =>
+            plan.protectedInvalid.map(
+              (inv) =>
+                `Skill '${inv.skill.name}': 路径 '${inv.sourcePath || "(empty)"}' 已失效或越出扫描范围（${inv.reason}），因存在本地定制（${inv.customizationFlags.join(", ")}）已启用安全保护未静默退役，请复核后执行 detach、调整 --root 或 rm。`,
+            );
+
+          if (!hasUpdate) {
+            const protNames = preHygiene
+              ? preHygiene.protectedInvalid.map((p) => p.skill.name).sort()
+              : [];
+            const protWarns = preHygiene ? formatProtectedWarnings(preHygiene) : [];
+            return {
+              sourceId: src.id,
+              sourceName: src.name,
+              repoUrl: src.repoUrl,
+              ref: src.ref,
+              status: "up_to_date" as const,
+              currentCommit: src.pinnedCommit,
+              latestCommit,
+              hasUpdate: false,
+              updatedSkills: [],
+              ...(protNames.length > 0 ? { protectedSkills: protNames } : {}),
+              previewDriftWarnings: protWarns,
+            };
+          }
+
           if (!args.apply) {
+            const checkRetired = preHygiene
+              ? preHygiene.toRetire.map((r) => r.skill.name).sort()
+              : [];
+            const checkRelocated = preHygiene
+              ? preHygiene.toRelocate.map((r) => formatRelocationEntry(r)).sort()
+              : [];
+            const checkProtected = preHygiene
+              ? preHygiene.protectedInvalid.map((p) => p.skill.name).sort()
+              : [];
+            const checkWarns = preHygiene ? formatProtectedWarnings(preHygiene) : [];
             return {
               sourceId: src.id,
               sourceName: src.name,
@@ -2779,7 +3175,10 @@ export function upstreamCheckOrApplyCommand(
               latestCommit,
               hasUpdate: true,
               updatedSkills: [],
-              previewDriftWarnings: [],
+              ...(checkRetired.length > 0 ? { retiredSkills: checkRetired } : {}),
+              ...(checkRelocated.length > 0 ? { relocatedSkills: checkRelocated } : {}),
+              ...(checkProtected.length > 0 ? { protectedSkills: checkProtected } : {}),
+              previewDriftWarnings: checkWarns,
             };
           }
 
@@ -2798,11 +3197,114 @@ export function upstreamCheckOrApplyCommand(
             };
           }
 
-          const childSkills = Object.values(libState.skills)
-            .filter((sk) => sk.enabled && sk.originSourceId === src.id)
-            .sort((a, b) => a.name.localeCompare(b.name));
+          const discoveredNew =
+            preScannedDiscovered ??
+            (yield* upstream.scanRepoSkills({
+              repoUrl: src.repoUrl,
+              commitSha: latestCommit,
+              ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
+            }));
+          const hygiene =
+            preHygiene ??
+            planSourceSkillHygiene({
+              childSkills,
+              discovered: discoveredNew,
+              filesBySkillId,
+              rootPrefix: effectiveRootPrefix,
+            });
+
+          let oldSkillPaths: Set<string> | null = null;
+          if (commitChanged && src.pinnedCommit) {
+            const oldDiscovered = yield* upstream
+              .scanRepoSkills({
+                repoUrl: src.repoUrl,
+                commitSha: src.pinnedCommit,
+                ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
+              })
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            if (oldDiscovered !== null) {
+              oldSkillPaths = new Set(
+                oldDiscovered.map((d) => normalizeSourcePathKey(d.sourcePath)),
+              );
+            }
+          } else if (!commitChanged) {
+            oldSkillPaths = new Set(discoveredNew.map((d) => normalizeSourcePathKey(d.sourcePath)));
+          }
+
+          const computeToAddSkills = () => {
+            const unattachedDraftMatches: string[] = [];
+            if (!commitChanged) {
+              return { toAddSkills: [] as DiscoveredRepoSkill[], unattachedDraftMatches };
+            }
+            const activeByLowerName = new Map<string, SkillRecord>();
+            for (const s of allLibSkills) {
+              if (!s.enabled) continue;
+              activeByLowerName.set(s.name.toLowerCase(), s);
+              const slug = normalizeSkillSlug(s.name);
+              if (slug) activeByLowerName.set(slug, s);
+            }
+            const relocatedTargetPaths = new Set(
+              hygiene.toRelocate.map((r) => normalizeSourcePathKey(r.toPath)),
+            );
+            const toAddSkills = discoveredNew.filter((d) => {
+              const normPath = normalizeSourcePathKey(d.sourcePath);
+              if (relocatedTargetPaths.has(normPath)) return false;
+              const lowerName = d.name.toLowerCase();
+              const existingActive =
+                activeByLowerName.get(lowerName) ??
+                (normalizeSkillSlug(d.name)
+                  ? activeByLowerName.get(normalizeSkillSlug(d.name))
+                  : undefined);
+              if (existingActive) {
+                if (
+                  !existingActive.originSourceId &&
+                  !unattachedDraftMatches.includes(existingActive.name)
+                ) {
+                  unattachedDraftMatches.push(existingActive.name);
+                }
+                return false;
+              }
+              const alreadyTrackedInThisSource = allLibSkills.some(
+                (s) =>
+                  s.originSourceId === src.id &&
+                  (s.name.toLowerCase() === lowerName ||
+                    (s.sourcePath.trim() !== "" &&
+                      normalizeSourcePathKey(s.sourcePath) === normPath)),
+              );
+              if (alreadyTrackedInThisSource) return false;
+              if (oldSkillPaths !== null && childSkills.length > 0 && oldSkillPaths.has(normPath)) {
+                return false;
+              }
+              activeByLowerName.set(lowerName, {
+                id: "pending",
+                name: d.name,
+                description: d.description,
+                enabled: true,
+                visibility: "manual",
+                profiles: [],
+                scenes: [],
+                requiresIds: [],
+                originSourceId: src.id,
+                sourcePath: normPath,
+                customMain: false,
+                revision: "",
+                previewHash: "",
+                lastEditedTime: "",
+              });
+              return true;
+            });
+            return { toAddSkills, unattachedDraftMatches };
+          };
 
           if (args.dryRun) {
+            const { toAddSkills, unattachedDraftMatches } = computeToAddSkills();
+            const dryRelocated = hygiene.toRelocate.map((r) => formatRelocationEntry(r)).sort();
+            const dryProtected = hygiene.protectedInvalid.map((p) => p.skill.name).sort();
+            const dryUpdated = [
+              ...(commitChanged ? hygiene.valid.map((s) => s.name) : []),
+              ...hygiene.toRelocate.map((r) => r.skill.name),
+            ].sort();
+            const dryPruned = commitChanged ? [] : hygiene.valid.map((s) => s.name).sort();
             return {
               sourceId: src.id,
               sourceName: src.name,
@@ -2812,193 +3314,234 @@ export function upstreamCheckOrApplyCommand(
               currentCommit: src.pinnedCommit,
               latestCommit,
               hasUpdate: true,
-              updatedSkills: childSkills.map((s) => s.name),
-              previewDriftWarnings: [],
+              updatedSkills: dryUpdated,
+              addedSkills: toAddSkills.map((d) => d.name).sort(),
+              retiredSkills: hygiene.toRetire.map((r) => r.skill.name).sort(),
+              ...(dryRelocated.length > 0 ? { relocatedSkills: dryRelocated } : {}),
+              ...(dryProtected.length > 0 ? { protectedSkills: dryProtected } : {}),
+              prunedSkills: dryPruned,
+              ...(unattachedDraftMatches.length > 0
+                ? { unattachedDraftMatches: unattachedDraftMatches.sort() }
+                : {}),
+              previewDriftWarnings: formatProtectedWarnings(hygiene),
             };
-          }
-
-          const discoveredNew = yield* upstream.scanRepoSkills({
-            repoUrl: src.repoUrl,
-            commitSha: latestCommit,
-          });
-          const discoveredNewByPath = new Map(
-            discoveredNew.map((d) => [normalizeSourcePathKey(d.sourcePath), d]),
-          );
-
-          let oldSkillPaths: Set<string> | null = null;
-          if (src.pinnedCommit) {
-            const oldDiscovered = yield* upstream
-              .scanRepoSkills({ repoUrl: src.repoUrl, commitSha: src.pinnedCommit })
-              .pipe(Effect.catch(() => Effect.succeed(null)));
-            if (oldDiscovered !== null) {
-              oldSkillPaths = new Set(
-                oldDiscovered.map((d) => normalizeSourcePathKey(d.sourcePath)),
-              );
-            }
           }
 
           const updatedSkills: string[] = [];
           const addedSkills: string[] = [];
           const retiredSkills: string[] = [];
+          const relocatedSkills: string[] = [];
+          const protectedSkills: string[] = [];
           const prunedSkills: string[] = [];
           const previewDriftWarnings: string[] = [];
           const localTouchedSkillIds: string[] = [];
           const localArchivedFileIds: string[] = [];
 
-          // 1) Reconcile existing child skills (subtree digest pruning, deleted upstream retirement/protection, overlay auto-retire & stale drift)
+          // 1a) Retire unprotected invalid active skills (empty sourcePath, outside rootPrefix, or missing/filtered in HEAD)
           yield* Effect.forEach(
-            childSkills,
-            (sk) =>
+            hygiene.toRetire,
+            ({ skill: sk }) =>
               Effect.gen(function* () {
-                const sourcePath = normalizeSourcePathKey(sk.sourcePath);
-                const subtreeOpt = yield* upstream
-                  .fetchSubtree({
-                    repoUrl: src.repoUrl,
-                    commitSha: latestCommit,
-                    sourcePath,
-                  })
-                  .pipe(
-                    Effect.map((files) =>
-                      discoveredNewByPath.has(sourcePath) ||
-                      files.some((f) => f.path === "SKILL.md")
-                        ? files
-                        : null,
-                    ),
-                    Effect.catchTag("UpstreamError", (err) =>
-                      /not found in|http 404/i.test(err.message)
-                        ? Effect.succeed(null)
-                        : Effect.fail(err),
-                    ),
-                  );
+                yield* notion.updateSkillProps({
+                  libraryId,
+                  skillId: sk.id,
+                  enabled: false,
+                  visibility: "manual",
+                  status: "retired",
+                  revision: makeRevisionStamp(),
+                });
+                retiredSkills.push(sk.name);
+                localTouchedSkillIds.push(sk.id);
+              }),
+            { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+          );
 
+          // 1b) Protect customized invalid active skills (auto-detach only on genuine upstream commit deletion; otherwise keep protected & warn)
+          yield* Effect.forEach(
+            hygiene.protectedInvalid,
+            (inv) =>
+              Effect.gen(function* () {
+                const sk = inv.skill;
+                protectedSkills.push(sk.name);
+                const rawPath = inv.sourcePath.trim();
+                const normOldPath = rawPath ? normalizeSourcePathKey(rawPath) : "";
                 const activeOverlays = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []);
-                const overrideRows = activeOverlays.filter((ov) => ov.status === "override");
+                const hasLocalPatch = Boolean(sk.localPatch?.trim());
 
-                // Upstream skill directory or SKILL.md was deleted/moved!
-                if (subtreeOpt === null) {
-                  const hasLocalPatch = Boolean(sk.localPatch?.trim());
-                  const hasCustomization =
-                    sk.customMain ||
-                    Boolean(sk.customDescription) ||
-                    hasLocalPatch ||
-                    overrideRows.length > 0;
-                  if (!hasCustomization) {
-                    yield* notion.updateSkillProps({
-                      libraryId,
-                      skillId: sk.id,
-                      enabled: false,
-                      visibility: "manual",
-                      status: "retired",
-                      revision: makeRevisionStamp(),
-                    });
-                    retiredSkills.push(sk.name);
-                    localTouchedSkillIds.push(sk.id);
-                    return;
-                  }
+                let genuinelyDeletedOnCommitAdvance = false;
+                if (
+                  commitChanged &&
+                  inv.reason === "missing_or_filtered_in_head" &&
+                  normOldPath !== ""
+                ) {
+                  const probe = yield* upstream
+                    .fetchSubtree({
+                      repoUrl: src.repoUrl,
+                      commitSha: latestCommit,
+                      sourcePath: normOldPath,
+                    })
+                    .pipe(
+                      Effect.map((files) => files.some((f) => f.path === "SKILL.md")),
+                      Effect.catchTag("UpstreamError", (err) =>
+                        /not found in|http 404/i.test(err.message)
+                          ? Effect.succeed(false)
+                          : Effect.fail(err),
+                      ),
+                    );
+                  genuinelyDeletedOnCommitAdvance = !probe;
+                }
 
-                  // Preserve customized skill safely by detaching remaining base files from old pinnedCommit if reachable
-                  let detachedFromOld = false;
-                  let oldFiles: ReadonlyArray<MaterializedFile> | null = src.pinnedCommit
-                    ? yield* upstream
-                        .fetchSubtree({
-                          repoUrl: src.repoUrl,
-                          commitSha: src.pinnedCommit,
-                          sourcePath,
-                        })
-                        .pipe(Effect.catch(() => Effect.succeed(null)))
-                    : null;
-                  if (oldFiles === null) {
-                    const catSnapshot = yield* store
-                      .readCatalog()
-                      .pipe(Effect.catch(() => Effect.succeed(null)));
-                    const catEntry = catSnapshot?.entries.find(
-                      (e) => e.libraryId === libraryId && e.skillId === sk.id,
-                    );
-                    oldFiles = yield* Effect.tryPromise(() =>
-                      readFallbackMaterializedSkillFiles(catEntry?.materializedPath),
-                    ).pipe(Effect.catch(() => Effect.succeed(null)));
-                  }
-                  if (oldFiles !== null) {
-                    const overlayPathSet = new Set(activeOverlays.map((o) => o.path));
-                    const remainingBase = oldFiles.filter(
-                      (f) => f.path !== "SKILL.md" && !overlayPathSet.has(f.path),
-                    );
-                    yield* Effect.forEach(
-                      remainingBase,
-                      (bf) =>
-                        Effect.gen(function* () {
-                          const encoded = yield* encodeSupportingFileEffect(bf.bytes, bf.path);
-                          yield* notion.upsertFilePage({
-                            libraryId,
-                            filesDs: binding.files_ds,
-                            existingPageId: null,
-                            skillId: sk.id,
-                            path: bf.path,
-                            status: "override",
-                            externalUrl: "",
-                            sha256: sha256Hex(bf.bytes),
-                            executable: bf.executable,
-                            textContent: encoded,
-                          });
-                        }),
-                      { concurrency: UPSTREAM_SKILL_CONCURRENCY },
-                    );
-                    if (!sk.customMain) {
-                      const oldMain = oldFiles.find((f) => f.path === "SKILL.md");
-                      if (oldMain) {
-                        const rawOldMain = new TextDecoder().decode(oldMain.bytes);
-                        const bakedOldMain = hasLocalPatch
-                          ? bakeLocalPatchPreservingFrontmatter(rawOldMain, sk.localPatch!)
-                          : rawOldMain;
-                        yield* notion.writeSkillBody({
-                          libraryId,
-                          skillId: sk.id,
-                          markdownBody: bakedOldMain,
-                          preserveUpstreamChild: false,
-                        });
-                      }
-                    } else if (hasLocalPatch) {
-                      const liveCustomBody = yield* notion.readSkillBody(sk.id);
-                      const bakedCustomBody = bakeLocalPatchPreservingFrontmatter(
-                        liveCustomBody.rawMarkdown,
-                        sk.localPatch!,
-                      );
-                      yield* notion.writeSkillBody({
-                        libraryId,
-                        skillId: sk.id,
-                        markdownBody: bakedCustomBody,
-                        preserveUpstreamChild: false,
-                      });
-                    }
-                    yield* notion.updateSkillProps({
-                      libraryId,
-                      skillId: sk.id,
-                      originSourceId: null,
-                      sourcePath: "",
-                      customMain: false,
-                      customDescription: false,
-                      ...(hasLocalPatch ? { localPatch: "" } : {}),
-                      previewHash: "",
-                      revision: makeRevisionStamp(),
-                    });
-                    detachedFromOld = true;
-                    localTouchedSkillIds.push(sk.id);
-                  }
-
+                if (!genuinelyDeletedOnCommitAdvance) {
                   previewDriftWarnings.push(
-                    detachedFromOld
-                      ? `Skill '${sk.name}': 上游已删除路径 '${sourcePath}'，因存在本地定制（Custom Main / Custom Description / Local Patch / Overlay）已自动保留并转为独立技能，请复核。`
-                      : `Skill '${sk.name}': 上游已删除路径 '${sourcePath}'，因存在本地定制已跳过删除，请执行 detach 或 rm 复核。`,
+                    `Skill '${sk.name}': 路径 '${rawPath || "(empty)"}' 已失效或越出扫描范围（${inv.reason}），因存在本地定制（${inv.customizationFlags.join(", ")}）已启用安全保护未静默退役，请复核后执行 detach、调整 --root 或 rm。`,
                   );
                   return;
                 }
 
-                const subtreeFiles = subtreeOpt;
+                let detachedFromOld = false;
+                let oldFiles: ReadonlyArray<MaterializedFile> | null = src.pinnedCommit
+                  ? yield* upstream
+                      .fetchSubtree({
+                        repoUrl: src.repoUrl,
+                        commitSha: src.pinnedCommit,
+                        sourcePath: normOldPath,
+                      })
+                      .pipe(Effect.catch(() => Effect.succeed(null)))
+                  : null;
+                if (oldFiles === null) {
+                  const catSnapshot = yield* store
+                    .readCatalog()
+                    .pipe(Effect.catch(() => Effect.succeed(null)));
+                  const catEntry = catSnapshot?.entries.find(
+                    (e) => e.libraryId === libraryId && e.skillId === sk.id,
+                  );
+                  oldFiles = yield* Effect.tryPromise(() =>
+                    readFallbackMaterializedSkillFiles(catEntry?.materializedPath),
+                  ).pipe(Effect.catch(() => Effect.succeed(null)));
+                }
+                if (oldFiles !== null) {
+                  const overlayPathSet = new Set(activeOverlays.map((o) => o.path));
+                  const remainingBase = oldFiles.filter(
+                    (f) => f.path !== "SKILL.md" && !overlayPathSet.has(f.path),
+                  );
+                  yield* Effect.forEach(
+                    remainingBase,
+                    (bf) =>
+                      Effect.gen(function* () {
+                        const encoded = yield* encodeSupportingFileEffect(bf.bytes, bf.path);
+                        yield* notion.upsertFilePage({
+                          libraryId,
+                          filesDs: binding.files_ds,
+                          existingPageId: null,
+                          skillId: sk.id,
+                          path: bf.path,
+                          status: "override",
+                          externalUrl: "",
+                          sha256: sha256Hex(bf.bytes),
+                          executable: bf.executable,
+                          textContent: encoded,
+                        });
+                      }),
+                    { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+                  );
+                  if (!sk.customMain) {
+                    const oldMain = oldFiles.find((f) => f.path === "SKILL.md");
+                    if (oldMain) {
+                      const rawOldMain = new TextDecoder().decode(oldMain.bytes);
+                      const bakedOldMain = hasLocalPatch
+                        ? bakeLocalPatchPreservingFrontmatter(rawOldMain, sk.localPatch!)
+                        : rawOldMain;
+                      yield* notion.writeSkillBody({
+                        libraryId,
+                        skillId: sk.id,
+                        markdownBody: bakedOldMain,
+                        preserveUpstreamChild: false,
+                      });
+                    }
+                  } else if (hasLocalPatch) {
+                    const liveCustomBody = yield* notion.readSkillBody(sk.id);
+                    const bakedCustomBody = bakeLocalPatchPreservingFrontmatter(
+                      liveCustomBody.rawMarkdown,
+                      sk.localPatch!,
+                    );
+                    yield* notion.writeSkillBody({
+                      libraryId,
+                      skillId: sk.id,
+                      markdownBody: bakedCustomBody,
+                      preserveUpstreamChild: false,
+                    });
+                  }
+                  yield* notion.updateSkillProps({
+                    libraryId,
+                    skillId: sk.id,
+                    originSourceId: null,
+                    sourcePath: "",
+                    customMain: false,
+                    customDescription: false,
+                    ...(hasLocalPatch ? { localPatch: "" } : {}),
+                    previewHash: "",
+                    revision: makeRevisionStamp(),
+                  });
+                  detachedFromOld = true;
+                  localTouchedSkillIds.push(sk.id);
+                }
+                previewDriftWarnings.push(
+                  detachedFromOld
+                    ? `Skill '${sk.name}': 上游已删除路径 '${normOldPath}'，因存在本地定制（Custom Main / Custom Description / Local Patch / Overlay）已自动保留并转为独立技能，请复核。`
+                    : `Skill '${sk.name}': 上游已删除路径 '${normOldPath}'，因存在本地定制已跳过删除，请执行 detach 或 rm 复核。`,
+                );
+              }),
+            { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+          );
+
+          if (!commitChanged) {
+            for (const vsk of hygiene.valid) {
+              prunedSkills.push(vsk.name);
+            }
+          }
+
+          const reconcileTargets: Array<{
+            readonly sk: SkillRecord;
+            readonly targetSourcePath: string;
+            readonly relocationEntry: string | null;
+          }> = [
+            ...hygiene.toRelocate.map((rel) => ({
+              sk: rel.skill,
+              targetSourcePath: rel.toPath,
+              relocationEntry: formatRelocationEntry(rel),
+            })),
+            ...(commitChanged
+              ? hygiene.valid.map((vsk) => ({
+                  sk: vsk,
+                  targetSourcePath: normalizeSourcePathKey(vsk.sourcePath),
+                  relocationEntry: null,
+                }))
+              : []),
+          ];
+
+          // 1c) Reconcile relocated skills and (when commit advanced) valid tracked skills
+          yield* Effect.forEach(
+            reconcileTargets,
+            ({ sk, targetSourcePath, relocationEntry }) =>
+              Effect.gen(function* () {
+                const sourcePath = normalizeSourcePathKey(targetSourcePath);
+                const sourcePathChanged = relocationEntry !== null;
+                const subtreeFiles = yield* upstream.fetchSubtree({
+                  repoUrl: src.repoUrl,
+                  commitSha: latestCommit,
+                  sourcePath,
+                });
+                const activeOverlays = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []);
+                const overrideRows = activeOverlays.filter((ov) => ov.status === "override");
                 const newDigest = computeSubtreeDigest(subtreeFiles);
 
                 // Lazily load old subtree ONLY if needed (either legacy skill missing `-sub:` or legacy override missing `baseSha256`)
                 const prevRevDigest = extractSubtreeDigestFromRevision(sk.revision);
+                const oldFetchPath = sk.sourcePath.trim()
+                  ? normalizeSourcePathKey(sk.sourcePath)
+                  : sourcePath;
                 const needsOldSubtree =
+                  !sourcePathChanged &&
                   Boolean(src.pinnedCommit) &&
                   (!prevRevDigest || overrideRows.some((ov) => !ov.baseSha256));
                 const oldSubtreeFiles =
@@ -3007,7 +3550,7 @@ export function upstreamCheckOrApplyCommand(
                         .fetchSubtree({
                           repoUrl: src.repoUrl,
                           commitSha: src.pinnedCommit,
-                          sourcePath,
+                          sourcePath: oldFetchPath,
                         })
                         .pipe(Effect.catch(() => Effect.succeed(null)))
                     : null;
@@ -3094,6 +3637,7 @@ export function upstreamCheckOrApplyCommand(
 
                 const effectivePrevDigest = prevRevDigest ?? oldDigest;
                 if (
+                  !sourcePathChanged &&
                   effectivePrevDigest === newDigest &&
                   archivedOverlayCount === 0 &&
                   !autoResetCustomMain
@@ -3103,14 +3647,14 @@ export function upstreamCheckOrApplyCommand(
                   return;
                 }
 
-                if (effectivePrevDigest !== newDigest) {
+                if (sourcePathChanged || effectivePrevDigest !== newDigest) {
                   yield* notion.syncUpstreamFilesChildPage({
                     libraryId,
                     skillId: sk.id,
                     markdown: upstream.renderUpstreamFilesIndex({
                       repoUrl: src.repoUrl,
                       commitSha: latestCommit,
-                      sourcePath,
+                      sourcePath: targetSourcePath,
                       files: subtreeFiles,
                     }),
                   });
@@ -3193,6 +3737,7 @@ export function upstreamCheckOrApplyCommand(
                   yield* notion.updateSkillProps({
                     libraryId,
                     skillId: sk.id,
+                    ...(sourcePathChanged ? { sourcePath: targetSourcePath } : {}),
                     ...(autoResetCustomMain ? { customMain: false } : {}),
                     ...(autoResetCustomDesc ? { customDescription: false } : {}),
                     ...(nextDesc !== undefined ? { description: nextDesc } : {}),
@@ -3216,65 +3761,16 @@ export function upstreamCheckOrApplyCommand(
                 }
 
                 updatedSkills.push(sk.name);
+                if (relocationEntry !== null) {
+                  relocatedSkills.push(relocationEntry);
+                }
                 localTouchedSkillIds.push(sk.id);
               }),
             { concurrency: UPSTREAM_SKILL_CONCURRENCY },
           );
 
           // 2) Auto-discover genuinely newly added SKILL.md entries on upstream
-          const activeByLowerName = new Map<string, SkillRecord>();
-          for (const s of allLibSkills) {
-            if (!s.enabled) continue;
-            activeByLowerName.set(s.name.toLowerCase(), s);
-            const slug = normalizeSkillSlug(s.name);
-            if (slug) activeByLowerName.set(slug, s);
-          }
-          const unattachedDraftMatches: string[] = [];
-          const toAddSkills = discoveredNew.filter((d) => {
-            const normPath = normalizeSourcePathKey(d.sourcePath);
-            const lowerName = d.name.toLowerCase();
-            const existingActive =
-              activeByLowerName.get(lowerName) ??
-              (normalizeSkillSlug(d.name)
-                ? activeByLowerName.get(normalizeSkillSlug(d.name))
-                : undefined);
-            if (existingActive) {
-              if (
-                !existingActive.originSourceId &&
-                !unattachedDraftMatches.includes(existingActive.name)
-              ) {
-                unattachedDraftMatches.push(existingActive.name);
-              }
-              return false;
-            }
-            const alreadyTrackedInThisSource = allLibSkills.some(
-              (s) =>
-                s.originSourceId === src.id &&
-                (s.name.toLowerCase() === lowerName ||
-                  normalizeSourcePathKey(s.sourcePath) === normPath),
-            );
-            if (alreadyTrackedInThisSource) return false;
-            if (oldSkillPaths !== null && childSkills.length > 0 && oldSkillPaths.has(normPath)) {
-              return false;
-            }
-            activeByLowerName.set(lowerName, {
-              id: "pending",
-              name: d.name,
-              description: d.description,
-              enabled: true,
-              visibility: "manual",
-              profiles: [],
-              scenes: [],
-              requiresIds: [],
-              originSourceId: src.id,
-              sourcePath: normPath,
-              customMain: false,
-              revision: "",
-              previewHash: "",
-              lastEditedTime: "",
-            });
-            return true;
-          });
+          const { toAddSkills, unattachedDraftMatches } = computeToAddSkills();
 
           const inheritedAddedProfiles = resolveInheritedSourceProfiles(args.profiles, childSkills);
           yield* Effect.forEach(
@@ -3335,6 +3831,7 @@ export function upstreamCheckOrApplyCommand(
           // 3) Commit-after-success: advance Pinned Commit ONLY after all child skills succeeded
           yield* notion.updateSourceProps({
             libraryId,
+            sourcesDs: binding.sources_ds,
             sourceId: src.id,
             pinnedCommit: latestCommit,
             lastCheckedIso: new Date().toISOString(),
@@ -3356,6 +3853,8 @@ export function upstreamCheckOrApplyCommand(
             updatedSkills: updatedSkills.sort(),
             addedSkills: addedSkills.sort(),
             retiredSkills: retiredSkills.sort(),
+            ...(relocatedSkills.length > 0 ? { relocatedSkills: relocatedSkills.sort() } : {}),
+            ...(protectedSkills.length > 0 ? { protectedSkills: protectedSkills.sort() } : {}),
             prunedSkills: prunedSkills.sort(),
             ...(unattachedDraftMatches.length > 0
               ? { unattachedDraftMatches: unattachedDraftMatches.sort() }

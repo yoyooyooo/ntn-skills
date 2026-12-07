@@ -41,12 +41,18 @@ export {
   resolveStorePaths,
 } from "./store/store.ts";
 export {
+  ALWAYS_IGNORED_REPO_DIRS,
+  DEFAULT_FILTERED_REPO_DIRS,
   type DiscoveredRepoSkill,
+  MIRROR_SKILL_PATH_SEGMENTS,
   UpstreamLiveLayer,
   UpstreamPort,
   type UpstreamService,
+  compareCanonicalSkillSourcePaths,
+  isRepoSkillMarkdownPathAllowed,
   makeUpstreamLiveLayer,
   parseGitHubRepo,
+  selectCanonicalRepoSkills,
   shouldBypassProxyForUrl,
 } from "./upstream/upstream.ts";
 export {
@@ -98,8 +104,13 @@ export {
 } from "./sync/pack.ts";
 export {
   type DiffReport,
+  type InvalidSkillReason,
   type LocalWorkDiffItem,
+  type PlannedInvalidSkill,
+  type PlannedSkillRelocation,
   type PushReport,
+  type SourceInfoReport,
+  type SourceSkillHygienePlan,
   type UpstreamBatchReport,
   type UpstreamCommandOptions,
   type UpstreamSourceCheckItem,
@@ -112,8 +123,12 @@ export {
   detachSkillCommand,
   diffWorkdirCommand,
   editOrPullSkillCommand,
+  formatRelocationEntry,
+  getSkillCustomizationFlags,
+  infoSourceCommand,
   listSourcesCommand,
   listWorkdirsCommand,
+  planSourceSkillHygiene,
   pushWorkdirCommand,
   removeSkillCommand,
   resetOverlayCommand,
@@ -122,6 +137,7 @@ export {
   setSourceMetaCommand,
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
+  validateRootPrefixOrFail,
 } from "./edit/edit-engine.ts";
 export {
   type BlockedSkillFile,

@@ -7,6 +7,8 @@ import { AuthError, type StoreError, UpstreamError } from "../domain/errors.ts";
 import type { MaterializedFile } from "../domain/models.ts";
 import {
   computeSubtreeDigest,
+  normalizeSkillSlug,
+  parseRootPrefixes,
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
   sha256Hex,
@@ -27,6 +29,197 @@ export interface DiscoveredRepoSkill {
   readonly sourcePath: string;
   readonly rawSkillMarkdown: string;
   readonly relativeFiles: ReadonlyArray<string>;
+}
+
+export const ALWAYS_IGNORED_REPO_DIRS: ReadonlySet<string> = new Set([
+  ".git",
+  "node_modules",
+  ".worktree",
+  ".worktrees",
+  ".cache",
+  ".state",
+  "__pycache__",
+  "vendor",
+  ".venv",
+  "skill-snapshots",
+  "notion-stage",
+]);
+
+export const DEFAULT_FILTERED_REPO_DIRS: ReadonlySet<string> = new Set([
+  "dist",
+  "build",
+  "test",
+  "tests",
+  "testdata",
+  "__tests__",
+  "fixtures",
+  "fixture",
+  "e2e",
+  ".agents",
+  ".automations",
+  "automations",
+  ".vc",
+  "harness",
+]);
+
+export const MIRROR_SKILL_PATH_SEGMENTS: ReadonlySet<string> = new Set([
+  "claude-code",
+  "claude-plugin",
+  "claude",
+  ".claude",
+  "cursor-plugin",
+  "cursor",
+  ".cursor",
+  "codex-plugin",
+  "codex",
+  ".codex",
+  "gemini",
+  ".gemini",
+  "opencode",
+  ".opencode",
+  "windsurf",
+  ".windsurf",
+  "cline",
+  ".cline",
+  "roo",
+  ".roo",
+  ".github",
+  ".skillshare",
+  "dist",
+  "build",
+  "out",
+  "examples",
+  "example",
+  "samples",
+  "sample",
+  "mirror",
+  "mirrors",
+  "archive",
+  "archived",
+  "deprecated",
+  "legacy",
+  "automations",
+]);
+
+export function isRepoSkillMarkdownPathAllowed(mdPath: string, rootPrefix?: string): boolean {
+  if (mdPath !== "SKILL.md" && !mdPath.endsWith("/SKILL.md")) return false;
+  const dir = mdPath === "SKILL.md" ? "." : mdPath.slice(0, -"/SKILL.md".length);
+  const dirSegs = dir === "." ? [] : dir.split("/");
+  if (dirSegs.some((seg) => ALWAYS_IGNORED_REPO_DIRS.has(seg.toLowerCase()))) {
+    return false;
+  }
+  const prefixes = parseRootPrefixes(rootPrefix);
+  if (prefixes.length === 0) {
+    return !dirSegs.some((seg) => DEFAULT_FILTERED_REPO_DIRS.has(seg.toLowerCase()));
+  }
+  if (dir === ".") return false;
+  const matched = prefixes.filter((p) => dir === p || dir.startsWith(`${p}/`));
+  if (matched.length === 0) return false;
+  const bestPrefix = matched.reduce((a, b) => (b.length > a.length ? b : a));
+  const prefixSegCount = bestPrefix.split("/").length;
+  const tailSegs = dirSegs.slice(prefixSegCount);
+  return !tailSegs.some((seg) => DEFAULT_FILTERED_REPO_DIRS.has(seg.toLowerCase()));
+}
+
+export function compareCanonicalSkillSourcePaths(
+  dirA: string,
+  dirB: string,
+  skillName?: string,
+): number {
+  const score = (rawDir: string) => {
+    const dir =
+      rawDir === "" || rawDir === "." ? "." : rawDir.replace(/^\.\/+|^\/+|\/+$/g, "") || ".";
+    const segs = dir === "." ? [] : dir.split("/");
+    const lowerSegs = segs.map((s) => s.toLowerCase());
+    const ancestorSegs = lowerSegs.slice(0, -1);
+    const skillLower = (skillName ?? "").trim().toLowerCase();
+    const skillSlug = normalizeSkillSlug(skillLower);
+    let mirrorCount = ancestorSegs.filter((s) => MIRROR_SKILL_PATH_SEGMENTS.has(s)).length;
+    if (
+      lowerSegs.length === 1 &&
+      MIRROR_SKILL_PATH_SEGMENTS.has(lowerSegs[0]!) &&
+      lowerSegs[0] !== skillLower &&
+      lowerSegs[0] !== skillSlug
+    ) {
+      mirrorCount++;
+    }
+    const hiddenCount = segs.filter((s) => s.startsWith(".")).length;
+    let layoutTier = 3;
+    if (lowerSegs.length === 2 && lowerSegs[0] === "skills") {
+      layoutTier = 0;
+    } else if (
+      (lowerSegs.length === 3 && lowerSegs[1] === "skills") ||
+      (lowerSegs.length === 4 && lowerSegs[0] === "plugins" && lowerSegs[2] === "skills")
+    ) {
+      layoutTier = 1;
+    } else if (
+      (lowerSegs.length >= 3 && lowerSegs[0] === "skills") ||
+      dir === "." ||
+      lowerSegs.length === 1
+    ) {
+      layoutTier = 2;
+    }
+    return { mirrorCount, hiddenCount, layoutTier, depth: segs.length, dir };
+  };
+  const a = score(dirA);
+  const b = score(dirB);
+  if (a.mirrorCount !== b.mirrorCount) return a.mirrorCount - b.mirrorCount;
+  if (a.hiddenCount !== b.hiddenCount) return a.hiddenCount - b.hiddenCount;
+  if (a.layoutTier !== b.layoutTier) return a.layoutTier - b.layoutTier;
+  if (a.depth !== b.depth) return a.depth - b.depth;
+  return a.dir.localeCompare(b.dir);
+}
+
+export function selectCanonicalRepoSkills(args: {
+  readonly repoUrl: string;
+  readonly allFilePaths: ReadonlyArray<string>;
+  readonly skillMarkdownByPath: ReadonlyMap<string, string>;
+  readonly rootPrefix?: string;
+}): ReadonlyArray<DiscoveredRepoSkill> {
+  const repoTail =
+    args.repoUrl
+      .trim()
+      .replace(/\/+$/, "")
+      .replace(/\.git$/i, "")
+      .split(/[/:]/)
+      .filter(Boolean)
+      .pop() || "root-skill";
+  const bestByKey = new Map<string, DiscoveredRepoSkill>();
+  const sortedMdPaths = [...args.skillMarkdownByPath.keys()].sort((a, b) => a.localeCompare(b));
+
+  for (const mdPath of sortedMdPaths) {
+    if (!isRepoSkillMarkdownPathAllowed(mdPath, args.rootPrefix)) continue;
+    const dir = mdPath === "SKILL.md" ? "." : mdPath.slice(0, -"/SKILL.md".length);
+    const prefix = dir === "." ? "" : `${dir}/`;
+    const relFiles = args.allFilePaths
+      .filter((p) => (prefix === "" ? true : p.startsWith(prefix)))
+      .map((p) => (prefix === "" ? p : p.slice(prefix.length)))
+      .sort((a, b) => a.localeCompare(b));
+    const rawText = args.skillMarkdownByPath.get(mdPath) ?? "";
+    const parsed = parseSkillFrontmatter(rawText);
+    const fallbackName = dir === "." ? repoTail : dir.split("/").pop()!;
+    const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
+    if (!finalName) continue;
+
+    const candidate: DiscoveredRepoSkill = {
+      name: finalName,
+      description: parsed.description || "",
+      disableModelInvocation: parsed.disableModelInvocation,
+      sourcePath: dir,
+      rawSkillMarkdown: rawText,
+      relativeFiles: relFiles,
+    };
+    const dedupKey = normalizeSkillSlug(finalName) || finalName.toLowerCase();
+    const prev = bestByKey.get(dedupKey);
+    if (
+      !prev ||
+      compareCanonicalSkillSourcePaths(candidate.sourcePath, prev.sourcePath, finalName) < 0
+    ) {
+      bestByKey.set(dedupKey, candidate);
+    }
+  }
+
+  return [...bestByKey.values()].sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
 }
 
 export interface UpstreamService {
@@ -984,22 +1177,30 @@ export function makeUpstreamLiveLayer(options?: {
         scanRepoSkills: ({ repoUrl, commitSha, rootPrefix }) =>
           Effect.tryPromise({
             try: async () => {
-              const ignoredDirs = new Set([
-                "dist",
-                "build",
-                "skill-snapshots",
-                "notion-stage",
-                ".worktree",
-                ".worktrees",
-                ".git",
-                "node_modules",
-                ".cache",
-                ".state",
-                "__pycache__",
-                "vendor",
-                ".venv",
-              ]);
-              const cleanRoot = (rootPrefix ?? "").replace(/^\.\/+|^\/+|\/+$/g, "");
+              const fullTreeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+              const fullTreeDir = nodePath.join(store.paths.reposRoot, "trees", fullTreeKey);
+              const fullTreeReady = await fsp
+                .stat(nodePath.join(fullTreeDir, ".ntn-tree-ready"))
+                .then((s) => s.isFile())
+                .catch(() => false);
+              if (fullTreeReady) {
+                const cachedFiles = (await readAllTreeFiles(fullTreeDir)).filter(
+                  (f) => f.path !== ".ntn-tree-ready",
+                );
+                const mdByPath = new Map<string, string>();
+                for (const f of cachedFiles) {
+                  if (isRepoSkillMarkdownPathAllowed(f.path, rootPrefix)) {
+                    mdByPath.set(f.path, new TextDecoder().decode(f.bytes));
+                  }
+                }
+                return selectCanonicalRepoSkills({
+                  repoUrl,
+                  allFilePaths: cachedFiles.map((f) => f.path),
+                  skillMarkdownByPath: mdByPath,
+                  ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+                });
+              }
+
               const gh = parseGitHubRepo(repoUrl);
               if (gh) {
                 try {
@@ -1021,19 +1222,9 @@ export function makeUpstreamLiveLayer(options?: {
                     };
                     const blobs = (tJson.tree ?? []).filter((it) => it.type === "blob");
                     if (!tJson.truncated && blobs.length > 0) {
-                      const mdBlobs = blobs.filter((b) => {
-                        if (b.path !== "SKILL.md" && !b.path.endsWith("/SKILL.md")) return false;
-                        if (cleanRoot && cleanRoot !== ".") {
-                          if (
-                            b.path !== `${cleanRoot}/SKILL.md` &&
-                            !b.path.startsWith(`${cleanRoot}/`)
-                          ) {
-                            return false;
-                          }
-                        }
-                        const relSegs = b.path.split("/").slice(0, -1);
-                        return !relSegs.some((seg) => ignoredDirs.has(seg));
-                      });
+                      const mdBlobs = blobs.filter((b) =>
+                        isRepoSkillMarkdownPathAllowed(b.path, rootPrefix),
+                      );
                       const mdTexts = new Map<string, string>();
                       for (let i = 0; i < mdBlobs.length; i += 8) {
                         const batch = mdBlobs.slice(i, i + 8);
@@ -1062,37 +1253,12 @@ export function makeUpstreamLiveLayer(options?: {
                           }),
                         );
                       }
-                      const discoveredGh: DiscoveredRepoSkill[] = [];
-                      const seenGh = new Set<string>();
-                      for (const smd of mdBlobs) {
-                        const dir =
-                          smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
-                        const prefix = dir === "." ? "" : `${dir}/`;
-                        const relFiles = blobs
-                          .filter((b) => (prefix === "" ? true : b.path.startsWith(prefix)))
-                          .map((b) => (prefix === "" ? b.path : b.path.slice(prefix.length)));
-                        const rawText = mdTexts.get(smd.path) ?? "";
-                        const parsed = parseSkillFrontmatter(rawText);
-                        const fallbackName =
-                          dir === "."
-                            ? repoUrl
-                                .replace(/\.git$/i, "")
-                                .split("/")
-                                .pop()!
-                            : dir.split("/").pop()!;
-                        const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
-                        if (!finalName || seenGh.has(finalName.toLowerCase())) continue;
-                        seenGh.add(finalName.toLowerCase());
-                        discoveredGh.push({
-                          name: finalName,
-                          description: parsed.description || "",
-                          disableModelInvocation: parsed.disableModelInvocation,
-                          sourcePath: dir,
-                          rawSkillMarkdown: rawText,
-                          relativeFiles: relFiles,
-                        });
-                      }
-                      return discoveredGh;
+                      return selectCanonicalRepoSkills({
+                        repoUrl,
+                        allFilePaths: blobs.map((b) => b.path),
+                        skillMarkdownByPath: mdTexts,
+                        ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+                      });
                     }
                   }
                 } catch {
@@ -1103,50 +1269,18 @@ export function makeUpstreamLiveLayer(options?: {
               const allFiles = (await readAllTreeFiles(treeRoot)).filter(
                 (f) => f.path !== ".ntn-tree-ready",
               );
-              const skillMds = allFiles.filter((f) => {
-                if (f.path !== "SKILL.md" && !f.path.endsWith("/SKILL.md")) return false;
-                if (cleanRoot && cleanRoot !== ".") {
-                  if (f.path !== `${cleanRoot}/SKILL.md` && !f.path.startsWith(`${cleanRoot}/`)) {
-                    return false;
-                  }
+              const mdByPath = new Map<string, string>();
+              for (const smd of allFiles) {
+                if (isRepoSkillMarkdownPathAllowed(smd.path, rootPrefix)) {
+                  mdByPath.set(smd.path, new TextDecoder().decode(smd.bytes));
                 }
-                const relSegs = f.path.split("/").slice(0, -1);
-                for (const seg of relSegs) {
-                  if (ignoredDirs.has(seg)) return false;
-                }
-                return true;
-              });
-              const discovered: DiscoveredRepoSkill[] = [];
-              const seenNames = new Set<string>();
-
-              for (const smd of skillMds) {
-                const dir = smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
-                const prefix = dir === "." ? "" : `${dir}/`;
-                const relFiles = allFiles
-                  .filter((f) => (prefix === "" ? true : f.path.startsWith(prefix)))
-                  .map((f) => (prefix === "" ? f.path : f.path.slice(prefix.length)));
-                const rawText = new TextDecoder().decode(smd.bytes);
-                const parsed = parseSkillFrontmatter(rawText);
-                const fallbackName =
-                  dir === "."
-                    ? repoUrl
-                        .replace(/\.git$/i, "")
-                        .split("/")
-                        .pop()!
-                    : dir.split("/").pop()!;
-                const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
-                if (!finalName || seenNames.has(finalName.toLowerCase())) continue;
-                seenNames.add(finalName.toLowerCase());
-                discovered.push({
-                  name: finalName,
-                  description: parsed.description || "",
-                  disableModelInvocation: parsed.disableModelInvocation,
-                  sourcePath: dir,
-                  rawSkillMarkdown: rawText,
-                  relativeFiles: relFiles,
-                });
               }
-              return discovered;
+              return selectCanonicalRepoSkills({
+                repoUrl,
+                allFilePaths: allFiles.map((f) => f.path),
+                skillMarkdownByPath: mdByPath,
+                ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+              });
             },
             catch: (err) =>
               err instanceof UpstreamError || err instanceof AuthError

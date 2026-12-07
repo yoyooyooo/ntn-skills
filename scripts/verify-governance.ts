@@ -179,6 +179,7 @@ const allFeaturesMd = fs
 // Subcommands nested under `work`, `source`, `upstream`, `schedule`
 const REQUIRED_COMMAND_PHRASES: Record<string, ReadonlyArray<string>> = {
   list: ["work list", "source list"],
+  info: ["info", "source info"],
   clean: ["work clean"],
   add: ["source add"],
   set: ["set", "source set"],
