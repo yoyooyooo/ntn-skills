@@ -19,6 +19,13 @@
 
 No MCP tool overhead on every prompt. No bloated git-submodule choreography across machines. Just clean local files for every agent host, and a clean Notion cockpit for you.
 
+<p align="center">
+  <img src="./docs/assets/01-skills-control-plane.png" alt="ntn-skills Skills table Active and Retired views in Notion" width="100%" />
+</p>
+<p align="center">
+  <sub><b>Skills Control Plane</b> — <code>Active</code> &amp; <code>Retired</code> views governing 3-tier visibility (<code>always</code> / <code>discoverable</code> / <code>manual</code>), machine/workspace <code>Profiles</code>, <code>Scenes</code>, locked descriptions, and declarative <code>Local Patch</code> hooks.</sub>
+</p>
+
 ---
 
 ## Quick Start
@@ -100,6 +107,13 @@ You do **not** need to memorize CLI flags for daily use. `ntn-skills` separates 
    - Import 200-skill community repos safely as `manual` (zero context cost); import your own primary repo with `--discoverable`.
    - Run `ntn-skills status` anytime to see 30-day on-demand `Hot Loads` (promote frequent winners to `always`), active `Overlays`, and `Draft Buffer` candidates ready to graduate to Git.
 
+<p align="center">
+  <img src="./docs/assets/03-skill-side-peek.png" alt="ntn-skills Skill Side Peek drawer showing Upstream Files and SKILL.md overlay" width="100%" />
+</p>
+<p align="center">
+  <sub><b>Skill Side Peek &amp; Zero-Fork Overlay</b> — Inspecting <code>k8s-incident-triage</code> with <code>Source Path</code>, <code>Requires</code>, <code>Revision</code>, the read-only <code>Upstream Files</code> child page at row 1, and an inline <code>SKILL.md</code> overlay.</sub>
+</p>
+
 ### 2. The Agent Perspective (99% Consumer Mode vs. 1% Maintainer Mode)
 
 | Mode | When Active | What the Agent Sees & Does |
@@ -162,6 +176,13 @@ Created automatically by `ntn-skills init --root <blank-page-url>` (which also c
 | **`Files`** | Draft supporting files & upstream diff overlays | `Name`, `Skill`, `Path`, `Status` (`override \| delete`), `Executable`, `SHA256`, `External URL`, `Attachment` |
 
 > **Subtree-Hash Pruning & Zero Redundancy**: Unmodified upstream skills store **0 rows** in `Files` (an auto-maintained read-only `Upstream Files` child page at row 1 of each Skill page shows the upstream file tree). When a multi-skill upstream repo gets a new commit, untouched sibling skills incur **0 Notion writes** and keep a stable `effectiveRev`.
+
+<p align="center">
+  <img src="./docs/assets/02-sources-and-files.png" alt="ntn-skills Sources and Files tables in Notion showing subtree-hash pruning" width="100%" />
+</p>
+<p align="center">
+  <sub><b>Sources &amp; Files Tables</b> — <code>track</code> / <code>pinned</code> / <code>manual</code> Git repositories paired with a zero-redundancy <code>Files</code> table storing only draft assets and <code>override | delete</code> overlays (unmodified upstream skills take 0 rows).</sub>
+</p>
 
 ### How Notion Fields & Local `config.json` Work Together
 
