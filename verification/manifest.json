@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "20142d0710cc0fed0decec89b6297e5cae26e3ce",
+  "baseCommit": "61ac3e8e1e6e285953e1c2df97c653fc6ea8d05f",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -20,8 +20,8 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810",
-        "packages/core/src/domain/policy.ts": "aa6539b40bb7323a61e2d6fa126b62a1d4e41351ec7f9e0f8398a4f55d9e4db0",
+        "packages/core/src/sync/sync-engine.ts": "8ba8bd241de713778f096e340bc7ab4a886db09b4787f09f98f216de9974331e",
+        "packages/core/src/domain/policy.ts": "54e500cb4e847ec7b5d5c5bdb91ac22b12f87b606fa5fe1733717f2194f48413",
         "packages/core/src/notion/notion-client.ts": "c0bcfc2cdc22f7764ef6b3dc43653ba3c81982f942af6b4a0c276fc2cf11da89"
       }
     },
@@ -37,8 +37,8 @@
       },
       "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
       "coveredFileDigests": {
-        "packages/core/src/store/store.ts": "0149acdaab2fae4337fa5de5b9f9a399486fe11656f7ba3b4d19bc6e9ab59d2e",
-        "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810"
+        "packages/core/src/store/store.ts": "758e035fa28b1ee597b39bf0b22bc4e9b4f4dc563126763fca078dc3d73d04e1",
+        "packages/core/src/sync/sync-engine.ts": "8ba8bd241de713778f096e340bc7ab4a886db09b4787f09f98f216de9974331e"
       }
     },
     {
@@ -55,7 +55,7 @@
       },
       "coveredFiles": ["packages/pi-extension/src/index.ts"],
       "coveredFileDigests": {
-        "packages/pi-extension/src/index.ts": "12637d6e37f90f5cc392513963dd183c4771e53fa0bc89a09724211a69b661ea"
+        "packages/pi-extension/src/index.ts": "2523eb2b39ebaa4be773b8a5ac5644f871e469f826910f629b0a41df68d2cc1a"
       }
     },
     {
@@ -156,7 +156,7 @@
         "packages/cli/src/bundled-skill.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "54aab95625a65865aee36437ff2052879293853f74d3bc04a7832a7cbe973810",
+        "packages/core/src/sync/sync-engine.ts": "8ba8bd241de713778f096e340bc7ab4a886db09b4787f09f98f216de9974331e",
         "packages/cli/src/bundled-skill.ts": "f31939af0d59d8c94cdd1f6528d48a455bc601e69252ff63a4ada3ff188258a6"
       }
     }

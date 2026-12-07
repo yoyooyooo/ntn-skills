@@ -4,9 +4,9 @@ Covers read-only agent consumption surfaces (`ntn-skills mcp` JSON-RPC stdio ser
 
 ## Sub-features
 
-- `ntn-skills find [<query>]` & `ntn-skills load <name> [--path-only]`
+- `ntn-skills find [<query>] [--source <source>]`, `ntn-skills info <name-or-source/name> [--path]`, `ntn-skills load <name-or-source/name> [--path-only]` & `ntn-skills pack <name-or-source/name> [-o <archive>]`
 - `ntn-skills mcp` (`initialize`, `tools/list`, `skill_find`, `skill_load`)
-- Auto-synthesized `skill-catalog/SKILL.md` + `references/<scene>.md` pointing to `by-name/<slug>/SKILL.md`
+- Auto-synthesized `skill-catalog/SKILL.md` + `references/<scene>.md` & `references/sources/<source>.md` pointing to `by-name/<slug>/SKILL.md` & `by-source/<source>/<slug>/SKILL.md`
 - `NTN_SKILLS_TEST_ONLY=1 bun run check` (`governance:verify` + `lint` + `typecheck` + `build+pack:verify` + `test`)
 - `verification/run-tlc.sh` (6 TLA+ models + 15 single-fault counterexamples: `SyncOverlapWindow.tla`, `ImmutableStorePublish.tla`, `PiPrefetchInFlight.tla`, `ProvenanceCausalMigrate.tla`, `PushOrderedCrashRecovery.tla`, `ExportCoexistenceAndCopyGuard.tla`)
 
@@ -22,6 +22,8 @@ source "$VERIFY_ROOT/env.sh"
 # 1. Local find + load + Stdio MCP handshake over compiled dist/bin.js
 $NTN_BIN find "verify" --json </dev/null > "$EVIDENCE_DIR/05-find.json"
 $NTN_BIN load verify-flow --path-only </dev/null > "$EVIDENCE_DIR/05-load.txt"
+$NTN_BIN info verify-flow --path </dev/null > "$EVIDENCE_DIR/05-info-path.txt"
+$NTN_BIN pack verify-flow -o "$EVIDENCE_DIR/verify-flow.zip" </dev/null
 printf '%s\n%s\n' \
   '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"verify","version":"1.0"}}}' \
   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"skill_find","arguments":{"query":"verify"}}}' \

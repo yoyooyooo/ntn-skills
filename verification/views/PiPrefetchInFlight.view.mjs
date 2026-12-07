@@ -44,5 +44,6 @@ export const step = (action) => {
   if (action.startsWith("TurnJoin")) return "turn submits $skill";
   if (action.startsWith("TurnEscape")) return "user presses Escape";
   if (action.startsWith("NetworkSettle")) return "skill load settles";
+  if (action.startsWith("SettledCacheExpire")) return "settled cache TTL expires";
   return action;
 };

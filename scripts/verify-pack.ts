@@ -223,8 +223,8 @@ try {
           env: gitEnv,
         });
 
-        // Mock bun install via a shim on PATH that touches node_modules on first install and fails if called twice!
-        const shimBinDir = path.join(instRoot, "shim-bin");
+        // Place bun shim in $HOME/.bun/bin (slot #1 of install.sh PATH, ahead of /opt/homebrew/bin on macOS)
+        const shimBinDir = path.join(fakeUserHome, ".bun", "bin");
         const installCountFile = path.join(instRoot, "bun-install.count");
         fs.mkdirSync(shimBinDir, { recursive: true });
         const realBun = process.execPath;
