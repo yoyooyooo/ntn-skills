@@ -55,6 +55,106 @@ export function resolveCanonicalSkillName(preferred?: string, fallback?: string)
   return normalizeSkillSlug(pref);
 }
 
+export function deriveRepoSlugFromUrl(repoUrl?: string | null): string | null {
+  const raw = repoUrl?.trim();
+  if (!raw) return null;
+  const cleaned = raw.replace(/\.git$/i, "").replace(/\/+$/, "");
+  const segs = cleaned.split(/[/:]/).filter(Boolean);
+  const tail = segs[segs.length - 1];
+  if (!tail) return null;
+  if (tail.toLowerCase() === "skills" && segs.length >= 2) {
+    const owner = segs[segs.length - 2]!;
+    const ownerSlug = normalizeSkillSlug(owner);
+    if (ownerSlug) return ownerSlug;
+  }
+  const slug = normalizeSkillSlug(tail);
+  return slug || null;
+}
+
+export function normalizeSourceSlug(
+  sourceName?: string | null,
+  repoUrl?: string | null,
+): string | null {
+  const nameSlug = sourceName ? normalizeSkillSlug(sourceName) : "";
+  if (nameSlug) return nameSlug;
+  return deriveRepoSlugFromUrl(repoUrl);
+}
+
+function isSourceRecordMap(
+  input: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): input is ReadonlyMap<string, SourceRecord> {
+  return input instanceof Map;
+}
+
+export function resolveEntrySourceInfo(
+  entry: Pick<
+    CatalogEntry,
+    "originSourceId" | "originSourceName" | "originSourceSlug" | "originRepoUrl"
+  >,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): { readonly sourceName: string | null; readonly sourceSlug: string | null } {
+  let lookedUp: SourceRecord | undefined;
+  if (entry.originSourceId && sourcesById) {
+    lookedUp = isSourceRecordMap(sourcesById)
+      ? sourcesById.get(entry.originSourceId)
+      : sourcesById[entry.originSourceId];
+  }
+  const sourceName =
+    entry.originSourceName?.trim() ||
+    lookedUp?.name?.trim() ||
+    deriveRepoSlugFromUrl(entry.originRepoUrl ?? lookedUp?.repoUrl) ||
+    null;
+  const sourceSlug =
+    entry.originSourceSlug?.trim() ||
+    normalizeSourceSlug(sourceName, entry.originRepoUrl ?? lookedUp?.repoUrl) ||
+    null;
+  return { sourceName, sourceSlug };
+}
+
+export function hydrateCatalogEntrySource(
+  entry: CatalogEntry,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): CatalogEntry {
+  if (!entry.originSourceId && !entry.originRepoUrl) return entry;
+  const info = resolveEntrySourceInfo(entry, sourcesById);
+  if (entry.originSourceName === info.sourceName && entry.originSourceSlug === info.sourceSlug) {
+    return entry;
+  }
+  return {
+    ...entry,
+    originSourceName: info.sourceName,
+    originSourceSlug: info.sourceSlug,
+  };
+}
+
+export function matchesSourceFilter(
+  entry: CatalogEntry,
+  rawSourceFilter: string,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): boolean {
+  const q = rawSourceFilter.trim().toLowerCase();
+  if (!q) return true;
+  if (q === "native") {
+    return !entry.originSourceId && !entry.originRepoUrl;
+  }
+  const qSlug = normalizeSkillSlug(q);
+  if (entry.originSourceId && entry.originSourceId.toLowerCase() === q) return true;
+  const info = resolveEntrySourceInfo(entry, sourcesById);
+  if (info.sourceSlug && (info.sourceSlug === q || (qSlug && info.sourceSlug === qSlug))) {
+    return true;
+  }
+  if (info.sourceName) {
+    const nameLower = info.sourceName.toLowerCase();
+    if (nameLower === q || (qSlug && normalizeSkillSlug(info.sourceName) === qSlug)) {
+      return true;
+    }
+  }
+  if (entry.originRepoUrl?.toLowerCase().includes(q)) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Compute Notion incremental query window start: `watermark - 2 minutes`.
  * Notion `last_edited_time` is truncated to whole minutes (`:00.000Z`), so strict `>` misses same-minute edits.
@@ -976,10 +1076,12 @@ export function synthesizeSkillCatalogPackage(args: {
   readonly discoverableEntries: ReadonlyArray<CatalogEntry>;
   readonly allEntriesById: ReadonlyMap<string, CatalogEntry>;
   readonly byNameRoot?: string;
+  readonly bySourceRoot?: string;
   readonly cliCommand?: string;
 }): { readonly effectiveRev: string; readonly files: ReadonlyArray<MaterializedFile> } {
   const enc = new TextEncoder();
   const normalizedByNameRoot = args.byNameRoot?.trim().replace(/\/+$/, "");
+  const normalizedBySourceRoot = args.bySourceRoot?.trim().replace(/\/+$/, "");
   const cliCmd = args.cliCommand?.trim() || "ntn-skills";
   const sorted = [...args.discoverableEntries].sort((a, b) => a.name.localeCompare(b.name));
 
@@ -1000,7 +1102,26 @@ export function synthesizeSkillCatalogPackage(args: {
   };
 
   const groups = new Map<string, CatalogEntry[]>();
+  const sourceGroups = new Map<
+    string,
+    { readonly sourceName: string; readonly items: CatalogEntry[] }
+  >();
   for (const e of sorted) {
+    if (e.scenes.length === 0) {
+      const srcInfo = resolveEntrySourceInfo(e);
+      if (srcInfo.sourceSlug) {
+        const existing = sourceGroups.get(srcInfo.sourceSlug);
+        if (existing) {
+          existing.items.push(e);
+        } else {
+          sourceGroups.set(srcInfo.sourceSlug, {
+            sourceName: srcInfo.sourceName ?? srcInfo.sourceSlug,
+            items: [e],
+          });
+        }
+        continue;
+      }
+    }
     const keys = e.scenes.length > 0 ? e.scenes.map(sanitizeSceneSlug) : ["general"];
     for (const k of new Set(keys)) {
       const list = groups.get(k) ?? [];
@@ -1014,9 +1135,11 @@ export function synthesizeSkillCatalogPackage(args: {
     if (b === "general") return -1;
     return a.localeCompare(b);
   });
+  const orderedSourceKeys = [...sourceGroups.keys()].sort((a, b) => a.localeCompare(b));
 
   const files: MaterializedFile[] = [];
   const groupSummaryLines: string[] = [];
+  const sourceSummaryLines: string[] = [];
   const sceneLoadLine = normalizedByNameRoot
     ? `Load a skill by reading \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
     : `Load a skill via \`${cliCmd} load "<name>" --path-only </dev/null\` then read \`<dir>/SKILL.md\`.`;
@@ -1043,15 +1166,57 @@ export function synthesizeSkillCatalogPackage(args: {
     });
   }
 
+  for (const sk of orderedSourceKeys) {
+    const group = sourceGroups.get(sk)!;
+    const relPath = `references/sources/${sk}.md`;
+    const sampleNames = group.items.slice(0, 4).map((i) => normalizeSkillSlug(i.name) || i.name);
+    const sampleSuffix =
+      sampleNames.length > 0
+        ? `: ${sampleNames.join(", ")}${group.items.length > 4 ? "..." : ""}`
+        : "";
+    sourceSummaryLines.push(`- \`${relPath}\` (${group.items.length})${sampleSuffix}`);
+    const srcLoadLine = normalizedBySourceRoot
+      ? `Load a skill from '${group.sourceName}' by reading \`${normalizedBySourceRoot}/${sk}/<name>/SKILL.md\`.`
+      : sceneLoadLine;
+    const refMd = [
+      `# ${group.sourceName} (${group.items.length})`,
+      srcLoadLine,
+      "",
+      ...group.items.map(formatEntryBullet),
+      "",
+    ].join("\n");
+    files.push({
+      path: relPath,
+      bytes: enc.encode(refMd),
+      executable: false,
+    });
+  }
+
+  const hasSourcesSection = sourceSummaryLines.length > 0;
   const topLoadInstruction = normalizedByNameRoot
-    ? `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
-    : `Open the matching scene file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`;
-  const cliSearchInstruction = `To search all skills (including manual skills) or materialize on demand, run \`${cliCmd} find "<query>" </dev/null\` and \`${cliCmd} load "<name>" --path-only </dev/null\`.`;
+    ? hasSourcesSection
+      ? `Open the matching scene or source file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}.`
+      : `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
+    : hasSourcesSection
+      ? `Open the matching scene or source file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`
+      : `Open the matching scene file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`;
+  const cliSearchInstruction = `To search all skills (including manual skills) or materialize on demand, run \`${cliCmd} find "<query>" [--source <source>] </dev/null\` and \`${cliCmd} load "<name>" --path-only </dev/null\`.`;
 
   const byNameDescClause = normalizedByNameRoot
     ? `; skill files live at ${normalizedByNameRoot}/<name>/SKILL.md`
     : "";
   const topDescription = `On-demand index of ${sorted.length} specialized skills by scene${byNameDescClause}. Read ONLY when top-level skills do not cover a specialized workflow or tool; skip for routine coding/Q&A, or use skill_find directly if available.`;
+
+  const sections: string[] = [];
+  if (groupSummaryLines.length > 0) {
+    sections.push("## Scenes", ...groupSummaryLines, "");
+  }
+  if (sourceSummaryLines.length > 0) {
+    sections.push("## Sources", ...sourceSummaryLines, "");
+  }
+  if (sections.length === 0) {
+    sections.push("## Scenes", "");
+  }
 
   const mainMd = [
     "---",
@@ -1063,9 +1228,7 @@ export function synthesizeSkillCatalogPackage(args: {
     topLoadInstruction,
     cliSearchInstruction,
     "",
-    "## Scenes",
-    ...groupSummaryLines,
-    "",
+    ...sections,
   ].join("\n");
 
   files.unshift({
@@ -1113,7 +1276,15 @@ export function formatSkillCatalogOverview(
 
   const disc = entries.filter((e) => e.visibility === "discoverable");
   const sceneCounts = new Map<string, number>();
+  const sourceCounts = new Map<string, number>();
   for (const e of disc) {
+    if (e.scenes.length === 0 && !allowedLower) {
+      const srcInfo = resolveEntrySourceInfo(e);
+      if (srcInfo.sourceSlug) {
+        sourceCounts.set(srcInfo.sourceSlug, (sourceCounts.get(srcInfo.sourceSlug) ?? 0) + 1);
+        continue;
+      }
+    }
     const rawScenes = e.scenes.length > 0 ? e.scenes : ["general"];
     const scs = allowedLower
       ? rawScenes.filter((s) => allowedLower.has(s.trim().toLowerCase()))
@@ -1127,8 +1298,13 @@ export function formatSkillCatalogOverview(
       .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
       .map(([s, c]) => `${s} (${c})`)
       .join(", ") || "(none)";
+  const sourceSummary = [...sourceCounts.entries()]
+    .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+    .map(([s, c]) => `${s} (${c})`)
+    .join(", ");
   const scopePrefix = allowedScenes.length > 0 ? ` (scenes: ${allowedScenes.join(", ")})` : "";
-  const text = `Catalog overview${scopePrefix}: ${disc.length} discoverable skills (${entries.length} total) across scenes: ${summary}.\nPass \`query\` (keywords) and/or \`scene\` to search specific skills.`;
+  const sourceClause = sourceSummary ? `; sources: ${sourceSummary}` : "";
+  const text = `Catalog overview${scopePrefix}: ${disc.length} discoverable skills (${entries.length} total) across scenes: ${summary}${sourceClause}.\nPass \`query\` (keywords), \`scene\`, and/or \`source\` to search specific skills.`;
   return {
     text,
     discoverableCount: disc.length,
@@ -1140,6 +1316,7 @@ export function formatSkillFindResults(args: {
   readonly items: ReadonlyArray<CatalogEntry>;
   readonly limit?: number;
   readonly hasSceneFilter: boolean;
+  readonly hasSourceFilter?: boolean;
   readonly omittedManualCount?: number;
   readonly sceneName?: string;
 }): {
@@ -1152,16 +1329,18 @@ export function formatSkillFindResults(args: {
   const shown = args.items.slice(0, maxLimit);
   const fmt = (i: CatalogEntry): string => {
     const visTag = i.visibility !== "discoverable" ? ` [${i.visibility}]` : "";
+    const srcSlug = !args.hasSourceFilter ? resolveEntrySourceInfo(i).sourceSlug : null;
+    const srcTag = srcSlug ? ` [src:${srcSlug}]` : "";
     const sceneTag = !args.hasSceneFilter && i.scenes.length > 0 ? ` (${i.scenes.join(",")})` : "";
     const flatDesc = i.description.replace(/\s+/g, " ").trim();
     const shortDesc = flatDesc.length > 200 ? `${flatDesc.slice(0, 197)}...` : flatDesc;
-    return `- ${i.name}${visTag}${sceneTag}: ${shortDesc}`;
+    return `- ${i.name}${visTag}${srcTag}${sceneTag}: ${shortDesc}`;
   };
 
   const lines = shown.length === 0 ? ["No matching skills found in catalog."] : shown.map(fmt);
   if (args.items.length > maxLimit) {
     lines.push(
-      `... showing top ${maxLimit} of ${args.items.length} matches (narrow \`query\` or pass \`scene\`/\`visibility\`).`,
+      `... showing top ${maxLimit} of ${args.items.length} matches (narrow \`query\` or pass \`scene\`/\`source\`/\`visibility\`).`,
     );
   }
   if (args.omittedManualCount && args.omittedManualCount > 0 && args.sceneName) {
@@ -1199,4 +1378,29 @@ export function formatLoadedSkillBlock(args: {
       : "";
   const cleanPayload = `${extraFrontmatter}${bodyText.trim()}`.trim();
   return `<skill name="${args.name}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}\n\n${cleanPayload}\n</skill>`;
+}
+
+export function formatLoadedSourceBlock(args: {
+  readonly sourceSlug: string;
+  readonly sourceName: string;
+  readonly repoUrl?: string | null;
+  readonly bySourceDir?: string;
+  readonly members: ReadonlyArray<CatalogEntry>;
+}): string {
+  const sorted = [...args.members].sort((a, b) => a.name.localeCompare(b.name));
+  const pathAttr = args.bySourceDir ? ` path="${args.bySourceDir}"` : "";
+  const repoAttr = args.repoUrl ? ` repo="${args.repoUrl}"` : "";
+  const bullets = sorted.map((m) => {
+    const slug = normalizeSkillSlug(m.name) || m.name;
+    const desc = summarizeCatalogDescription(m.description, 150);
+    const sceneSuffix = m.scenes.length > 0 ? ` [${m.scenes.join(",")}]` : "";
+    return `- **${slug}**${sceneSuffix}: ${desc}`;
+  });
+  return [
+    `<skill-source name="${args.sourceSlug}" title="${args.sourceName.replace(/"/g, "'")}" skills="${sorted.length}"${pathAttr}${repoAttr}>`,
+    `Repository skill index for '${args.sourceName}' (${sorted.length} skill${sorted.length === 1 ? "" : "s"}). Call \`skill_load("<skill-name>")\` (or \`skill_load("${args.sourceSlug}/<skill-name>")\`) to load only the specific member skill(s) needed for this task:`,
+    "",
+    ...bullets,
+    "</skill-source>",
+  ].join("\n");
 }

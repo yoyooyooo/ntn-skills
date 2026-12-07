@@ -290,6 +290,12 @@ describe("ntn-skills stdio MCP server contracts", () => {
             method: "tools/call",
             params: { name: "skill_find", arguments: { scene: "ops", limit: 1 } },
           }),
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { source: "native" } },
+          }),
         ],
       });
 
@@ -318,6 +324,7 @@ describe("ntn-skills stdio MCP server contracts", () => {
       // Limit=1 caps shown entries and appends summary line
       const limitText = textOf(res[3]!);
       expect(limitText).toContain("showing top 1 of 2 matches");
+      expect(textOf(res[4]!)).toContain("npm-publish");
 
       // Scoped --scenes design restricts both empty overview and cross-scene queries
       const scopedRes = await exchangeStdio({

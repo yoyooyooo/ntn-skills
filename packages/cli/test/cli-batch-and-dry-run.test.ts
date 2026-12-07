@@ -334,6 +334,12 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
             .status,
         ).toBe(0);
         expect((await invokeCli(["source", "sync", "cli-suite-skills"], layer)).status).toBe(0);
+        const rFindBySrc = await invokeCli(["find", "--source", "cli-suite-skills"], layer);
+        expect(rFindBySrc.status).toBe(0);
+        expect(rFindBySrc.stdout).toContain("up-alpha [src:cli-suite-skills]");
+        const rInfoScoped = await invokeCli(["info", "cli-suite-skills/up-alpha"], layer);
+        expect(rInfoScoped.status).toBe(0);
+        expect(rInfoScoped.stdout).toContain("Source:         cli-suite-skills (cli-suite-skills)");
         expect((await invokeCli(["upstream", "check"], layer)).status).toBe(0);
 
         fakeUpstream.setRepo(

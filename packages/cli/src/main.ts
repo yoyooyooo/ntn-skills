@@ -34,12 +34,15 @@ import {
   listWorkdirsCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
+  matchesSourceFilter,
   migrateSkillsCommand,
+  normalizeSkillSlug,
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
   removeSkillCommand,
   resetOverlayCommand,
+  resolveEntrySourceInfo,
   runScheduledJobCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
@@ -418,6 +421,10 @@ const findCmd = Command.make(
   {
     query: Argument.String("query").pipe(Argument.optional),
     scene: Flag.String("scene").pipe(Flag.optional),
+    source: Flag.String("source").pipe(
+      Flag.withDescription("Filter by Origin Source name or slug (or 'native')"),
+      Flag.optional,
+    ),
     visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
       Flag.withDescription("Filter by Visibility tier (always | discoverable | manual)"),
       Flag.optional,
@@ -429,11 +436,13 @@ const findCmd = Command.make(
     Effect.gen(function* () {
       const q = Option.getOrUndefined(cfg.query);
       const sc = Option.getOrUndefined(cfg.scene);
+      const src = Option.getOrUndefined(cfg.source);
       const vis = Option.getOrUndefined(cfg.visibility);
       const lib = Option.getOrUndefined(cfg.library);
       const items = yield* findSkillsCommand({
         ...(q ? { query: q } : {}),
         ...(sc ? { scene: sc } : {}),
+        ...(src ? { source: src } : {}),
         ...(vis ? { visibility: vis } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
@@ -441,10 +450,11 @@ const findCmd = Command.make(
         items.length === 0
           ? "No matching skills in local catalog."
           : items
-              .map(
-                (e) =>
-                  `[${e.visibility}] ${e.name} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`,
-              )
+              .map((e) => {
+                const srcSlug = resolveEntrySourceInfo(e).sourceSlug;
+                const srcTag = srcSlug ? ` [src:${srcSlug}]` : "";
+                return `[${e.visibility}] ${e.name}${srcTag} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`;
+              })
               .join("\n");
       yield* printOut(cfg.json, items, lines);
     }),
@@ -501,16 +511,32 @@ const infoCmd = Command.make(
   (cfg) =>
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
+      const rawTarget = cfg.name.trim();
+      const slashIdx = rawTarget.indexOf("/");
+      const scopedSrc = slashIdx > 0 ? rawTarget.slice(0, slashIdx).trim() : undefined;
+      const skillPart = slashIdx > 0 ? rawTarget.slice(slashIdx + 1).trim() : rawTarget;
       const items = yield* findSkillsCommand({
-        query: cfg.name,
+        query: skillPart,
+        ...(scopedSrc ? { source: scopedSrc } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      const exact = items.find((i) => i.name.toLowerCase() === cfg.name.trim().toLowerCase());
+      const exact =
+        items.find(
+          (i) =>
+            i.name.toLowerCase() === skillPart.toLowerCase() &&
+            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
+        ) ??
+        items.find(
+          (i) =>
+            normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
+            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
+        );
       if (!exact) {
         yield* Console.error(`Skill '${cfg.name}' not found in local catalog.`);
         process.exitCode = 1;
         return;
       }
+      const srcInfo = resolveEntrySourceInfo(exact);
       const text = [
         `Name:           ${exact.name}`,
         `Skill ID:       ${exact.skillId}`,
@@ -519,6 +545,9 @@ const infoCmd = Command.make(
         `Visibility:     ${exact.visibility}`,
         `Profiles:       ${exact.profiles.join(", ") || "(default)"}`,
         `Scenes:         ${exact.scenes.join(", ") || "-"}`,
+        ...(srcInfo.sourceSlug
+          ? [`Source:         ${srcInfo.sourceName ?? srcInfo.sourceSlug} (${srcInfo.sourceSlug})`]
+          : []),
         `Origin:         ${exact.originRepoUrl ? `${exact.originRepoUrl} @ ${exact.originPinnedCommit ?? exact.originRef} (${exact.sourcePath || "."})` : "native"}`,
         `Custom Main:    ${exact.customMain}`,
         `Custom Desc:    ${Boolean(exact.customDescription)}`,

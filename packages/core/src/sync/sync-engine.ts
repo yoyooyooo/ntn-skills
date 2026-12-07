@@ -39,11 +39,15 @@ import {
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
+  hydrateCatalogEntrySource,
   isValidSkillSlug,
+  matchesSourceFilter,
   normalizeOverlayFiles,
   normalizeSkillSlug,
+  normalizeSourceSlug,
   normalizeUuid,
   parseSkillFrontmatter,
+  resolveEntrySourceInfo,
   resolveExportSelection,
   sha256Hex,
   synthesizeSkillCatalogPackage,
@@ -1779,6 +1783,112 @@ async function reconcileByNameDirectory(args: {
   }
 }
 
+async function upsertBySourceSymlink(
+  bySourceRoot: string,
+  sourceSlug: string | null | undefined,
+  skillName: string,
+  targetDir: string,
+): Promise<void> {
+  const cleanSource = sourceSlug ? normalizeSkillSlug(sourceSlug) : "";
+  if (
+    !cleanSource ||
+    cleanSource === "." ||
+    cleanSource === ".." ||
+    cleanSource.startsWith(".") ||
+    nodePath.basename(cleanSource) !== cleanSource
+  ) {
+    return;
+  }
+  await upsertByNameSymlink(nodePath.join(bySourceRoot, cleanSource), skillName, targetDir);
+}
+
+async function reconcileBySourceDirectory(args: {
+  readonly bySourceRoot: string;
+  readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly libraries: Readonly<Record<string, LibrarySnapshotState>>;
+  readonly defaultLibraryId: string;
+}): Promise<void> {
+  await fsp.mkdir(args.bySourceRoot, { recursive: true });
+  const ordered = [...args.entries].sort((a, b) => {
+    const aDef = a.libraryId === args.defaultLibraryId ? 0 : 1;
+    const bDef = b.libraryId === args.defaultLibraryId ? 0 : 1;
+    if (aDef !== bDef) return aDef - bDef;
+    const libCmp = a.libraryId.localeCompare(b.libraryId);
+    if (libCmp !== 0) return libCmp;
+    return a.name.localeCompare(b.name);
+  });
+
+  const desiredBySource = new Map<string, Map<string, string>>();
+  for (const e of ordered) {
+    if (!e.enabled || !e.materializedPath) continue;
+    const libSources = args.libraries[e.libraryId]?.sources;
+    const srcSlug = resolveEntrySourceInfo(e, libSources).sourceSlug;
+    const cleanSource = srcSlug ? normalizeSkillSlug(srcSlug) : "";
+    const cleanSkill = normalizeSkillSlug(e.name) || e.name.trim();
+    if (
+      !cleanSource ||
+      cleanSource.startsWith(".") ||
+      nodePath.basename(cleanSource) !== cleanSource ||
+      !cleanSkill ||
+      cleanSkill.startsWith(".") ||
+      nodePath.basename(cleanSkill) !== cleanSkill
+    ) {
+      continue;
+    }
+    let bucket = desiredBySource.get(cleanSource);
+    if (!bucket) {
+      bucket = new Map<string, string>();
+      desiredBySource.set(cleanSource, bucket);
+    }
+    if (bucket.has(cleanSkill)) continue;
+    const st = await fsp.stat(e.materializedPath).catch(() => null);
+    if (!st?.isDirectory()) continue;
+    bucket.set(cleanSkill, nodePath.resolve(e.materializedPath));
+  }
+
+  for (const [sourceSlug, bucket] of desiredBySource) {
+    const sourceDir = nodePath.join(args.bySourceRoot, sourceSlug);
+    await fsp.mkdir(sourceDir, { recursive: true });
+    for (const [skillSlug, targetDir] of bucket) {
+      await upsertByNameSymlink(sourceDir, skillSlug, targetDir);
+    }
+    const existingSkills = await fsp.readdir(sourceDir).catch(() => [] as string[]);
+    for (const childName of existingSkills) {
+      const fullChild = nodePath.join(sourceDir, childName);
+      const lst = await fsp.lstat(fullChild).catch(() => null);
+      if (!lst) continue;
+      if (childName.startsWith(".ntn-byname-")) {
+        if (lst.isSymbolicLink()) await fsp.unlink(fullChild).catch(() => undefined);
+        else await removeInternalCachePath(fullChild);
+        continue;
+      }
+      const wantTarget = bucket.get(childName);
+      if (wantTarget && lst.isSymbolicLink()) {
+        const raw = await fsp.readlink(fullChild).catch(() => "");
+        const resolved = raw ? nodePath.resolve(nodePath.dirname(fullChild), raw) : "";
+        const targetOk =
+          resolved === wantTarget &&
+          Boolean((await fsp.stat(fullChild).catch(() => null))?.isDirectory());
+        if (targetOk) continue;
+      }
+      if (lst.isSymbolicLink()) await fsp.unlink(fullChild);
+      else await removeInternalCachePath(fullChild);
+    }
+  }
+
+  const existingSources = await fsp.readdir(args.bySourceRoot).catch(() => [] as string[]);
+  for (const dirName of existingSources) {
+    const fullSourceDir = nodePath.join(args.bySourceRoot, dirName);
+    const lst = await fsp.lstat(fullSourceDir).catch(() => null);
+    if (!lst) continue;
+    const bucket = desiredBySource.get(dirName);
+    if (!bucket || bucket.size === 0 || lst.isSymbolicLink() || !lst.isDirectory()) {
+      if (lst.isSymbolicLink()) await fsp.unlink(fullSourceDir);
+      else await removeInternalCachePath(fullSourceDir);
+    }
+  }
+}
+
 export function syncCommand(
   options: SyncOptions = {},
 ): Effect.Effect<
@@ -2529,6 +2639,8 @@ export function syncCommand(
             scenes: [...sk.scenes],
             requiresIds: [...sk.requiresIds],
             originSourceId: src?.id ?? null,
+            originSourceName: src?.name ?? null,
+            originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
             originRepoUrl: src?.repoUrl ?? null,
             originRef: src?.ref ?? null,
             originPinnedCommit: src
@@ -2617,6 +2729,7 @@ export function syncCommand(
             discoverableEntries,
             allEntriesById: exportEntryMapById,
             byNameRoot: store.paths.byNameRoot,
+            bySourceRoot: store.paths.bySourceRoot,
             cliCommand,
           });
           const routerSkillId = `_router-${routerName}`;
@@ -2640,6 +2753,8 @@ export function syncCommand(
             scenes: [],
             requiresIds: [],
             originSourceId: null,
+            originSourceName: null,
+            originSourceSlug: null,
             originRepoUrl: null,
             originRef: null,
             originPinnedCommit: null,
@@ -2695,6 +2810,8 @@ export function syncCommand(
             .filter((n): n is string => Boolean(n)),
           effectiveRev: e.effectiveRev,
           materializedPath: e.materializedPath,
+          originSourceName: e.originSourceName ?? null,
+          originSourceSlug: e.originSourceSlug ?? null,
           originRepoUrl: e.originRepoUrl,
           originCommit: e.originPinnedCommit,
           sourcePath: e.sourcePath,
@@ -2736,6 +2853,20 @@ export function syncCommand(
             new StoreError({
               path: store.paths.byNameRoot,
               message: `Failed reconciling by-name links: ${String(err)}`,
+            }),
+        });
+        yield* Effect.tryPromise({
+          try: () =>
+            reconcileBySourceDirectory({
+              bySourceRoot: store.paths.bySourceRoot,
+              entries: nextCatalog.entries,
+              libraries: nextCatalog.libraries,
+              defaultLibraryId: normalizeUuid(config.default_library),
+            }),
+          catch: (err) =>
+            new StoreError({
+              path: store.paths.bySourceRoot,
+              message: `Failed reconciling by-source links: ${String(err)}`,
             }),
         });
       }
@@ -2958,6 +3089,9 @@ function scoreCatalogEntryForQuery(
   const nameSlug = normalizeSkillSlug(e.name);
   const descLower = e.description.toLowerCase();
   const scenesLower = e.scenes.map((s) => s.toLowerCase());
+  const srcInfo = resolveEntrySourceInfo(e);
+  const srcNameLower = (srcInfo.sourceName ?? "").toLowerCase();
+  const srcSlug = srcInfo.sourceSlug ?? "";
 
   let score = 0;
   let fullHit = false;
@@ -2966,6 +3100,19 @@ function scoreCatalogEntryForQuery(
     fullHit = true;
   } else if (nameLower.includes(q) || (qSlug.length >= 3 && nameSlug.includes(qSlug))) {
     score += 350;
+    fullHit = true;
+  }
+  if (
+    (srcSlug && (srcSlug === q || (qSlug.length > 0 && srcSlug === qSlug))) ||
+    (srcNameLower && srcNameLower === q)
+  ) {
+    score += 240;
+    fullHit = true;
+  } else if (
+    (srcSlug && (srcSlug.includes(q) || (qSlug.length >= 3 && srcSlug.includes(qSlug)))) ||
+    srcNameLower?.includes(q)
+  ) {
+    score += 180;
     fullHit = true;
   }
   if (scenesLower.some((s) => s === q || s.includes(q))) {
@@ -2992,6 +3139,13 @@ function scoreCatalogEntryForQuery(
       nameHitCount++;
       hit = true;
     }
+    if (
+      (srcSlug && (srcSlug.includes(tok) || (tokSlug.length >= 2 && srcSlug.includes(tokSlug)))) ||
+      srcNameLower?.includes(tok)
+    ) {
+      score += 30;
+      hit = true;
+    }
     if (scenesLower.some((s) => s.includes(tok))) {
       score += 25;
       hit = true;
@@ -3012,6 +3166,7 @@ function scoreCatalogEntryForQuery(
 export function findSkillsCommand(args: {
   readonly query?: string;
   readonly scene?: string;
+  readonly source?: string;
   readonly visibility?: SkillVisibility;
   readonly libraryId?: string;
 }): Effect.Effect<ReadonlyArray<CatalogEntry>, ConfigError | StoreError, StorePort> {
@@ -3022,15 +3177,20 @@ export function findSkillsCommand(args: {
       args.libraryId ?? process.env.NTN_SKILLS_LIBRARY ?? config.default_library,
     );
     const catalog = yield* store.readCatalog();
+    const libSources = catalog.libraries[targetLib]?.sources;
     const q = (args.query ?? "").trim().toLowerCase();
     const scene = args.scene?.trim();
+    const source = args.source?.trim();
 
-    const candidates = catalog.entries.filter((e) => {
-      if (e.libraryId !== targetLib) return false;
-      if (scene && !e.scenes.includes(scene)) return false;
-      if (args.visibility && e.visibility !== args.visibility) return false;
-      return true;
-    });
+    const candidates = catalog.entries
+      .filter((e) => e.libraryId === targetLib)
+      .map((e) => hydrateCatalogEntrySource(e, libSources))
+      .filter((e) => {
+        if (scene && !e.scenes.includes(scene)) return false;
+        if (source && !matchesSourceFilter(e, source, libSources)) return false;
+        if (args.visibility && e.visibility !== args.visibility) return false;
+        return true;
+      });
 
     if (!q) {
       return candidates.sort((a, b) => a.name.localeCompare(b.name));
@@ -3084,27 +3244,34 @@ export function loadSkillCommand(args: {
 
     const findEntryByNameOrSlug = (
       entries: ReadonlyArray<CatalogEntry>,
+      sourcesRecord?: Readonly<Record<string, SourceRecord>>,
     ): CatalogEntry | undefined => {
-      const targetLower = args.name.trim().toLowerCase();
-      const exact = entries.find(
-        (e) => e.libraryId === libraryId && e.name.toLowerCase() === targetLower,
-      );
+      const rawTarget = args.name.trim();
+      const slashIdx = rawTarget.indexOf("/");
+      const scopedSource = slashIdx > 0 ? rawTarget.slice(0, slashIdx).trim() : "";
+      const targetName = slashIdx > 0 ? rawTarget.slice(slashIdx + 1).trim() : rawTarget;
+      if (!targetName) return undefined;
+      const targetLower = targetName.toLowerCase();
+      const libEntries = entries
+        .filter((e) => e.libraryId === libraryId)
+        .map((e) => hydrateCatalogEntrySource(e, sourcesRecord))
+        .filter((e) => !scopedSource || matchesSourceFilter(e, scopedSource, sourcesRecord));
+
+      const exact = libEntries.find((e) => e.name.toLowerCase() === targetLower);
       if (exact) return exact;
-      const targetSlug = normalizeSkillSlug(args.name);
+      const targetSlug = normalizeSkillSlug(targetName);
       if (!targetSlug) return undefined;
-      return entries.find(
-        (e) => e.libraryId === libraryId && normalizeSkillSlug(e.name) === targetSlug,
-      );
+      return libEntries.find((e) => normalizeSkillSlug(e.name) === targetSlug);
     };
 
     let catalog = yield* store.readCatalog();
-    let entry = findEntryByNameOrSlug(catalog.entries);
+    let entry = findEntryByNameOrSlug(catalog.entries, catalog.libraries[libraryId]?.sources);
 
     // Newly created skill fallback: run incremental sync once if missing from local catalog
     if (!entry && !args.refresh) {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
       catalog = yield* store.readCatalog();
-      entry = findEntryByNameOrSlug(catalog.entries);
+      entry = findEntryByNameOrSlug(catalog.entries, catalog.libraries[libraryId]?.sources);
     }
 
     if (!entry) {
@@ -3168,9 +3335,26 @@ export function loadSkillCommand(args: {
       yield* Effect.tryPromise(async () => {
         if (entry!.enabled) {
           await upsertByNameSymlink(store.paths.byNameRoot, entry!.name, storeDir);
+          await upsertBySourceSymlink(
+            store.paths.bySourceRoot,
+            resolveEntrySourceInfo(entry!, sourcesById).sourceSlug,
+            entry!.name,
+            storeDir,
+          );
         }
-        for (const [reqName, reqDir] of Object.entries(reqPaths)) {
-          await upsertByNameSymlink(store.paths.byNameRoot, reqName, reqDir);
+        for (const cid of closureIds) {
+          if (cid === entry!.skillId) continue;
+          const reqCe = entryById.get(cid);
+          const reqDir = reqCe ? reqPaths[reqCe.name] : undefined;
+          if (reqCe && reqDir) {
+            await upsertByNameSymlink(store.paths.byNameRoot, reqCe.name, reqDir);
+            await upsertBySourceSymlink(
+              store.paths.bySourceRoot,
+              resolveEntrySourceInfo(reqCe, sourcesById).sourceSlug,
+              reqCe.name,
+              reqDir,
+            );
+          }
         }
       }).pipe(
         Effect.mapError(
@@ -3297,6 +3481,13 @@ export function loadSkillCommand(args: {
             const matDir = matDirs.get(cid);
             if (sk?.enabled && matDir) {
               await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
+              const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+              await upsertBySourceSymlink(
+                store.paths.bySourceRoot,
+                src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+                sk.name,
+                matDir,
+              );
             }
           }
         }).pipe(
@@ -3479,9 +3670,15 @@ function materializeSkillOutsideCatalog(args: {
         });
 
         if (sk.enabled) {
-          yield* Effect.tryPromise(() =>
-            upsertByNameSymlink(store.paths.byNameRoot, sk.name, mat.storeDir),
-          ).pipe(Effect.catch(() => Effect.void));
+          yield* Effect.tryPromise(async () => {
+            await upsertByNameSymlink(store.paths.byNameRoot, sk.name, mat.storeDir);
+            await upsertBySourceSymlink(
+              store.paths.bySourceRoot,
+              src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+              sk.name,
+              mat.storeDir,
+            );
+          }).pipe(Effect.catch(() => Effect.void));
         }
 
         return {
@@ -3495,6 +3692,8 @@ function materializeSkillOutsideCatalog(args: {
           scenes: [...sk.scenes],
           requiresIds: [...sk.requiresIds],
           originSourceId: src?.id ?? null,
+          originSourceName: src?.name ?? null,
+          originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
           originRepoUrl: src?.repoUrl ?? null,
           originRef: src?.ref ?? null,
           originPinnedCommit: commitSha,
@@ -3787,6 +3986,8 @@ export function exportCommand(
         scenes: [...sk.scenes],
         requiresIds: [...sk.requiresIds],
         originSourceId: src?.id ?? null,
+        originSourceName: src?.name ?? null,
+        originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
         originRepoUrl: src?.repoUrl ?? null,
         originRef: src?.ref ?? null,
         originPinnedCommit: commitId,
@@ -3825,9 +4026,19 @@ export function exportCommand(
             cached.effectiveRev,
           );
           if (verified) {
-            yield* Effect.tryPromise(() =>
-              upsertByNameSymlink(store.paths.byNameRoot, cached.name, cached.materializedPath!),
-            ).pipe(Effect.catch(() => Effect.void));
+            yield* Effect.tryPromise(async () => {
+              await upsertByNameSymlink(
+                store.paths.byNameRoot,
+                cached.name,
+                cached.materializedPath!,
+              );
+              await upsertBySourceSymlink(
+                store.paths.bySourceRoot,
+                resolveEntrySourceInfo(cached, sourcesById).sourceSlug,
+                cached.name,
+                cached.materializedPath!,
+              );
+            }).pipe(Effect.catch(() => Effect.void));
             return cached;
           }
         }
@@ -3908,6 +4119,7 @@ export function exportCommand(
           discoverableEntries,
           allEntriesById: entryCacheById,
           byNameRoot: store.paths.byNameRoot,
+          bySourceRoot: store.paths.bySourceRoot,
           cliCommand,
         });
         const routerSkillId = `_router-${routerName}`;
