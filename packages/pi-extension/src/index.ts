@@ -38,7 +38,7 @@ const AUTOCOMPLETE_DOLLAR_RE =
   /(?:^|[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\$([a-z0-9._/*-]*)$/iu;
 
 const EXTRACT_DOLLAR_TOKEN_RE =
-  /(?:^|(?<=[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]))\$(?![0-9]+(?:[kmbt]|yr|mo|wk|hr|ms|s)(?=$|[^a-z0-9-]))((?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*(?:\/(?:\*|[a-z0-9]+(?:-[a-z0-9]+)*)?)?)(?=$|[\s.,;:!?)\]}>"'’”，。、；：！？）】》」』〉\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
+  /(?:^|(?<=[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]))\$(?![0-9]+(?:[kmbt]|yr|mo|wk|hr|ms|s)(?=$|[^a-z0-9/-]))((?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*(?:\/(?:\*|[a-z0-9]+(?:-[a-z0-9]+)*)?)?)(?=$|[\s.,;:!?)\]}>"'’”，。、；：！？）】》」』〉\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
 
 export class EscapeCancelledError extends Error {
   readonly _tag = "EscapeCancelledError";
@@ -162,16 +162,29 @@ export function createPrefetchCoordinator(runner: PrefetchRunner) {
     rec.promise.then(
       (res) => {
         rec.settled = true;
-        inFlight.delete(key);
+        if (inFlight.get(key) === rec) {
+          inFlight.delete(key);
+        }
+        if (rec.ac.signal.aborted) return;
+        const cacheKey =
+          normalizeUuid(res.entry.libraryId) === normalizeUuid(e.libraryId) &&
+          normalizeUuid(res.entry.skillId) === normalizeUuid(e.skillId)
+            ? makeInFlightKey(res.entry.libraryId, res.entry.skillId, res.entry.effectiveRev)
+            : key;
         if (settledCache.size >= PREFETCH_SETTLED_MAX) {
           const oldest = settledCache.keys().next().value;
           if (oldest !== undefined) settledCache.delete(oldest);
         }
-        settledCache.set(key, { result: res, expiresAt: Date.now() + PREFETCH_SETTLED_TTL_MS });
+        settledCache.set(cacheKey, {
+          result: res,
+          expiresAt: Date.now() + PREFETCH_SETTLED_TTL_MS,
+        });
       },
       () => {
         rec.settled = true;
-        inFlight.delete(key);
+        if (inFlight.get(key) === rec) {
+          inFlight.delete(key);
+        }
       },
     );
     inFlight.set(key, rec);

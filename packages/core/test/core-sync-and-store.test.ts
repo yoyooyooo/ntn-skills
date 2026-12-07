@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
+import * as nodeZlib from "node:zlib";
 import { Effect, Layer } from "effect";
 import {
   type ConfigError,
@@ -2234,24 +2235,34 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
 
         const unzipDir = nodePath.join(tmpRoot, "unzipped");
         await fsp.mkdir(unzipDir, { recursive: true });
-        const pyExtract = spawnSync(
-          "python3",
-          [
-            "-c",
-            `import os, sys, zipfile
-with zipfile.ZipFile(sys.argv[1], "r") as zf:
-    for info in zf.infolist():
-        out = zf.extract(info, sys.argv[2])
-        mode = (info.external_attr >> 16) & 0o777
-        if mode:
-            os.chmod(out, mode)
-`,
-            zipPath,
-            unzipDir,
-          ],
-          { encoding: "utf8" },
-        );
-        expect(pyExtract.status).toBe(0);
+        const rawZip = await fsp.readFile(zipPath);
+        const eocdOffset = rawZip.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+        expect(eocdOffset).toBeGreaterThan(0);
+        const totalEntries = rawZip.readUInt16LE(eocdOffset + 10);
+        let cdPtr = rawZip.readUInt32LE(eocdOffset + 16);
+        for (let i = 0; i < totalEntries; i++) {
+          expect(rawZip.readUInt32LE(cdPtr)).toBe(0x02014b50);
+          const method = rawZip.readUInt16LE(cdPtr + 10);
+          const compSize = rawZip.readUInt32LE(cdPtr + 20);
+          const nameLen = rawZip.readUInt16LE(cdPtr + 28);
+          const extraLen = rawZip.readUInt16LE(cdPtr + 30);
+          const commentLen = rawZip.readUInt16LE(cdPtr + 32);
+          const extAttr = rawZip.readUInt32LE(cdPtr + 38);
+          const localHdrOff = rawZip.readUInt32LE(cdPtr + 42);
+          const entryName = rawZip.subarray(cdPtr + 46, cdPtr + 46 + nameLen).toString("utf8");
+          const localNameLen = rawZip.readUInt16LE(localHdrOff + 26);
+          const localExtraLen = rawZip.readUInt16LE(localHdrOff + 28);
+          const dataStart = localHdrOff + 30 + localNameLen + localExtraLen;
+          const compSlice = rawZip.subarray(dataStart, dataStart + compSize);
+          const fileBytes =
+            method === 8 ? nodeZlib.inflateRawSync(compSlice) : Buffer.from(compSlice);
+          const outFile = nodePath.join(unzipDir, entryName);
+          await fsp.mkdir(nodePath.dirname(outFile), { recursive: true });
+          await fsp.writeFile(outFile, fileBytes);
+          const unixMode = (extAttr >>> 16) & 0o777;
+          if (unixMode) await fsp.chmod(outFile, unixMode);
+          cdPtr += 46 + nameLen + extraLen + commentLen;
+        }
 
         const extractedMd = await fsp.readFile(
           nodePath.join(unzipDir, "share-target", "SKILL.md"),
