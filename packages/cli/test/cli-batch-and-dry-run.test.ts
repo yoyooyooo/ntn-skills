@@ -250,14 +250,21 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         const rInfoOk = await invokeCli(["info", "native-one"], layer);
         expect(rInfoOk.status).toBe(0);
         expect(rInfoOk.stdout).toContain("Custom Desc:    true");
+        expect(rInfoOk.stdout).toContain("By-Name Path:");
         expect(rInfoOk.stdout).not.toContain("Kind:");
 
         const rInfoMiss = await invokeCli(["info", "no-such-skill"], layer);
         expect(rInfoMiss.status).toBe(1);
 
+        // info --path auto-materializes an unmaterialized manual skill and prints single-line store path
+        const rInfoPath = await invokeCli(["info", "native-two", "--path"], layer);
+        expect(rInfoPath.status).toBe(0);
+        expect(rInfoPath.stdout.trim()).toContain("store");
+
         const rLoadPath = await invokeCli(["load", "native-two", "--path-only"], layer);
         expect(rLoadPath.status).toBe(0);
         expect(rLoadPath.stdout.trim()).toContain("store");
+        expect(rInfoPath.stdout.trim()).toBe(rLoadPath.stdout.trim());
 
         const rLoadFull = await invokeCli(["load", "native-two"], layer);
         expect(rLoadFull.status).toBe(0);
@@ -340,6 +347,35 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         const rInfoScoped = await invokeCli(["info", "cli-suite-skills/up-alpha"], layer);
         expect(rInfoScoped.status).toBe(0);
         expect(rInfoScoped.stdout).toContain("Source:         cli-suite-skills (cli-suite-skills)");
+        expect(rInfoScoped.stdout).toContain("By-Name Path:");
+        expect(rInfoScoped.stdout).toContain("By-Source Path:");
+        const rInfoScopedJson = await invokeCli(
+          ["info", "cli-suite-skills/up-alpha", "--json"],
+          layer,
+        );
+        expect(rInfoScopedJson.status).toBe(0);
+        const parsedScopedInfo = JSON.parse(rInfoScopedJson.stdout);
+        expect(parsedScopedInfo.byNamePath).toContain(nodePath.join("by-name", "up-alpha"));
+        expect(parsedScopedInfo.bySourcePath).toContain(
+          nodePath.join("by-source", "cli-suite-skills", "up-alpha"),
+        );
+
+        // pack: single-skill .zip, directory output .tar.gz (--path-only), and --json metadata
+        const packOutDir = nodePath.join(tmp, "packed-out");
+        await fsp.mkdir(packOutDir, { recursive: true });
+        const zipOutPath = nodePath.join(packOutDir, "native-one.zip");
+        const rPackZip = await invokeCli(["pack", "native-one", "-o", zipOutPath], layer);
+        expect(rPackZip.status).toBe(0);
+        expect(rPackZip.stdout).toContain("Packed 'native-one'");
+        expect((await fsp.stat(zipOutPath)).size).toBeGreaterThan(60);
+
+        const rPackTgzPath = await invokeCli(
+          ["pack", "cli-suite-skills/up-alpha", "-o", packOutDir, "--format", "tgz", "--path-only"],
+          layer,
+        );
+        expect(rPackTgzPath.status).toBe(0);
+        expect(rPackTgzPath.stdout.trim()).toBe(nodePath.join(packOutDir, "up-alpha.tar.gz"));
+        expect((await fsp.stat(rPackTgzPath.stdout.trim())).size).toBeGreaterThan(60);
         expect((await invokeCli(["upstream", "check"], layer)).status).toBe(0);
 
         fakeUpstream.setRepo(

@@ -45,6 +45,7 @@ import {
   markdownToBlocks,
   migrateSkillsCommand,
   moveToSystemTrash,
+  packSkillCommand,
   parseSkillFrontmatter,
   publishExportTarget,
   pushOverwriteDirectoryCommand,
@@ -2167,6 +2168,138 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           .lstat(nodePath.join(bySourcePstack, "architect"))
           .catch(() => null);
         expect(afterDisable).toBeNull();
+      });
+    },
+  );
+
+  test.concurrent(
+    "40. packSkillCommand builds clean shareable .zip and .tar.gz archives (top-level <slug>/, baked Local Patch, portable/stripped Requires, 0755 scripts, PAX long paths)",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, exportDir, runWithFake } = __sb;
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        const depDir = nodePath.join(tmpRoot, "dep-helper");
+        await fsp.mkdir(depDir, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(depDir, "SKILL.md"),
+          '---\nname: "dep-helper"\ndescription: "Shared helper skill"\n---\n# Dep Helper\n',
+          "utf8",
+        );
+        await runWithFake(createNewSkillCommand({ dir: depDir, visibility: "discoverable" }));
+
+        const mainDir = nodePath.join(tmpRoot, "share-target");
+        const deepRelDir =
+          "references/very-deeply-nested-architecture-documentation-folder-exceeding-ustar-100-byte-header-limit";
+        await fsp.mkdir(nodePath.join(mainDir, "scripts"), { recursive: true });
+        await fsp.mkdir(nodePath.join(mainDir, deepRelDir), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(mainDir, "SKILL.md"),
+          '---\nname: "share-target"\ndescription: "Shareable skill"\n---\n# Share Target\nUse OldEndpoint.\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(mainDir, "scripts", "run.sh"),
+          "#!/usr/bin/env bash\necho ok\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(mainDir, deepRelDir, "guide.md"),
+          "# Deep Guide\n",
+          "utf8",
+        );
+
+        await runWithFake(createNewSkillCommand({ dir: mainDir, visibility: "manual" }));
+        await runWithFake(
+          setSkillMetaCommand({
+            name: "share-target",
+            requireNames: ["dep-helper"],
+            localPatch: '@replace "OldEndpoint" => "NewEndpoint"',
+          }),
+        );
+
+        // 1) Standalone .zip auto-materializes manual skill, bakes Local Patch, strips local Requires machine paths, and preserves 0755/0644 modes
+        const zipPath = nodePath.join(tmpRoot, "out", "share-target.zip");
+        const zipRes = await runWithFake(
+          packSkillCommand({ name: "share-target", outPath: zipPath }),
+        );
+        expect(zipRes.format).toBe("zip");
+        expect(zipRes.bundledSkills).toEqual(["share-target"]);
+        expect(zipRes.fileCount).toBe(3);
+
+        const unzipDir = nodePath.join(tmpRoot, "unzipped");
+        await fsp.mkdir(unzipDir, { recursive: true });
+        const pyExtract = spawnSync(
+          "python3",
+          [
+            "-c",
+            `import os, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "r") as zf:
+    for info in zf.infolist():
+        out = zf.extract(info, sys.argv[2])
+        mode = (info.external_attr >> 16) & 0o777
+        if mode:
+            os.chmod(out, mode)
+`,
+            zipPath,
+            unzipDir,
+          ],
+          { encoding: "utf8" },
+        );
+        expect(pyExtract.status).toBe(0);
+
+        const extractedMd = await fsp.readFile(
+          nodePath.join(unzipDir, "share-target", "SKILL.md"),
+          "utf8",
+        );
+        expect(extractedMd).toContain("Use NewEndpoint.");
+        expect(extractedMd).not.toContain(tmpRoot);
+        expect(extractedMd).not.toContain("Requires:");
+        const mdMode =
+          (await fsp.stat(nodePath.join(unzipDir, "share-target", "SKILL.md"))).mode & 0o777;
+        const shMode =
+          (await fsp.stat(nodePath.join(unzipDir, "share-target", "scripts", "run.sh"))).mode &
+          0o777;
+        expect(mdMode & 0o200).toBeGreaterThan(0); // writable (not read-only 0444!)
+        expect(shMode & 0o111).toBeGreaterThan(0); // executable 0755 preserved!
+
+        // 2) .tar.gz with includeRequires=true bundles sibling dependency & handles >100-byte PAX paths
+        const tgzPath = nodePath.join(tmpRoot, "out", "bundle.tar.gz");
+        const tgzRes = await runWithFake(
+          packSkillCommand({
+            name: "share-target",
+            outPath: tgzPath,
+            includeRequires: true,
+          }),
+        );
+        expect(tgzRes.format).toBe("tar.gz");
+        expect(tgzRes.bundledSkills).toEqual(["share-target", "dep-helper"]);
+
+        const untarDir = nodePath.join(tmpRoot, "untarred");
+        await fsp.mkdir(untarDir, { recursive: true });
+        const tarExtract = spawnSync("tar", ["-xzf", tgzPath, "-C", untarDir], {
+          encoding: "utf8",
+        });
+        expect(tarExtract.status).toBe(0);
+
+        const bundledMd = await fsp.readFile(
+          nodePath.join(untarDir, "share-target", "SKILL.md"),
+          "utf8",
+        );
+        expect(bundledMd).toContain("Requires: dep-helper=../dep-helper");
+        expect(bundledMd).not.toContain(tmpRoot);
+        const deepGuide = await fsp.readFile(
+          nodePath.join(untarDir, "share-target", deepRelDir, "guide.md"),
+          "utf8",
+        );
+        expect(deepGuide).toContain("# Deep Guide");
+        const depMd = await fsp.readFile(nodePath.join(untarDir, "dep-helper", "SKILL.md"), "utf8");
+        expect(depMd).toContain("# Dep Helper");
       });
     },
   );

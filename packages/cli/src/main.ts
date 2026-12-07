@@ -5,6 +5,7 @@ import {
   ConflictError,
   type ExportMode,
   type NotionPort,
+  type PackArchiveFormat,
   type ScheduleExportTarget,
   type ScheduledJobKind,
   type SkillVisibility,
@@ -37,12 +38,14 @@ import {
   matchesSourceFilter,
   migrateSkillsCommand,
   normalizeSkillSlug,
+  packSkillCommand,
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
   removeSkillCommand,
   resetOverlayCommand,
   resolveEntrySourceInfo,
+  resolveSkillLocalPaths,
   runScheduledJobCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
@@ -505,12 +508,25 @@ const infoCmd = Command.make(
   "info",
   {
     name: Argument.String("name"),
+    path: Flag.Boolean("path").pipe(
+      Flag.withDescription(
+        "Print only the real local directory path (auto-materializes manual skills on demand)",
+      ),
+      Flag.withDefault(false),
+    ),
+    materialize: Flag.Boolean("materialize").pipe(
+      Flag.withDescription(
+        "Materialize on demand before inspecting if not yet present in local store",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
+      const store = yield* StorePort;
       const rawTarget = cfg.name.trim();
       const slashIdx = rawTarget.indexOf("/");
       const scopedSrc = slashIdx > 0 ? rawTarget.slice(0, slashIdx).trim() : undefined;
@@ -520,7 +536,7 @@ const infoCmd = Command.make(
         ...(scopedSrc ? { source: scopedSrc } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      const exact =
+      let exact =
         items.find(
           (i) =>
             i.name.toLowerCase() === skillPart.toLowerCase() &&
@@ -531,9 +547,21 @@ const infoCmd = Command.make(
             normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
             (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
         );
+      if ((!exact || !exact.materializedPath) && (cfg.path || cfg.materialize)) {
+        const loaded = yield* loadSkillCommand({
+          name: cfg.name,
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        exact = loaded.entry;
+      }
       if (!exact) {
         yield* Console.error(`Skill '${cfg.name}' not found in local catalog.`);
         process.exitCode = 1;
+        return;
+      }
+      const localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
+      if (cfg.path && !cfg.json) {
+        yield* Console.log(localPaths.storePath ?? "");
         return;
       }
       const srcInfo = resolveEntrySourceInfo(exact);
@@ -553,7 +581,9 @@ const infoCmd = Command.make(
         `Custom Desc:    ${Boolean(exact.customDescription)}`,
         `Local Patch:    ${exact.localPatch?.trim() ? `active (${exact.localPatch.trim().split("\n").length} line(s))` : "none"}`,
         `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
-        `Store Path:     ${exact.materializedPath ?? "(not materialized yet)"}`,
+        `Store Path:     ${localPaths.storePath ?? "(not materialized yet — pass --materialize or --path)"}`,
+        ...(localPaths.byNamePath ? [`By-Name Path:   ${localPaths.byNamePath}`] : []),
+        ...(localPaths.bySourcePath ? [`By-Source Path: ${localPaths.bySourcePath}`] : []),
         ...(() => {
           const allWarns = [...exact.warnings];
           for (const iss of validateLocalPatchSyntax(exact.localPatch)) {
@@ -563,11 +593,89 @@ const infoCmd = Command.make(
           return allWarns.length > 0 ? [`Warnings:       ${allWarns.join("; ")}`] : [];
         })(),
       ].join("\n");
-      yield* printOut(cfg.json, exact, text);
+      yield* printOut(
+        cfg.json,
+        {
+          ...exact,
+          storePath: localPaths.storePath,
+          byNamePath: localPaths.byNamePath,
+          bySourcePath: localPaths.bySourcePath,
+        },
+        text,
+      );
     }),
 ).pipe(
   Command.withDescription(
-    "Inspect skill provenance, effectiveRev, overlays, and local immutable store path",
+    "Inspect skill provenance, effectiveRev, overlays, and local store/symlink paths (supports --path)",
+  ),
+);
+
+// 5a. pack
+const packCmd = Command.make(
+  "pack",
+  {
+    name: Argument.String("name"),
+    out: Flag.String("out").pipe(
+      Flag.withAlias("o"),
+      Flag.withDescription(
+        "Destination archive file or directory (defaults to ./<skill-slug>.zip or .tar.gz)",
+      ),
+      Flag.optional,
+    ),
+    format: Flag.Literals("format", ["zip", "tar.gz", "tgz"]).pipe(
+      Flag.withDescription("Archive format: zip (default) or tar.gz (inferred from --out suffix)"),
+      Flag.optional,
+    ),
+    withRequires: Flag.Boolean("with-requires").pipe(
+      Flag.withDescription("Bundle required dependency skills as sibling folders inside archive"),
+      Flag.withDefault(false),
+    ),
+    pathOnly: Flag.Boolean("path-only").pipe(
+      Flag.withDescription("Print only the generated archive path"),
+      Flag.withDefault(false),
+    ),
+    refresh: Flag.Boolean("refresh").pipe(
+      Flag.withDescription("Force remote refresh before packing"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const outOpt = Option.getOrUndefined(cfg.out);
+      const rawFmt = Option.getOrUndefined(cfg.format);
+      const format: PackArchiveFormat | undefined = rawFmt
+        ? rawFmt === "tgz"
+          ? "tar.gz"
+          : rawFmt
+        : undefined;
+      const res = yield* packSkillCommand({
+        name: cfg.name,
+        ...(outOpt ? { outPath: outOpt } : {}),
+        ...(format ? { format } : {}),
+        ...(cfg.withRequires ? { includeRequires: true } : {}),
+        ...(cfg.refresh ? { refresh: true } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (cfg.pathOnly && !cfg.json) {
+        yield* Console.log(res.archivePath);
+        return;
+      }
+      const skillCountNote =
+        res.bundledSkills.length > 1
+          ? `${res.bundledSkills.length} skills [${res.bundledSkills.join(", ")}]`
+          : "1 skill";
+      yield* printOut(
+        cfg.json,
+        res,
+        `Packed '${res.skillName}' (${skillCountNote}, ${res.fileCount} file(s), ${res.byteSize} bytes, format=${res.format}) -> ${res.archivePath}`,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Package a skill (and optional Requires) into a clean shareable .zip or .tar.gz archive",
   ),
 );
 
@@ -2243,6 +2351,7 @@ const rootCommand = Command.make("ntn-skills").pipe(
     syncCmd,
     findCmd,
     loadCmd,
+    packCmd,
     exportCmd,
     infoCmd,
     statusCmd,
