@@ -7,12 +7,15 @@ import {
   StoreLiveLayer,
   TEST_LIBRARY_ID,
   UpstreamLiveLayer,
+  addSourceCommand,
   attachSkillsBatchCommand,
   createNewSkillCommand,
   detachSkillsBatchCommand,
   editOrPullSkillCommand,
   initLibraryCommand,
   migrateSkillsCommand,
+  normalizePrUrlForOrigin,
+  parseGitRemoteForPr,
   setSkillMetaCommand,
   upstreamCheckOrApplyCommand,
 } from "../src/core.public.ts";
@@ -409,4 +412,457 @@ describe("ntn-skills core: full-direction provenance state machine (CoW Git fixt
       });
     },
   );
+
+  test("36e. Protected-branch / AGS PR mode (migrate --pr isolated worktree + fake gh + .ts.net GH_HOST & https:// URL normalization + no-diff skip) & post-merge attach --rm-from-repo --push causal cleanup", async () => {
+    // 1) Pure URL parser & Forgejo/AGS http:// -> https:// PR URL normalization
+    expect(
+      parseGitRemoteForPr("https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git"),
+    ).toEqual({
+      scheme: "https",
+      host: "ags-imile-win.tail9146e0.ts.net",
+      originOrigin: "https://ags-imile-win.tail9146e0.ts.net",
+      ownerRepo: "ux/ags-team-docs",
+    });
+    expect(parseGitRemoteForPr("git@ags-imile-win.tail9146e0.ts.net:ux/ags-team-docs.git")).toEqual(
+      {
+        scheme: "ssh",
+        host: "ags-imile-win.tail9146e0.ts.net",
+        originOrigin: null,
+        ownerRepo: "ux/ags-team-docs",
+      },
+    );
+    expect(parseGitRemoteForPr("ssh://git@github.com/yoyooyooo/ntn-skills.git")).toEqual({
+      scheme: "ssh",
+      host: "github.com",
+      originOrigin: null,
+      ownerRepo: "yoyooyooo/ntn-skills",
+    });
+    expect(parseGitRemoteForPr("file:///tmp/ux/ags-team-docs.git")).toEqual({
+      scheme: "file",
+      host: "",
+      originOrigin: null,
+      ownerRepo: "ux/ags-team-docs",
+    });
+    expect(parseGitRemoteForPr("")).toBeNull();
+    expect(parseGitRemoteForPr("https://invalid-single-seg.ts.net/onlyone")).toBeNull();
+    expect(
+      normalizePrUrlForOrigin(
+        "Creating pull request...\nhttp://ags-imile-win.tail9146e0.ts.net:3000/ux/ags-team-docs/pull/42\n",
+        "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git",
+      ),
+    ).toBe("https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs/pull/42");
+    expect(
+      normalizePrUrlForOrigin(
+        "https://github.com/yoyooyooo/ntn-skills/pull/31\n",
+        "https://github.com/yoyooyooo/ntn-skills.git",
+      ),
+    ).toBe("https://github.com/yoyooyooo/ntn-skills/pull/31");
+
+    await withCoreSandbox(
+      async ({ tmpRoot, homeDir, configPath, exportDir, trashBucketDir, fakeNotion }) => {
+        const { runLiveGit, workA, workB, bareB } = await setupLiveGitEnv({
+          tmpRoot,
+          homeDir,
+          configPath,
+          exportDir,
+          fakeNotion,
+        });
+        const bareBUrl = `file://${bareB}`;
+        const { originalAlphaId } = await seedAlphaAndDep(tmpRoot, runLiveGit);
+
+        // Graduate alpha-flow into Repo A (my-skills) first, then add a Local Patch on it
+        await runLiveGit(
+          migrateSkillsCommand({
+            names: ["alpha-flow"],
+            toRepoDir: workA,
+            sourceQuery: "my-skills",
+            subdir: "skills/ops",
+            push: true,
+          }),
+        );
+        const oldMySkillsSourceId = fakeNotion.skills.get(originalAlphaId)!.originSourceId!;
+        await runLiveGit(
+          setSkillMetaCommand({
+            name: "alpha-flow",
+            localPatch: '@replace "ModernAgent" => "AgsCompanyAgent"',
+          }),
+        );
+
+        // Set up Repo B (ags-team-docs) with protected `master` branch and local git insteadOf redirect
+        await runTestGitAsync(workB, ["checkout", "-q", "-b", "master"]);
+        await fsp.writeFile(nodePath.join(workB, "TEAM.md"), "# AGS Team Docs\n", "utf8");
+        await runTestGitAsync(workB, ["add", "TEAM.md"]);
+        await runTestGitAsync(workB, ["commit", "-q", "-m", "chore: init master"]);
+        await runTestGitAsync(workB, ["push", "-q", "origin", "master"]);
+        await runTestGitAsync(bareB, ["symbolic-ref", "HEAD", "refs/heads/master"]);
+
+        const agsHttpsUrl = "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git";
+        await runTestGitAsync(workB, ["remote", "set-url", "origin", agsHttpsUrl]);
+        await runTestGitAsync(workB, ["config", `url.${bareBUrl}.insteadOf`, agsHttpsUrl]);
+
+        // Put workB onto a completely unrelated WIP branch with uncommitted dirty files!
+        await runTestGitAsync(workB, ["checkout", "-q", "-b", "wip/unrelated-local-work"]);
+        await fsp.writeFile(nodePath.join(workB, "WIP_UNTRACKED.txt"), "do not touch!\n", "utf8");
+        await fsp.writeFile(nodePath.join(workB, "TEAM.md"), "# Local dirty edit\n", "utf8");
+
+        // Build fake `gh` executable recording argv & env (GH_HOST, HTTP_PROXY)
+        const ghLogPath = nodePath.join(tmpRoot, "fake-gh-invocations.jsonl");
+        const fakeGhBin = nodePath.join(tmpRoot, "fake-gh");
+        await fsp.writeFile(
+          fakeGhBin,
+          `#!/usr/bin/env bun
+import * as fs from "node:fs";
+const record = {
+  argv: process.argv.slice(2),
+  ghHost: process.env.GH_HOST ?? null,
+  httpProxy: process.env.HTTP_PROXY ?? null,
+  httpsProxy: process.env.HTTPS_PROXY ?? null,
+  noProxy: process.env.NO_PROXY ?? null,
+};
+fs.appendFileSync(${JSON.stringify(ghLogPath)}, JSON.stringify(record) + "\\n", "utf8");
+console.log("http://ags-imile-win.tail9146e0.ts.net:3000/ux/ags-team-docs/pull/42");
+`,
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        // Boundary checks: --pr + --push, --pr + --from-repo, --branch without --pr, --branch === --base, attach --push without --rm-from-repo
+        expect(
+          (
+            await runLiveGit(
+              Effect.result(
+                migrateSkillsCommand({
+                  names: ["alpha-flow"],
+                  toRepoDir: workB,
+                  pr: true,
+                  push: true,
+                }),
+              ),
+            )
+          )._tag,
+        ).toBe("Failure");
+        expect(
+          (
+            await runLiveGit(
+              Effect.result(
+                migrateSkillsCommand({
+                  names: ["alpha-flow"],
+                  toRepoDir: workB,
+                  pr: true,
+                  fromRepoDir: workA,
+                }),
+              ),
+            )
+          )._tag,
+        ).toBe("Failure");
+        expect(
+          (
+            await runLiveGit(
+              Effect.result(
+                migrateSkillsCommand({
+                  names: ["alpha-flow"],
+                  toRepoDir: workB,
+                  prBranch: "feat/no-pr-flag",
+                }),
+              ),
+            )
+          )._tag,
+        ).toBe("Failure");
+        expect(
+          (
+            await runLiveGit(
+              Effect.result(
+                migrateSkillsCommand({
+                  names: ["alpha-flow"],
+                  toRepoDir: workB,
+                  pr: true,
+                  prBase: "master",
+                  prBranch: "master",
+                }),
+              ),
+            )
+          )._tag,
+        ).toBe("Failure");
+        expect(
+          (
+            await runLiveGit(
+              Effect.result(
+                attachSkillsBatchCommand({
+                  names: ["alpha-flow"],
+                  sourceQuery: "my-skills",
+                  push: true,
+                }),
+              ),
+            )
+          )._tag,
+        ).toBe("Failure");
+
+        const prevGhBin = process.env.NTN_SKILLS_GH_BIN;
+        const prevHttpProxy = process.env.HTTP_PROXY;
+        const prevHttpsProxy = process.env.HTTPS_PROXY;
+        process.env.NTN_SKILLS_GH_BIN = fakeGhBin;
+        process.env.HTTP_PROXY = "http://127.0.0.1:9";
+        process.env.HTTPS_PROXY = "http://127.0.0.1:9";
+        try {
+          // Dry-run --pr preview performs zero Git pushes and zero gh invocations
+          const prDry = await runLiveGit(
+            migrateSkillsCommand({
+              names: ["alpha-flow"],
+              toRepoDir: workB,
+              sourceQuery: "ags-team-docs",
+              pr: true,
+              prBase: "master",
+              prBranch: "feat/sync-alpha-flow",
+              dryRun: true,
+            }),
+          );
+          expect(prDry.dryRun).toBe(true);
+          expect(prDry.prMode).toBe(true);
+          expect(prDry.prBase).toBe("master");
+          expect(prDry.prBranch).toBe("feat/sync-alpha-flow");
+          expect(prDry.reboundInNotion).toBe(false);
+          expect(
+            await fsp
+              .stat(ghLogPath)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+
+          // Live --pr execution from isolated worktree while workB is on dirty wip/unrelated-local-work!
+          const prRes = await runLiveGit(
+            migrateSkillsCommand({
+              names: ["alpha-flow"],
+              toRepoDir: workB,
+              sourceQuery: "ags-team-docs",
+              pr: true,
+              prBase: "master",
+              prBranch: "feat/sync-alpha-flow",
+              prTitle: "feat(skills): add alpha-flow",
+              prBody: "Automated PR body",
+            }),
+          );
+          expect(prRes.prMode).toBe(true);
+          expect(prRes.alreadyUpToDate).toBe(false);
+          expect(prRes.committedAndPushed).toBe(true);
+          expect(prRes.reboundInNotion).toBe(false);
+          expect(prRes.prUrl).toBe(
+            "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs/pull/42",
+          );
+
+          // Verify fake gh received GH_HOST=ags-imile-win.tail9146e0.ts.net, stripped HTTP_PROXY, and exact -R ux/ags-team-docs
+          const ghCalls = (await fsp.readFile(ghLogPath, "utf8"))
+            .trim()
+            .split("\n")
+            .map((l) => JSON.parse(l));
+          expect(ghCalls.length).toBe(1);
+          expect(ghCalls[0].ghHost).toBe("ags-imile-win.tail9146e0.ts.net");
+          expect(ghCalls[0].httpProxy).toBeNull();
+          expect(ghCalls[0].httpsProxy).toBeNull();
+          expect(ghCalls[0].noProxy).toContain(".ts.net");
+          expect(ghCalls[0].argv).toEqual([
+            "pr",
+            "create",
+            "--base",
+            "master",
+            "--head",
+            "feat/sync-alpha-flow",
+            "--title",
+            "feat(skills): add alpha-flow",
+            "--body",
+            "Automated PR body",
+            "-R",
+            "ux/ags-team-docs",
+          ]);
+
+          // Verify 0 pollution in workB: still on wip/unrelated-local-work, dirty files intact, 0 leftover worktrees or temp dirs!
+          const curBranch = (
+            await runTestGitAsync(workB, ["rev-parse", "--abbrev-ref", "HEAD"])
+          ).trim();
+          expect(curBranch).toBe("wip/unrelated-local-work");
+          expect(await fsp.readFile(nodePath.join(workB, "WIP_UNTRACKED.txt"), "utf8")).toBe(
+            "do not touch!\n",
+          );
+          expect(await fsp.readFile(nodePath.join(workB, "TEAM.md"), "utf8")).toBe(
+            "# Local dirty edit\n",
+          );
+          expect(
+            await fsp
+              .stat(nodePath.join(workB, "skills/alpha-flow"))
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+          const wtList = await runTestGitAsync(workB, ["worktree", "list"]);
+          expect(wtList).not.toContain("ntn-pr-worktree-");
+          const dotGitEntries = await fsp.readdir(nodePath.join(workB, ".git"));
+          expect(dotGitEntries.some((n) => n.startsWith("ntn-pr-worktree-"))).toBe(false);
+
+          // Verify causal invariant while PR is unmerged: Notion still points to my-skills, Local Patch preserved, workA intact!
+          const midSkill = fakeNotion.skills.get(originalAlphaId)!;
+          expect(midSkill.originSourceId).toBe(oldMySkillsSourceId);
+          expect(midSkill.localPatch).toContain("AgsCompanyAgent");
+          expect(
+            await fsp
+              .stat(nodePath.join(workA, "skills/ops/alpha-flow/SKILL.md"))
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(true);
+
+          // Simulate rebase-merge of PR branch into bareB `master` on server
+          const prHeadSha = (
+            await runTestGitAsync(bareB, ["rev-parse", "refs/heads/feat/sync-alpha-flow"])
+          ).trim();
+          await runTestGitAsync(bareB, ["update-ref", "refs/heads/master", prHeadSha]);
+
+          // Re-running migrate --pr against already-merged master detects 0 diff -> alreadyUpToDate=true, 0 new gh calls!
+          const noopPr = await runLiveGit(
+            migrateSkillsCommand({
+              names: ["alpha-flow"],
+              toRepoDir: workB,
+              sourceQuery: "ags-team-docs",
+              pr: true,
+              prBase: "master",
+              prBranch: "feat/sync-alpha-flow-noop",
+            }),
+          );
+          expect(noopPr.alreadyUpToDate).toBe(true);
+          expect(noopPr.committedAndPushed).toBe(false);
+          expect(noopPr.prUrl).toBeNull();
+          const ghCallsAfterNoop = (await fsp.readFile(ghLogPath, "utf8")).trim().split("\n");
+          expect(ghCallsAfterNoop.length).toBe(1);
+
+          // Existing local branch collision & invalid branch name guards
+          expect(
+            (
+              await runLiveGit(
+                Effect.result(
+                  migrateSkillsCommand({
+                    names: ["alpha-flow"],
+                    toRepoDir: workB,
+                    pr: true,
+                    prBase: "master",
+                    prBranch: "wip/unrelated-local-work",
+                  }),
+                ),
+              )
+            )._tag,
+          ).toBe("Failure");
+          expect(
+            (
+              await runLiveGit(
+                Effect.result(
+                  migrateSkillsCommand({
+                    names: ["alpha-flow"],
+                    toRepoDir: workB,
+                    pr: true,
+                    prBase: "master",
+                    prBranch: "-bad..branch",
+                  }),
+                ),
+              )
+            )._tag,
+          ).toBe("Failure");
+        } finally {
+          if (prevGhBin === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_GH_BIN");
+          else process.env.NTN_SKILLS_GH_BIN = prevGhBin;
+          if (prevHttpProxy === undefined) Reflect.deleteProperty(process.env, "HTTP_PROXY");
+          else process.env.HTTP_PROXY = prevHttpProxy;
+          if (prevHttpsProxy === undefined) Reflect.deleteProperty(process.env, "HTTPS_PROXY");
+          else process.env.HTTPS_PROXY = prevHttpsProxy;
+        }
+
+        // Register Source `ags-team-docs` pointing to bareBUrl@master (offline local bare repo) for post-merge attach --rm-from-repo!
+        const { source: agsSource } = await runLiveGit(
+          addSourceCommand({
+            name: "ags-team-docs",
+            repoUrl: bareBUrl,
+            ref: "master",
+            policy: "track",
+          }),
+        );
+
+        // Reject --rm-from-repo when pointing at the exact same repository as target --source
+        const workBSame = nodePath.join(tmpRoot, "work-b-same");
+        await fsp.cp(workB, workBSame, { recursive: true });
+        await runTestGitAsync(workBSame, ["remote", "set-url", "origin", bareBUrl]);
+        expect(
+          (
+            await runLiveGit(
+              Effect.result(
+                attachSkillsBatchCommand({
+                  names: ["alpha-flow"],
+                  sourceQuery: "ags-team-docs",
+                  rmFromRepoDir: workBSame,
+                }),
+              ),
+            )
+          )._tag,
+        ).toBe("Failure");
+
+        // Dry-run attach --rm-from-repo previews oldDir removal without mutating Notion or deleting workA
+        const attachDry = await runLiveGit(
+          attachSkillsBatchCommand({
+            names: ["alpha-flow"],
+            sourceQuery: "ags-team-docs",
+            clearPatches: true,
+            rmFromRepoDir: workA,
+            push: true,
+            dryRun: true,
+          }),
+        );
+        expect(attachDry.dryRun).toBe(true);
+        expect(attachDry.attached[0]?.oldSourceId).toBe(oldMySkillsSourceId);
+        expect(attachDry.attached[0]?.removedOldRepoDir).toBe(
+          nodePath.join(workA, "skills/ops/alpha-flow"),
+        );
+        expect(fakeNotion.skills.get(originalAlphaId)?.originSourceId).toBe(oldMySkillsSourceId);
+        expect(
+          await fsp
+            .stat(nodePath.join(workA, "skills/ops/alpha-flow/SKILL.md"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(true);
+
+        // Live attach --rm-from-repo --push atomically rebinds Notion FIRST, then trashes & pushes workA removal!
+        const attachLive = await runLiveGit(
+          attachSkillsBatchCommand({
+            names: ["alpha-flow"],
+            sourceQuery: "ags-team-docs",
+            clearPatches: true,
+            rmFromRepoDir: workA,
+            push: true,
+          }),
+        );
+        expect(attachLive.dryRun).toBe(false);
+        expect(attachLive.pushedOldRepoCommit).toBeTruthy();
+        expect(attachLive.attached[0]?.sourceId).toBe(agsSource.id);
+        expect(attachLive.attached[0]?.clearedPatches).toBe(true);
+        expect(attachLive.attached[0]?.removedOldRepoDir).toBe(
+          nodePath.join(workA, "skills/ops/alpha-flow"),
+        );
+        expect(
+          await fsp
+            .stat(nodePath.join(workA, "skills/ops/alpha-flow"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+        expect(fakeNotion.sources.get(oldMySkillsSourceId)?.pinnedCommit).toBe(
+          attachLive.pushedOldRepoCommit!,
+        );
+        const trashed = await fsp.readdir(trashBucketDir).catch(() => [] as string[]);
+        expect(trashed.length).toBeGreaterThan(0);
+
+        // Subsequent upstream apply across all sources keeps alpha-flow 100% active on ags-team-docs with baked patch!
+        const upCheck = await runLiveGit(upstreamCheckOrApplyCommand({ apply: true }));
+        expect(upCheck.failed).toBe(0);
+        const finalRec = fakeNotion.skills.get(originalAlphaId)!;
+        expect(finalRec.enabled).toBe(true);
+        expect(finalRec.originSourceId).toBe(agsSource.id);
+        expect(finalRec.localPatch ?? "").toBe("");
+        const exportedMd = await fsp.readFile(
+          nodePath.join(exportDir, "alpha-flow/SKILL.md"),
+          "utf8",
+        );
+        expect(exportedMd).toContain("AgsCompanyAgent");
+      },
+    );
+  });
 });

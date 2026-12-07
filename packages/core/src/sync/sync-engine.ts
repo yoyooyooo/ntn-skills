@@ -41,6 +41,7 @@ import {
   filterEffectiveSkills,
   hydrateCatalogEntrySource,
   isValidSkillSlug,
+  matchesProfiles,
   matchesSourceFilter,
   normalizeOverlayFiles,
   normalizeSkillSlug,
@@ -59,6 +60,7 @@ import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
 import {
   StorePort,
+  type StoreService,
   atomicWriteJson,
   moveToSystemTrash,
   removeInternalCachePath,
@@ -3179,14 +3181,202 @@ function scoreCatalogEntryForQuery(
   return matchedCount >= minRequired ? score : 0;
 }
 
+function buildOfflineLibraryEffectiveEntries(args: {
+  readonly libraryId: string;
+  readonly libState: LibrarySnapshotState | undefined;
+  readonly existingEntries: ReadonlyArray<CatalogEntry>;
+  readonly store: StoreService;
+}): Effect.Effect<ReadonlyArray<CatalogEntry>, StoreError> {
+  return Effect.gen(function* () {
+    const libState = args.libState;
+    if (!libState) return [];
+
+    const sourcesById = new Map(Object.entries(libState.sources));
+    const effectiveSkills = filterEffectiveSkills(Object.values(libState.skills), sourcesById);
+    if (effectiveSkills.length === 0) return [];
+    const effectiveById = new Map(effectiveSkills.map((s) => [s.id, s]));
+
+    const filesBySkillId = new Map<string, FileRecord[]>();
+    for (const f of Object.values(libState.files)) {
+      const arr = filesBySkillId.get(f.skillId) ?? [];
+      arr.push(f);
+      filesBySkillId.set(f.skillId, arr);
+    }
+
+    const existingById = new Map(
+      args.existingEntries
+        .filter((e) => e.libraryId === args.libraryId)
+        .map((e) => [e.skillId, hydrateCatalogEntrySource(e, libState.sources)]),
+    );
+
+    const revMemo = new Map<string, string>();
+    const visiting = new Set<string>();
+    const getRevFor = (skillId: string): string => {
+      const memo = revMemo.get(skillId);
+      if (memo) return memo;
+      if (visiting.has(skillId)) return `cycle:${skillId}`;
+      visiting.add(skillId);
+
+      const sk = effectiveById.get(skillId)!;
+      const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+      const pinOrRef = src ? src.pinnedCommit || `ref:${src.ref}` : null;
+      const subDigest = src ? extractSubtreeDigestFromRevision(sk.revision) : null;
+      const baseIdentity = src ? (subDigest ? `sub:${subDigest}` : pinOrRef) : null;
+      const mainIdentity =
+        !src || sk.customMain
+          ? (libState.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
+          : `upstream:${baseIdentity}:${sk.sourcePath}`;
+      const overlays = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
+        path: ov.path,
+        status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+        contentIdentity: ov.sha256 || ov.externalUrl || ov.lastEditedTime,
+        executable: ov.executable,
+      }));
+      const reqRevs = sk.requiresIds
+        .filter((rid) => effectiveById.has(rid))
+        .map((rid) => ({ skillId: rid, effectiveRev: getRevFor(rid) }));
+
+      visiting.delete(skillId);
+      const rev = computeEffectiveRev({
+        originPinnedCommit: baseIdentity,
+        sourcePath: sk.sourcePath,
+        customMain: sk.customMain,
+        name: sk.name,
+        description: sk.description,
+        ...(sk.localPatch ? { localPatch: sk.localPatch } : {}),
+        mainContentIdentity: mainIdentity,
+        overlays,
+        requiresRevs: reqRevs,
+      });
+      revMemo.set(skillId, rev);
+      return rev;
+    };
+
+    const out: CatalogEntry[] = [];
+    for (const sk of effectiveSkills) {
+      const existing = existingById.get(sk.id);
+      if (existing) {
+        let matPath = existing.materializedPath;
+        if (!matPath && !existing.originPinnedCommit?.startsWith("ref:")) {
+          const ok = yield* args.store.hasVerifiedStorePackage(
+            args.libraryId,
+            sk.id,
+            existing.effectiveRev,
+          );
+          if (ok) {
+            matPath = args.store.getStoreSkillDir(args.libraryId, sk.id, existing.effectiveRev);
+          }
+        }
+        out.push(
+          matPath !== existing.materializedPath
+            ? { ...existing, materializedPath: matPath }
+            : existing,
+        );
+        continue;
+      }
+
+      const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+      const pinOrRef = src ? src.pinnedCommit || `ref:${src.ref}` : null;
+      const rev = getRevFor(sk.id);
+      const hasPkg =
+        !pinOrRef?.startsWith("ref:") &&
+        (yield* args.store.hasVerifiedStorePackage(args.libraryId, sk.id, rev));
+      const matPath = hasPkg ? args.store.getStoreSkillDir(args.libraryId, sk.id, rev) : null;
+      const srcInfo = src
+        ? resolveEntrySourceInfo(
+            {
+              originSourceId: src.id,
+              originSourceName: src.name,
+              originSourceSlug: null,
+              originRepoUrl: src.repoUrl,
+            },
+            libState.sources,
+          )
+        : { sourceName: null, sourceSlug: null };
+
+      out.push({
+        libraryId: args.libraryId,
+        skillId: sk.id,
+        name: sk.name,
+        description: sk.description,
+        enabled: sk.enabled,
+        visibility: sk.visibility,
+        profiles: [...sk.profiles],
+        scenes: [...sk.scenes],
+        requiresIds: [...sk.requiresIds],
+        originSourceId: src?.id ?? null,
+        originSourceName: srcInfo.sourceName,
+        originSourceSlug: srcInfo.sourceSlug,
+        originRepoUrl: src?.repoUrl ?? null,
+        originRef: src?.ref ?? null,
+        originPinnedCommit: pinOrRef,
+        sourcePath: sk.sourcePath,
+        customMain: sk.customMain,
+        customDescription: Boolean(sk.customDescription),
+        localPatch: sk.localPatch ?? "",
+        revision: sk.revision,
+        previewHash: sk.previewHash,
+        effectiveRev: rev,
+        materializedPath: matPath,
+        warnings: [],
+        overlays: normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
+          id: ov.id,
+          path: ov.path,
+          status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
+          externalUrl: ov.externalUrl,
+          sha256: ov.sha256,
+          executable: ov.executable,
+          lastEditedTime: ov.lastEditedTime,
+        })),
+        lastEditedTime: sk.lastEditedTime,
+      });
+    }
+    return out;
+  });
+}
+
+function sortClosurePostOrder(
+  closureIds: ReadonlySet<string>,
+  effectiveById: ReadonlyMap<string, SkillRecord>,
+): string[] {
+  const visited = new Set<string>();
+  const ordered: string[] = [];
+  const visit = (id: string) => {
+    if (visited.has(id) || !closureIds.has(id)) return;
+    visited.add(id);
+    const sk = effectiveById.get(id);
+    if (sk) {
+      for (const reqId of sk.requiresIds) {
+        visit(reqId);
+      }
+    }
+    ordered.push(id);
+  };
+  for (const cid of closureIds) {
+    visit(cid);
+  }
+  return ordered;
+}
+
 export function findSkillsCommand(args: {
   readonly query?: string;
   readonly scene?: string;
   readonly source?: string;
   readonly visibility?: SkillVisibility;
+  readonly profile?: string;
+  readonly allProfiles?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<ReadonlyArray<CatalogEntry>, ConfigError | StoreError, StorePort> {
   return Effect.gen(function* () {
+    const explicitProfile = args.profile?.trim();
+    if (explicitProfile && args.allProfiles) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --profile with --all-profiles.",
+        }),
+      );
+    }
+
     const store = yield* StorePort;
     const config = yield* store.readConfig();
     const targetLib = normalizeUuid(
@@ -3198,15 +3388,25 @@ export function findSkillsCommand(args: {
     const scene = args.scene?.trim();
     const source = args.source?.trim();
 
-    const candidates = catalog.entries
-      .filter((e) => e.libraryId === targetLib)
-      .map((e) => hydrateCatalogEntrySource(e, libSources))
-      .filter((e) => {
-        if (scene && !e.scenes.includes(scene)) return false;
-        if (source && !matchesSourceFilter(e, source, libSources)) return false;
-        if (args.visibility && e.visibility !== args.visibility) return false;
-        return true;
-      });
+    const basePool: ReadonlyArray<CatalogEntry> =
+      explicitProfile || args.allProfiles
+        ? yield* buildOfflineLibraryEffectiveEntries({
+            libraryId: targetLib,
+            libState: catalog.libraries[targetLib],
+            existingEntries: catalog.entries,
+            store,
+          })
+        : catalog.entries
+            .filter((e) => e.libraryId === targetLib)
+            .map((e) => hydrateCatalogEntrySource(e, libSources));
+
+    const candidates = basePool.filter((e) => {
+      if (explicitProfile && !matchesProfiles(e.profiles, [explicitProfile])) return false;
+      if (scene && !e.scenes.includes(scene)) return false;
+      if (source && !matchesSourceFilter(e, source, libSources)) return false;
+      if (args.visibility && e.visibility !== args.visibility) return false;
+      return true;
+    });
 
     if (!q) {
       return candidates.sort((a, b) => a.name.localeCompare(b.name));
@@ -3286,12 +3486,32 @@ export function loadSkillCommand(args: {
 
     let catalog = yield* store.readCatalog();
     let entry = findEntryByNameOrSlug(catalog.entries, catalog.libraries[libraryId]?.sources);
+    let libEffectivePool: ReadonlyArray<CatalogEntry> | null = null;
+    if (!entry && catalog.libraries[libraryId]) {
+      libEffectivePool = yield* buildOfflineLibraryEffectiveEntries({
+        libraryId,
+        libState: catalog.libraries[libraryId],
+        existingEntries: catalog.entries,
+        store,
+      });
+      entry = findEntryByNameOrSlug(libEffectivePool, catalog.libraries[libraryId]?.sources);
+    }
 
     // Newly created skill fallback: run incremental sync once if missing from local catalog
     if (!entry && !args.refresh) {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
       catalog = yield* store.readCatalog();
       entry = findEntryByNameOrSlug(catalog.entries, catalog.libraries[libraryId]?.sources);
+      libEffectivePool = null;
+      if (!entry && catalog.libraries[libraryId]) {
+        libEffectivePool = yield* buildOfflineLibraryEffectiveEntries({
+          libraryId,
+          libState: catalog.libraries[libraryId],
+          existingEntries: catalog.entries,
+          store,
+        });
+        entry = findEntryByNameOrSlug(libEffectivePool, catalog.libraries[libraryId]?.sources);
+      }
     }
 
     if (!entry) {
@@ -3310,10 +3530,26 @@ export function loadSkillCommand(args: {
     const effectiveSkills = filterEffectiveSkills(Object.values(libState.skills), sourcesById);
     const effectiveById = new Map(effectiveSkills.map((s) => [s.id, s]));
     const { closureIds } = computeRequiresClosure([entry.skillId], effectiveById);
+    const orderedClosureIds = sortClosurePostOrder(closureIds, effectiveById);
 
     const entryById = new Map(
       catalog.entries.filter((e) => e.libraryId === libraryId).map((e) => [e.skillId, e]),
     );
+    if ([...closureIds].some((cid) => !entryById.has(cid))) {
+      const pool =
+        libEffectivePool ??
+        (yield* buildOfflineLibraryEffectiveEntries({
+          libraryId,
+          libState,
+          existingEntries: catalog.entries,
+          store,
+        }));
+      for (const ce of pool) {
+        if (!entryById.has(ce.skillId)) {
+          entryById.set(ce.skillId, ce);
+        }
+      }
+    }
 
     let allHot = !args.refresh && !entry.originPinnedCommit?.startsWith("ref:");
     const hotDirs = new Map<string, string>();
@@ -3407,6 +3643,7 @@ export function loadSkillCommand(args: {
     return yield* store.withExclusiveLock(
       `load-${libraryId.slice(0, 8)}`,
       Effect.gen(function* () {
+        const notion = yield* NotionPort;
         const freshCat = yield* store.readCatalog();
         let workingLib = freshCat.libraries[libraryId]!;
         const filesBySkill = new Map<string, FileRecord[]>();
@@ -3417,34 +3654,70 @@ export function loadSkillCommand(args: {
         }
 
         const matDirs = new Map<string, string>();
+        const matRevs = new Map<string, string>();
+        const matCommits = new Map<string, string | null>();
         const updatedEntries = [...freshCat.entries];
 
-        for (const cid of closureIds) {
+        for (const cid of orderedClosureIds) {
           const sk = effectiveById.get(cid)!;
-          let src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+          let src = sk.originSourceId ? (workingLib.sources[sk.originSourceId] ?? null) : null;
           let commitSha = src?.pinnedCommit ?? null;
           if (src && !commitSha) {
             commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
             src = { ...src, pinnedCommit: commitSha };
+          }
+          matCommits.set(cid, commitSha);
+
+          if (!src || sk.customMain) {
+            const cachedMain = workingLib.mainHashCache[sk.id];
+            if (!cachedMain || cachedMain.lastEditedTime !== sk.lastEditedTime || args.refresh) {
+              const fetched = yield* notion.readSkillBody(sk.id, { skipPageMeta: true });
+              workingLib = {
+                ...workingLib,
+                mainHashCache: {
+                  ...workingLib.mainHashCache,
+                  [sk.id]: {
+                    lastEditedTime: sk.lastEditedTime,
+                    rawBody: fetched.rawMarkdown,
+                    rawBodySha256: sha256Hex(fetched.rawMarkdown),
+                    upstreamFilesPageId: fetched.upstreamFilesPageId,
+                  },
+                },
+              };
+            }
           }
 
           // Recompute exact effectiveRev when commitSha was previously an unresolved `ref:...`
           const ceIdx = updatedEntries.findIndex(
             (e) => e.libraryId === libraryId && e.skillId === cid,
           );
-          let targetRev = ceIdx >= 0 ? updatedEntries[ceIdx]!.effectiveRev : sha256Hex(cid);
-          if (src && ceIdx >= 0 && updatedEntries[ceIdx]!.originPinnedCommit?.startsWith("ref:")) {
+          let targetRev =
+            ceIdx >= 0
+              ? updatedEntries[ceIdx]!.effectiveRev
+              : (entryById.get(cid)?.effectiveRev ?? sha256Hex(cid));
+          const needsRevRecompute =
+            ceIdx < 0 ||
+            Boolean(src && updatedEntries[ceIdx]!.originPinnedCommit?.startsWith("ref:"));
+          if (needsRevRecompute) {
             const overlays = normalizeOverlayFiles(filesBySkill.get(cid) ?? []).map((ov) => ({
               path: ov.path,
               status: ov.status === "delete" ? ("delete" as const) : ("override" as const),
               contentIdentity: ov.sha256 || ov.externalUrl || ov.lastEditedTime,
               executable: ov.executable,
             }));
-            const subDigest = extractSubtreeDigestFromRevision(sk.revision);
-            const baseIdentity = subDigest ? `sub:${subDigest}` : commitSha;
-            const mainId = sk.customMain
-              ? (workingLib.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
-              : `upstream:${baseIdentity}:${sk.sourcePath}`;
+            const subDigest = src ? extractSubtreeDigestFromRevision(sk.revision) : null;
+            const baseIdentity = src ? (subDigest ? `sub:${subDigest}` : commitSha) : null;
+            const mainId =
+              !src || sk.customMain
+                ? (workingLib.mainHashCache[sk.id]?.rawBodySha256 ?? sk.lastEditedTime)
+                : `upstream:${baseIdentity}:${sk.sourcePath}`;
+            const reqRevs = sk.requiresIds
+              .filter((rid) => effectiveById.has(rid))
+              .map((rid) => ({
+                skillId: rid,
+                effectiveRev:
+                  matRevs.get(rid) ?? entryById.get(rid)?.effectiveRev ?? sha256Hex(rid),
+              }));
             targetRev = computeEffectiveRev({
               originPinnedCommit: baseIdentity,
               sourcePath: sk.sourcePath,
@@ -3454,9 +3727,10 @@ export function loadSkillCommand(args: {
               ...(sk.localPatch ? { localPatch: sk.localPatch } : {}),
               mainContentIdentity: mainId,
               overlays,
-              requiresRevs: [],
+              requiresRevs: reqRevs,
             });
           }
+          matRevs.set(cid, targetRev);
 
           const reqPathsForLoad: Record<string, string> = {};
           for (const reqId of sk.requiresIds) {
@@ -3546,9 +3820,14 @@ export function loadSkillCommand(args: {
           const sk = effectiveById.get(cid)!;
           reqPaths[sk.name] = matDirs.get(cid)!;
         }
-        const rawFinalEntry =
-          updatedEntries.find((e) => e.libraryId === libraryId && e.skillId === entry!.skillId) ??
-          entry!;
+        const rawFinalEntry = updatedEntries.find(
+          (e) => e.libraryId === libraryId && e.skillId === entry!.skillId,
+        ) ?? {
+          ...entry!,
+          originPinnedCommit: matCommits.get(entry!.skillId) ?? entry!.originPinnedCommit,
+          effectiveRev: matRevs.get(entry!.skillId) ?? entry!.effectiveRev,
+          materializedPath: finalStoreDir,
+        };
         const finalEntry = hydrateCatalogEntrySource(rawFinalEntry, workingLib.sources);
 
         yield* Effect.tryPromise(() =>

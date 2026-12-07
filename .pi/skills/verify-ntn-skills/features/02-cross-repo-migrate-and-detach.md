@@ -5,6 +5,7 @@ Verifies causal anti-retire ordering when moving a skill from `Repo A` to `Repo 
 ## Sub-features
 
 - `ntn-skills migrate <name...> --to-repo <work-b> --source <src-b> --from-repo <work-a> --push`
+- `ntn-skills attach <name...> --source <src-b> [--clear-patches] --rm-from-repo <work-a> [--push] [--dry-run]` (causal cross-repo rebind & old-repo cleanup when target skill already landed in `Repo B`, e.g. after merging a `--pr`)
 - `ntn-skills upstream apply` immediately after cross-repo migration (verifying `0` false retirements)
 - `ntn-skills detach <name...> --rm-from-repo <work-b> --push`
 

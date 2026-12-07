@@ -433,6 +433,18 @@ const findCmd = Command.make(
       Flag.withDescription("Filter by Visibility tier (always | discoverable | manual)"),
       Flag.optional,
     ),
+    profile: Flag.String("profile").pipe(
+      Flag.withDescription(
+        "Search enabled library skills matching a specific profile (e.g. company, pro) offline",
+      ),
+      Flag.optional,
+    ),
+    allProfiles: Flag.Boolean("all-profiles").pipe(
+      Flag.withDescription(
+        "Search all enabled library skills across every profile (ignoring machine config.profiles)",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -442,12 +454,15 @@ const findCmd = Command.make(
       const sc = Option.getOrUndefined(cfg.scene);
       const src = Option.getOrUndefined(cfg.source);
       const vis = Option.getOrUndefined(cfg.visibility);
+      const prof = Option.getOrUndefined(cfg.profile);
       const lib = Option.getOrUndefined(cfg.library);
       const items = yield* findSkillsCommand({
         ...(q ? { query: q } : {}),
         ...(sc ? { scene: sc } : {}),
         ...(src ? { source: src } : {}),
         ...(vis ? { visibility: vis } : {}),
+        ...(prof ? { profile: prof } : {}),
+        ...(cfg.allProfiles ? { allProfiles: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       const lines =
@@ -537,22 +552,32 @@ const infoCmd = Command.make(
       const store = yield* StorePort;
       const { scopedSource, skillName: skillPart } = splitScopedSkillTarget(cfg.name);
       const scopedSrc = scopedSource || undefined;
+      const findExactInPool = (pool: ReadonlyArray<(typeof items)[number]>) =>
+        pool.find(
+          (i) =>
+            i.name.toLowerCase() === skillPart.toLowerCase() &&
+            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
+        ) ??
+        pool.find(
+          (i) =>
+            normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
+            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
+        );
       const items = yield* findSkillsCommand({
         query: skillPart,
         ...(scopedSrc ? { source: scopedSrc } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      let foundExact =
-        items.find(
-          (i) =>
-            i.name.toLowerCase() === skillPart.toLowerCase() &&
-            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
-        ) ??
-        items.find(
-          (i) =>
-            normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
-            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
-        );
+      let foundExact = findExactInPool(items);
+      if (!foundExact) {
+        const allProfileItems = yield* findSkillsCommand({
+          query: skillPart,
+          allProfiles: true,
+          ...(scopedSrc ? { source: scopedSrc } : {}),
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        foundExact = findExactInPool(allProfileItems);
+      }
       if (!foundExact && cfg.path) {
         const coldLoaded = yield* loadSkillCommand({
           name: cfg.name,
@@ -1491,15 +1516,41 @@ const attachCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    rmFromRepo: Flag.String("rm-from-repo").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Move the skill's old subdirectory in this local Git checkout to OS Trash AFTER Notion Origin rebinds to --source",
+      ),
+    ),
+    push: Flag.Boolean("push").pipe(
+      Flag.withDescription(
+        "Commit & push directory removal in --rm-from-repo and update old Source commit",
+      ),
+      Flag.withDefault(false),
+    ),
+    message: Flag.String("message").pipe(
+      Flag.optional,
+      Flag.withDescription("Custom Git commit message when --push is used with --rm-from-repo"),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
       const sp = Option.getOrUndefined(cfg.path);
+      const rmRepo = Option.getOrUndefined(cfg.rmFromRepo);
+      const msg = Option.getOrUndefined(cfg.message);
       const lib = Option.getOrUndefined(cfg.library);
       const nameList = splitMulti(cfg.names);
-      if (!cfg.allMatching && !cfg.clearPatches && nameList.length === 1) {
+      if (
+        !cfg.allMatching &&
+        !cfg.clearPatches &&
+        !rmRepo &&
+        !cfg.push &&
+        !cfg.dryRun &&
+        nameList.length === 1
+      ) {
         const res = yield* attachSkillCommand({
           name: nameList[0]!,
           sourceQuery: cfg.source,
@@ -1519,16 +1570,23 @@ const attachCmd = Command.make(
         ...(sp ? { sourcePath: sp } : {}),
         allMatching: cfg.allMatching,
         clearPatches: cfg.clearPatches,
+        ...(rmRepo ? { rmFromRepoDir: rmRepo } : {}),
+        push: cfg.push,
+        ...(msg ? { commitMessage: msg } : {}),
+        dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
+      const isDry = Boolean(batchRes.dryRun);
       const lines =
         batchRes.attached.length === 0
           ? [`No matching skills to attach for source '${batchRes.sourceName}'.`]
           : [
-              `Attached ${batchRes.attached.length} skill(s) -> ${batchRes.sourceName} @ ${batchRes.commitSha.slice(0, 12)}:`,
+              isDry
+                ? `[dry-run] Attach preview (${batchRes.attached.length} skill(s)) -> ${batchRes.sourceName} @ ${batchRes.commitSha.slice(0, 12)}:`
+                : `Attached ${batchRes.attached.length} skill(s) -> ${batchRes.sourceName} @ ${batchRes.commitSha.slice(0, 12)}${batchRes.pushedOldRepoCommit ? ` (cleaned old repo @ ${batchRes.pushedOldRepoCommit.slice(0, 12)})` : ""}:`,
               ...batchRes.attached.map(
                 (r) =>
-                  `  [ok] ${r.skillName} -> ${r.sourcePath} (archivedFiles=${r.archivedFiles}, remainingOverrides=${r.remainingOverrides}, customMain=${r.customMain})`,
+                  `  [${isDry ? "plan" : "ok"}] ${r.skillName} -> ${r.sourcePath} (archivedFiles=${r.archivedFiles}, remainingOverrides=${r.remainingOverrides}, customMain=${r.customMain}${r.removedOldRepoDir ? `, oldDir->Trash=${r.removedOldRepoDir}` : ""})`,
               ),
             ];
       yield* printOut(cfg.json, batchRes, lines.join("\n"));
@@ -1649,9 +1707,35 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
         ),
         Flag.withDefault(false),
       ),
+      pr: Flag.Boolean("pr").pipe(
+        Flag.withDescription(
+          "Push synthesized skill tree from a temporary isolated git worktree to a working branch and open a Pull Request via gh pr create (for protected branches & Forgejo/AGS repos)",
+        ),
+        Flag.withDefault(false),
+      ),
+      branch: Flag.String("branch").pipe(
+        Flag.optional,
+        Flag.withDescription(
+          "Working branch name for --pr (default: feat/ntn-skills-sync-<timestamp>)",
+        ),
+      ),
+      base: Flag.String("base").pipe(
+        Flag.optional,
+        Flag.withDescription(
+          "Target base branch for --pr (defaults to matched Notion Source ref or remote default branch)",
+        ),
+      ),
+      title: Flag.String("title").pipe(
+        Flag.optional,
+        Flag.withDescription("Pull Request title when --pr is used"),
+      ),
+      body: Flag.String("body").pipe(
+        Flag.optional,
+        Flag.withDescription("Pull Request body when --pr is used"),
+      ),
       message: Flag.String("message").pipe(
         Flag.optional,
-        Flag.withDescription("Custom Git commit message when --push is used"),
+        Flag.withDescription("Custom Git commit message when --push or --pr is used"),
       ),
       noBakePatch: Flag.Boolean("no-bake-patch").pipe(
         Flag.withDescription("Do not bake Local Patch into exported SKILL.md"),
@@ -1666,6 +1750,10 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
         const src = Option.getOrUndefined(cfg.source);
         const sub = Option.getOrUndefined(cfg.subdir);
         const fromRepo = Option.getOrUndefined(cfg.fromRepo);
+        const prBranch = Option.getOrUndefined(cfg.branch);
+        const prBase = Option.getOrUndefined(cfg.base);
+        const prTitle = Option.getOrUndefined(cfg.title);
+        const prBody = Option.getOrUndefined(cfg.body);
         const msg = Option.getOrUndefined(cfg.message);
         const lib = Option.getOrUndefined(cfg.library);
         const nameList = splitMulti(cfg.names);
@@ -1676,16 +1764,35 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
           ...(sub !== undefined ? { subdir: sub } : {}),
           ...(fromRepo ? { fromRepoDir: fromRepo } : {}),
           push: cfg.push,
+          pr: cfg.pr,
+          ...(prBranch !== undefined ? { prBranch } : {}),
+          ...(prBase !== undefined ? { prBase } : {}),
+          ...(prTitle !== undefined ? { prTitle } : {}),
+          ...(prBody !== undefined ? { prBody } : {}),
           ...(msg ? { commitMessage: msg } : {}),
           bakePatch: !cfg.noBakePatch,
           dryRun: cfg.dryRun,
           ...(lib ? { libraryId: lib } : {}),
         });
         const lines: string[] = [];
-        if (res.dryRun) {
+        if (res.dryRun && res.prMode) {
+          lines.push(
+            `[dry-run] Migrate PR preview -> ${res.toRepoDir} (base=${res.prBase}, branch=${res.prBranch}, source=${res.targetSourceName ?? "auto"}, reboundInNotion=false):`,
+          );
+        } else if (res.dryRun) {
           lines.push(
             `[dry-run] Migrate preview -> ${res.toRepoDir} (source=${res.targetSourceName ?? "auto"}${res.createdSource ? " [will create]" : ""}, push=${cfg.push}):`,
           );
+        } else if (res.prMode) {
+          if (res.alreadyUpToDate) {
+            lines.push(
+              `Already up to date with origin/${res.prBase} in ${res.toRepoDir} — skipped empty branch push and PR creation:`,
+            );
+          } else {
+            lines.push(
+              `Opened PR for ${res.items.length} skill(s) -> ${res.prUrl ?? `${res.prBranch} -> ${res.prBase}`} (branch=${res.prBranch} -> base=${res.prBase}, commit=${res.commitSha?.slice(0, 12) ?? "none"}, reboundInNotion=false):`,
+            );
+          }
         } else if (res.reboundInNotion) {
           lines.push(
             `Migrated ${res.items.length} skill(s) -> ${res.targetSourceName} @ ${res.commitSha?.slice(0, 12) ?? "none"}${res.pushedOldRepoCommit ? ` (cleaned old repo @ ${res.pushedOldRepoCommit.slice(0, 12)})` : ""}:`,
@@ -1699,6 +1806,22 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
           lines.push(
             `  [${res.dryRun ? "plan" : "ok"}] ${it.skillName} (${it.transition}) -> ${it.destRelPath} (files=${it.fileCount}, bakedPatch=${it.bakedLocalPatch}${it.removedOldRepoDir ? `, oldDir->Trash=${it.removedOldRepoDir}` : ""})`,
           );
+        }
+        if (!res.dryRun && res.prMode && !res.alreadyUpToDate) {
+          const srcLabel = res.targetSourceName ?? "<source>";
+          const roundtripItems = res.items.filter((i) => i.transition === "roundtrip");
+          const attachItems = res.items.filter((i) => i.transition !== "roundtrip");
+          const hasCrossRepo = attachItems.some((i) => i.transition === "cross_repo");
+          if (roundtripItems.length > 0) {
+            lines.push(
+              `  Next (after PR merges into ${res.prBase}): ntn-skills upstream apply "${srcLabel}" </dev/null`,
+            );
+          }
+          if (attachItems.length > 0) {
+            lines.push(
+              `  Next (after PR merges into ${res.prBase}): ntn-skills attach ${attachItems.map((i) => i.skillName).join(" ")} --source "${srcLabel}" --clear-patches${hasCrossRepo ? " --rm-from-repo <old-repo> --push" : ""} </dev/null`,
+            );
+          }
         }
         yield* printOut(cfg.json, res, lines.join("\n"));
       }),
@@ -1811,6 +1934,12 @@ const sourceAddCmd = Command.make(
       Flag.withDescription("Shorthand for --visibility always"),
       Flag.withDefault(false),
     ),
+    profiles: Flag.String("profiles").pipe(
+      Flag.withDescription(
+        "Initial Profiles tags for discovered skills (comma-separated or repeatable; default: default)",
+      ),
+      Flag.atLeast(0),
+    ),
     scenes: Flag.String("scenes").pipe(
       Flag.withDescription(
         "Initial Scenes tags for discovered skills (comma-separated or repeatable)",
@@ -1828,6 +1957,7 @@ const sourceAddCmd = Command.make(
       const visOpt = Option.getOrUndefined(cfg.visibility);
       const vis: SkillVisibility | undefined =
         visOpt ?? (cfg.always ? "always" : cfg.discoverable ? "discoverable" : undefined);
+      const profList = splitMulti(cfg.profiles);
       const scList = splitMulti(cfg.scenes);
       const res = yield* addSourceCommand({
         repoUrl: cfg.repoUrl,
@@ -1836,6 +1966,7 @@ const sourceAddCmd = Command.make(
         policy: cfg.policy,
         ...(rt ? { rootPrefix: rt } : {}),
         ...(vis ? { visibility: vis } : {}),
+        ...(profList.length > 0 ? { profiles: profList } : {}),
         ...(scList.length > 0 ? { scenes: scList } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
@@ -1887,6 +2018,12 @@ const sourceSyncCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    profiles: Flag.String("profiles").pipe(
+      Flag.withDescription(
+        "Explicit Profiles tags for newly discovered skills (comma-separated or repeatable; inherits uniform existing child profiles when omitted)",
+      ),
+      Flag.atLeast(0),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -1894,11 +2031,13 @@ const sourceSyncCmd = Command.make(
     Effect.gen(function* () {
       const rt = Option.getOrUndefined(cfg.root);
       const lib = Option.getOrUndefined(cfg.library);
+      const profList = splitMulti(cfg.profiles);
       const res = yield* syncSourceSkillsCommand({
         sourceQuery: cfg.source,
         ...(rt ? { rootPrefix: rt } : {}),
         updatePinned: cfg.updatePinned,
         includeRetired: cfg.includeRetired,
+        ...(profList.length > 0 ? { profiles: profList } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       yield* printOut(

@@ -117,6 +117,7 @@ export {
   pushWorkdirCommand,
   removeSkillCommand,
   resetOverlayCommand,
+  resolveInheritedSourceProfiles,
   setSkillMetaCommand,
   setSourceMetaCommand,
   syncSourceSkillsCommand,
@@ -159,9 +160,12 @@ export {
   type MigrateSkillItemResult,
   type MigrateSkillsReport,
   type MigrateTransitionKind,
+  type ParsedGitPrRemote,
   attachSkillsBatchCommand,
   detachSkillsBatchCommand,
   migrateSkillsCommand,
+  normalizePrUrlForOrigin,
+  parseGitRemoteForPr,
 } from "./edit/provenance-migrate.ts";
 export { type LiveRuntimeOptions, makeCoreLiveLayer } from "./runtime/runtime.ts";
 export {

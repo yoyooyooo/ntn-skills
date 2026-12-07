@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
@@ -385,6 +386,221 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         expect(rPackTgzPath.status).toBe(0);
         expect(rPackTgzPath.stdout.trim()).toBe(nodePath.join(packOutDir, "up-alpha.tar.gz"));
         expect((await fsp.stat(rPackTgzPath.stdout.trim())).size).toBeGreaterThan(60);
+
+        // Cross-profile CLI surfaces: source add --profiles company, find --profile / --all-profiles, info / load / pack fallback
+        expect(
+          (
+            await invokeCli(
+              [
+                "init",
+                "--root",
+                TEST_LIBRARY_ID,
+                "--profile",
+                "default,pro",
+                "--no-default-exports",
+                "--no-seed-self",
+              ],
+              layer,
+            )
+          ).status,
+        ).toBe(0);
+        fakeUpstream.setRepo(
+          "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git",
+          "master",
+          "4444444444444444444444444444444444444444",
+          [
+            {
+              path: "skills/imile-deploy/SKILL.md",
+              bytes: enc(
+                '---\nname: "imile-deploy"\ndescription: "Company deploy skill"\n---\n# iMile Deploy CLI\n',
+              ),
+              executable: false,
+            },
+          ],
+        );
+        const rAddCompany = await invokeCli(
+          [
+            "source",
+            "add",
+            "https://ags-imile-win.tail9146e0.ts.net/ux/ags-team-docs.git",
+            "--name",
+            "ags-team-docs",
+            "--ref",
+            "master",
+            "--profiles",
+            "company",
+          ],
+          layer,
+        );
+        expect(rAddCompany.status).toBe(0);
+        expect((await invokeCli(["find", "imile-deploy"], layer)).stdout).toContain(
+          "No matching skills",
+        );
+        expect(
+          (await invokeCli(["find", "imile-deploy", "--profile", "company"], layer)).stdout,
+        ).toContain("imile-deploy");
+        expect(
+          (await invokeCli(["find", "imile-deploy", "--all-profiles"], layer)).stdout,
+        ).toContain("imile-deploy");
+        expect(
+          (
+            await invokeCli(
+              ["find", "imile-deploy", "--profile", "company", "--all-profiles"],
+              layer,
+            )
+          ).status,
+        ).toBe(2);
+        const rInfoCompanyNoMat = await invokeCli(
+          ["info", "imile-deploy", "--no-materialize"],
+          layer,
+        );
+        expect(rInfoCompanyNoMat.status).toBe(0);
+        expect(rInfoCompanyNoMat.stdout).toContain("Profiles:       company");
+        const rInfoCompanyMat = await invokeCli(["info", "imile-deploy", "--path"], layer);
+        expect(rInfoCompanyMat.status).toBe(0);
+        expect(rInfoCompanyMat.stdout.trim().length).toBeGreaterThan(10);
+        const rLoadCompany = await invokeCli(["load", "imile-deploy", "--path-only"], layer);
+        expect(rLoadCompany.status).toBe(0);
+        const rPackCompany = await invokeCli(
+          ["pack", "imile-deploy", "-o", packOutDir, "--path-only"],
+          layer,
+        );
+        expect(rPackCompany.status).toBe(0);
+        expect(
+          (await invokeCli(["source", "sync", "ags-team-docs", "--profiles", "company"], layer))
+            .status,
+        ).toBe(0);
+
+        // CLI migrate --pr (--dry-run & live + no-diff) and attach --rm-from-repo (--dry-run & live) human output
+        const cliBare = nodePath.join(tmp, "cli-pr-bare.git");
+        const cliWork = nodePath.join(tmp, "cli-pr-work");
+        const cliOldRepo = nodePath.join(tmp, "cli-old-repo");
+        await fsp.mkdir(cliBare, { recursive: true });
+        await fsp.mkdir(cliWork, { recursive: true });
+        await fsp.mkdir(nodePath.join(cliOldRepo, "skills", "up-alpha"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(cliOldRepo, "skills", "up-alpha", "SKILL.md"),
+          "# old\n",
+          "utf8",
+        );
+        const gitEnv = {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "t@e.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "t@e.com",
+        };
+        spawnSync("git", ["init", "--bare", "-q", "-b", "main"], { cwd: cliBare, env: gitEnv });
+        spawnSync("git", ["init", "-q", "-b", "main"], { cwd: cliWork, env: gitEnv });
+        spawnSync("git", ["config", "user.name", "Test"], { cwd: cliWork, env: gitEnv });
+        spawnSync("git", ["config", "user.email", "t@e.com"], { cwd: cliWork, env: gitEnv });
+        spawnSync("git", ["config", "commit.gpgsign", "false"], { cwd: cliWork, env: gitEnv });
+        spawnSync("git", ["remote", "add", "origin", `file://${cliBare}`], {
+          cwd: cliWork,
+          env: gitEnv,
+        });
+        await fsp.writeFile(nodePath.join(cliWork, "README.md"), "# init\n", "utf8");
+        spawnSync("git", ["add", "README.md"], { cwd: cliWork, env: gitEnv });
+        spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: cliWork, env: gitEnv });
+        spawnSync("git", ["push", "-q", "origin", "main"], { cwd: cliWork, env: gitEnv });
+
+        const cliFakeGh = nodePath.join(tmp, "cli-fake-gh");
+        await fsp.writeFile(
+          cliFakeGh,
+          '#!/usr/bin/env bash\necho "https://github.com/acme/cli-pr/pull/7"\n',
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const prevGh = process.env.NTN_SKILLS_GH_BIN;
+        process.env.NTN_SKILLS_GH_BIN = cliFakeGh;
+        try {
+          const rPrDry = await invokeCli(
+            [
+              "migrate",
+              "native-one",
+              "--to-repo",
+              cliWork,
+              "--pr",
+              "--base",
+              "main",
+              "--branch",
+              "feat/cli-pr-dry",
+              "--dry-run",
+            ],
+            layer,
+          );
+          expect(rPrDry.status).toBe(0);
+          expect(rPrDry.stdout).toContain("[dry-run] Migrate PR preview");
+
+          const rPrLive = await invokeCli(
+            [
+              "migrate",
+              "native-one",
+              "--to-repo",
+              cliWork,
+              "--source",
+              "cli-pr-src",
+              "--pr",
+              "--base",
+              "main",
+              "--branch",
+              "feat/cli-pr-live",
+            ],
+            layer,
+          );
+          expect(rPrLive.status).toBe(0);
+          expect(rPrLive.stdout).toContain(
+            "Opened PR for 1 skill(s) -> https://github.com/acme/cli-pr/pull/7",
+          );
+          expect(rPrLive.stdout).toContain(
+            "Next (after PR merges into main): ntn-skills attach native-one",
+          );
+
+          const prSha = spawnSync("git", ["rev-parse", "refs/heads/feat/cli-pr-live"], {
+            cwd: cliBare,
+            encoding: "utf8",
+          }).stdout.trim();
+          spawnSync("git", ["update-ref", "refs/heads/main", prSha], {
+            cwd: cliBare,
+            env: gitEnv,
+          });
+          const rPrNoop = await invokeCli(
+            [
+              "graduate",
+              "native-one",
+              "--to-repo",
+              cliWork,
+              "--pr",
+              "--base",
+              "main",
+              "--branch",
+              "feat/cli-pr-noop",
+            ],
+            layer,
+          );
+          expect(rPrNoop.status).toBe(0);
+          expect(rPrNoop.stdout).toContain("Already up to date with origin/main");
+        } finally {
+          if (prevGh === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_GH_BIN");
+          else process.env.NTN_SKILLS_GH_BIN = prevGh;
+        }
+
+        const rAttachDry = await invokeCli(
+          [
+            "attach",
+            "up-alpha",
+            "--source",
+            "ags-team-docs",
+            "--path",
+            "skills/imile-deploy",
+            "--rm-from-repo",
+            cliOldRepo,
+            "--dry-run",
+          ],
+          layer,
+        );
+        expect(rAttachDry.status).toBe(0);
+        expect(rAttachDry.stdout).toContain("[dry-run] Attach preview");
+
         expect((await invokeCli(["upstream", "check"], layer)).status).toBe(0);
 
         fakeUpstream.setRepo(

@@ -49,6 +49,7 @@ CHECKS=(
   "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_SameRepoGhost.cfg|InvNoDuplicateRepoSkillPaths"
   "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_ZeroForkRetire.cfg|InvZeroForkCustomNeverSilentlyRetired"
   "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_RelocateRace.cfg|InvSameRepoRelocateConvergesActive"
+  "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_PrematurePrRebind.cfg|InvUnmergedPrNeverPrematurelyRebindsOrRetires"
   "OK|PushOrderedCrashRecovery|PushOrderedCrashRecovery.cfg|"
   "BROKEN|PushOrderedCrashRecovery|PushOrderedCrashRecovery_Broken_EarlyTrash.cfg|InvNoLostLocalEditOnCrash"
   "BROKEN|PushOrderedCrashRecovery|PushOrderedCrashRecovery_Broken_NoSelfHeal.cfg|InvPartialPushSelfHealsWithoutFalseDrift"
