@@ -92,6 +92,85 @@ const libraryFlag = Flag.String("library").pipe(
 
 const DEFAULT_SELF_SKILL_REPO = "https://github.com/yoyooyooo/ntn-skills.git";
 
+function fmtShortList(items: ReadonlyArray<string>, max = 6): string {
+  return items.length <= max
+    ? items.join(", ")
+    : `${items.slice(0, max).join(", ")}, ... (+${items.length - max} more)`;
+}
+
+function formatSyncHuman(r: SyncReport): string {
+  if (r.coalesced) {
+    return `Sync coalesced (recent sync fresh for ${r.libraryId}, catalog=${r.catalogCount}).`;
+  }
+  const diffParts: string[] = [];
+  if (r.pulled.added.length > 0) {
+    diffParts.push(`+${r.pulled.added.length} added (${fmtShortList(r.pulled.added)})`);
+  }
+  if (r.pulled.updated.length > 0) {
+    diffParts.push(`~${r.pulled.updated.length} updated (${fmtShortList(r.pulled.updated)})`);
+  }
+  if (r.pulled.removed.length > 0) {
+    diffParts.push(`-${r.pulled.removed.length} removed (${fmtShortList(r.pulled.removed)})`);
+  }
+  const pulledLine = diffParts.length === 0 ? "up to date (0 skill changes)" : diffParts.join("; ");
+
+  const vc = r.visibilityCounts;
+  const catalogLine = r.dryRun
+    ? `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · plannedMaterializations=${r.plannedMaterializations?.length ?? 0}, plannedPrunes=${r.plannedPrunes?.length ?? 0}`
+    : `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · exported=${r.exportedCount}, materialized=${r.materializedCount}, pruned=${r.prunedCount}`;
+
+  const lp = r.localPending;
+  const pendingLines: string[] = [];
+  if (lp.openWorkdirs.length > 0) {
+    const wList = lp.openWorkdirs.map((w) => `${w.skillName} (${w.workdir})`).join(", ");
+    pendingLines.push(
+      `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push --pending' (or 'push <workdir>' / 'abort')`,
+    );
+  }
+  if (lp.unmanagedLocalSkills.length > 0) {
+    const uList = lp.unmanagedLocalSkills.map((u) => `${u.name} (${u.path})`).join(", ");
+    pendingLines.push(
+      `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new --pending --always' (or '--discoverable', preview with '--dry-run')`,
+    );
+  }
+  if (lp.uninitializedSources.length > 0) {
+    pendingLines.push(
+      `  - ${lp.uninitializedSources.length} uninitialized Notion source(s): ${fmtShortList(lp.uninitializedSources)} -> run 'ntn-skills upstream apply <source>'`,
+    );
+  }
+
+  const header = r.dryRun
+    ? `[dry-run] Sync preview for ${r.libraryId} (${r.full ? "full" : "incremental"}) — no local files were modified`
+    : `Synced ${r.libraryId} (${r.full ? "full" : "incremental"})`;
+
+  const lines = [header, `  Pulled:        ${pulledLine}`, `  Catalog:       ${catalogLine}`];
+  if (r.dryRun && r.plannedMaterializations && r.plannedMaterializations.length > 0) {
+    lines.push(`  Materialize:   ${fmtShortList(r.plannedMaterializations, 10)}`);
+  }
+  if (r.dryRun && r.plannedExports && r.plannedExports.length > 0) {
+    lines.push("  Planned Exports:");
+    for (const pe of r.plannedExports) {
+      const parts = [
+        `total=${pe.totalSkills}`,
+        `write=${pe.wouldWrite.length}${pe.wouldWrite.length > 0 ? ` (${fmtShortList(pe.wouldWrite)})` : ""}`,
+        `remove=${pe.wouldRemove.length}${pe.wouldRemove.length > 0 ? ` (${fmtShortList(pe.wouldRemove)})` : ""}`,
+        `conflicts=${pe.wouldSkipConflicts.length}`,
+        `router=${pe.routerIncluded ? (pe.routerSkill ?? "skill-catalog") : "none"}`,
+      ];
+      lines.push(`    - ${pe.dest} [${pe.mode}]: ${parts.join(", ")}`);
+    }
+  }
+  lines.push(
+    pendingLines.length === 0
+      ? "  Local Pending: clean (0 unpushed workdirs, 0 unmanaged local skills)"
+      : `  Local Pending:\n${pendingLines.join("\n")}`,
+  );
+  if (r.warnings.length > 0) {
+    lines.push(`  Warnings:\n${r.warnings.map((w) => `  - ${w}`).join("\n")}`);
+  }
+  return lines.join("\n");
+}
+
 // 1. init
 const initCmd = Command.make(
   "init",
@@ -306,6 +385,43 @@ const doctorCmd = Command.make(
 const syncCmd = Command.make(
   "sync",
   {
+    upstream: Flag.Boolean("upstream").pipe(
+      Flag.withDescription(
+        "Reconcile upstream Git commits into Notion first (track sources by default; combine with --all for track + manual), then sync & materialize locally in one step",
+      ),
+      Flag.withDefault(false),
+    ),
+    all: Flag.Boolean("all").pipe(
+      Flag.withAlias("include-manual"),
+      Flag.withDescription(
+        "With --upstream, scan all enabled non-pinned sources (track + manual), leaving policy=pinned frozen",
+      ),
+      Flag.withDefault(false),
+    ),
+    concurrency: Flag.Int("concurrency").pipe(
+      Flag.withDescription(
+        "With --upstream, concurrent read-only Git/GitHub preflight workers (1..32, default: 6)",
+      ),
+      Flag.optional,
+    ),
+    maxSources: Flag.Int("max-sources").pipe(
+      Flag.withDescription("With --upstream, cap upstream sources updated in this batch"),
+      Flag.optional,
+    ),
+    timeoutSec: Flag.Int("timeout-sec").pipe(
+      Flag.withDescription("With --upstream, batch deadline budget in seconds"),
+      Flag.optional,
+    ),
+    reportFile: Flag.String("report-file").pipe(
+      Flag.withDescription("With --upstream, write structured upstream JSON report to file"),
+      Flag.optional,
+    ),
+    strictDrift: Flag.Boolean("strict-drift").pipe(
+      Flag.withDescription(
+        "With --upstream, exit 3 when Custom Main=false web preview drift is detected",
+      ),
+      Flag.withDefault(false),
+    ),
     full: Flag.Boolean("full").pipe(
       Flag.withDescription("Run full reconciliation instead of overlap-window delta"),
       Flag.withDefault(false),
@@ -326,96 +442,69 @@ const syncCmd = Command.make(
   (cfg) =>
     Effect.gen(function* () {
       const libOpt = Option.getOrUndefined(cfg.library);
+      const conc = Option.getOrUndefined(cfg.concurrency);
+      const maxS = Option.getOrUndefined(cfg.maxSources);
+      const tSec = Option.getOrUndefined(cfg.timeoutSec);
+      const repFile = Option.getOrUndefined(cfg.reportFile);
+      if (
+        !cfg.upstream &&
+        (cfg.all ||
+          conc !== undefined ||
+          maxS !== undefined ||
+          tSec !== undefined ||
+          repFile !== undefined ||
+          cfg.strictDrift)
+      ) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "Upstream options (--all/--include-manual, --concurrency, --max-sources, --timeout-sec, --report-file, --strict-drift) require --upstream on 'ntn-skills sync'.",
+          }),
+        );
+      }
+
+      if (cfg.upstream) {
+        const upstreamRep = yield* upstreamCheckOrApplyCommand({
+          ...(libOpt ? { libraryId: libOpt } : {}),
+          apply: true,
+          dryRun: cfg.dryRun,
+          includeManual: cfg.all,
+          syncLocal: true,
+          fullSync: cfg.full,
+          ...(conc !== undefined ? { concurrency: conc } : {}),
+          ...(maxS !== undefined ? { maxSources: maxS } : {}),
+          ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
+          ...(repFile ? { reportFile: repFile } : {}),
+          strictDrift: cfg.strictDrift,
+        });
+        if (upstreamRep.recommendedExitCode !== 0) {
+          process.exitCode = upstreamRep.recommendedExitCode;
+        }
+        const syncRep =
+          upstreamRep.localSync ??
+          (yield* syncCommand({
+            ...(libOpt ? { libraryId: libOpt } : {}),
+            full: cfg.full,
+            dryRun: cfg.dryRun,
+            dedupeWindowMs: 0,
+          }));
+        const { localSync: _omitNestedSync, ...upstreamSummary } = upstreamRep;
+        const humanText = `${formatUpstreamReportHuman(upstreamSummary, false)}\n\n${formatSyncHuman(syncRep)}`;
+        yield* printOut(cfg.json, { ...syncRep, upstream: upstreamSummary }, humanText);
+        return;
+      }
+
       const res = yield* syncCommand({
         ...(libOpt ? { libraryId: libOpt } : {}),
         full: cfg.full,
         dryRun: cfg.dryRun,
         dedupeWindowMs: cfg.dryRun || cfg.full || !cfg.coalesce ? 0 : 5_000,
       });
-      const fmtList = (items: ReadonlyArray<string>, max = 6) =>
-        items.length <= max
-          ? items.join(", ")
-          : `${items.slice(0, max).join(", ")}, ... (+${items.length - max} more)`;
-
-      const formatSyncHuman = (r: SyncReport): string => {
-        if (r.coalesced) {
-          return `Sync coalesced (recent sync fresh for ${r.libraryId}, catalog=${r.catalogCount}).`;
-        }
-        const diffParts: string[] = [];
-        if (r.pulled.added.length > 0) {
-          diffParts.push(`+${r.pulled.added.length} added (${fmtList(r.pulled.added)})`);
-        }
-        if (r.pulled.updated.length > 0) {
-          diffParts.push(`~${r.pulled.updated.length} updated (${fmtList(r.pulled.updated)})`);
-        }
-        if (r.pulled.removed.length > 0) {
-          diffParts.push(`-${r.pulled.removed.length} removed (${fmtList(r.pulled.removed)})`);
-        }
-        const pulledLine =
-          diffParts.length === 0 ? "up to date (0 skill changes)" : diffParts.join("; ");
-
-        const vc = r.visibilityCounts;
-        const catalogLine = r.dryRun
-          ? `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · plannedMaterializations=${r.plannedMaterializations?.length ?? 0}, plannedPrunes=${r.plannedPrunes?.length ?? 0}`
-          : `${r.catalogCount} enabled [always=${vc.always}, discoverable=${vc.discoverable}, manual=${vc.manual}] · exported=${r.exportedCount}, materialized=${r.materializedCount}, pruned=${r.prunedCount}`;
-
-        const lp = r.localPending;
-        const pendingLines: string[] = [];
-        if (lp.openWorkdirs.length > 0) {
-          const wList = lp.openWorkdirs.map((w) => `${w.skillName} (${w.workdir})`).join(", ");
-          pendingLines.push(
-            `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push --pending' (or 'push <workdir>' / 'abort')`,
-          );
-        }
-        if (lp.unmanagedLocalSkills.length > 0) {
-          const uList = lp.unmanagedLocalSkills.map((u) => `${u.name} (${u.path})`).join(", ");
-          pendingLines.push(
-            `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new --pending --always' (or '--discoverable', preview with '--dry-run')`,
-          );
-        }
-        if (lp.uninitializedSources.length > 0) {
-          pendingLines.push(
-            `  - ${lp.uninitializedSources.length} uninitialized Notion source(s): ${fmtList(lp.uninitializedSources)} -> run 'ntn-skills upstream apply <source>'`,
-          );
-        }
-
-        const header = r.dryRun
-          ? `[dry-run] Sync preview for ${r.libraryId} (${r.full ? "full" : "incremental"}) — no local files were modified`
-          : `Synced ${r.libraryId} (${r.full ? "full" : "incremental"})`;
-
-        const lines = [header, `  Pulled:        ${pulledLine}`, `  Catalog:       ${catalogLine}`];
-        if (r.dryRun && r.plannedMaterializations && r.plannedMaterializations.length > 0) {
-          lines.push(`  Materialize:   ${fmtList(r.plannedMaterializations, 10)}`);
-        }
-        if (r.dryRun && r.plannedExports && r.plannedExports.length > 0) {
-          lines.push("  Planned Exports:");
-          for (const pe of r.plannedExports) {
-            const parts = [
-              `total=${pe.totalSkills}`,
-              `write=${pe.wouldWrite.length}${pe.wouldWrite.length > 0 ? ` (${fmtList(pe.wouldWrite)})` : ""}`,
-              `remove=${pe.wouldRemove.length}${pe.wouldRemove.length > 0 ? ` (${fmtList(pe.wouldRemove)})` : ""}`,
-              `conflicts=${pe.wouldSkipConflicts.length}`,
-              `router=${pe.routerIncluded ? (pe.routerSkill ?? "skill-catalog") : "none"}`,
-            ];
-            lines.push(`    - ${pe.dest} [${pe.mode}]: ${parts.join(", ")}`);
-          }
-        }
-        lines.push(
-          pendingLines.length === 0
-            ? "  Local Pending: clean (0 unpushed workdirs, 0 unmanaged local skills)"
-            : `  Local Pending:\n${pendingLines.join("\n")}`,
-        );
-        if (r.warnings.length > 0) {
-          lines.push(`  Warnings:\n${r.warnings.map((w) => `  - ${w}`).join("\n")}`);
-        }
-        return lines.join("\n");
-      };
-
       yield* printOut(cfg.json, res, formatSyncHuman(res));
     }),
 ).pipe(
   Command.withDescription(
-    "Incrementally sync Notion 3 tables, materialize defaults, and update exports",
+    "Sync Notion 3 tables (optionally reconciling --upstream [--all] first), materialize defaults, and update exports",
   ),
 );
 
@@ -2113,12 +2202,14 @@ const sourceSyncCmd = Command.make(
             : "";
       const protSummary =
         res.protectedSkills.length > 0 ? `, protected=${res.protectedSkills.length}` : "";
+      const updSummary =
+        res.updatedSkills.length > 0 ? `, updated=${res.updatedSkills.length}` : "";
       const warnLines =
         res.warnings.length > 0 ? `\n${res.warnings.map((w) => `  ! ${w}`).join("\n")}` : "";
       yield* printOut(
         cfg.json,
         res,
-        `${prefixTag}Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}${res.rootPrefix ? ` [root=${res.rootPrefix}]` : ""}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}, restoredRetired=${res.restoredRetired.length}, repairedPaths=${res.repairedSourcePaths.length}${pruneSummary}${protSummary}, skippedExisting=${res.skippedExisting.length}, skippedRetired=${res.skippedRetired.length}${warnLines}`,
+        `${prefixTag}Synced source '${res.sourceName}' @ ${res.commitSha.slice(0, 12)}${res.rootPrefix ? ` [root=${res.rootPrefix}]` : ""}: discovered=${res.discoveredCount}, registered=${res.registeredSkills.length}${updSummary}, restoredRetired=${res.restoredRetired.length}, repairedPaths=${res.repairedSourcePaths.length}${pruneSummary}${protSummary}, skippedExisting=${res.skippedExisting.length}, skippedRetired=${res.skippedRetired.length}${warnLines}`,
       );
     }),
 ).pipe(
@@ -2138,24 +2229,41 @@ const sourceCmd = Command.make("source").pipe(
   ]),
 );
 
-function formatUpstreamReportHuman(rep: UpstreamBatchReport): string {
-  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)`;
+function formatUpstreamReportHuman(rep: UpstreamBatchReport, includeLocalSync = true): string {
+  const pinnedTag = rep.skippedPinned > 0 ? `, skippedPinned=${rep.skippedPinned}` : "";
+  const skillCounters: string[] = [];
+  if (rep.addedSkillsCount > 0) skillCounters.push(`+${rep.addedSkillsCount} added`);
+  if (rep.updatedSkillsCount > 0) skillCounters.push(`~${rep.updatedSkillsCount} updated`);
+  if (rep.retiredSkillsCount > 0) skillCounters.push(`-${rep.retiredSkillsCount} retired`);
+  if (rep.relocatedSkillsCount > 0) skillCounters.push(`${rep.relocatedSkillsCount} relocated`);
+  if (rep.skippedExistingCount > 0)
+    skillCounters.push(`${rep.skippedExistingCount} skippedExisting`);
+  if (rep.skippedRetiredCount > 0) skillCounters.push(`${rep.skippedRetiredCount} skippedRetired`);
+  const skillsTag = skillCounters.length > 0 ? ` [${skillCounters.join(", ")}]` : "";
+  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}${pinnedTag}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)${skillsTag}`;
   if (rep.sources.length === 0) {
-    return `${header}\n  (no matching tracked sources)`;
+    const emptyBlock = `${header}\n  (no matching tracked sources)`;
+    return includeLocalSync && rep.localSync
+      ? `${emptyBlock}\n\n${formatSyncHuman(rep.localSync)}`
+      : emptyBlock;
   }
   const rows = rep.sources.map((r) => {
     const details: string[] = [];
-    if (r.updatedSkills.length > 0) details.push(`updated: ${r.updatedSkills.join(", ")}`);
+    if (r.updatedSkills.length > 0) details.push(`updated: ${fmtShortList(r.updatedSkills, 8)}`);
     if (r.relocatedSkills && r.relocatedSkills.length > 0)
-      details.push(`relocated: ${r.relocatedSkills.join(", ")}`);
+      details.push(`relocated: ${fmtShortList(r.relocatedSkills, 8)}`);
     if (r.addedSkills && r.addedSkills.length > 0)
-      details.push(`added: ${r.addedSkills.join(", ")}`);
+      details.push(`added: ${fmtShortList(r.addedSkills, 8)}`);
     if (r.retiredSkills && r.retiredSkills.length > 0)
-      details.push(`retired: ${r.retiredSkills.join(", ")}`);
+      details.push(`retired: ${fmtShortList(r.retiredSkills, 8)}`);
     if (r.protectedSkills && r.protectedSkills.length > 0)
-      details.push(`protected: ${r.protectedSkills.join(", ")}`);
+      details.push(`protected: ${fmtShortList(r.protectedSkills, 8)}`);
     if (r.prunedSkills && r.prunedSkills.length > 0)
       details.push(`unchanged: ${r.prunedSkills.length}`);
+    if (r.skippedExisting && r.skippedExisting.length > 0)
+      details.push(`skippedExisting: ${r.skippedExisting.length}`);
+    if (r.skippedRetired && r.skippedRetired.length > 0)
+      details.push(`skippedRetired: ${r.skippedRetired.length}`);
     const summaryPart = details.length > 0 ? ` (${details.join("; ")})` : "";
     const base = `  [${r.status}] ${r.sourceName}: ${r.currentCommit.slice(0, 12) || "none"} -> ${r.latestCommit.slice(0, 12) || "none"}${summaryPart}${r.error ? ` — ERROR: ${r.error}` : ""}`;
     const warns =
@@ -2168,7 +2276,10 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport): string {
         : "";
     return `${base}${warns}${draftNote}`;
   });
-  return [header, ...rows].join("\n");
+  const mainText = [header, ...rows].join("\n");
+  return includeLocalSync && rep.localSync
+    ? `${mainText}\n\n${formatSyncHuman(rep.localSync)}`
+    : mainText;
 }
 
 // 17. upstream check | apply
@@ -2176,6 +2287,17 @@ const upstreamCheckCmd = Command.make(
   "check",
   {
     source: Argument.String("source").pipe(Argument.optional),
+    all: Flag.Boolean("all").pipe(
+      Flag.withAlias("include-manual"),
+      Flag.withDescription(
+        "Scan all enabled non-pinned sources (track + manual), leaving policy=pinned frozen",
+      ),
+      Flag.withDefault(false),
+    ),
+    concurrency: Flag.Int("concurrency").pipe(
+      Flag.withDescription("Concurrent read-only Git/GitHub preflight workers (1..32, default: 6)"),
+      Flag.optional,
+    ),
     timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
     reportFile: Flag.String("report-file").pipe(Flag.optional),
     strictDrift: Flag.Boolean("strict-drift").pipe(Flag.withDefault(false)),
@@ -2185,12 +2307,22 @@ const upstreamCheckCmd = Command.make(
   (cfg) =>
     Effect.gen(function* () {
       const sq = Option.getOrUndefined(cfg.source);
+      if (sq && cfg.all) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine explicit <source> argument with --all / --include-manual.",
+          }),
+        );
+      }
+      const conc = Option.getOrUndefined(cfg.concurrency);
       const tSec = Option.getOrUndefined(cfg.timeoutSec);
       const repFile = Option.getOrUndefined(cfg.reportFile);
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* upstreamCheckOrApplyCommand({
         ...(sq ? { sourceQuery: sq } : {}),
         apply: false,
+        includeManual: cfg.all,
+        ...(conc !== undefined ? { concurrency: conc } : {}),
         ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
         ...(repFile ? { reportFile: repFile } : {}),
         strictDrift: cfg.strictDrift,
@@ -2207,6 +2339,23 @@ const upstreamApplyCmd = Command.make(
   "apply",
   {
     source: Argument.String("source").pipe(Argument.optional),
+    all: Flag.Boolean("all").pipe(
+      Flag.withAlias("include-manual"),
+      Flag.withDescription(
+        "Scan all enabled non-pinned sources (track + manual), leaving policy=pinned frozen",
+      ),
+      Flag.withDefault(false),
+    ),
+    sync: Flag.Boolean("sync").pipe(
+      Flag.withDescription(
+        "Always run local Notion -> store/exports sync after upstream reconciliation (even when 0 upstream commits changed)",
+      ),
+      Flag.withDefault(false),
+    ),
+    concurrency: Flag.Int("concurrency").pipe(
+      Flag.withDescription("Concurrent read-only Git/GitHub preflight workers (1..32, default: 6)"),
+      Flag.optional,
+    ),
     dryRun: Flag.Boolean("dry-run").pipe(Flag.withDefault(false)),
     maxSources: Flag.Int("max-sources").pipe(Flag.optional),
     timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
@@ -2218,6 +2367,14 @@ const upstreamApplyCmd = Command.make(
   (cfg) =>
     Effect.gen(function* () {
       const sq = Option.getOrUndefined(cfg.source);
+      if (sq && cfg.all) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine explicit <source> argument with --all / --include-manual.",
+          }),
+        );
+      }
+      const conc = Option.getOrUndefined(cfg.concurrency);
       const maxS = Option.getOrUndefined(cfg.maxSources);
       const tSec = Option.getOrUndefined(cfg.timeoutSec);
       const repFile = Option.getOrUndefined(cfg.reportFile);
@@ -2226,6 +2383,9 @@ const upstreamApplyCmd = Command.make(
         ...(sq ? { sourceQuery: sq } : {}),
         apply: true,
         dryRun: cfg.dryRun,
+        includeManual: cfg.all,
+        syncLocal: cfg.sync,
+        ...(conc !== undefined ? { concurrency: conc } : {}),
         ...(maxS !== undefined ? { maxSources: maxS } : {}),
         ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
         ...(repFile ? { reportFile: repFile } : {}),
@@ -2235,7 +2395,7 @@ const upstreamApplyCmd = Command.make(
       if (res.recommendedExitCode !== 0) {
         process.exitCode = res.recommendedExitCode;
       }
-      yield* printOut(cfg.json, res, formatUpstreamReportHuman(res));
+      yield* printOut(cfg.json, res, formatUpstreamReportHuman(res, cfg.sync));
     }),
 );
 
@@ -2326,6 +2486,11 @@ const scheduleRunCmd = Command.make(
   "run",
   {
     job: Argument.String("job"),
+    all: Flag.Boolean("all").pipe(
+      Flag.withAlias("include-manual"),
+      Flag.withDescription("With job=upstream, include all enabled non-pinned sources"),
+      Flag.withDefault(false),
+    ),
     maxSources: Flag.Int("max-sources").pipe(Flag.optional),
     timeoutSec: Flag.Int("timeout-sec").pipe(Flag.optional),
     strictDrift: Flag.Boolean("strict-drift").pipe(Flag.withDefault(false)),
@@ -2347,6 +2512,7 @@ const scheduleRunCmd = Command.make(
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* runScheduledJobCommand({
         job,
+        ...(cfg.all ? { includeManual: true } : {}),
         ...(maxS !== undefined ? { maxSources: maxS } : {}),
         ...(tSec !== undefined ? { timeoutSec: tSec } : {}),
         strictDrift: cfg.strictDrift,
@@ -2371,6 +2537,10 @@ const scheduleExportCmd = Command.make(
   "export",
   {
     target: Argument.String("target"),
+    trackOnly: Flag.Boolean("track-only").pipe(
+      Flag.withDescription("Export template tracking policy=track only instead of --all"),
+      Flag.withDefault(false),
+    ),
     every: Flag.String("every").pipe(Flag.withDefault("2h")),
     maxSources: Flag.Int("max-sources").pipe(Flag.withDefault(10)),
     timeoutSec: Flag.Int("timeout-sec").pipe(Flag.withDefault(600)),
@@ -2390,6 +2560,7 @@ const scheduleExportCmd = Command.make(
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* exportScheduleTemplateCommand({
         target,
+        includeManual: !cfg.trackOnly,
         every: cfg.every,
         maxSources: cfg.maxSources,
         timeoutSec: cfg.timeoutSec,

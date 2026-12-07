@@ -27,9 +27,11 @@ import {
   parseCredentialsEnvText,
   parseDailyClock,
   parseDurationSeconds,
+  pickCanonicalLsRemoteSha,
   pushWorkdirCommand,
   readStoredCredentials,
   removeInternalCachePath,
+  removeSkillCommand,
   repoGitCacheKey,
   runScheduledJobCommand,
   setSkillMetaCommand,
@@ -832,6 +834,323 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
       expect(prunedBySync.retiredSkills).toEqual(["manual-stale-stub"]);
       expect(prunedBySync.protectedSkills).toEqual(["custom-locked"]);
       expect(fakeNotion.skills.get(extraStaleId)?.enabled).toBe(false);
+    });
+  });
+
+  test("8. One-shot --all (track + manual, skipping pinned), cross-source & same-batch duplicate/tombstone safety, supporting-file alignment, ls-remote ref canonicalization & source sync --update-pinned refresh", async () => {
+    // 8a) pickCanonicalLsRemoteSha prevents refs/heads/changeset-release/main from hijacking main
+    const lsSample = [
+      "7e48a35d550bdd5b792a138e461fab9e608dcae9\trefs/heads/changeset-release/main",
+      "f5457eab66a1f086deb6a0052bad0df7003a9b96\trefs/heads/main",
+    ].join("\n");
+    expect(pickCanonicalLsRemoteSha(lsSample, "main")).toBe(
+      "f5457eab66a1f086deb6a0052bad0df7003a9b96",
+    );
+    const lsTagSample = [
+      "1111111111111111111111111111111111111111\trefs/tags/v1.2.0",
+      "2222222222222222222222222222222222222222\trefs/tags/v1.2.0^{}",
+    ].join("\n");
+    expect(pickCanonicalLsRemoteSha(lsTagSample, "v1.2.0")).toBe(
+      "2222222222222222222222222222222222222222",
+    );
+    expect(pickCanonicalLsRemoteSha(lsTagSample, "refs/tags/v1.2.0")).toBe(
+      "2222222222222222222222222222222222222222",
+    );
+    expect(pickCanonicalLsRemoteSha("not-a-sha\tHEAD\n", "main")).toBeNull();
+
+    await withSchedSandbox(async ({ tmpRoot, fakeNotion, fakeUpstream, runWithFake }) => {
+      const exportDir = nodePath.join(tmpRoot, "export-dir");
+      await runWithFake(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: [exportDir],
+        }),
+      );
+      const enc = (s: string) => new TextEncoder().encode(s);
+      const c1 = "1111111111111111111111111111111111111111";
+      const c2 = "2222222222222222222222222222222222222222";
+      const c3 = "3333333333333333333333333333333333333333";
+
+      const trackRepo = "https://github.com/acme/track-design";
+      const manualRepoA = "https://github.com/acme/baoyu-design";
+      const manualRepoB = "https://github.com/acme/emil-design";
+      const pinnedRepo = "https://github.com/acme/frozen-history";
+
+      fakeUpstream.setRepo(trackRepo, "main", c1, [
+        {
+          path: "skills/animate/SKILL.md",
+          bytes: enc('---\nname: "animate"\ndescription: "Track animate"\n---\n# Animate v1\n'),
+          executable: false,
+        },
+      ]);
+      fakeUpstream.setRepo(manualRepoA, "main", c1, [
+        {
+          path: "plugins/omp/skills/open-artifact/SKILL.md",
+          bytes: enc(
+            '---\nname: "open-artifact"\ndescription: "Old singular"\n---\n# Open Artifact\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "artifact-types/docs/SKILL.md",
+          bytes: enc('---\nname: "docs"\ndescription: "Docs v1"\n---\n# Docs Body v1\n'),
+          executable: false,
+        },
+        {
+          path: "artifact-types/docs/scripts/old.sh",
+          bytes: enc("#!/bin/sh\necho old\n"),
+          executable: true,
+        },
+        {
+          path: "artifact-types/retired-tomb/SKILL.md",
+          bytes: enc('---\nname: "retired-tomb"\ndescription: "Will retire"\n---\n# Tomb\n'),
+          executable: false,
+        },
+        {
+          path: "artifact-types/custom-guarded/SKILL.md",
+          bytes: enc(
+            '---\nname: "custom-guarded"\ndescription: "Upstream desc v1"\n---\n# Upstream Guarded v1\n',
+          ),
+          executable: false,
+        },
+      ]);
+      fakeUpstream.setRepo(manualRepoB, "main", c1, [
+        {
+          path: "skills/gestures/SKILL.md",
+          bytes: enc('---\nname: "gestures"\ndescription: "Gestures v1"\n---\n# Gestures v1\n'),
+          executable: false,
+        },
+      ]);
+      fakeUpstream.setRepo(pinnedRepo, "main", c1, [
+        {
+          path: "skills/frozen-sk/SKILL.md",
+          bytes: enc('---\nname: "frozen-sk"\ndescription: "Frozen v1"\n---\n# Frozen v1\n'),
+          executable: false,
+        },
+      ]);
+
+      await runWithFake(
+        addSourceCommand({ repoUrl: trackRepo, name: "TrackDesign", policy: "track" }),
+      );
+      await runWithFake(
+        addSourceCommand({
+          repoUrl: manualRepoA,
+          name: "ManualBaoyu",
+          policy: "manual",
+          rootPrefix: "artifact-types,plugins/omp/skills",
+          visibility: "always",
+        }),
+      );
+      await runWithFake(
+        addSourceCommand({ repoUrl: manualRepoB, name: "ManualEmil", policy: "manual" }),
+      );
+      const pinnedAdded = await runWithFake(
+        addSourceCommand({ repoUrl: pinnedRepo, name: "PinnedHistory", policy: "pinned" }),
+      );
+
+      await runWithFake(removeSkillCommand({ name: "retired-tomb" }));
+      await runWithFake(
+        setSkillMetaCommand({
+          name: "custom-guarded",
+          description: "Locked custom description",
+          localPatch: "@append\n## Local Guard Rule",
+        }),
+      );
+
+      fakeUpstream.setRepo(manualRepoA, "main", c2, [
+        {
+          path: "plugins/omp/skills/open-artifacts/SKILL.md",
+          bytes: enc(
+            '---\nname: "open-artifacts"\ndescription: "New plural"\n---\n# Open Artifacts\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "artifact-types/docs/SKILL.md",
+          bytes: enc('---\nname: "docs"\ndescription: "Docs v2"\n---\n# Docs Body v2\n'),
+          executable: false,
+        },
+        {
+          path: "artifact-types/docs/scripts/new.sh",
+          bytes: enc("#!/bin/sh\necho new-v2\n"),
+          executable: true,
+        },
+        {
+          path: "artifact-types/retired-tomb/SKILL.md",
+          bytes: enc('---\nname: "retired-tomb"\ndescription: "Still in repo"\n---\n# Tomb v2\n'),
+          executable: false,
+        },
+        {
+          path: "e2e/fixtures/team-poll/SKILL.md",
+          bytes: enc('---\nname: "team-poll"\ndescription: "Fixture"\n---\n# Fixture\n'),
+          executable: false,
+        },
+        {
+          path: "artifact-types/custom-guarded/SKILL.md",
+          bytes: enc(
+            '---\nname: "custom-guarded"\ndescription: "Upstream desc v2"\n---\n# Upstream Guarded v2\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "artifact-types/shared-new/SKILL.md",
+          bytes: enc(
+            '---\nname: "shared-new"\ndescription: "Claimed by ManualBaoyu"\n---\n# Shared New\n',
+          ),
+          executable: false,
+        },
+      ]);
+      fakeUpstream.setRepo(manualRepoB, "main", c2, [
+        {
+          path: "skills/gestures/SKILL.md",
+          bytes: enc('---\nname: "gestures"\ndescription: "Gestures v1"\n---\n# Gestures v1\n'),
+          executable: false,
+        },
+        {
+          path: "skills/animate/SKILL.md",
+          bytes: enc('---\nname: "animate"\ndescription: "Cross-source dup"\n---\n# Dup\n'),
+          executable: false,
+        },
+        {
+          path: "skills/shared-new/SKILL.md",
+          bytes: enc('---\nname: "shared-new"\ndescription: "Same-batch dup"\n---\n# Dup 2\n'),
+          executable: false,
+        },
+        {
+          path: "skills/fix-layout-shift/SKILL.md",
+          bytes: enc(
+            '---\nname: "fix-layout-shift"\ndescription: "New layout skill"\n---\n# Fix Layout Shift\n',
+          ),
+          executable: false,
+        },
+      ]);
+      fakeUpstream.setRepo(pinnedRepo, "main", c2, [
+        {
+          path: "skills/frozen-sk/SKILL.md",
+          bytes: enc('---\nname: "frozen-sk"\ndescription: "Unwanted v2"\n---\n# Unwanted v2\n'),
+          executable: false,
+        },
+      ]);
+
+      const defaultCheck = await runWithFake(upstreamCheckOrApplyCommand({ apply: false }));
+      expect(defaultCheck.totalCandidates).toBe(1);
+      expect(defaultCheck.skippedPinned).toBe(1);
+      expect(defaultCheck.skippedPinnedSources).toEqual(["PinnedHistory"]);
+
+      const dryAll = await runWithFake(
+        upstreamCheckOrApplyCommand({
+          apply: true,
+          dryRun: true,
+          includeManual: true,
+          syncLocal: true,
+        }),
+      );
+      expect(dryAll.totalCandidates).toBe(3);
+      expect(dryAll.skippedPinned).toBe(1);
+      expect(dryAll.addedSkillsCount).toBe(3);
+      expect(dryAll.updatedSkillsCount).toBe(2);
+      expect(dryAll.retiredSkillsCount).toBe(1);
+      expect(dryAll.skippedExistingCount).toBe(2);
+      expect(dryAll.skippedRetiredCount).toBe(1);
+      expect(dryAll.localSync?.dryRun).toBe(true);
+      expect(fakeNotion.sources.get(pinnedAdded.source.id)?.pinnedCommit).toBe(c1);
+
+      const liveAll = await runWithFake(
+        upstreamCheckOrApplyCommand({
+          apply: true,
+          includeManual: true,
+          syncLocal: true,
+        }),
+      );
+      expect(liveAll.recommendedExitCode).toBe(0);
+      expect(liveAll.applied).toBe(2);
+      expect(liveAll.upToDate).toBe(1);
+      expect(liveAll.skippedPinned).toBe(1);
+      expect(liveAll.addedSkillsCount).toBe(3);
+      expect(liveAll.updatedSkillsCount).toBe(2);
+      expect(liveAll.retiredSkillsCount).toBe(1);
+      expect(liveAll.skippedExistingCount).toBe(2);
+      expect(liveAll.skippedRetiredCount).toBe(1);
+      expect(liveAll.localSync).toBeDefined();
+      expect(fakeNotion.sources.get(pinnedAdded.source.id)?.pinnedCommit).toBe(c1);
+
+      const docsExportDir = nodePath.join(exportDir, "docs");
+      expect(await fsp.readFile(nodePath.join(docsExportDir, "SKILL.md"), "utf8")).toContain(
+        "# Docs Body v2",
+      );
+      expect(
+        await fsp
+          .stat(nodePath.join(docsExportDir, "scripts/old.sh"))
+          .then(() => true)
+          .catch(() => false),
+      ).toBe(false);
+      expect(await fsp.readFile(nodePath.join(docsExportDir, "scripts/new.sh"), "utf8")).toContain(
+        "echo new-v2",
+      );
+
+      const guardedMd = await fsp.readFile(
+        nodePath.join(exportDir, "custom-guarded/SKILL.md"),
+        "utf8",
+      );
+      expect(guardedMd).toContain('description: "Locked custom description"');
+      expect(guardedMd).toContain("# Upstream Guarded v2");
+      expect(guardedMd).toContain("## Local Guard Rule");
+
+      expect(await runWithFake(findSkillsCommand({ query: "retired-tomb" }))).toHaveLength(0);
+      expect(await runWithFake(findSkillsCommand({ query: "team-poll" }))).toHaveLength(0);
+      expect((await runWithFake(findSkillsCommand({ query: "open-artifact" })))[0]?.name).toBe(
+        "open-artifacts",
+      );
+
+      const secondDry = await runWithFake(
+        upstreamCheckOrApplyCommand({
+          apply: true,
+          dryRun: true,
+          includeManual: true,
+          syncLocal: true,
+        }),
+      );
+      expect(secondDry.upToDate).toBe(3);
+      expect(secondDry.updateAvailable).toBe(0);
+      expect(secondDry.addedSkillsCount).toBe(0);
+      expect(secondDry.updatedSkillsCount).toBe(0);
+      expect(secondDry.retiredSkillsCount).toBe(0);
+
+      // 8b) source sync --update-pinned ALSO refreshes modified SKILL.md bodies & revisions on valid skills
+      fakeUpstream.setRepo(manualRepoB, "main", c3, [
+        {
+          path: "skills/gestures/SKILL.md",
+          bytes: enc(
+            '---\nname: "gestures"\ndescription: "Gestures v3"\n---\n# Gestures Refreshed v3\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "skills/fix-layout-shift/SKILL.md",
+          bytes: enc(
+            '---\nname: "fix-layout-shift"\ndescription: "New layout skill"\n---\n# Fix Layout Shift\n',
+          ),
+          executable: false,
+        },
+      ]);
+      const srcSyncDry = await runWithFake(
+        syncSourceSkillsCommand({
+          sourceQuery: "ManualEmil",
+          updatePinned: true,
+          dryRun: true,
+        }),
+      );
+      expect(srcSyncDry.updatedSkills).toEqual(["gestures"]);
+      const srcSyncLive = await runWithFake(
+        syncSourceSkillsCommand({
+          sourceQuery: "ManualEmil",
+          updatePinned: true,
+        }),
+      );
+      expect(srcSyncLive.updatedSkills).toEqual(["gestures"]);
+      const loadedGestures = await runWithFake(loadSkillCommand({ name: "gestures" }));
+      expect(loadedGestures.skillMarkdown).toContain("# Gestures Refreshed v3");
+      expect(loadedGestures.entry.description).toBe("Gestures v3");
     });
   });
 });

@@ -277,6 +277,7 @@ function execSubprocess(
 export function runScheduledJobCommand(args: {
   readonly job: ScheduledJobKind;
   readonly libraryId?: string;
+  readonly includeManual?: boolean;
   readonly maxSources?: number;
   readonly timeoutSec?: number;
   readonly strictDrift?: boolean;
@@ -344,10 +345,13 @@ export function runScheduledJobCommand(args: {
       }
 
       const reportFile = nodePath.join(logsDir, "upstream-last-report.json");
+      const effectiveMaxSources =
+        args.maxSources !== undefined ? args.maxSources : args.includeManual ? undefined : 10;
       const rep = yield* upstreamCheckOrApplyCommand({
         apply: true,
+        ...(args.includeManual ? { includeManual: true, syncLocal: true } : {}),
         ...(args.libraryId ? { libraryId: args.libraryId } : {}),
-        maxSources: args.maxSources ?? 10,
+        ...(effectiveMaxSources !== undefined ? { maxSources: effectiveMaxSources } : {}),
         timeoutSec: args.timeoutSec ?? 600,
         strictDrift: args.strictDrift ?? false,
         reportFile,
@@ -1320,6 +1324,7 @@ function durationSecToCronExpr(sec: number): string {
 export function exportScheduleTemplateCommand(args: {
   readonly target: ScheduleExportTarget;
   readonly libraryId?: string;
+  readonly includeManual?: boolean;
   readonly every?: string;
   readonly maxSources?: number;
   readonly timeoutSec?: number;
@@ -1332,6 +1337,7 @@ export function exportScheduleTemplateCommand(args: {
     const { libraryId } = yield* loadResolvedLibrary(args.libraryId);
     const everySec = yield* parseDurationSeconds(args.every ?? "2h");
     const cronExpr = durationSecToCronExpr(everySec);
+    const includeManual = args.includeManual ?? true;
     const maxSources = args.maxSources ?? 10;
     const timeoutSec = args.timeoutSec ?? 600;
 
@@ -1346,6 +1352,7 @@ export function exportScheduleTemplateCommand(args: {
         "params:",
         "  - MODE: apply",
         `  - LIBRARY: ${libraryId}`,
+        `  - ALL_SOURCES: "${includeManual ? "true" : "false"}"`,
         `  - MAX_SOURCES: "${maxSources}"`,
         `  - TIMEOUT_SEC: "${timeoutSec}"`,
         '  - STRICT_DRIFT: "false"',
@@ -1365,12 +1372,16 @@ export function exportScheduleTemplateCommand(args: {
         '      [ -n "${HOME_DIR}" ] && export NTN_SKILLS_HOME="${HOME_DIR}"',
         '      [ -n "${TEST_ONLY}" ] && export NTN_SKILLS_TEST_ONLY="${TEST_ONLY}"',
         '      REPORT_FILE="${NTN_SKILLS_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ntn-skills}/logs/upstream-last-report.json"',
+        '      ALL_FLAG=""',
+        '      [ "${ALL_SOURCES}" = "true" ] && ALL_FLAG="--all"',
+        '      MAX_FLAG=""',
+        '      [ -n "${MAX_SOURCES}" ] && [ "${MAX_SOURCES}" != "0" ] && MAX_FLAG="--max-sources ${MAX_SOURCES}"',
         '      STRICT_FLAG=""',
         '      [ "${STRICT_DRIFT}" = "true" ] && STRICT_FLAG="--strict-drift"',
         '      if [ "${MODE}" = "check" ]; then',
-        '        "$HOME/.local/bin/ntn-skills" upstream check --library "${LIBRARY}" --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null',
+        '        "$HOME/.local/bin/ntn-skills" upstream check ${ALL_FLAG} --library "${LIBRARY}" --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null',
         "      else",
-        '        "$HOME/.local/bin/ntn-skills" upstream apply --library "${LIBRARY}" --max-sources "${MAX_SOURCES}" --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null',
+        '        "$HOME/.local/bin/ntn-skills" sync --upstream ${ALL_FLAG} --library "${LIBRARY}" ${MAX_FLAG} --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null',
         "      fi",
         "",
       ].join("\n");
@@ -1378,6 +1389,7 @@ export function exportScheduleTemplateCommand(args: {
     }
 
     if (args.target === "github-actions") {
+      const allFlag = includeManual ? " --all" : "";
       const content = [
         "name: ntn-skills Upstream Sync",
         "on:",
@@ -1402,17 +1414,18 @@ export function exportScheduleTemplateCommand(args: {
         "          NTN_SKILLS_CALLER: github-actions-upstream",
         "        run: |",
         `          bun packages/cli/src/bin.ts init --root "${libraryId}" --no-default-exports </dev/null`,
-        `          bun packages/cli/src/bin.ts upstream apply --library "${libraryId}" --max-sources ${maxSources} --timeout-sec ${timeoutSec} --report-file ./upstream-report.json </dev/null`,
+        `          bun packages/cli/src/bin.ts upstream apply${allFlag} --library "${libraryId}" --max-sources ${maxSources} --timeout-sec ${timeoutSec} --report-file ./upstream-report.json </dev/null`,
         "",
       ].join("\n");
       return { target: args.target, libraryId, content };
     }
 
+    const cronAllFlag = includeManual ? " --all" : "";
     const content = [
       "# ntn-skills v2 managed crontab template",
       `*/12 * * * * "$HOME/.local/bin/ntn-skills" schedule run sync --library "${libraryId}" </dev/null >/dev/null 2>&1`,
       `12 4 * * * "$HOME/.local/bin/ntn-skills" schedule run sync-full --library "${libraryId}" </dev/null >/dev/null 2>&1`,
-      `${cronExpr} "$HOME/.local/bin/ntn-skills" schedule run upstream --library "${libraryId}" </dev/null >/dev/null 2>&1`,
+      `${cronExpr} "$HOME/.local/bin/ntn-skills" schedule run upstream${cronAllFlag} --library "${libraryId}" </dev/null >/dev/null 2>&1`,
       "",
     ].join("\n");
     return { target: args.target, libraryId, content };

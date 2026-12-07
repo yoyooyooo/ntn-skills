@@ -43,7 +43,8 @@ ntn-skills pack <name-or-source/name> [-o|--out <file-or-dir>] [--format zip|tar
 
 # 增量同步（默认 2 分钟重叠窗口）、全量对账（--full）或零磁盘写入预演（--dry-run）
 # 注：sync 严格单向只读 Notion，绝不静默向 Notion 回推本地改动；--dry-run 严格零磁盘变更并预览 pulled、plannedMaterializations、plannedExports、plannedPrunes 与 localPending
-ntn-skills sync [--full] [--dry-run] [--coalesce] [--json] </dev/null
+# 传 --upstream [--all] 可一步完成「上游 GitHub -> Notion 对账更新（--all 含全部 track + manual 非 pinned 源）+ Notion -> 本机物化导出」闭环！
+ntn-skills sync [--upstream [--all | --include-manual] [--concurrency 6] [--max-sources <n>] [--timeout-sec <sec>] [--report-file <path>] [--strict-drift]] [--full] [--dry-run] [--coalesce] [--json] </dev/null
 
 # 幂等导出到指定宿主目录（支持 --dry-run 零写入预览、属性过滤、精确 --skills 白名单、--exclude 排除、Requires 依赖闭合与 --spec 声明文件批量投影）
 # 注：精确白名单模式忽略全局 visibility/profiles/scenes，默认闭合 Requires（--no-requires 可关）且默认不生成 skill-catalog；对未预物化的 manual 技能会自动按需物化；copy 模式与目标目录中的非受管子目录安全共存
@@ -178,11 +179,11 @@ ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [
 # 扫描已有上游源补注册缺失的 SKILL.md、修复空/镜像遮蔽 Source Path，并可选 --prune 软退役失效/越界子技能（保护本地定制项；未显式传 --profiles 时自动继承一致的子技能 Profiles；支持 --dry-run）
 ntn-skills source sync <source> [--root <subdir>] [--prune] [--dry-run] [--update-pinned] [--include-retired] [--profiles <p1,p2>] [--json] </dev/null
 
-# 只读检查 track 源（或指定源）是否有新 commit 或失效路径待对账
-ntn-skills upstream check [<source>] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null
+# 只读检查 track 源（传 --all / --include-manual 扫描全部非 pinned 启用源，或指定单源）是否有新 commit 或失效路径待对账
+ntn-skills upstream check [<source>] [--all | --include-manual] [--concurrency 6] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null
 
-# 应用上游新 commit（子树哈希剪枝未变更子技能 0 写入、自动发现新增 SKILL.md、安全退役无定制已删子技能、自动消解已合入的冗余 override；单源故障隔离且后置提交 Pinned Commit）
-ntn-skills upstream apply [<source>] [--dry-run] [--max-sources 10] [--timeout-sec 600] [--report-file <path>] [--strict-drift] [--json] </dev/null
+# 应用上游新 commit（--all 一次推进全部 track + manual 非 pinned 源至最新 HEAD；遵守 Root Prefix 与测试/镜像目录过滤、跨源重名与同源退役墓碑自动记入 skippedExisting/skippedRetired 安全跳过、子树哈希剪枝未变更项 0 写入、保护 Custom Main/Local Patch/Custom Description/Files Override；传 --sync 确保即使 0 源推进也顺带完成本机落盘同步）
+ntn-skills upstream apply [<source>] [--all | --include-manual] [--sync] [--concurrency 6] [--dry-run] [--max-sources 10] [--timeout-sec 600] [--report-file <path>] [--strict-drift] [--json] </dev/null
 ```
 
 - **未勾 `Custom Main` 的网页预览漂移告警**：
@@ -205,11 +206,11 @@ ntn-skills schedule install [--sync-every 12m] [--full-at 04:12] [--upstream-eve
 ntn-skills schedule status [--json] </dev/null
 
 # 手动单次执行受管作业（内置 2 MiB × 2 日志轮转；sync-full 会顺带清理 >7d 孤儿 workdir）
-ntn-skills schedule run <sync | sync-full | upstream> [--max-sources <n>] [--timeout-sec <sec>] [--strict-drift] </dev/null
+ntn-skills schedule run <sync | sync-full | upstream> [--all] [--max-sources <n>] [--timeout-sec <sec>] [--strict-drift] </dev/null
 
 # 停止并卸载本机受管定时器（单元文件移入系统废纸篓）
 ntn-skills schedule uninstall </dev/null
 
 # 一键导出标准外部调度配置模板（Dagu YAML / GitHub Actions Workflow / POSIX Crontab）
-ntn-skills schedule export <dagu | github-actions | crontab> [--every 2h] [--max-sources 10] [--timeout-sec 600] [--library <uuid>] </dev/null
+ntn-skills schedule export <dagu | github-actions | crontab> [--track-only] [--every 2h] [--max-sources 10] [--timeout-sec 600] [--library <uuid>] </dev/null
 ```

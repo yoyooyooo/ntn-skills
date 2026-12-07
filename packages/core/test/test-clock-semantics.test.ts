@@ -368,8 +368,9 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
 
             const nowIso = fakeNotion.minuteTruncatedIso();
             for (const [idx, name, url] of [
-              [1, "hung-src", "https://github.com/acme/hung-repo"],
-              [2, "skipped-src", "https://github.com/acme/fast-repo"],
+              [1, "hung-src-1", "https://github.com/acme/hung-repo-1"],
+              [2, "hung-src-2", "https://github.com/acme/hung-repo-2"],
+              [3, "skipped-src", "https://github.com/acme/fast-repo"],
             ] as const) {
               const id = `00000000-0000-4900-8000-00000000000${idx}`;
               fakeNotion.sources.set(id, {
@@ -390,6 +391,7 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
 
             const batchFiber = yield* upstreamCheckOrApplyCommand({
               apply: false,
+              concurrency: 2,
               timeoutSec: 5,
             }).pipe(Effect.provide(slowUpstreamLayer), Effect.forkChild);
 

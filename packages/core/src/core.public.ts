@@ -52,6 +52,7 @@ export {
   isRepoSkillMarkdownPathAllowed,
   makeUpstreamLiveLayer,
   parseGitHubRepo,
+  pickCanonicalLsRemoteSha,
   selectCanonicalRepoSkills,
   shouldBypassProxyForUrl,
 } from "./upstream/upstream.ts";

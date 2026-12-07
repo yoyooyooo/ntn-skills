@@ -272,6 +272,28 @@ export function parseGitHubRepo(
   return null;
 }
 
+export function pickCanonicalLsRemoteSha(lsRemoteStdout: string, ref: string): string | null {
+  const cleanRef = ref.trim();
+  const rows: Array<{ readonly sha: string; readonly refName: string }> = [];
+  for (const rawLine of lsRemoteStdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const [sha, refName] = line.split(/\s+/);
+    if (sha && /^[0-9a-f]{40}$/i.test(sha)) {
+      rows.push({ sha: sha.toLowerCase(), refName: refName ?? "" });
+    }
+  }
+  if (rows.length === 0) return null;
+  const candidates = cleanRef.startsWith("refs/")
+    ? [`${cleanRef}^{}`, cleanRef]
+    : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}^{}`, `refs/tags/${cleanRef}`, cleanRef];
+  for (const targetRef of candidates) {
+    const exact = rows.find((r) => r.refName === targetRef);
+    if (exact) return exact.sha;
+  }
+  return rows[0]!.sha;
+}
+
 const DEFAULT_INTERNAL_NO_PROXY =
   ".ts.net,.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1";
 
@@ -883,14 +905,15 @@ export function makeUpstreamLiveLayer(options?: {
                   message: `Cannot resolve ref '${ref}' on ${repoUrl}: ${ls.stderr.trim() || "empty ls-remote"}`,
                 });
               }
-              const firstSha = ls.stdout.trim().split(/\s+/)[0] ?? "";
-              if (!/^[0-9a-f]{40}$/i.test(firstSha)) {
+              const resolvedSha = pickCanonicalLsRemoteSha(ls.stdout, ref);
+              if (!resolvedSha) {
+                const firstToken = ls.stdout.trim().split(/\s+/)[0] ?? "";
                 throw new UpstreamError({
                   url: repoUrl,
-                  message: `Unexpected commit SHA '${firstSha}' for ${repoUrl}@${ref}`,
+                  message: `Unexpected commit SHA '${firstToken}' for ${repoUrl}@${ref}`,
                 });
               }
-              return firstSha.toLowerCase();
+              return resolvedSha;
             },
             catch: (err) =>
               err instanceof UpstreamError || err instanceof AuthError
@@ -953,7 +976,7 @@ export function makeUpstreamLiveLayer(options?: {
                         tree?: Array<{ path: string; mode: string; type: string; sha: string }>;
                       };
                       const blobs = (treeJson.tree ?? []).filter((it) => it.type === "blob");
-                      if (!treeJson.truncated && blobs.length > 0 && blobs.length <= 150) {
+                      if (!treeJson.truncated && blobs.length > 0 && blobs.length <= 24) {
                         const tmpSub = nodePath.join(
                           store.paths.reposRoot,
                           ".tmp",
@@ -1031,20 +1054,77 @@ export function makeUpstreamLiveLayer(options?: {
                       }
                     }
                   } catch {
-                    // Fall back to sparse git archive below
+                    // Fall back to full commit tarball / git archive below
                   }
                 }
 
-                // Sparse subpath git fetch + archive (`-- <cleanSub>` fetches ONLY blobs in that single skill subdir!)
-                const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-                const repoLockKey = repoGitCacheKey(repoUrl);
-                const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
-                const sparseArchive = await withCrossProcessRepoGitLock(
-                  repoLockKey,
-                  gitCacheDir,
-                  async () => {
-                    const localGitDir = await resolveLocalFileGitDir(repoUrl);
-                    if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                // For non-GitHub remotes (file://, local bare repos, Forgejo/AGS), use sparse subpath git checkout first;
+                // for GitHub remotes with >24 files (e.g. Archify, last30days), skip slow blob:none promisor roundtrips and use 1-shot codeload tarball in ensureFullCommitTree below!
+                if (!gh) {
+                  const bypassProxy = shouldBypassProxyForUrl(repoUrl);
+                  const repoLockKey = repoGitCacheKey(repoUrl);
+                  const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
+                  const sparseArchive = await withCrossProcessRepoGitLock(
+                    repoLockKey,
+                    gitCacheDir,
+                    async () => {
+                      const localGitDir = await resolveLocalFileGitDir(repoUrl);
+                      if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                        const tmpSub = nodePath.join(
+                          store.paths.reposRoot,
+                          ".tmp",
+                          `gsub-${process.pid}-${randomUUID()}`,
+                        );
+                        const unpackSub = nodePath.join(tmpSub, "unpack");
+                        await fsp.mkdir(unpackSub, { recursive: true });
+                        const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
+                        const directCo = await runCmd(
+                          "git",
+                          [
+                            `--git-dir=${localGitDir}`,
+                            `--work-tree=${unpackSub}`,
+                            "checkout",
+                            "-q",
+                            "-f",
+                            commitSha,
+                            "--",
+                            cleanSub,
+                          ],
+                          {
+                            cwd: localGitDir,
+                            timeoutMs: 45_000,
+                            extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                          },
+                        ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+                        if (directCo.code === 0) {
+                          return { tmpSub, unpackSub, coCode: 0 };
+                        }
+                        await removeInternalCachePath(tmpSub).catch(() => undefined);
+                      }
+                      await ensureBareGitCacheConfig(gitCacheDir, repoUrl, true);
+                      const commitKey = `sparse:${gitCacheDir}@${commitSha}`;
+                      let refSpec = "FETCH_HEAD";
+                      if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                        refSpec = commitSha;
+                      } else {
+                        const fetchRes = await runCmd(
+                          "git",
+                          [
+                            "-c",
+                            "gc.auto=0",
+                            "fetch",
+                            "-q",
+                            "--depth",
+                            "1",
+                            "--filter=blob:none",
+                            "origin",
+                            commitSha,
+                          ],
+                          { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
+                        ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+                        if (fetchRes.code !== 0) return null;
+                        if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
+                      }
                       const tmpSub = nodePath.join(
                         store.paths.reposRoot,
                         ".tmp",
@@ -1053,104 +1133,54 @@ export function makeUpstreamLiveLayer(options?: {
                       const unpackSub = nodePath.join(tmpSub, "unpack");
                       await fsp.mkdir(unpackSub, { recursive: true });
                       const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
-                      const directCo = await runCmd(
+                      const coRes = await runCmd(
                         "git",
                         [
-                          `--git-dir=${localGitDir}`,
+                          `--git-dir=${gitCacheDir}`,
                           `--work-tree=${unpackSub}`,
                           "checkout",
                           "-q",
                           "-f",
-                          commitSha,
+                          refSpec,
                           "--",
                           cleanSub,
                         ],
                         {
-                          cwd: localGitDir,
+                          cwd: gitCacheDir,
                           timeoutMs: 45_000,
+                          bypassProxy,
                           extraEnv: { GIT_INDEX_FILE: tmpIndex },
                         },
-                      );
-                      if (directCo.code === 0) {
-                        return { tmpSub, unpackSub, coCode: 0 };
+                      ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+                      if (coRes.code !== 0) {
+                        await removeInternalCachePath(tmpSub).catch(() => undefined);
+                        return null;
                       }
+                      return { tmpSub, unpackSub, coCode: coRes.code };
+                    },
+                  ).catch(() => null);
+                  if (sparseArchive) {
+                    const { tmpSub, unpackSub, coCode } = sparseArchive;
+                    try {
+                      if (coCode === 0) {
+                        const innerDir = nodePath.join(unpackSub, cleanSub);
+                        const stInner = await fsp.stat(innerDir).catch(() => null);
+                        if (stInner?.isDirectory()) {
+                          await fsp.writeFile(
+                            nodePath.join(innerDir, ".ntn-tree-ready"),
+                            `${commitSha}\n`,
+                            "utf8",
+                          );
+                          await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
+                          await fsp.rename(innerDir, subCacheDir).catch(() => undefined);
+                          return (await readAllTreeFiles(subCacheDir)).filter(
+                            (f) => f.path !== ".ntn-tree-ready",
+                          );
+                        }
+                      }
+                    } finally {
                       await removeInternalCachePath(tmpSub).catch(() => undefined);
                     }
-                    await ensureBareGitCacheConfig(gitCacheDir, repoUrl, true);
-                    const commitKey = `sparse:${gitCacheDir}@${commitSha}`;
-                    let refSpec = "FETCH_HEAD";
-                    if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
-                      refSpec = commitSha;
-                    } else {
-                      const fetchRes = await runCmd(
-                        "git",
-                        [
-                          "-c",
-                          "gc.auto=0",
-                          "fetch",
-                          "-q",
-                          "--depth",
-                          "1",
-                          "--filter=blob:none",
-                          "origin",
-                          commitSha,
-                        ],
-                        { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
-                      );
-                      if (fetchRes.code !== 0) return null;
-                      if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
-                    }
-                    const tmpSub = nodePath.join(
-                      store.paths.reposRoot,
-                      ".tmp",
-                      `gsub-${process.pid}-${randomUUID()}`,
-                    );
-                    const unpackSub = nodePath.join(tmpSub, "unpack");
-                    await fsp.mkdir(unpackSub, { recursive: true });
-                    const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
-                    const coRes = await runCmd(
-                      "git",
-                      [
-                        `--git-dir=${gitCacheDir}`,
-                        `--work-tree=${unpackSub}`,
-                        "checkout",
-                        "-q",
-                        "-f",
-                        refSpec,
-                        "--",
-                        cleanSub,
-                      ],
-                      {
-                        cwd: gitCacheDir,
-                        timeoutMs: 45_000,
-                        bypassProxy,
-                        extraEnv: { GIT_INDEX_FILE: tmpIndex },
-                      },
-                    );
-                    return { tmpSub, unpackSub, coCode: coRes.code };
-                  },
-                );
-                if (sparseArchive) {
-                  const { tmpSub, unpackSub, coCode } = sparseArchive;
-                  try {
-                    if (coCode === 0) {
-                      const innerDir = nodePath.join(unpackSub, cleanSub);
-                      const stInner = await fsp.stat(innerDir).catch(() => null);
-                      if (stInner?.isDirectory()) {
-                        await fsp.writeFile(
-                          nodePath.join(innerDir, ".ntn-tree-ready"),
-                          `${commitSha}\n`,
-                          "utf8",
-                        );
-                        await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
-                        await fsp.rename(innerDir, subCacheDir).catch(() => undefined);
-                        return (await readAllTreeFiles(subCacheDir)).filter(
-                          (f) => f.path !== ".ntn-tree-ready",
-                        );
-                      }
-                    }
-                  } finally {
-                    await removeInternalCachePath(tmpSub).catch(() => undefined);
                   }
                 }
               }
@@ -1225,40 +1255,67 @@ export function makeUpstreamLiveLayer(options?: {
                       const mdBlobs = blobs.filter((b) =>
                         isRepoSkillMarkdownPathAllowed(b.path, rootPrefix),
                       );
-                      const mdTexts = new Map<string, string>();
-                      for (let i = 0; i < mdBlobs.length; i += 8) {
-                        const batch = mdBlobs.slice(i, i + 8);
-                        await Promise.all(
-                          batch.map(async (mb) => {
-                            const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${mb.path}`;
-                            let r = await fetchWithSafeAuthRedirect(doFetch, rawUrl, {
-                              headers: token ? { Authorization: `Bearer ${token}` } : {},
-                              signal: AbortSignal.timeout(15_000),
-                            }).catch(() => null);
-                            if ((!r || !r.ok) && token) {
-                              r = await fetchWithSafeAuthRedirect(
-                                doFetch,
-                                `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/blobs/${mb.sha}`,
-                                {
-                                  headers: {
-                                    ...headers,
-                                    Accept: "application/vnd.github.raw+json",
-                                  },
-                                  signal: AbortSignal.timeout(15_000),
-                                },
-                              );
-                            }
-                            if (!r || !r.ok) throw new Error(`Failed reading ${mb.path}`);
-                            mdTexts.set(mb.path, await r.text());
-                          }),
+                      // For multi-skill repos (>16 SKILL.md), warm local SSD via 1 tarball first so both scanRepoSkills and all subsequent fetchSubtree calls read locally.
+                      let warmedViaTarball = false;
+                      if (mdBlobs.length > 16) {
+                        const warmedDir = await ensureFullCommitTree(repoUrl, commitSha).catch(
+                          () => null,
                         );
+                        if (warmedDir) {
+                          const cachedFiles = (await readAllTreeFiles(warmedDir)).filter(
+                            (f) => f.path !== ".ntn-tree-ready",
+                          );
+                          const mdByPath = new Map<string, string>();
+                          for (const f of cachedFiles) {
+                            if (isRepoSkillMarkdownPathAllowed(f.path, rootPrefix)) {
+                              mdByPath.set(f.path, new TextDecoder().decode(f.bytes));
+                            }
+                          }
+                          warmedViaTarball = true;
+                          return selectCanonicalRepoSkills({
+                            repoUrl,
+                            allFilePaths: cachedFiles.map((f) => f.path),
+                            skillMarkdownByPath: mdByPath,
+                            ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+                          });
+                        }
                       }
-                      return selectCanonicalRepoSkills({
-                        repoUrl,
-                        allFilePaths: blobs.map((b) => b.path),
-                        skillMarkdownByPath: mdTexts,
-                        ...(rootPrefix !== undefined ? { rootPrefix } : {}),
-                      });
+                      if (!warmedViaTarball) {
+                        const mdTexts = new Map<string, string>();
+                        for (let i = 0; i < mdBlobs.length; i += 8) {
+                          const batch = mdBlobs.slice(i, i + 8);
+                          await Promise.all(
+                            batch.map(async (mb) => {
+                              const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${mb.path}`;
+                              let r = await fetchWithSafeAuthRedirect(doFetch, rawUrl, {
+                                headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                signal: AbortSignal.timeout(15_000),
+                              }).catch(() => null);
+                              if ((!r || !r.ok) && token) {
+                                r = await fetchWithSafeAuthRedirect(
+                                  doFetch,
+                                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/blobs/${mb.sha}`,
+                                  {
+                                    headers: {
+                                      ...headers,
+                                      Accept: "application/vnd.github.raw+json",
+                                    },
+                                    signal: AbortSignal.timeout(15_000),
+                                  },
+                                );
+                              }
+                              if (!r || !r.ok) throw new Error(`Failed reading ${mb.path}`);
+                              mdTexts.set(mb.path, await r.text());
+                            }),
+                          );
+                        }
+                        return selectCanonicalRepoSkills({
+                          repoUrl,
+                          allFilePaths: blobs.map((b) => b.path),
+                          skillMarkdownByPath: mdTexts,
+                          ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+                        });
+                      }
                     }
                   }
                 } catch {

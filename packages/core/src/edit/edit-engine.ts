@@ -60,6 +60,7 @@ import { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, atomicWriteJson, moveToSystemTrash, resolveHomePath } from "../store/store.ts";
 import { appendSkillUsageEvent } from "../store/telemetry.ts";
 import {
+  type SyncReport,
   loadResolvedLibrary,
   resolveConfiguredExports,
   resolveOverlayBytes,
@@ -165,6 +166,7 @@ export type UpstreamSourceStatus =
 export interface UpstreamSourceCheckItem {
   readonly sourceId: string;
   readonly sourceName: string;
+  readonly policy?: SourcePolicy;
   readonly repoUrl: string;
   readonly ref: string;
   readonly status: UpstreamSourceStatus;
@@ -177,6 +179,8 @@ export interface UpstreamSourceCheckItem {
   readonly relocatedSkills?: ReadonlyArray<string>;
   readonly protectedSkills?: ReadonlyArray<string>;
   readonly prunedSkills?: ReadonlyArray<string>;
+  readonly skippedExisting?: ReadonlyArray<string>;
+  readonly skippedRetired?: ReadonlyArray<string>;
   readonly unattachedDraftMatches?: ReadonlyArray<string>;
   readonly previewDriftWarnings: ReadonlyArray<string>;
   readonly error?: string;
@@ -186,27 +190,42 @@ export interface UpstreamSourceCheckItem {
 export interface UpstreamBatchReport {
   readonly libraryId: string;
   readonly mode: "check" | "apply" | "dry-run";
+  readonly includeManual?: boolean;
   readonly startedAt: string;
   readonly finishedAt: string;
   readonly durationMs: number;
   readonly totalCandidates: number;
+  readonly skippedPinned: number;
+  readonly skippedPinnedSources: ReadonlyArray<string>;
   readonly checked: number;
   readonly upToDate: number;
   readonly updateAvailable: number;
   readonly applied: number;
   readonly skippedLimit: number;
   readonly skippedDeadline: number;
+  readonly addedSkillsCount: number;
+  readonly updatedSkillsCount: number;
+  readonly retiredSkillsCount: number;
+  readonly relocatedSkillsCount: number;
+  readonly protectedSkillsCount: number;
+  readonly skippedExistingCount: number;
+  readonly skippedRetiredCount: number;
   readonly driftWarningsCount: number;
   readonly failed: number;
   readonly retryableFailures: number;
   readonly recommendedExitCode: 0 | 2 | 3 | 75;
   readonly sources: ReadonlyArray<UpstreamSourceCheckItem>;
+  readonly localSync?: SyncReport;
 }
 
 export interface UpstreamCommandOptions {
   readonly sourceQuery?: string;
   readonly apply: boolean;
   readonly dryRun?: boolean;
+  readonly includeManual?: boolean;
+  readonly syncLocal?: boolean;
+  readonly fullSync?: boolean;
+  readonly concurrency?: number;
   readonly maxSources?: number;
   readonly timeoutSec?: number;
   readonly reportFile?: string;
@@ -221,6 +240,7 @@ async function scanWorkdirFiles(workdir: string): Promise<Map<string, Materializ
 }
 
 const UPSTREAM_SKILL_CONCURRENCY = 3;
+const DEFAULT_UPSTREAM_PREFLIGHT_CONCURRENCY = 6;
 
 export function normalizeSourcePathKey(raw: string): string {
   const cleaned = raw.trim().replace(/^\.\/+|^\/+|\/+$/g, "");
@@ -2660,6 +2680,7 @@ export function syncSourceSkillsCommand(args: {
     readonly dryRun: boolean;
     readonly discoveredCount: number;
     readonly registeredSkills: ReadonlyArray<string>;
+    readonly updatedSkills: ReadonlyArray<string>;
     readonly restoredRetired: ReadonlyArray<string>;
     readonly repairedSourcePaths: ReadonlyArray<string>;
     readonly toRetire: ReadonlyArray<string>;
@@ -2981,8 +3002,105 @@ export function syncSourceSkillsCommand(args: {
           { concurrency: UPSTREAM_SKILL_CONCURRENCY },
         );
 
+    const commitAdvanced = Boolean(shouldResolve && commitSha !== src.pinnedCommit);
+    const refreshResults = commitAdvanced
+      ? yield* Effect.forEach(
+          hygiene.valid,
+          (sk) =>
+            Effect.gen(function* () {
+              const normPath = normalizeSourcePathKey(sk.sourcePath);
+              const subtreeFiles = yield* upstream.fetchSubtree({
+                repoUrl: src.repoUrl,
+                commitSha,
+                sourcePath: normPath,
+              });
+              const newDigest = computeSubtreeDigest(subtreeFiles);
+              const prevRevDigest = extractSubtreeDigestFromRevision(sk.revision);
+              const oldDigest =
+                !prevRevDigest && src.pinnedCommit
+                  ? yield* upstream
+                      .fetchSubtree({
+                        repoUrl: src.repoUrl,
+                        commitSha: src.pinnedCommit,
+                        sourcePath: normPath,
+                      })
+                      .pipe(
+                        Effect.map(computeSubtreeDigest),
+                        Effect.catch(() => Effect.succeed(null)),
+                      )
+                  : null;
+              const effectivePrevDigest = prevRevDigest ?? oldDigest;
+              if (effectivePrevDigest === newDigest) {
+                return null;
+              }
+              if (isDryRun) {
+                return { id: sk.id, name: sk.name, warning: null as string | null };
+              }
+              yield* notion.syncUpstreamFilesChildPage({
+                libraryId,
+                skillId: sk.id,
+                markdown: upstream.renderUpstreamFilesIndex({
+                  repoUrl: src.repoUrl,
+                  commitSha,
+                  sourcePath: normPath,
+                  files: subtreeFiles,
+                }),
+              });
+              let nextPreviewHash: string | undefined;
+              let nextDesc: string | undefined;
+              let driftWarn: string | null = null;
+              if (!sk.customMain) {
+                const currentBody = yield* notion.readSkillBody(sk.id);
+                const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
+                const rawMainText = upstreamMain
+                  ? new TextDecoder().decode(upstreamMain.bytes)
+                  : null;
+                const canOverwriteBody =
+                  !sk.previewHash || sha256Hex(currentBody.rawMarkdown) === sk.previewHash;
+                if (!canOverwriteBody) {
+                  driftWarn = `Skill '${sk.name}': 网页预览已被修改但未勾选 Custom Main（修改尚未进入消费），已拒绝静默覆盖预览正文。`;
+                } else if (rawMainText !== null) {
+                  const parsedMain = parseSkillFrontmatter(rawMainText);
+                  if (
+                    !sk.customDescription &&
+                    parsedMain.description !== undefined &&
+                    parsedMain.description !== sk.description
+                  ) {
+                    nextDesc = parsedMain.description;
+                  }
+                  yield* notion.writeSkillBody({
+                    libraryId,
+                    skillId: sk.id,
+                    markdownBody: rawMainText,
+                    preserveUpstreamChild: true,
+                  });
+                  const afterBody = yield* notion.readSkillBody(sk.id);
+                  nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+                }
+              }
+              yield* notion.updateSkillProps({
+                libraryId,
+                skillId: sk.id,
+                ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+                ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
+                revision: makeRevisionStamp(newDigest),
+              });
+              return { id: sk.id, name: sk.name, warning: driftWarn };
+            }),
+          { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+        )
+      : [];
+    const appliedRefreshes = refreshResults.filter(
+      (r): r is { readonly id: string; readonly name: string; readonly warning: string | null } =>
+        r !== null,
+    );
+    for (const ar of appliedRefreshes) {
+      if (ar.warning) warnings.push(ar.warning);
+    }
+
     const repairedSourcePaths = repairResults.map((r) => r.entry);
     const registeredSkills = createResults.map((r) => r.name);
+    const updatedSkills = appliedRefreshes.map((r) => r.name).sort();
     const restoredRetired = restoreResults.map((r) => r.name);
     const retiredSkills = args.prune
       ? isDryRun
@@ -2991,13 +3109,14 @@ export function syncSourceSkillsCommand(args: {
       : [];
     const touchedSkillIds = [
       ...repairResults.map((r) => r.id),
+      ...appliedRefreshes.map((r) => r.id),
       ...prunedResults.map((r) => r.id),
       ...restoreResults.map((r) => r.id),
       ...createResults.map((r) => r.id),
     ];
 
     if (!isDryRun) {
-      if (shouldResolve && commitSha !== src.pinnedCommit) {
+      if (commitAdvanced) {
         yield* notion.updateSourceProps({
           libraryId,
           sourcesDs: binding.sources_ds,
@@ -3021,6 +3140,7 @@ export function syncSourceSkillsCommand(args: {
       dryRun: isDryRun,
       discoveredCount: discovered.length,
       registeredSkills,
+      updatedSkills,
       restoredRetired,
       repairedSourcePaths,
       toRetire: toRetireNames,
@@ -3064,6 +3184,15 @@ export function upstreamCheckOrApplyCommand(
         new ConfigError({ message: "--timeout-sec must be greater than 0." }),
       );
     }
+    if (
+      args.concurrency !== undefined &&
+      (!Number.isInteger(args.concurrency) || args.concurrency < 1 || args.concurrency > 32)
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({ message: "--concurrency must be an integer between 1 and 32." }),
+      );
+    }
+    const preflightConcurrency = args.concurrency ?? DEFAULT_UPSTREAM_PREFLIGHT_CONCURRENCY;
 
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
@@ -3088,12 +3217,22 @@ export function upstreamCheckOrApplyCommand(
       const rywSkillIds: string[] = [];
       const rywArchivedFileIds: string[] = [];
       const sourceSlugMap = buildDisambiguatedSourceSlugMap(libState.sources);
+      const includeManual = Boolean(args.includeManual);
+      const skippedPinnedSources = args.sourceQuery
+        ? []
+        : Object.values(libState.sources)
+            .filter((s) => s.enabled && s.policy === "pinned")
+            .map((s) => s.name)
+            .sort((a, b) => a.localeCompare(b));
 
       const candidateSources = Object.values(libState.sources)
         .filter((s) => {
           if (!s.enabled) return false;
           if (args.sourceQuery) {
             return matchesSourceQuery(s, args.sourceQuery, sourceSlugMap);
+          }
+          if (includeManual) {
+            return s.policy !== "pinned";
           }
           return s.policy === "track";
         })
@@ -3129,7 +3268,194 @@ export function upstreamCheckOrApplyCommand(
       let retryableFailures = 0;
       let processedUpdates = 0;
 
-      for (const src of candidateSources) {
+      const batchActiveByKey = new Map<string, SkillRecord>();
+      for (const s of allLibSkills) {
+        if (!s.enabled) continue;
+        batchActiveByKey.set(s.name.toLowerCase(), s);
+        const slug = normalizeSkillSlug(s.name);
+        if (slug && !batchActiveByKey.has(slug)) {
+          batchActiveByKey.set(slug, s);
+        }
+      }
+      const evictFromBatchActive = (sk: Pick<SkillRecord, "id" | "name">): void => {
+        const lower = sk.name.toLowerCase();
+        if (batchActiveByKey.get(lower)?.id === sk.id) {
+          batchActiveByKey.delete(lower);
+        }
+        const slug = normalizeSkillSlug(sk.name);
+        if (slug && batchActiveByKey.get(slug)?.id === sk.id) {
+          batchActiveByKey.delete(slug);
+        }
+      };
+      const registerInBatchActive = (sk: SkillRecord): void => {
+        batchActiveByKey.set(sk.name.toLowerCase(), sk);
+        const slug = normalizeSkillSlug(sk.name);
+        if (slug) {
+          batchActiveByKey.set(slug, sk);
+        }
+      };
+
+      // Stage 1: Bounded concurrent read-only Git/GitHub preflight (0 Notion API calls, deterministic Stage-2 ordering)
+      type PreflightOutcome =
+        | { readonly kind: "skipped_deadline" }
+        | { readonly kind: "timed_out" }
+        | {
+            readonly kind: "failed";
+            readonly message: string;
+            readonly retryable: boolean;
+          }
+        | {
+            readonly kind: "ready";
+            readonly latestCommit: string;
+            readonly preScannedDiscovered: ReadonlyArray<DiscoveredRepoSkill> | null;
+            readonly preOldSkillPaths: Set<string> | null | undefined;
+          };
+
+      const preflightOutcomes = yield* Effect.forEach(
+        candidateSources,
+        (src) =>
+          Effect.gen(function* () {
+            const pNowMs = yield* Clock.currentTimeMillis;
+            if (deadlineMs !== undefined && pNowMs >= deadlineMs) {
+              return { kind: "skipped_deadline" } satisfies PreflightOutcome;
+            }
+            const preflightInner = Effect.gen(function* () {
+              const latestCommit = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
+              const commitChanged = latestCommit !== src.pinnedCommit;
+              const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
+              const hasActiveChildren = allLibSkills.some(
+                (sk) => sk.enabled && sk.originSourceId === src.id,
+              );
+              const shouldEagerScan =
+                (!commitChanged && hasActiveChildren) ||
+                (commitChanged && args.apply && args.maxSources === undefined);
+              const preScannedDiscovered = shouldEagerScan
+                ? yield* upstream.scanRepoSkills({
+                    repoUrl: src.repoUrl,
+                    commitSha: latestCommit,
+                    ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
+                  })
+                : null;
+              let preOldSkillPaths: Set<string> | null | undefined = undefined;
+              if (
+                shouldEagerScan &&
+                commitChanged &&
+                args.apply &&
+                Boolean(src.pinnedCommit) &&
+                hasActiveChildren
+              ) {
+                const oldDisc = yield* upstream
+                  .scanRepoSkills({
+                    repoUrl: src.repoUrl,
+                    commitSha: src.pinnedCommit,
+                    ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
+                  })
+                  .pipe(Effect.catch(() => Effect.succeed(null)));
+                preOldSkillPaths = oldDisc
+                  ? new Set(oldDisc.map((d) => normalizeSourcePathKey(d.sourcePath)))
+                  : null;
+              }
+              return {
+                kind: "ready" as const,
+                latestCommit,
+                preScannedDiscovered,
+                preOldSkillPaths,
+              } satisfies PreflightOutcome;
+            });
+            const timed =
+              deadlineMs !== undefined
+                ? preflightInner.pipe(
+                    Effect.timeoutOption(Duration.millis(Math.max(500, deadlineMs - pNowMs))),
+                    Effect.map(
+                      (opt): PreflightOutcome =>
+                        Option.isSome(opt) ? opt.value : { kind: "timed_out" },
+                    ),
+                  )
+                : preflightInner;
+            return yield* timed.pipe(
+              Effect.catch((err): Effect.Effect<PreflightOutcome, AuthError> => {
+                if (err._tag === "AuthError" && err.provider === "notion") {
+                  return Effect.fail(err);
+                }
+                const isRetryable =
+                  err._tag === "UpstreamError"
+                    ? !/not found in|unexpected commit sha|http 404/i.test(err.message)
+                    : false;
+                return Effect.succeed({
+                  kind: "failed",
+                  message: err.message,
+                  retryable: isRetryable,
+                });
+              }),
+            );
+          }),
+        { concurrency: preflightConcurrency },
+      );
+
+      for (let srcIdx = 0; srcIdx < candidateSources.length; srcIdx++) {
+        const src = candidateSources[srcIdx]!;
+        const preflight = preflightOutcomes[srcIdx]!;
+        if (preflight.kind === "skipped_deadline") {
+          skippedDeadline++;
+          retryableFailures++;
+          sourcesOut.push({
+            sourceId: src.id,
+            sourceName: src.name,
+            policy: src.policy,
+            repoUrl: src.repoUrl,
+            ref: src.ref,
+            status: "skipped_deadline",
+            currentCommit: src.pinnedCommit,
+            latestCommit: src.pinnedCommit,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Skipped because batch timeout (${args.timeoutSec}s) was reached.`,
+            retryable: true,
+          });
+          continue;
+        }
+        if (preflight.kind === "timed_out") {
+          failed++;
+          retryableFailures++;
+          sourcesOut.push({
+            sourceId: src.id,
+            sourceName: src.name,
+            policy: src.policy,
+            repoUrl: src.repoUrl,
+            ref: src.ref,
+            status: "failed",
+            currentCommit: src.pinnedCommit,
+            latestCommit: src.pinnedCommit,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Source timed out before batch deadline (${args.timeoutSec}s).`,
+            retryable: true,
+          });
+          continue;
+        }
+        if (preflight.kind === "failed") {
+          failed++;
+          if (preflight.retryable) retryableFailures++;
+          sourcesOut.push({
+            sourceId: src.id,
+            sourceName: src.name,
+            policy: src.policy,
+            repoUrl: src.repoUrl,
+            ref: src.ref,
+            status: "failed",
+            currentCommit: src.pinnedCommit,
+            latestCommit: src.pinnedCommit,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: preflight.message,
+            retryable: preflight.retryable,
+          });
+          continue;
+        }
+
         const checkNowMs = yield* Clock.currentTimeMillis;
         if (deadlineMs !== undefined && checkNowMs >= deadlineMs) {
           skippedDeadline++;
@@ -3137,6 +3463,7 @@ export function upstreamCheckOrApplyCommand(
           sourcesOut.push({
             sourceId: src.id,
             sourceName: src.name,
+            policy: src.policy,
             repoUrl: src.repoUrl,
             ref: src.ref,
             status: "skipped_deadline",
@@ -3155,7 +3482,7 @@ export function upstreamCheckOrApplyCommand(
           UpstreamSourceCheckItem,
           AuthError | NotionApiError | UpstreamError | ConflictError | StoreError
         > = Effect.gen(function* () {
-          const latestCommit = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
+          const latestCommit = preflight.latestCommit;
           const commitChanged = latestCommit !== src.pinnedCommit;
           const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
           const childSkills = allLibSkills
@@ -3166,6 +3493,7 @@ export function upstreamCheckOrApplyCommand(
             return {
               sourceId: src.id,
               sourceName: src.name,
+              policy: src.policy,
               repoUrl: src.repoUrl,
               ref: src.ref,
               status: "up_to_date" as const,
@@ -3179,11 +3507,12 @@ export function upstreamCheckOrApplyCommand(
 
           const needsScanNow = !commitChanged || args.apply;
           const preScannedDiscovered: ReadonlyArray<DiscoveredRepoSkill> | null = needsScanNow
-            ? yield* upstream.scanRepoSkills({
+            ? (preflight.preScannedDiscovered ??
+              (yield* upstream.scanRepoSkills({
                 repoUrl: src.repoUrl,
                 commitSha: latestCommit,
                 ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
-              })
+              })))
             : null;
           const preHygiene: SourceSkillHygienePlan | null = preScannedDiscovered
             ? planSourceSkillHygiene({
@@ -3211,6 +3540,7 @@ export function upstreamCheckOrApplyCommand(
             return {
               sourceId: src.id,
               sourceName: src.name,
+              policy: src.policy,
               repoUrl: src.repoUrl,
               ref: src.ref,
               status: "up_to_date" as const,
@@ -3237,6 +3567,7 @@ export function upstreamCheckOrApplyCommand(
             return {
               sourceId: src.id,
               sourceName: src.name,
+              policy: src.policy,
               repoUrl: src.repoUrl,
               ref: src.ref,
               status: "update_available" as const,
@@ -3255,6 +3586,7 @@ export function upstreamCheckOrApplyCommand(
             return {
               sourceId: src.id,
               sourceName: src.name,
+              policy: src.policy,
               repoUrl: src.repoUrl,
               ref: src.ref,
               status: "skipped_limit" as const,
@@ -3283,7 +3615,9 @@ export function upstreamCheckOrApplyCommand(
             });
 
           let oldSkillPaths: Set<string> | null = null;
-          if (commitChanged && src.pinnedCommit) {
+          if (preflight.preOldSkillPaths !== undefined) {
+            oldSkillPaths = preflight.preOldSkillPaths;
+          } else if (commitChanged && src.pinnedCommit) {
             const oldDiscovered = yield* upstream
               .scanRepoSkills({
                 repoUrl: src.repoUrl,
@@ -3300,32 +3634,57 @@ export function upstreamCheckOrApplyCommand(
             oldSkillPaths = new Set(discoveredNew.map((d) => normalizeSourcePathKey(d.sourcePath)));
           }
 
+          const sameSourceRetired = allLibSkills.filter(
+            (s) => !s.enabled && s.originSourceId === src.id,
+          );
+          const ownedActivePaths = new Set<string>([
+            ...hygiene.valid.map((s) => normalizeSourcePathKey(s.sourcePath)),
+            ...hygiene.toRelocate.map((r) => normalizeSourcePathKey(r.toPath)),
+          ]);
+          const ownedActiveKeys = new Set<string>(
+            [
+              ...hygiene.valid,
+              ...hygiene.toRelocate.map((r) => r.skill),
+              ...hygiene.protectedInvalid.map((p) => p.skill),
+            ].flatMap((s) => [s.name.toLowerCase(), normalizeSkillSlug(s.name)].filter(Boolean)),
+          );
+
           const computeToAddSkills = () => {
             const unattachedDraftMatches: string[] = [];
-            if (!commitChanged) {
-              return { toAddSkills: [] as DiscoveredRepoSkill[], unattachedDraftMatches };
-            }
-            const activeByLowerName = new Map<string, SkillRecord>();
-            for (const s of allLibSkills) {
-              if (!s.enabled) continue;
-              activeByLowerName.set(s.name.toLowerCase(), s);
-              const slug = normalizeSkillSlug(s.name);
-              if (slug) activeByLowerName.set(slug, s);
-            }
-            const relocatedTargetPaths = new Set(
-              hygiene.toRelocate.map((r) => normalizeSourcePathKey(r.toPath)),
-            );
+            const skippedExisting: string[] = [];
+            const skippedRetired: string[] = [];
+            const claimedTombstoneIds = new Set<string>();
             const toAddSkills = discoveredNew.filter((d) => {
               const normPath = normalizeSourcePathKey(d.sourcePath);
-              if (relocatedTargetPaths.has(normPath)) return false;
               const lowerName = d.name.toLowerCase();
+              const slug = normalizeSkillSlug(d.name);
+              if (
+                ownedActivePaths.has(normPath) ||
+                ownedActiveKeys.has(lowerName) ||
+                (slug.length > 0 && ownedActiveKeys.has(slug))
+              ) {
+                return false;
+              }
+              const tombstone = sameSourceRetired.find(
+                (s) =>
+                  s.name.toLowerCase() === lowerName ||
+                  (slug.length > 0 && normalizeSkillSlug(s.name) === slug) ||
+                  (s.sourcePath.trim() !== "" && normalizeSourcePathKey(s.sourcePath) === normPath),
+              );
+              if (tombstone) {
+                if (!claimedTombstoneIds.has(tombstone.id)) {
+                  claimedTombstoneIds.add(tombstone.id);
+                  skippedRetired.push(tombstone.name || d.name);
+                }
+                return false;
+              }
               const existingActive =
-                activeByLowerName.get(lowerName) ??
-                (normalizeSkillSlug(d.name)
-                  ? activeByLowerName.get(normalizeSkillSlug(d.name))
-                  : undefined);
+                batchActiveByKey.get(lowerName) ??
+                (slug.length > 0 ? batchActiveByKey.get(slug) : undefined);
               if (existingActive) {
+                skippedExisting.push(d.name);
                 if (
+                  commitChanged &&
                   !existingActive.originSourceId &&
                   !unattachedDraftMatches.includes(existingActive.name)
                 ) {
@@ -3333,19 +3692,14 @@ export function upstreamCheckOrApplyCommand(
                 }
                 return false;
               }
-              const alreadyTrackedInThisSource = allLibSkills.some(
-                (s) =>
-                  s.originSourceId === src.id &&
-                  (s.name.toLowerCase() === lowerName ||
-                    (s.sourcePath.trim() !== "" &&
-                      normalizeSourcePathKey(s.sourcePath) === normPath)),
-              );
-              if (alreadyTrackedInThisSource) return false;
+              if (!commitChanged) {
+                return false;
+              }
               if (oldSkillPaths !== null && childSkills.length > 0 && oldSkillPaths.has(normPath)) {
                 return false;
               }
-              activeByLowerName.set(lowerName, {
-                id: "pending",
+              registerInBatchActive({
+                id: `pending:${src.id}:${normPath}`,
                 name: d.name,
                 description: d.description,
                 enabled: true,
@@ -3362,21 +3716,89 @@ export function upstreamCheckOrApplyCommand(
               });
               return true;
             });
-            return { toAddSkills, unattachedDraftMatches };
+            return {
+              toAddSkills,
+              unattachedDraftMatches,
+              skippedExisting: skippedExisting.sort(),
+              skippedRetired: skippedRetired.sort(),
+            };
           };
 
           if (args.dryRun) {
-            const { toAddSkills, unattachedDraftMatches } = computeToAddSkills();
+            for (const { skill: rSk } of hygiene.toRetire) {
+              evictFromBatchActive(rSk);
+            }
+            const { toAddSkills, unattachedDraftMatches, skippedExisting, skippedRetired } =
+              computeToAddSkills();
             const dryRelocated = hygiene.toRelocate.map((r) => formatRelocationEntry(r)).sort();
             const dryProtected = hygiene.protectedInvalid.map((p) => p.skill.name).sort();
+            const dryValidUpdated: string[] = [];
+            const dryValidPruned: string[] = [];
+            if (!commitChanged) {
+              for (const vsk of hygiene.valid) dryValidPruned.push(vsk.name);
+            } else {
+              const dryClassification = yield* Effect.forEach(
+                hygiene.valid,
+                (vsk) =>
+                  Effect.gen(function* () {
+                    const normPath = normalizeSourcePathKey(vsk.sourcePath);
+                    const subtreeFiles = yield* upstream.fetchSubtree({
+                      repoUrl: src.repoUrl,
+                      commitSha: latestCommit,
+                      sourcePath: normPath,
+                    });
+                    const newDigest = computeSubtreeDigest(subtreeFiles);
+                    const prevRevDigest = extractSubtreeDigestFromRevision(vsk.revision);
+                    const oldDigest =
+                      !prevRevDigest && src.pinnedCommit
+                        ? yield* upstream
+                            .fetchSubtree({
+                              repoUrl: src.repoUrl,
+                              commitSha: src.pinnedCommit,
+                              sourcePath: normPath,
+                            })
+                            .pipe(
+                              Effect.map(computeSubtreeDigest),
+                              Effect.catch(() => Effect.succeed(null)),
+                            )
+                        : null;
+                    const activeOverlays = normalizeOverlayFiles(filesBySkillId.get(vsk.id) ?? []);
+                    const wouldArchiveDelete = activeOverlays
+                      .filter((ov) => ov.status === "delete")
+                      .some((delOv) => !subtreeFiles.some((f) => f.path === delOv.path));
+                    const wouldArchiveOverride = activeOverlays
+                      .filter((ov) => ov.status === "override")
+                      .some((ov) => {
+                        const newUpFile = subtreeFiles.find((f) => f.path === ov.path);
+                        return Boolean(
+                          newUpFile &&
+                            ov.sha256 &&
+                            ov.sha256 === sha256Hex(newUpFile.bytes) &&
+                            ov.executable === newUpFile.executable,
+                        );
+                      });
+                    const unchanged =
+                      (prevRevDigest ?? oldDigest) === newDigest &&
+                      !wouldArchiveDelete &&
+                      !wouldArchiveOverride;
+                    return { name: vsk.name, unchanged };
+                  }),
+                { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+              );
+              for (const c of dryClassification) {
+                if (c.unchanged) dryValidPruned.push(c.name);
+                else dryValidUpdated.push(c.name);
+              }
+            }
             const dryUpdated = [
-              ...(commitChanged ? hygiene.valid.map((s) => s.name) : []),
+              ...dryValidUpdated,
               ...hygiene.toRelocate.map((r) => r.skill.name),
             ].sort();
-            const dryPruned = commitChanged ? [] : hygiene.valid.map((s) => s.name).sort();
+            const dryPruned = dryValidPruned.sort();
             return {
               sourceId: src.id,
               sourceName: src.name,
+              policy: src.policy,
               repoUrl: src.repoUrl,
               ref: src.ref,
               status: "dry_run" as const,
@@ -3389,6 +3811,8 @@ export function upstreamCheckOrApplyCommand(
               ...(dryRelocated.length > 0 ? { relocatedSkills: dryRelocated } : {}),
               ...(dryProtected.length > 0 ? { protectedSkills: dryProtected } : {}),
               prunedSkills: dryPruned,
+              ...(skippedExisting.length > 0 ? { skippedExisting } : {}),
+              ...(skippedRetired.length > 0 ? { skippedRetired } : {}),
               ...(unattachedDraftMatches.length > 0
                 ? { unattachedDraftMatches: unattachedDraftMatches.sort() }
                 : {}),
@@ -3421,6 +3845,7 @@ export function upstreamCheckOrApplyCommand(
                 });
                 retiredSkills.push(sk.name);
                 localTouchedSkillIds.push(sk.id);
+                evictFromBatchActive(sk);
               }),
             { concurrency: UPSTREAM_SKILL_CONCURRENCY },
           );
@@ -3839,7 +4264,8 @@ export function upstreamCheckOrApplyCommand(
           );
 
           // 2) Auto-discover genuinely newly added SKILL.md entries on upstream
-          const { toAddSkills, unattachedDraftMatches } = computeToAddSkills();
+          const { toAddSkills, unattachedDraftMatches, skippedExisting, skippedRetired } =
+            computeToAddSkills();
 
           const retiredSiblings = allLibSkills.filter(
             (s) => !s.enabled && s.originSourceId === src.id,
@@ -3920,6 +4346,7 @@ export function upstreamCheckOrApplyCommand(
           return {
             sourceId: src.id,
             sourceName: src.name,
+            policy: src.policy,
             repoUrl: src.repoUrl,
             ref: src.ref,
             status: "applied" as const,
@@ -3932,6 +4359,8 @@ export function upstreamCheckOrApplyCommand(
             ...(relocatedSkills.length > 0 ? { relocatedSkills: relocatedSkills.sort() } : {}),
             ...(protectedSkills.length > 0 ? { protectedSkills: protectedSkills.sort() } : {}),
             prunedSkills: prunedSkills.sort(),
+            ...(skippedExisting.length > 0 ? { skippedExisting } : {}),
+            ...(skippedRetired.length > 0 ? { skippedRetired } : {}),
             ...(unattachedDraftMatches.length > 0
               ? { unattachedDraftMatches: unattachedDraftMatches.sort() }
               : {}),
@@ -3950,6 +4379,7 @@ export function upstreamCheckOrApplyCommand(
                       : {
                           sourceId: src.id,
                           sourceName: src.name,
+                          policy: src.policy,
                           repoUrl: src.repoUrl,
                           ref: src.ref,
                           status: "failed",
@@ -3981,6 +4411,7 @@ export function upstreamCheckOrApplyCommand(
             return Effect.succeed({
               sourceId: src.id,
               sourceName: src.name,
+              policy: src.policy,
               repoUrl: src.repoUrl,
               ref: src.ref,
               status: "failed",
@@ -4029,18 +4460,6 @@ export function upstreamCheckOrApplyCommand(
             if (item.retryable) retryableFailures++;
             break;
         }
-      }
-
-      if (applied > 0) {
-        yield* syncCommand({
-          libraryId,
-          dedupeWindowMs: 0,
-          readYourWrites: {
-            sourceIds: rywSourceIds,
-            skillIds: rywSkillIds,
-            archivedFileIds: rywArchivedFileIds,
-          },
-        });
       }
 
       if (candidateLocalUpstreams.length > 0) {
@@ -4095,6 +4514,48 @@ export function upstreamCheckOrApplyCommand(
         }
       }
 
+      let localSync: SyncReport | undefined;
+      if (!args.dryRun && (applied > 0 || args.syncLocal)) {
+        localSync = yield* syncCommand({
+          libraryId,
+          full: Boolean(args.fullSync),
+          dedupeWindowMs: 0,
+          ...(rywSourceIds.length > 0 || rywSkillIds.length > 0 || rywArchivedFileIds.length > 0
+            ? {
+                readYourWrites: {
+                  sourceIds: rywSourceIds,
+                  skillIds: rywSkillIds,
+                  archivedFileIds: rywArchivedFileIds,
+                },
+              }
+            : {}),
+        });
+      } else if (args.dryRun && args.syncLocal) {
+        localSync = yield* syncCommand({
+          libraryId,
+          full: Boolean(args.fullSync),
+          dryRun: true,
+          dedupeWindowMs: 0,
+        });
+      }
+
+      let addedSkillsCount = 0;
+      let updatedSkillsCount = 0;
+      let retiredSkillsCount = 0;
+      let relocatedSkillsCount = 0;
+      let protectedSkillsCount = 0;
+      let skippedExistingCount = 0;
+      let skippedRetiredCount = 0;
+      for (const sItem of sourcesOut) {
+        addedSkillsCount += sItem.addedSkills?.length ?? 0;
+        updatedSkillsCount += sItem.updatedSkills.length;
+        retiredSkillsCount += sItem.retiredSkills?.length ?? 0;
+        relocatedSkillsCount += sItem.relocatedSkills?.length ?? 0;
+        protectedSkillsCount += sItem.protectedSkills?.length ?? 0;
+        skippedExistingCount += sItem.skippedExisting?.length ?? 0;
+        skippedRetiredCount += sItem.skippedRetired?.length ?? 0;
+      }
+
       const finishedMs = yield* Clock.currentTimeMillis;
       const permanentFailures = failed - retryableFailures;
       const recommendedExitCode: 0 | 2 | 3 | 75 =
@@ -4109,21 +4570,32 @@ export function upstreamCheckOrApplyCommand(
       const report: UpstreamBatchReport = {
         libraryId,
         mode: !args.apply ? "check" : args.dryRun ? "dry-run" : "apply",
+        ...(includeManual ? { includeManual: true } : {}),
         startedAt,
         finishedAt: new Date(finishedMs).toISOString(),
         durationMs: Math.max(0, finishedMs - startedMs),
         totalCandidates: candidateSources.length + candidateLocalUpstreams.length,
+        skippedPinned: skippedPinnedSources.length,
+        skippedPinnedSources,
         checked,
         upToDate,
         updateAvailable,
         applied,
         skippedLimit,
         skippedDeadline,
+        addedSkillsCount,
+        updatedSkillsCount,
+        retiredSkillsCount,
+        relocatedSkillsCount,
+        protectedSkillsCount,
+        skippedExistingCount,
+        skippedRetiredCount,
         driftWarningsCount,
         failed,
         retryableFailures,
         recommendedExitCode,
         sources: sourcesOut,
+        ...(localSync ? { localSync } : {}),
       };
 
       if (args.reportFile) {
@@ -4143,10 +4615,11 @@ export function upstreamCheckOrApplyCommand(
 
     if (args.apply && !args.dryRun) {
       const { libraryId } = yield* loadResolvedLibrary(args.libraryId);
+      const lockTimeoutMs = Math.max(120_000, Math.round((args.timeoutSec ?? 600) * 1000));
       return yield* store.withExclusiveLock(
         `upstream-${libShortHash(libraryId)}`,
         runCore,
-        120_000,
+        lockTimeoutMs,
       );
     }
 

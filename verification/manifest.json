@@ -1,13 +1,15 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "37b5ddf888d339de3ade624f2a0c62e067912d0f",
+  "baseCommit": "cecbba4c1d5b8500e6f83ce3996f3b526f9af077",
   "models": [
     {
       "name": "SyncOverlapWindow",
       "specFile": "verification/SyncOverlapWindow.tla",
       "configFile": "verification/SyncOverlapWindow.cfg",
       "viewFile": "verification/views/SyncOverlapWindow.view.mjs",
-      "invariants": ["InvSettledMatchesRemote"],
+      "invariants": [
+        "InvSettledMatchesRemote"
+      ],
       "brokenConfigs": {
         "InvSettledMatchesRemote": [
           "verification/SyncOverlapWindow_Broken_NoOverlap.cfg",
@@ -30,12 +32,22 @@
       "specFile": "verification/ImmutableStorePublish.tla",
       "configFile": "verification/ImmutableStorePublish.cfg",
       "viewFile": "verification/views/ImmutableStorePublish.view.mjs",
-      "invariants": ["InvNoTornPackage", "InvNoDanglingExport"],
+      "invariants": [
+        "InvNoTornPackage",
+        "InvNoDanglingExport"
+      ],
       "brokenConfigs": {
-        "InvNoTornPackage": ["verification/ImmutableStorePublish_Broken_TornPackage.cfg"],
-        "InvNoDanglingExport": ["verification/ImmutableStorePublish_Broken_DanglingExport.cfg"]
+        "InvNoTornPackage": [
+          "verification/ImmutableStorePublish_Broken_TornPackage.cfg"
+        ],
+        "InvNoDanglingExport": [
+          "verification/ImmutableStorePublish_Broken_DanglingExport.cfg"
+        ]
       },
-      "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
+      "coveredFiles": [
+        "packages/core/src/store/store.ts",
+        "packages/core/src/sync/sync-engine.ts"
+      ],
       "coveredFileDigests": {
         "packages/core/src/store/store.ts": "758e035fa28b1ee597b39bf0b22bc4e9b4f4dc563126763fca078dc3d73d04e1",
         "packages/core/src/sync/sync-engine.ts": "82f25a8f941ac90099a16dcd82df2403df5dac22ea4faa08b5ae7c16b57b5816"
@@ -46,14 +58,21 @@
       "specFile": "verification/PiPrefetchInFlight.tla",
       "configFile": "verification/PiPrefetchInFlight.cfg",
       "viewFile": "verification/views/PiPrefetchInFlight.view.mjs",
-      "invariants": ["InvNoStaleVersionDelivered", "InvEscapeNeverKillsPeerWaiter"],
+      "invariants": [
+        "InvNoStaleVersionDelivered",
+        "InvEscapeNeverKillsPeerWaiter"
+      ],
       "brokenConfigs": {
-        "InvNoStaleVersionDelivered": ["verification/PiPrefetchInFlight_Broken_StaleVersion.cfg"],
+        "InvNoStaleVersionDelivered": [
+          "verification/PiPrefetchInFlight_Broken_StaleVersion.cfg"
+        ],
         "InvEscapeNeverKillsPeerWaiter": [
           "verification/PiPrefetchInFlight_Broken_KillPeerWaiter.cfg"
         ]
       },
-      "coveredFiles": ["packages/pi-extension/src/index.ts"],
+      "coveredFiles": [
+        "packages/pi-extension/src/index.ts"
+      ],
       "coveredFileDigests": {
         "packages/pi-extension/src/index.ts": "af9482eeb57402b83cb7189125adb74d17fa3dddfcc9bf914b203a6d28169f05"
       }
@@ -93,7 +112,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/edit/provenance-migrate.ts": "e0ada62575bf8c8132fed59ce3101260ca349068323b7215650c7dcfdf03e118",
-        "packages/core/src/edit/edit-engine.ts": "ef1dc2e417bd920a817a7e5c54528ae493d4f58ea633523af454dc4871253486"
+        "packages/core/src/edit/edit-engine.ts": "93ab903fabbe40864dec7b517b107de3e41523714f5c5a8c2df62579d97fa3a3"
       }
     },
     {
@@ -130,7 +149,7 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/edit-engine.ts": "ef1dc2e417bd920a817a7e5c54528ae493d4f58ea633523af454dc4871253486",
+        "packages/core/src/edit/edit-engine.ts": "93ab903fabbe40864dec7b517b107de3e41523714f5c5a8c2df62579d97fa3a3",
         "packages/core/src/notion/notion-client.ts": "705640f5909c9da9a85e156d0681f0aa968e88399c4f4b21022897f9343a2435"
       }
     },
