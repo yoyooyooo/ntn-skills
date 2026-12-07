@@ -9,11 +9,14 @@ import {
   ConflictError,
   PRODUCTION_LIBRARY_ID,
   TEST_LIBRARY_ID,
+  classifyErrorExitCode,
   createNewSkillCommand,
   exportScheduleTemplateCommand,
   initLibraryCommand,
   installScheduleCommand,
   isMacOsTccProtectedPath,
+  parseDailyClock,
+  parseDurationSeconds,
   reconcileLocalUpstreamsCommand,
   removeInternalCachePath,
   runScheduledJobCommand,
@@ -76,6 +79,12 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
         );
         expect(gha.content).toContain("actions/checkout@v7");
         expect(gha.content).toContain("*/45 * * * *");
+        expect(Effect.runSync(Effect.result(parseDurationSeconds("bad-dur")))._tag).toBe("Failure");
+        expect(Effect.runSync(Effect.result(parseDurationSeconds("15s")))._tag).toBe("Failure");
+        expect(Effect.runSync(Effect.result(parseDailyClock("not-a-clock")))._tag).toBe("Failure");
+        expect(Effect.runSync(Effect.result(parseDailyClock("25:61")))._tag).toBe("Failure");
+        expect(classifyErrorExitCode(null)).toBe(1);
+        expect(classifyErrorExitCode({ _tag: "StoreError", message: "disk full" })).toBe(1);
       } finally {
         await removeInternalCachePath(tmpRoot).catch(() => undefined);
         await cleanupSandboxTrashBucket(tmpRoot);
@@ -185,11 +194,9 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
 
         // Case B: Non-git snapshot releaseRoot prunes legacy scripts/ and runs mock bunBin once when node_modules is absent
         const mockBun = nodePath.join(tmpRoot, "mock-bun.sh");
-        await fsp.writeFile(
-          mockBun,
-          '#!/usr/bin/env bash\nmkdir -p "$PWD/node_modules/.ok"\nexit 0\n',
-          { mode: 0o755 },
-        );
+        await fsp.writeFile(mockBun, "#!/bin/sh\nmkdir -p ./node_modules/.ok\nexit 0\n", {
+          mode: 0o755,
+        });
         await fsp.mkdir(nodePath.join(relPlain, "scripts"), { recursive: true });
         await fsp.writeFile(nodePath.join(relPlain, "scripts/legacy.sh"), "old\n", "utf8");
         await syncReleaseSnapshotIdempotent(srcRepo, relPlain, mockBun);
@@ -281,6 +288,8 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
         const launchDir = nodePath.join(tmpRoot, "LaunchAgents");
         const sysdDir = nodePath.join(tmpRoot, "systemd-user");
         const binLink = nodePath.join(tmpRoot, "bin", "ntn-skills");
+        await fsp.mkdir(nodePath.dirname(binLink), { recursive: true });
+        await fsp.symlink("/tmp/stale-wrapper-target", binLink);
         await fsp.mkdir(launchDir, { recursive: true });
         await fsp.writeFile(
           nodePath.join(launchDir, "com.yoyo.ntn-skills-sync.plist"),
@@ -310,6 +319,22 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
           }),
         );
         expect(d2.installedUnits.length).toBe(2);
+        const stDarwin = await run(
+          statusScheduleCommand({
+            platformOverride: "darwin",
+            launchAgentsDir: launchDir,
+            skipOsQuery: true,
+          }),
+        );
+        expect(stDarwin.units.filter((u) => u.installed).length).toBe(2);
+        const unDarwin = await run(
+          uninstallScheduleCommand({
+            platformOverride: "darwin",
+            launchAgentsDir: launchDir,
+            skipOsActivation: true,
+          }),
+        );
+        expect(unDarwin.removedUnits.length).toBe(2);
 
         await run(
           installScheduleCommand({

@@ -227,7 +227,7 @@ try {
       const realBun = process.execPath;
       fs.writeFileSync(
         path.join(shimBinDir, "bun"),
-        `#!/usr/bin/env bash\nif [ "$1" = "install" ]; then\n  echo 1 >> "${installCountFile}"\n  mkdir -p "$PWD/node_modules/.installed"\n  exit 0\nfi\nexec "${realBun}" "$@"\n`,
+        `#!/bin/sh\nif [ "$1" = "install" ]; then\n  echo 1 >> "${installCountFile}"\n  mkdir -p ./node_modules/.installed\n  exit 0\nfi\nexec "${realBun}" "$@"\n`,
         { mode: 0o755 },
       );
 

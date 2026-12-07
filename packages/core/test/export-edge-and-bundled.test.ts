@@ -7,8 +7,10 @@ import { installBundledSkill, uninstallBundledSkill } from "../../cli/src/bundle
 import {
   ConflictError,
   TEST_LIBRARY_ID,
+  attachSkillsBatchCommand,
   classifySensitiveFile,
   createNewSkillCommand,
+  detachSkillsBatchCommand,
   exportCommand,
   initLibraryCommand,
   migrateSkillsCommand,
@@ -270,6 +272,44 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
         expect(upRep.failed).toBe(0);
         const syncRep = await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
         expect(syncRep.warnings).toEqual([]);
+
+        // Exercise attachSkillsBatchCommand & detachSkillsBatchCommand boundary guards & dry-run
+        const emptyAttach = await run(
+          attachSkillsBatchCommand({ sourceQuery: "repo-a", allMatching: true }),
+        );
+        expect(emptyAttach.attached).toEqual([]);
+        const clearAttach = await run(
+          attachSkillsBatchCommand({
+            sourceQuery: "repo-a",
+            names: ["reloc-skill"],
+            clearPatches: true,
+          }),
+        );
+        expect(clearAttach.attached.length).toBe(1);
+        const badPathAttach = await run(
+          Effect.result(
+            attachSkillsBatchCommand({
+              sourceQuery: "repo-a",
+              names: ["reloc-skill"],
+              sourcePath: "skills/nonexistent-subdir",
+            }),
+          ),
+        );
+        expect(badPathAttach._tag).toBe("Failure");
+        const emptyDetachErr = await run(Effect.result(detachSkillsBatchCommand({ names: [] })));
+        expect(emptyDetachErr._tag).toBe("Failure");
+        const pushWithoutRepoErr = await run(
+          Effect.result(detachSkillsBatchCommand({ names: ["reloc-skill"], push: true })),
+        );
+        expect(pushWithoutRepoErr._tag).toBe("Failure");
+        const dryDetach = await run(
+          detachSkillsBatchCommand({
+            names: ["reloc-skill"],
+            rmFromRepoDir: workA,
+            dryRun: true,
+          }),
+        );
+        expect(dryDetach.detached[0]?.skillName).toBe("reloc-skill");
       } finally {
         await removeInternalCachePath(tmpRoot).catch(() => undefined);
         await cleanupSandboxTrashBucket(tmpRoot);
@@ -416,6 +456,51 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
         );
         expect(pubSkip.skippedConflicts[0]?.kind).toBe("duplicate_name");
         expect(pubSkip.exportedDirs).toEqual([]);
+
+        // planExportTarget foreign_symlink & foreign_file conflict branches (skip vs error)
+        const foreignDest = nodePath.join(tmpRoot, "foreign-dest");
+        await fsp.mkdir(foreignDest, { recursive: true });
+        await fsp.symlink("/tmp/unmanaged-ext-skill", nodePath.join(foreignDest, "ext-sym"));
+        await fsp.writeFile(nodePath.join(foreignDest, "ext-file"), "plain\n", "utf8");
+        const foreignEntries: any[] = [
+          {
+            libraryId: TEST_LIBRARY_ID,
+            skillId: "id-sym",
+            name: "ext-sym",
+            effectiveRev: "r1",
+            materializedPath: proDir,
+          },
+          {
+            libraryId: TEST_LIBRARY_ID,
+            skillId: "id-file",
+            name: "ext-file",
+            effectiveRev: "r1",
+            materializedPath: proDir,
+          },
+        ];
+        const foreignSkip = await Effect.runPromise(
+          planExportTarget({
+            target: { dir: foreignDest, mode: "symlink" },
+            selectedEntries: foreignEntries,
+            storeRoot,
+            onConflict: "skip",
+          }),
+        );
+        expect(foreignSkip.wouldSkipConflicts.map((c) => c.kind)).toEqual([
+          "foreign_symlink",
+          "foreign_file",
+        ]);
+        const foreignErr = await Effect.runPromise(
+          Effect.result(
+            planExportTarget({
+              target: { dir: foreignDest, mode: "symlink" },
+              selectedEntries: [foreignEntries[0]],
+              storeRoot,
+              onConflict: "error",
+            }),
+          ),
+        );
+        expect(foreignErr._tag).toBe("Failure");
       } finally {
         await removeInternalCachePath(tmpRoot).catch(() => undefined);
         await cleanupSandboxTrashBucket(tmpRoot);
