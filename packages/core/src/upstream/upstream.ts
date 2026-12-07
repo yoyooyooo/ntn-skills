@@ -296,407 +296,710 @@ async function readAllTreeFiles(rootDir: string, currentRel = ""): Promise<Mater
   return out.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export const UpstreamLiveLayer = Layer.effect(
-  UpstreamPort,
-  Effect.gen(function* () {
-    const store = yield* StorePort;
+async function fetchWithSafeAuthRedirect(
+  doFetch: typeof fetch,
+  initialUrl: string,
+  init: RequestInit,
+  maxRedirects = 5,
+): Promise<Response> {
+  let currentUrl = initialUrl;
+  let currentHeaders: Record<string, string> = {
+    ...((init.headers as Record<string, string> | undefined) ?? {}),
+  };
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await doFetch(currentUrl, {
+      ...init,
+      headers: currentHeaders,
+      redirect: "manual",
+    });
+    if (![301, 302, 303, 307, 308].includes(res.status)) {
+      return res;
+    }
+    const loc = res.headers.get("location");
+    if (!loc || hop === maxRedirects) {
+      return res;
+    }
+    const nextUrl = new URL(loc, currentUrl);
+    if (nextUrl.origin !== new URL(currentUrl).origin) {
+      const { Authorization: _dropAuth, authorization: _dropLower, ...rest } = currentHeaders;
+      currentHeaders = rest;
+    }
+    currentUrl = nextUrl.toString();
+  }
+  return doFetch(currentUrl, { ...init, headers: currentHeaders, redirect: "manual" });
+}
 
-    let sweptDeadTmpOnce = false;
-    const ensureDeadTmpSwept = async (): Promise<void> => {
-      if (sweptDeadTmpOnce) return;
-      sweptDeadTmpOnce = true;
-      await sweepDeadProcessRepoTmpDirs(store.paths.reposRoot);
-    };
+export function makeUpstreamLiveLayer(options?: {
+  readonly fetchImpl?: typeof fetch;
+}): Layer.Layer<UpstreamPort, never, StorePort> {
+  const doFetch: typeof fetch =
+    options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  return Layer.effect(
+    UpstreamPort,
+    Effect.gen(function* () {
+      const store = yield* StorePort;
 
-    const withCrossProcessRepoGitLock = <T>(
-      repoLockKey: string,
-      gitCacheDir: string,
-      fn: () => Promise<T>,
-    ): Promise<T> =>
-      withRepoGitLock(repoLockKey, async () => {
-        await ensureDeadTmpSwept();
-        await fsp.mkdir(gitCacheDir, { recursive: true });
-        type Outcome =
-          | { readonly ok: true; readonly value: T }
-          | { readonly ok: false; readonly error: unknown };
-        const outcome = await Effect.runPromise(
-          store.withExclusiveLock(
-            `repo-git-${repoLockKey}`,
-            Effect.promise(async (): Promise<Outcome> => {
-              await cleanStaleGitRepoLocks(gitCacheDir);
-              try {
-                return { ok: true, value: await fn() };
-              } catch (error) {
-                return { ok: false, error };
-              }
-            }),
-            180_000,
-          ),
-        );
-        if (!outcome.ok) throw outcome.error;
-        return outcome.value;
-      });
+      let sweptDeadTmpOnce = false;
+      const ensureDeadTmpSwept = async (): Promise<void> => {
+        if (sweptDeadTmpOnce) return;
+        sweptDeadTmpOnce = true;
+        await sweepDeadProcessRepoTmpDirs(store.paths.reposRoot);
+      };
 
-    const ensureBareGitCacheConfig = async (
-      gitCacheDir: string,
-      repoUrl: string,
-      partialClone: boolean,
-    ): Promise<void> => {
-      const hasHead = await fsp
-        .stat(nodePath.join(gitCacheDir, "HEAD"))
-        .then(() => true)
-        .catch(() => false);
-      if (!hasHead) {
-        await runCmd("git", ["init", "--bare", "-q"], { cwd: gitCacheDir });
-      }
-      const cfgPath = nodePath.join(gitCacheDir, "config");
-      const desired = [
-        "[core]",
-        "\trepositoryformatversion = 0",
-        "\tfilemode = true",
-        "\tbare = true",
-        "\thooksPath = hooks",
-        "[gc]",
-        "\tauto = 0",
-        '[remote "origin"]',
-        `\turl = ${repoUrl}`,
-        ...(partialClone ? ["\tpromisor = true", "\tpartialclonefilter = blob:none"] : []),
-        "",
-      ].join("\n");
-      const existing = await fsp.readFile(cfgPath, "utf8").catch(() => "");
-      if (existing !== desired) {
-        await fsp.writeFile(cfgPath, desired, "utf8");
-      }
-    };
+      const withCrossProcessRepoGitLock = <T>(
+        repoLockKey: string,
+        gitCacheDir: string,
+        fn: () => Promise<T>,
+      ): Promise<T> =>
+        withRepoGitLock(repoLockKey, async () => {
+          await ensureDeadTmpSwept();
+          await fsp.mkdir(gitCacheDir, { recursive: true });
+          type Outcome =
+            | { readonly ok: true; readonly value: T }
+            | { readonly ok: false; readonly error: unknown };
+          const outcome = await Effect.runPromise(
+            store.withExclusiveLock(
+              `repo-git-${repoLockKey}`,
+              Effect.promise(async (): Promise<Outcome> => {
+                await cleanStaleGitRepoLocks(gitCacheDir);
+                try {
+                  return { ok: true, value: await fn() };
+                } catch (error) {
+                  return { ok: false, error };
+                }
+              }),
+              180_000,
+            ),
+          );
+          if (!outcome.ok) throw outcome.error;
+          return outcome.value;
+        });
 
-    const fetchedRepoCommits = new Set<string>();
+      const ensureBareGitCacheConfig = async (
+        gitCacheDir: string,
+        repoUrl: string,
+        partialClone: boolean,
+      ): Promise<void> => {
+        const hasHead = await fsp
+          .stat(nodePath.join(gitCacheDir, "HEAD"))
+          .then(() => true)
+          .catch(() => false);
+        if (!hasHead) {
+          await runCmd("git", ["init", "--bare", "-q"], { cwd: gitCacheDir });
+        }
+        const cfgPath = nodePath.join(gitCacheDir, "config");
+        const desired = [
+          "[core]",
+          "\trepositoryformatversion = 0",
+          "\tfilemode = true",
+          "\tbare = true",
+          "\thooksPath = hooks",
+          "[gc]",
+          "\tauto = 0",
+          '[remote "origin"]',
+          `\turl = ${repoUrl}`,
+          ...(partialClone ? ["\tpromisor = true", "\tpartialclonefilter = blob:none"] : []),
+          "",
+        ].join("\n");
+        const existing = await fsp.readFile(cfgPath, "utf8").catch(() => "");
+        if (existing !== desired) {
+          await fsp.writeFile(cfgPath, desired, "utf8");
+        }
+      };
 
-    const resolveLocalFileGitDir = async (repoUrl: string): Promise<string | null> => {
-      const trimmed = repoUrl.trim();
-      if (!/^file:\/\//i.test(trimmed)) return null;
-      try {
-        const abs = nodePath.resolve(new URL(trimmed).pathname);
-        const dotGitObjects = await fsp
-          .stat(nodePath.join(abs, ".git", "objects"))
-          .catch(() => null);
-        if (dotGitObjects?.isDirectory()) return nodePath.join(abs, ".git");
-        const bareObjects = await fsp.stat(nodePath.join(abs, "objects")).catch(() => null);
-        if (bareObjects?.isDirectory()) return abs;
-      } catch {
-        // fall through
-      }
-      return null;
-    };
+      const fetchedRepoCommits = new Set<string>();
 
-    const readLocalGitRefSha = async (gitDir: string, ref: string): Promise<string | null> => {
-      const cleanRef = ref.trim();
-      const candidates = cleanRef.startsWith("refs/")
-        ? [cleanRef]
-        : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}`];
-      for (const fullRef of candidates) {
-        const loose = (
-          await fsp.readFile(nodePath.join(gitDir, fullRef), "utf8").catch(() => "")
-        ).trim();
-        if (/^[0-9a-f]{40}$/i.test(loose)) return loose.toLowerCase();
-      }
-      const packed = await fsp
-        .readFile(nodePath.join(gitDir, "packed-refs"), "utf8")
-        .catch(() => "");
-      if (packed) {
-        for (const line of packed.split(/\r?\n/)) {
-          if (!line || line.startsWith("#") || line.startsWith("^")) continue;
-          const [sha, name] = line.trim().split(/\s+/);
-          if (sha && name && candidates.includes(name) && /^[0-9a-f]{40}$/i.test(sha)) {
-            return sha.toLowerCase();
+      const resolveLocalFileGitDir = async (repoUrl: string): Promise<string | null> => {
+        const trimmed = repoUrl.trim();
+        if (!/^file:\/\//i.test(trimmed)) return null;
+        try {
+          const abs = nodePath.resolve(new URL(trimmed).pathname);
+          const dotGitObjects = await fsp
+            .stat(nodePath.join(abs, ".git", "objects"))
+            .catch(() => null);
+          if (dotGitObjects?.isDirectory()) return nodePath.join(abs, ".git");
+          const bareObjects = await fsp.stat(nodePath.join(abs, "objects")).catch(() => null);
+          if (bareObjects?.isDirectory()) return abs;
+        } catch {
+          // fall through
+        }
+        return null;
+      };
+
+      const readLocalGitRefSha = async (gitDir: string, ref: string): Promise<string | null> => {
+        const cleanRef = ref.trim();
+        const candidates = cleanRef.startsWith("refs/")
+          ? [cleanRef]
+          : [`refs/heads/${cleanRef}`, `refs/tags/${cleanRef}`];
+        for (const fullRef of candidates) {
+          const loose = (
+            await fsp.readFile(nodePath.join(gitDir, fullRef), "utf8").catch(() => "")
+          ).trim();
+          if (/^[0-9a-f]{40}$/i.test(loose)) return loose.toLowerCase();
+        }
+        const packed = await fsp
+          .readFile(nodePath.join(gitDir, "packed-refs"), "utf8")
+          .catch(() => "");
+        if (packed) {
+          for (const line of packed.split(/\r?\n/)) {
+            if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+            const [sha, name] = line.trim().split(/\s+/);
+            if (sha && name && candidates.includes(name) && /^[0-9a-f]{40}$/i.test(sha)) {
+              return sha.toLowerCase();
+            }
           }
         }
-      }
-      if (cleanRef === "HEAD") {
-        const head = (
-          await fsp.readFile(nodePath.join(gitDir, "HEAD"), "utf8").catch(() => "")
-        ).trim();
-        if (/^[0-9a-f]{40}$/i.test(head)) return head.toLowerCase();
-        const m = head.match(/^ref:\s*(.+)$/);
-        if (m?.[1]) return readLocalGitRefSha(gitDir, m[1].trim());
-      }
-      return null;
-    };
+        if (cleanRef === "HEAD") {
+          const head = (
+            await fsp.readFile(nodePath.join(gitDir, "HEAD"), "utf8").catch(() => "")
+          ).trim();
+          if (/^[0-9a-f]{40}$/i.test(head)) return head.toLowerCase();
+          const m = head.match(/^ref:\s*(.+)$/);
+          if (m?.[1]) return readLocalGitRefSha(gitDir, m[1].trim());
+        }
+        return null;
+      };
 
-    const fullTreeInFlight = new Map<string, Promise<string>>();
-    const ensureFullCommitTree = (repoUrl: string, commitSha: string): Promise<string> => {
-      const treeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
-      const existingFlight = fullTreeInFlight.get(treeKey);
-      if (existingFlight) return existingFlight;
-      const p = ensureFullCommitTreeImpl(repoUrl, commitSha, treeKey).finally(() => {
-        fullTreeInFlight.delete(treeKey);
-      });
-      fullTreeInFlight.set(treeKey, p);
-      return p;
-    };
+      const fullTreeInFlight = new Map<string, Promise<string>>();
+      const ensureFullCommitTree = (repoUrl: string, commitSha: string): Promise<string> => {
+        const treeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+        const existingFlight = fullTreeInFlight.get(treeKey);
+        if (existingFlight) return existingFlight;
+        const p = ensureFullCommitTreeImpl(repoUrl, commitSha, treeKey).finally(() => {
+          fullTreeInFlight.delete(treeKey);
+        });
+        fullTreeInFlight.set(treeKey, p);
+        return p;
+      };
 
-    const ensureFullCommitTreeImpl = async (
-      repoUrl: string,
-      commitSha: string,
-      treeKey: string,
-    ): Promise<string> => {
-      await ensureDeadTmpSwept();
-      const cachedTreeDir = nodePath.join(store.paths.reposRoot, "trees", treeKey);
-      const marker = nodePath.join(cachedTreeDir, ".ntn-tree-ready");
-      if (
-        await fsp
-          .stat(marker)
-          .then(() => true)
-          .catch(() => false)
-      ) {
-        return cachedTreeDir;
-      }
+      const ensureFullCommitTreeImpl = async (
+        repoUrl: string,
+        commitSha: string,
+        treeKey: string,
+      ): Promise<string> => {
+        await ensureDeadTmpSwept();
+        const cachedTreeDir = nodePath.join(store.paths.reposRoot, "trees", treeKey);
+        const marker = nodePath.join(cachedTreeDir, ".ntn-tree-ready");
+        if (
+          await fsp
+            .stat(marker)
+            .then(() => true)
+            .catch(() => false)
+        ) {
+          return cachedTreeDir;
+        }
 
-      const tmpBase = nodePath.join(
-        store.paths.reposRoot,
-        ".tmp",
-        `extract-${process.pid}-${randomUUID()}`,
-      );
-      const archivePath = nodePath.join(tmpBase, "repo.tar.gz");
-      const unpackDir = nodePath.join(tmpBase, "unpack");
-      await fsp.mkdir(unpackDir, { recursive: true });
+        const tmpBase = nodePath.join(
+          store.paths.reposRoot,
+          ".tmp",
+          `extract-${process.pid}-${randomUUID()}`,
+        );
+        const archivePath = nodePath.join(tmpBase, "repo.tar.gz");
+        const unpackDir = nodePath.join(tmpBase, "unpack");
+        await fsp.mkdir(unpackDir, { recursive: true });
 
-      try {
-        const gh = parseGitHubRepo(repoUrl);
-        let extractedRoot: string | null = null;
+        try {
+          const gh = parseGitHubRepo(repoUrl);
+          let extractedRoot: string | null = null;
 
-        if (gh) {
-          try {
-            const codeloadUrl = `https://codeload.github.com/${gh.owner}/${gh.repo}/tar.gz/${commitSha}`;
-            let res = await fetch(codeloadUrl, {
-              redirect: "follow",
-              signal: AbortSignal.timeout(90_000),
-            });
-            if (res.status === 404 || res.status === 401 || res.status === 403) {
-              const token = await resolveGitHubToken(store.paths.configPath);
-              if (token) {
-                res = await fetch(
-                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/tarball/${commitSha}`,
-                  {
-                    headers: {
-                      Authorization: `Bearer ${token}`,
-                      Accept: "application/vnd.github+json",
+          if (gh) {
+            try {
+              const codeloadUrl = `https://codeload.github.com/${gh.owner}/${gh.repo}/tar.gz/${commitSha}`;
+              let res = await fetchWithSafeAuthRedirect(doFetch, codeloadUrl, {
+                signal: AbortSignal.timeout(90_000),
+              });
+              if (res.status === 404 || res.status === 401 || res.status === 403) {
+                const token = await resolveGitHubToken(store.paths.configPath);
+                if (token) {
+                  res = await fetchWithSafeAuthRedirect(
+                    doFetch,
+                    `https://api.github.com/repos/${gh.owner}/${gh.repo}/tarball/${commitSha}`,
+                    {
+                      headers: {
+                        Authorization: `Bearer ${token}`,
+                        Accept: "application/vnd.github+json",
+                        "User-Agent": "ntn-skills-v2",
+                      },
+                      signal: AbortSignal.timeout(90_000),
                     },
-                    redirect: "follow",
-                    signal: AbortSignal.timeout(90_000),
+                  );
+                }
+              }
+              if (res.ok) {
+                const ab = await res.arrayBuffer();
+                await fsp.writeFile(archivePath, new Uint8Array(ab));
+                const untar = await runCmd("tar", ["-xzf", archivePath, "-C", unpackDir]);
+                if (untar.code === 0) {
+                  const subdirs = await fsp.readdir(unpackDir);
+                  if (subdirs.length === 1) {
+                    extractedRoot = nodePath.join(unpackDir, subdirs[0]!);
+                  }
+                }
+              }
+            } catch {
+              // Codeload timeout or proxy reset -> fall back cleanly to shallow git fetch below
+            }
+          }
+
+          // 2) Fallback to shallow git fetch + archive (supports AGS, private Forgejo/GitLab, SSH)
+          if (!extractedRoot) {
+            const bypassProxy = shouldBypassProxyForUrl(repoUrl);
+            const repoLockKey = repoGitCacheKey(repoUrl);
+            const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
+            extractedRoot = await withCrossProcessRepoGitLock(
+              repoLockKey,
+              gitCacheDir,
+              async () => {
+                const localGitDir = await resolveLocalFileGitDir(repoUrl);
+                if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                  const subOut = nodePath.join(unpackDir, "git-tree");
+                  await fsp.mkdir(subOut, { recursive: true });
+                  const tmpIndex = nodePath.join(tmpBase, "checkout.idx");
+                  const directCo = await runCmd(
+                    "git",
+                    [
+                      `--git-dir=${localGitDir}`,
+                      `--work-tree=${subOut}`,
+                      "checkout",
+                      "-q",
+                      "-f",
+                      commitSha,
+                      "--",
+                      ".",
+                    ],
+                    {
+                      cwd: localGitDir,
+                      timeoutMs: 60_000,
+                      extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                    },
+                  );
+                  if (directCo.code === 0) return subOut;
+                }
+                await ensureBareGitCacheConfig(gitCacheDir, repoUrl, false);
+                const commitKey = `full:${gitCacheDir}@${commitSha}`;
+                let refSpec = "FETCH_HEAD";
+                if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                  refSpec = commitSha;
+                } else {
+                  const fetchRes = await runCmd(
+                    "git",
+                    ["-c", "gc.auto=0", "fetch", "-q", "--depth", "1", "origin", commitSha],
+                    {
+                      cwd: gitCacheDir,
+                      timeoutMs: 120_000,
+                      bypassProxy,
+                    },
+                  );
+                  if (fetchRes.code !== 0) {
+                    throw new UpstreamError({
+                      url: repoUrl,
+                      message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
+                    });
+                  }
+                  if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
+                }
+                const subOut = nodePath.join(unpackDir, "git-tree");
+                await fsp.mkdir(subOut, { recursive: true });
+                const tmpIndex = nodePath.join(tmpBase, "checkout.idx");
+                const coRes = await runCmd(
+                  "git",
+                  [
+                    `--git-dir=${gitCacheDir}`,
+                    `--work-tree=${subOut}`,
+                    "checkout",
+                    "-q",
+                    "-f",
+                    refSpec,
+                    "--",
+                    ".",
+                  ],
+                  {
+                    cwd: gitCacheDir,
+                    timeoutMs: 120_000,
+                    extraEnv: { GIT_INDEX_FILE: tmpIndex },
                   },
                 );
-              }
-            }
-            if (res.ok) {
-              const ab = await res.arrayBuffer();
-              await fsp.writeFile(archivePath, new Uint8Array(ab));
-              const untar = await runCmd("tar", ["-xzf", archivePath, "-C", unpackDir]);
-              if (untar.code === 0) {
-                const subdirs = await fsp.readdir(unpackDir);
-                if (subdirs.length === 1) {
-                  extractedRoot = nodePath.join(unpackDir, subdirs[0]!);
+                if (coRes.code !== 0) {
+                  throw new UpstreamError({
+                    url: repoUrl,
+                    message: `Failed checking out tree for ${repoUrl}@${commitSha}: ${coRes.stderr.trim()}`,
+                  });
                 }
-              }
-            }
-          } catch {
-            // Codeload timeout or proxy reset -> fall back cleanly to shallow git fetch below
-          }
-        }
-
-        // 2) Fallback to shallow git fetch + archive (supports AGS, private Forgejo/GitLab, SSH)
-        if (!extractedRoot) {
-          const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-          const repoLockKey = repoGitCacheKey(repoUrl);
-          const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
-          extractedRoot = await withCrossProcessRepoGitLock(repoLockKey, gitCacheDir, async () => {
-            const localGitDir = await resolveLocalFileGitDir(repoUrl);
-            if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
-              const subOut = nodePath.join(unpackDir, "git-tree");
-              await fsp.mkdir(subOut, { recursive: true });
-              const tmpIndex = nodePath.join(tmpBase, "checkout.idx");
-              const directCo = await runCmd(
-                "git",
-                [
-                  `--git-dir=${localGitDir}`,
-                  `--work-tree=${subOut}`,
-                  "checkout",
-                  "-q",
-                  "-f",
-                  commitSha,
-                  "--",
-                  ".",
-                ],
-                {
-                  cwd: localGitDir,
-                  timeoutMs: 60_000,
-                  extraEnv: { GIT_INDEX_FILE: tmpIndex },
-                },
-              );
-              if (directCo.code === 0) return subOut;
-            }
-            await ensureBareGitCacheConfig(gitCacheDir, repoUrl, false);
-            const commitKey = `full:${gitCacheDir}@${commitSha}`;
-            let refSpec = "FETCH_HEAD";
-            if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
-              refSpec = commitSha;
-            } else {
-              const fetchRes = await runCmd(
-                "git",
-                ["-c", "gc.auto=0", "fetch", "-q", "--depth", "1", "origin", commitSha],
-                {
-                  cwd: gitCacheDir,
-                  timeoutMs: 120_000,
-                  bypassProxy,
-                },
-              );
-              if (fetchRes.code !== 0) {
-                throw new UpstreamError({
-                  url: repoUrl,
-                  message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
-                });
-              }
-              if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
-            }
-            const subOut = nodePath.join(unpackDir, "git-tree");
-            await fsp.mkdir(subOut, { recursive: true });
-            const tmpIndex = nodePath.join(tmpBase, "checkout.idx");
-            const coRes = await runCmd(
-              "git",
-              [
-                `--git-dir=${gitCacheDir}`,
-                `--work-tree=${subOut}`,
-                "checkout",
-                "-q",
-                "-f",
-                refSpec,
-                "--",
-                ".",
-              ],
-              {
-                cwd: gitCacheDir,
-                timeoutMs: 120_000,
-                extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                return subOut;
               },
             );
-            if (coRes.code !== 0) {
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `Failed checking out tree for ${repoUrl}@${commitSha}: ${coRes.stderr.trim()}`,
-              });
-            }
-            return subOut;
-          });
-        }
+          }
 
-        await fsp.writeFile(
-          nodePath.join(extractedRoot, ".ntn-tree-ready"),
-          `${commitSha}\n`,
-          "utf8",
-        );
-        await fsp.mkdir(nodePath.dirname(cachedTreeDir), { recursive: true });
-        try {
-          await fsp.rename(extractedRoot, cachedTreeDir);
-        } catch (err: any) {
-          if (err?.code !== "EEXIST" && err?.code !== "ENOTEMPTY") throw err;
+          await fsp.writeFile(
+            nodePath.join(extractedRoot, ".ntn-tree-ready"),
+            `${commitSha}\n`,
+            "utf8",
+          );
+          await fsp.mkdir(nodePath.dirname(cachedTreeDir), { recursive: true });
+          try {
+            await fsp.rename(extractedRoot, cachedTreeDir);
+          } catch (err: any) {
+            if (err?.code !== "EEXIST" && err?.code !== "ENOTEMPTY") throw err;
+          }
+          return cachedTreeDir;
+        } finally {
+          await removeInternalCachePath(tmpBase).catch(() => undefined);
         }
-        return cachedTreeDir;
-      } finally {
-        await removeInternalCachePath(tmpBase).catch(() => undefined);
-      }
-    };
+      };
 
-    return UpstreamPort.of({
-      resolveHeadCommit: (repoUrl, ref) =>
-        Effect.tryPromise({
-          try: async () => {
-            if (/^[0-9a-f]{40}$/i.test(ref.trim())) {
-              return ref.trim().toLowerCase();
-            }
-            const localGitDir = await resolveLocalFileGitDir(repoUrl);
-            if (localGitDir) {
-              const localSha = await readLocalGitRefSha(localGitDir, ref);
-              if (localSha) return localSha;
-            }
-            const gh = parseGitHubRepo(repoUrl);
-            if (gh) {
-              const token = await resolveGitHubToken(store.paths.configPath);
-              const headers: Record<string, string> = {
-                Accept: "application/vnd.github+json",
-                "User-Agent": "ntn-skills-v2",
-              };
-              if (token) headers.Authorization = `Bearer ${token}`;
-              const res = await fetch(
-                `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(ref)}`,
-                { headers, signal: AbortSignal.timeout(15_000) },
-              ).catch(() => null);
-              if (res?.ok) {
-                const json = (await res.json()) as { sha?: string };
-                if (json.sha && /^[0-9a-f]{40}$/i.test(json.sha)) {
-                  return json.sha.toLowerCase();
+      return UpstreamPort.of({
+        resolveHeadCommit: (repoUrl, ref) =>
+          Effect.tryPromise({
+            try: async () => {
+              if (/^[0-9a-f]{40}$/i.test(ref.trim())) {
+                return ref.trim().toLowerCase();
+              }
+              const localGitDir = await resolveLocalFileGitDir(repoUrl);
+              if (localGitDir) {
+                const localSha = await readLocalGitRefSha(localGitDir, ref);
+                if (localSha) return localSha;
+              }
+              const gh = parseGitHubRepo(repoUrl);
+              if (gh) {
+                const token = await resolveGitHubToken(store.paths.configPath);
+                const headers: Record<string, string> = {
+                  Accept: "application/vnd.github+json",
+                  "User-Agent": "ntn-skills-v2",
+                };
+                if (token) headers.Authorization = `Bearer ${token}`;
+                const res = await fetchWithSafeAuthRedirect(
+                  doFetch,
+                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(ref)}`,
+                  { headers, signal: AbortSignal.timeout(15_000) },
+                ).catch(() => null);
+                if (res?.ok) {
+                  const json = (await res.json()) as { sha?: string };
+                  if (json.sha && /^[0-9a-f]{40}$/i.test(json.sha)) {
+                    return json.sha.toLowerCase();
+                  }
                 }
               }
-            }
 
-            const ls = await runCmd("git", ["ls-remote", repoUrl, ref], {
-              timeoutMs: 30_000,
-              bypassProxy: shouldBypassProxyForUrl(repoUrl),
-            });
-            if (ls.code !== 0 || !ls.stdout.trim()) {
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `Cannot resolve ref '${ref}' on ${repoUrl}: ${ls.stderr.trim() || "empty ls-remote"}`,
+              const ls = await runCmd("git", ["ls-remote", repoUrl, ref], {
+                timeoutMs: 30_000,
+                bypassProxy: shouldBypassProxyForUrl(repoUrl),
               });
-            }
-            const firstSha = ls.stdout.trim().split(/\s+/)[0] ?? "";
-            if (!/^[0-9a-f]{40}$/i.test(firstSha)) {
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `Unexpected commit SHA '${firstSha}' for ${repoUrl}@${ref}`,
-              });
-            }
-            return firstSha.toLowerCase();
-          },
-          catch: (err) =>
-            err instanceof UpstreamError || err instanceof AuthError
-              ? err
-              : new UpstreamError({ url: repoUrl, message: String(err) }),
-        }),
-
-      fetchSubtree: ({ repoUrl, commitSha, sourcePath }) =>
-        Effect.tryPromise({
-          try: async () => {
-            const cleanSub = sourcePath.replace(/^\.\/+|^\/+|\/+$/g, "");
-            const fullTreeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
-            const fullTreeDir = nodePath.join(store.paths.reposRoot, "trees", fullTreeKey);
-            const fullTreeReady = await fsp
-              .stat(nodePath.join(fullTreeDir, ".ntn-tree-ready"))
-              .then((s) => s.isFile())
-              .catch(() => false);
-            if (fullTreeReady) {
-              const targetDir =
-                cleanSub === "" || cleanSub === "."
-                  ? fullTreeDir
-                  : nodePath.join(fullTreeDir, cleanSub);
-              const stLocal = await fsp.stat(targetDir).catch(() => null);
-              if (stLocal?.isDirectory()) {
-                return (await readAllTreeFiles(targetDir)).filter(
-                  (f) => f.path !== ".ntn-tree-ready",
-                );
+              if (ls.code !== 0 || !ls.stdout.trim()) {
+                throw new UpstreamError({
+                  url: repoUrl,
+                  message: `Cannot resolve ref '${ref}' on ${repoUrl}: ${ls.stderr.trim() || "empty ls-remote"}`,
+                });
               }
-            }
-            if (cleanSub !== "" && cleanSub !== ".") {
-              const subKey = `${sha256Hex(repoUrl.trim()).slice(0, 12)}-${commitSha.slice(0, 16)}-${sha256Hex(cleanSub).slice(0, 12)}`;
-              const subCacheDir = nodePath.join(store.paths.reposRoot, "subtrees", subKey);
-              const subReady = await fsp
-                .stat(nodePath.join(subCacheDir, ".ntn-tree-ready"))
+              const firstSha = ls.stdout.trim().split(/\s+/)[0] ?? "";
+              if (!/^[0-9a-f]{40}$/i.test(firstSha)) {
+                throw new UpstreamError({
+                  url: repoUrl,
+                  message: `Unexpected commit SHA '${firstSha}' for ${repoUrl}@${ref}`,
+                });
+              }
+              return firstSha.toLowerCase();
+            },
+            catch: (err) =>
+              err instanceof UpstreamError || err instanceof AuthError
+                ? err
+                : new UpstreamError({ url: repoUrl, message: String(err) }),
+          }),
+
+        fetchSubtree: ({ repoUrl, commitSha, sourcePath }) =>
+          Effect.tryPromise({
+            try: async () => {
+              const cleanSub = sourcePath.replace(/^\.\/+|^\/+|\/+$/g, "");
+              const fullTreeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+              const fullTreeDir = nodePath.join(store.paths.reposRoot, "trees", fullTreeKey);
+              const fullTreeReady = await fsp
+                .stat(nodePath.join(fullTreeDir, ".ntn-tree-ready"))
                 .then((s) => s.isFile())
                 .catch(() => false);
-              if (subReady) {
-                return (await readAllTreeFiles(subCacheDir)).filter(
-                  (f) => f.path !== ".ntn-tree-ready",
+              if (fullTreeReady) {
+                const targetDir =
+                  cleanSub === "" || cleanSub === "."
+                    ? fullTreeDir
+                    : nodePath.join(fullTreeDir, cleanSub);
+                const stLocal = await fsp.stat(targetDir).catch(() => null);
+                if (stLocal?.isDirectory()) {
+                  return (await readAllTreeFiles(targetDir)).filter(
+                    (f) => f.path !== ".ntn-tree-ready",
+                  );
+                }
+              }
+              if (cleanSub !== "" && cleanSub !== ".") {
+                const subKey = `${sha256Hex(repoUrl.trim()).slice(0, 12)}-${commitSha.slice(0, 16)}-${sha256Hex(cleanSub).slice(0, 12)}`;
+                const subCacheDir = nodePath.join(store.paths.reposRoot, "subtrees", subKey);
+                const subReady = await fsp
+                  .stat(nodePath.join(subCacheDir, ".ntn-tree-ready"))
+                  .then((s) => s.isFile())
+                  .catch(() => false);
+                if (subReady) {
+                  return (await readAllTreeFiles(subCacheDir)).filter(
+                    (f) => f.path !== ".ntn-tree-ready",
+                  );
+                }
+
+                const gh = parseGitHubRepo(repoUrl);
+                if (gh) {
+                  try {
+                    const token = await resolveGitHubToken(store.paths.configPath);
+                    const headers: Record<string, string> = {
+                      Accept: "application/vnd.github+json",
+                      "User-Agent": "ntn-skills-v2",
+                      ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                    };
+                    const treeUrl = `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${commitSha}:${cleanSub}?recursive=1`;
+                    const treeRes = await fetchWithSafeAuthRedirect(doFetch, treeUrl, {
+                      headers,
+                      signal: AbortSignal.timeout(15_000),
+                    });
+                    if (treeRes.ok) {
+                      const treeJson = (await treeRes.json()) as {
+                        truncated?: boolean;
+                        tree?: Array<{ path: string; mode: string; type: string; sha: string }>;
+                      };
+                      const blobs = (treeJson.tree ?? []).filter((it) => it.type === "blob");
+                      if (!treeJson.truncated && blobs.length > 0 && blobs.length <= 150) {
+                        const tmpSub = nodePath.join(
+                          store.paths.reposRoot,
+                          ".tmp",
+                          `sub-${process.pid}-${randomUUID()}`,
+                        );
+                        await fsp.mkdir(tmpSub, { recursive: true });
+                        try {
+                          for (let i = 0; i < blobs.length; i += 6) {
+                            const batch = blobs.slice(i, i + 6);
+                            await Promise.all(
+                              batch.map(async (b) => {
+                                const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${cleanSub}/${b.path}`;
+                                let r = await fetchWithSafeAuthRedirect(doFetch, rawUrl, {
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                  signal: AbortSignal.timeout(20_000),
+                                });
+                                if (!r.ok && token) {
+                                  r = await fetchWithSafeAuthRedirect(
+                                    doFetch,
+                                    `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/blobs/${b.sha}`,
+                                    {
+                                      headers: {
+                                        ...headers,
+                                        Accept: "application/vnd.github.raw+json",
+                                      },
+                                      signal: AbortSignal.timeout(20_000),
+                                    },
+                                  );
+                                }
+                                if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${rawUrl}`);
+                                let blobBytes = new Uint8Array(await r.arrayBuffer());
+                                const ct = (r.headers.get("content-type") ?? "").toLowerCase();
+                                if (ct.includes("application/json")) {
+                                  try {
+                                    const parsed = JSON.parse(
+                                      new TextDecoder().decode(blobBytes),
+                                    ) as {
+                                      encoding?: string;
+                                      content?: string;
+                                    };
+                                    if (
+                                      parsed.encoding === "base64" &&
+                                      typeof parsed.content === "string"
+                                    ) {
+                                      blobBytes = new Uint8Array(
+                                        Buffer.from(parsed.content.replace(/\s+/g, ""), "base64"),
+                                      );
+                                    }
+                                  } catch {
+                                    // Keep raw bytes if file itself happens to be JSON
+                                  }
+                                }
+                                const dest = nodePath.join(tmpSub, b.path);
+                                await fsp.mkdir(nodePath.dirname(dest), { recursive: true });
+                                await fsp.writeFile(dest, blobBytes);
+                                const isExec =
+                                  b.mode === "100755" || b.path.toLowerCase().endsWith(".sh");
+                                await fsp.chmod(dest, isExec ? 0o755 : 0o644);
+                              }),
+                            );
+                          }
+                          await fsp.writeFile(
+                            nodePath.join(tmpSub, ".ntn-tree-ready"),
+                            `${commitSha}\n`,
+                            "utf8",
+                          );
+                          await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
+                          await fsp.rename(tmpSub, subCacheDir).catch(() => undefined);
+                          return (await readAllTreeFiles(subCacheDir)).filter(
+                            (f) => f.path !== ".ntn-tree-ready",
+                          );
+                        } finally {
+                          await removeInternalCachePath(tmpSub).catch(() => undefined);
+                        }
+                      }
+                    }
+                  } catch {
+                    // Fall back to sparse git archive below
+                  }
+                }
+
+                // Sparse subpath git fetch + archive (`-- <cleanSub>` fetches ONLY blobs in that single skill subdir!)
+                const bypassProxy = shouldBypassProxyForUrl(repoUrl);
+                const repoLockKey = repoGitCacheKey(repoUrl);
+                const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
+                const sparseArchive = await withCrossProcessRepoGitLock(
+                  repoLockKey,
+                  gitCacheDir,
+                  async () => {
+                    const localGitDir = await resolveLocalFileGitDir(repoUrl);
+                    if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                      const tmpSub = nodePath.join(
+                        store.paths.reposRoot,
+                        ".tmp",
+                        `gsub-${process.pid}-${randomUUID()}`,
+                      );
+                      const unpackSub = nodePath.join(tmpSub, "unpack");
+                      await fsp.mkdir(unpackSub, { recursive: true });
+                      const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
+                      const directCo = await runCmd(
+                        "git",
+                        [
+                          `--git-dir=${localGitDir}`,
+                          `--work-tree=${unpackSub}`,
+                          "checkout",
+                          "-q",
+                          "-f",
+                          commitSha,
+                          "--",
+                          cleanSub,
+                        ],
+                        {
+                          cwd: localGitDir,
+                          timeoutMs: 45_000,
+                          extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                        },
+                      );
+                      if (directCo.code === 0) {
+                        return { tmpSub, unpackSub, coCode: 0 };
+                      }
+                      await removeInternalCachePath(tmpSub).catch(() => undefined);
+                    }
+                    await ensureBareGitCacheConfig(gitCacheDir, repoUrl, true);
+                    const commitKey = `sparse:${gitCacheDir}@${commitSha}`;
+                    let refSpec = "FETCH_HEAD";
+                    if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
+                      refSpec = commitSha;
+                    } else {
+                      const fetchRes = await runCmd(
+                        "git",
+                        [
+                          "-c",
+                          "gc.auto=0",
+                          "fetch",
+                          "-q",
+                          "--depth",
+                          "1",
+                          "--filter=blob:none",
+                          "origin",
+                          commitSha,
+                        ],
+                        { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
+                      );
+                      if (fetchRes.code !== 0) return null;
+                      if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
+                    }
+                    const tmpSub = nodePath.join(
+                      store.paths.reposRoot,
+                      ".tmp",
+                      `gsub-${process.pid}-${randomUUID()}`,
+                    );
+                    const unpackSub = nodePath.join(tmpSub, "unpack");
+                    await fsp.mkdir(unpackSub, { recursive: true });
+                    const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
+                    const coRes = await runCmd(
+                      "git",
+                      [
+                        `--git-dir=${gitCacheDir}`,
+                        `--work-tree=${unpackSub}`,
+                        "checkout",
+                        "-q",
+                        "-f",
+                        refSpec,
+                        "--",
+                        cleanSub,
+                      ],
+                      {
+                        cwd: gitCacheDir,
+                        timeoutMs: 45_000,
+                        bypassProxy,
+                        extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                      },
+                    );
+                    return { tmpSub, unpackSub, coCode: coRes.code };
+                  },
                 );
+                if (sparseArchive) {
+                  const { tmpSub, unpackSub, coCode } = sparseArchive;
+                  try {
+                    if (coCode === 0) {
+                      const innerDir = nodePath.join(unpackSub, cleanSub);
+                      const stInner = await fsp.stat(innerDir).catch(() => null);
+                      if (stInner?.isDirectory()) {
+                        await fsp.writeFile(
+                          nodePath.join(innerDir, ".ntn-tree-ready"),
+                          `${commitSha}\n`,
+                          "utf8",
+                        );
+                        await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
+                        await fsp.rename(innerDir, subCacheDir).catch(() => undefined);
+                        return (await readAllTreeFiles(subCacheDir)).filter(
+                          (f) => f.path !== ".ntn-tree-ready",
+                        );
+                      }
+                    }
+                  } finally {
+                    await removeInternalCachePath(tmpSub).catch(() => undefined);
+                  }
+                }
               }
 
+              const treeRoot = await ensureFullCommitTree(repoUrl, commitSha);
+              const targetDir =
+                cleanSub === "" || cleanSub === "." ? treeRoot : nodePath.join(treeRoot, cleanSub);
+              const st = await fsp.stat(targetDir).catch(() => null);
+              if (!st?.isDirectory()) {
+                throw new UpstreamError({
+                  url: repoUrl,
+                  message: `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
+                });
+              }
+              const files = await readAllTreeFiles(targetDir);
+              return files.filter((f) => f.path !== ".ntn-tree-ready");
+            },
+            catch: (err) =>
+              err instanceof UpstreamError || err instanceof AuthError
+                ? err
+                : new UpstreamError({ url: repoUrl, message: String(err) }),
+          }),
+
+        scanRepoSkills: ({ repoUrl, commitSha, rootPrefix }) =>
+          Effect.tryPromise({
+            try: async () => {
+              const ignoredDirs = new Set([
+                "dist",
+                "build",
+                "skill-snapshots",
+                "notion-stage",
+                ".worktree",
+                ".worktrees",
+                ".git",
+                "node_modules",
+                ".cache",
+                ".state",
+                "__pycache__",
+                "vendor",
+                ".venv",
+              ]);
+              const cleanRoot = (rootPrefix ?? "").replace(/^\.\/+|^\/+|\/+$/g, "");
               const gh = parseGitHubRepo(repoUrl);
               if (gh) {
                 try {
@@ -706,539 +1009,287 @@ export const UpstreamLiveLayer = Layer.effect(
                     "User-Agent": "ntn-skills-v2",
                     ...(token ? { Authorization: `Bearer ${token}` } : {}),
                   };
-                  const treeUrl = `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${commitSha}:${cleanSub}?recursive=1`;
-                  const treeRes = await fetch(treeUrl, {
-                    headers,
-                    signal: AbortSignal.timeout(15_000),
-                  });
-                  if (treeRes.ok) {
-                    const treeJson = (await treeRes.json()) as {
+                  const tRes = await fetchWithSafeAuthRedirect(
+                    doFetch,
+                    `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${commitSha}?recursive=1`,
+                    { headers, signal: AbortSignal.timeout(20_000) },
+                  );
+                  if (tRes.ok) {
+                    const tJson = (await tRes.json()) as {
                       truncated?: boolean;
-                      tree?: Array<{ path: string; mode: string; type: string; sha: string }>;
+                      tree?: Array<{ path: string; type: string; sha: string }>;
                     };
-                    const blobs = (treeJson.tree ?? []).filter((it) => it.type === "blob");
-                    if (!treeJson.truncated && blobs.length > 0 && blobs.length <= 150) {
-                      const tmpSub = nodePath.join(
-                        store.paths.reposRoot,
-                        ".tmp",
-                        `sub-${process.pid}-${randomUUID()}`,
-                      );
-                      await fsp.mkdir(tmpSub, { recursive: true });
-                      try {
-                        for (let i = 0; i < blobs.length; i += 6) {
-                          const batch = blobs.slice(i, i + 6);
-                          await Promise.all(
-                            batch.map(async (b) => {
-                              const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${cleanSub}/${b.path}`;
-                              let r = await fetch(rawUrl, {
-                                headers: token ? { Authorization: `Bearer ${token}` } : {},
-                                signal: AbortSignal.timeout(20_000),
-                              });
-                              if (!r.ok && token) {
-                                r = await fetch(
-                                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/blobs/${b.sha}`,
-                                  {
-                                    headers: {
-                                      ...headers,
-                                      Accept: "application/vnd.github.raw+json",
-                                    },
-                                    signal: AbortSignal.timeout(20_000),
-                                  },
-                                );
-                              }
-                              if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${rawUrl}`);
-                              let blobBytes = new Uint8Array(await r.arrayBuffer());
-                              const ct = (r.headers.get("content-type") ?? "").toLowerCase();
-                              if (ct.includes("application/json")) {
-                                try {
-                                  const parsed = JSON.parse(
-                                    new TextDecoder().decode(blobBytes),
-                                  ) as {
-                                    encoding?: string;
-                                    content?: string;
-                                  };
-                                  if (
-                                    parsed.encoding === "base64" &&
-                                    typeof parsed.content === "string"
-                                  ) {
-                                    blobBytes = new Uint8Array(
-                                      Buffer.from(parsed.content.replace(/\s+/g, ""), "base64"),
-                                    );
-                                  }
-                                } catch {
-                                  // Keep raw bytes if file itself happens to be JSON
-                                }
-                              }
-                              const dest = nodePath.join(tmpSub, b.path);
-                              await fsp.mkdir(nodePath.dirname(dest), { recursive: true });
-                              await fsp.writeFile(dest, blobBytes);
-                              const isExec =
-                                b.mode === "100755" || b.path.toLowerCase().endsWith(".sh");
-                              await fsp.chmod(dest, isExec ? 0o755 : 0o644);
-                            }),
-                          );
+                    const blobs = (tJson.tree ?? []).filter((it) => it.type === "blob");
+                    if (!tJson.truncated && blobs.length > 0) {
+                      const mdBlobs = blobs.filter((b) => {
+                        if (b.path !== "SKILL.md" && !b.path.endsWith("/SKILL.md")) return false;
+                        if (cleanRoot && cleanRoot !== ".") {
+                          if (
+                            b.path !== `${cleanRoot}/SKILL.md` &&
+                            !b.path.startsWith(`${cleanRoot}/`)
+                          ) {
+                            return false;
+                          }
                         }
-                        await fsp.writeFile(
-                          nodePath.join(tmpSub, ".ntn-tree-ready"),
-                          `${commitSha}\n`,
-                          "utf8",
+                        const relSegs = b.path.split("/").slice(0, -1);
+                        return !relSegs.some((seg) => ignoredDirs.has(seg));
+                      });
+                      const mdTexts = new Map<string, string>();
+                      for (let i = 0; i < mdBlobs.length; i += 8) {
+                        const batch = mdBlobs.slice(i, i + 8);
+                        await Promise.all(
+                          batch.map(async (mb) => {
+                            const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${mb.path}`;
+                            let r = await fetchWithSafeAuthRedirect(doFetch, rawUrl, {
+                              headers: token ? { Authorization: `Bearer ${token}` } : {},
+                              signal: AbortSignal.timeout(15_000),
+                            }).catch(() => null);
+                            if ((!r || !r.ok) && token) {
+                              r = await fetchWithSafeAuthRedirect(
+                                doFetch,
+                                `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/blobs/${mb.sha}`,
+                                {
+                                  headers: {
+                                    ...headers,
+                                    Accept: "application/vnd.github.raw+json",
+                                  },
+                                  signal: AbortSignal.timeout(15_000),
+                                },
+                              );
+                            }
+                            if (!r || !r.ok) throw new Error(`Failed reading ${mb.path}`);
+                            mdTexts.set(mb.path, await r.text());
+                          }),
                         );
-                        await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
-                        await fsp.rename(tmpSub, subCacheDir).catch(() => undefined);
-                        return (await readAllTreeFiles(subCacheDir)).filter(
-                          (f) => f.path !== ".ntn-tree-ready",
-                        );
-                      } finally {
-                        await removeInternalCachePath(tmpSub).catch(() => undefined);
                       }
+                      const discoveredGh: DiscoveredRepoSkill[] = [];
+                      const seenGh = new Set<string>();
+                      for (const smd of mdBlobs) {
+                        const dir =
+                          smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
+                        const prefix = dir === "." ? "" : `${dir}/`;
+                        const relFiles = blobs
+                          .filter((b) => (prefix === "" ? true : b.path.startsWith(prefix)))
+                          .map((b) => (prefix === "" ? b.path : b.path.slice(prefix.length)));
+                        const rawText = mdTexts.get(smd.path) ?? "";
+                        const parsed = parseSkillFrontmatter(rawText);
+                        const fallbackName =
+                          dir === "."
+                            ? repoUrl
+                                .replace(/\.git$/i, "")
+                                .split("/")
+                                .pop()!
+                            : dir.split("/").pop()!;
+                        const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
+                        if (!finalName || seenGh.has(finalName.toLowerCase())) continue;
+                        seenGh.add(finalName.toLowerCase());
+                        discoveredGh.push({
+                          name: finalName,
+                          description: parsed.description || "",
+                          disableModelInvocation: parsed.disableModelInvocation,
+                          sourcePath: dir,
+                          rawSkillMarkdown: rawText,
+                          relativeFiles: relFiles,
+                        });
+                      }
+                      return discoveredGh;
                     }
                   }
                 } catch {
-                  // Fall back to sparse git archive below
+                  // Fall back to full commit tree extraction below
                 }
               }
-
-              // Sparse subpath git fetch + archive (`-- <cleanSub>` fetches ONLY blobs in that single skill subdir!)
-              const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-              const repoLockKey = repoGitCacheKey(repoUrl);
-              const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
-              const sparseArchive = await withCrossProcessRepoGitLock(
-                repoLockKey,
-                gitCacheDir,
-                async () => {
-                  const localGitDir = await resolveLocalFileGitDir(repoUrl);
-                  if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
-                    const tmpSub = nodePath.join(
-                      store.paths.reposRoot,
-                      ".tmp",
-                      `gsub-${process.pid}-${randomUUID()}`,
-                    );
-                    const unpackSub = nodePath.join(tmpSub, "unpack");
-                    await fsp.mkdir(unpackSub, { recursive: true });
-                    const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
-                    const directCo = await runCmd(
-                      "git",
-                      [
-                        `--git-dir=${localGitDir}`,
-                        `--work-tree=${unpackSub}`,
-                        "checkout",
-                        "-q",
-                        "-f",
-                        commitSha,
-                        "--",
-                        cleanSub,
-                      ],
-                      {
-                        cwd: localGitDir,
-                        timeoutMs: 45_000,
-                        extraEnv: { GIT_INDEX_FILE: tmpIndex },
-                      },
-                    );
-                    if (directCo.code === 0) {
-                      return { tmpSub, unpackSub, coCode: 0 };
-                    }
-                    await removeInternalCachePath(tmpSub).catch(() => undefined);
-                  }
-                  await ensureBareGitCacheConfig(gitCacheDir, repoUrl, true);
-                  const commitKey = `sparse:${gitCacheDir}@${commitSha}`;
-                  let refSpec = "FETCH_HEAD";
-                  if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
-                    refSpec = commitSha;
-                  } else {
-                    const fetchRes = await runCmd(
-                      "git",
-                      [
-                        "-c",
-                        "gc.auto=0",
-                        "fetch",
-                        "-q",
-                        "--depth",
-                        "1",
-                        "--filter=blob:none",
-                        "origin",
-                        commitSha,
-                      ],
-                      { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
-                    );
-                    if (fetchRes.code !== 0) return null;
-                    if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
-                  }
-                  const tmpSub = nodePath.join(
-                    store.paths.reposRoot,
-                    ".tmp",
-                    `gsub-${process.pid}-${randomUUID()}`,
-                  );
-                  const unpackSub = nodePath.join(tmpSub, "unpack");
-                  await fsp.mkdir(unpackSub, { recursive: true });
-                  const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
-                  const coRes = await runCmd(
-                    "git",
-                    [
-                      `--git-dir=${gitCacheDir}`,
-                      `--work-tree=${unpackSub}`,
-                      "checkout",
-                      "-q",
-                      "-f",
-                      refSpec,
-                      "--",
-                      cleanSub,
-                    ],
-                    {
-                      cwd: gitCacheDir,
-                      timeoutMs: 45_000,
-                      bypassProxy,
-                      extraEnv: { GIT_INDEX_FILE: tmpIndex },
-                    },
-                  );
-                  return { tmpSub, unpackSub, coCode: coRes.code };
-                },
+              const treeRoot = await ensureFullCommitTree(repoUrl, commitSha);
+              const allFiles = (await readAllTreeFiles(treeRoot)).filter(
+                (f) => f.path !== ".ntn-tree-ready",
               );
-              if (sparseArchive) {
-                const { tmpSub, unpackSub, coCode } = sparseArchive;
-                try {
-                  if (coCode === 0) {
-                    const innerDir = nodePath.join(unpackSub, cleanSub);
-                    const stInner = await fsp.stat(innerDir).catch(() => null);
-                    if (stInner?.isDirectory()) {
-                      await fsp.writeFile(
-                        nodePath.join(innerDir, ".ntn-tree-ready"),
-                        `${commitSha}\n`,
-                        "utf8",
-                      );
-                      await fsp.mkdir(nodePath.dirname(subCacheDir), { recursive: true });
-                      await fsp.rename(innerDir, subCacheDir).catch(() => undefined);
-                      return (await readAllTreeFiles(subCacheDir)).filter(
-                        (f) => f.path !== ".ntn-tree-ready",
-                      );
-                    }
+              const skillMds = allFiles.filter((f) => {
+                if (f.path !== "SKILL.md" && !f.path.endsWith("/SKILL.md")) return false;
+                if (cleanRoot && cleanRoot !== ".") {
+                  if (f.path !== `${cleanRoot}/SKILL.md` && !f.path.startsWith(`${cleanRoot}/`)) {
+                    return false;
                   }
-                } finally {
-                  await removeInternalCachePath(tmpSub).catch(() => undefined);
                 }
-              }
-            }
-
-            const treeRoot = await ensureFullCommitTree(repoUrl, commitSha);
-            const targetDir =
-              cleanSub === "" || cleanSub === "." ? treeRoot : nodePath.join(treeRoot, cleanSub);
-            const st = await fsp.stat(targetDir).catch(() => null);
-            if (!st?.isDirectory()) {
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
+                const relSegs = f.path.split("/").slice(0, -1);
+                for (const seg of relSegs) {
+                  if (ignoredDirs.has(seg)) return false;
+                }
+                return true;
               });
-            }
-            const files = await readAllTreeFiles(targetDir);
-            return files.filter((f) => f.path !== ".ntn-tree-ready");
-          },
-          catch: (err) =>
-            err instanceof UpstreamError || err instanceof AuthError
-              ? err
-              : new UpstreamError({ url: repoUrl, message: String(err) }),
-        }),
+              const discovered: DiscoveredRepoSkill[] = [];
+              const seenNames = new Set<string>();
 
-      scanRepoSkills: ({ repoUrl, commitSha, rootPrefix }) =>
-        Effect.tryPromise({
-          try: async () => {
-            const ignoredDirs = new Set([
-              "dist",
-              "build",
-              "skill-snapshots",
-              "notion-stage",
-              ".worktree",
-              ".worktrees",
-              ".git",
-              "node_modules",
-              ".cache",
-              ".state",
-              "__pycache__",
-              "vendor",
-              ".venv",
-            ]);
-            const cleanRoot = (rootPrefix ?? "").replace(/^\.\/+|^\/+|\/+$/g, "");
-            const gh = parseGitHubRepo(repoUrl);
+              for (const smd of skillMds) {
+                const dir = smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
+                const prefix = dir === "." ? "" : `${dir}/`;
+                const relFiles = allFiles
+                  .filter((f) => (prefix === "" ? true : f.path.startsWith(prefix)))
+                  .map((f) => (prefix === "" ? f.path : f.path.slice(prefix.length)));
+                const rawText = new TextDecoder().decode(smd.bytes);
+                const parsed = parseSkillFrontmatter(rawText);
+                const fallbackName =
+                  dir === "."
+                    ? repoUrl
+                        .replace(/\.git$/i, "")
+                        .split("/")
+                        .pop()!
+                    : dir.split("/").pop()!;
+                const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
+                if (!finalName || seenNames.has(finalName.toLowerCase())) continue;
+                seenNames.add(finalName.toLowerCase());
+                discovered.push({
+                  name: finalName,
+                  description: parsed.description || "",
+                  disableModelInvocation: parsed.disableModelInvocation,
+                  sourcePath: dir,
+                  rawSkillMarkdown: rawText,
+                  relativeFiles: relFiles,
+                });
+              }
+              return discovered;
+            },
+            catch: (err) =>
+              err instanceof UpstreamError || err instanceof AuthError
+                ? err
+                : new UpstreamError({ url: repoUrl, message: String(err) }),
+          }),
+
+        renderUpstreamFilesIndex: ({ repoUrl, commitSha, sourcePath, files }) => {
+          const gh = parseGitHubRepo(repoUrl);
+          const cleanSub = sourcePath.replace(/^\.\/+|^\/+|\/+$/g, "");
+          const prefix = cleanSub && cleanSub !== "." ? `${cleanSub}/` : "";
+          const subtreeDigest = computeSubtreeDigest(files);
+          const lines: string[] = [
+            `> 只读上游文件索引 · Commit \`${commitSha.slice(0, 12)}\` · Subtree \`${subtreeDigest}\` · Path \`${cleanSub || "."}\``,
+            "",
+          ];
+          for (const f of files) {
+            if (f.path === ".ntn-tree-ready") continue;
             if (gh) {
-              try {
-                const token = await resolveGitHubToken(store.paths.configPath);
+              const ghUrl = `https://github.com/${gh.owner}/${gh.repo}/blob/${commitSha}/${prefix}${f.path}`;
+              lines.push(`- [${f.path}](${ghUrl})${f.executable ? " *(executable)*" : ""}`);
+            } else {
+              lines.push(`- \`${f.path}\`${f.executable ? " *(executable)*" : ""}`);
+            }
+          }
+          return lines.join("\n");
+        },
+
+        downloadExternalAsset: ({ url, expectedSha256 }) =>
+          Effect.gen(function* () {
+            const normSha = expectedSha256?.trim().toLowerCase() ?? "";
+            if (normSha) {
+              const cached = yield* store.getCachedAsset(normSha);
+              if (cached) return cached;
+            }
+
+            const isGitHubApiAsset = /^https:\/\/api\.github\.com\//i.test(url);
+            const isGitHubHost = /^https:\/\/([^/]+\.)?github(usercontent)?\.com\//i.test(url);
+
+            const bytes = yield* Effect.tryPromise({
+              try: async () => {
                 const headers: Record<string, string> = {
-                  Accept: "application/vnd.github+json",
                   "User-Agent": "ntn-skills-v2",
-                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
                 };
-                const tRes = await fetch(
-                  `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${commitSha}?recursive=1`,
-                  { headers, signal: AbortSignal.timeout(20_000) },
-                );
-                if (tRes.ok) {
-                  const tJson = (await tRes.json()) as {
-                    truncated?: boolean;
-                    tree?: Array<{ path: string; type: string; sha: string }>;
-                  };
-                  const blobs = (tJson.tree ?? []).filter((it) => it.type === "blob");
-                  if (!tJson.truncated && blobs.length > 0) {
-                    const mdBlobs = blobs.filter((b) => {
-                      if (b.path !== "SKILL.md" && !b.path.endsWith("/SKILL.md")) return false;
-                      if (cleanRoot && cleanRoot !== ".") {
-                        if (
-                          b.path !== `${cleanRoot}/SKILL.md` &&
-                          !b.path.startsWith(`${cleanRoot}/`)
-                        ) {
-                          return false;
-                        }
-                      }
-                      const relSegs = b.path.split("/").slice(0, -1);
-                      return !relSegs.some((seg) => ignoredDirs.has(seg));
-                    });
-                    const mdTexts = new Map<string, string>();
-                    for (let i = 0; i < mdBlobs.length; i += 8) {
-                      const batch = mdBlobs.slice(i, i + 8);
-                      await Promise.all(
-                        batch.map(async (mb) => {
-                          const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${mb.path}`;
-                          let r = await fetch(rawUrl, {
-                            headers: token ? { Authorization: `Bearer ${token}` } : {},
-                            signal: AbortSignal.timeout(15_000),
-                          }).catch(() => null);
-                          if ((!r || !r.ok) && token) {
-                            r = await fetch(
-                              `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/blobs/${mb.sha}`,
-                              {
-                                headers: { ...headers, Accept: "application/vnd.github.raw+json" },
-                                signal: AbortSignal.timeout(15_000),
-                              },
-                            );
-                          }
-                          if (!r || !r.ok) throw new Error(`Failed reading ${mb.path}`);
-                          mdTexts.set(mb.path, await r.text());
-                        }),
-                      );
-                    }
-                    const discoveredGh: DiscoveredRepoSkill[] = [];
-                    const seenGh = new Set<string>();
-                    for (const smd of mdBlobs) {
-                      const dir =
-                        smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
-                      const prefix = dir === "." ? "" : `${dir}/`;
-                      const relFiles = blobs
-                        .filter((b) => (prefix === "" ? true : b.path.startsWith(prefix)))
-                        .map((b) => (prefix === "" ? b.path : b.path.slice(prefix.length)));
-                      const rawText = mdTexts.get(smd.path) ?? "";
-                      const parsed = parseSkillFrontmatter(rawText);
-                      const fallbackName =
-                        dir === "."
-                          ? repoUrl
-                              .replace(/\.git$/i, "")
-                              .split("/")
-                              .pop()!
-                          : dir.split("/").pop()!;
-                      const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
-                      if (!finalName || seenGh.has(finalName.toLowerCase())) continue;
-                      seenGh.add(finalName.toLowerCase());
-                      discoveredGh.push({
-                        name: finalName,
-                        description: parsed.description || "",
-                        disableModelInvocation: parsed.disableModelInvocation,
-                        sourcePath: dir,
-                        rawSkillMarkdown: rawText,
-                        relativeFiles: relFiles,
+                let token: string | null = null;
+                if (isGitHubApiAsset || isGitHubHost) {
+                  token = await resolveGitHubToken(store.paths.configPath);
+                  if (isGitHubApiAsset) {
+                    headers.Accept = "application/octet-stream";
+                    if (!token) {
+                      throw new AuthError({
+                        provider: "github",
+                        message: `Private GitHub API asset requires GITHUB_TOKEN or authenticated 'gh': ${url}`,
                       });
                     }
-                    return discoveredGh;
+                  }
+                  if (token && isGitHubApiAsset) {
+                    headers.Authorization = `Bearer ${token}`;
                   }
                 }
-              } catch {
-                // Fall back to full commit tree extraction below
-              }
-            }
-            const treeRoot = await ensureFullCommitTree(repoUrl, commitSha);
-            const allFiles = (await readAllTreeFiles(treeRoot)).filter(
-              (f) => f.path !== ".ntn-tree-ready",
-            );
-            const skillMds = allFiles.filter((f) => {
-              if (f.path !== "SKILL.md" && !f.path.endsWith("/SKILL.md")) return false;
-              if (cleanRoot && cleanRoot !== ".") {
-                if (f.path !== `${cleanRoot}/SKILL.md` && !f.path.startsWith(`${cleanRoot}/`)) {
-                  return false;
+
+                if (shouldBypassProxyForUrl(url)) {
+                  const tmpAsset = nodePath.join(
+                    store.paths.reposRoot,
+                    ".tmp",
+                    `asset-${process.pid}-${randomUUID()}`,
+                  );
+                  await fsp.mkdir(nodePath.dirname(tmpAsset), { recursive: true });
+                  try {
+                    const dl = await runCmd(
+                      "curl",
+                      ["-fsSL", "--noproxy", "*", "--max-time", "30", "-o", tmpAsset, url],
+                      { timeoutMs: 35_000, bypassProxy: true },
+                    );
+                    if (dl.code === 0) {
+                      const buf = await fsp.readFile(tmpAsset);
+                      return new Uint8Array(buf);
+                    }
+                  } finally {
+                    await removeInternalCachePath(tmpAsset).catch(() => undefined);
+                  }
                 }
-              }
-              const relSegs = f.path.split("/").slice(0, -1);
-              for (const seg of relSegs) {
-                if (ignoredDirs.has(seg)) return false;
-              }
-              return true;
-            });
-            const discovered: DiscoveredRepoSkill[] = [];
-            const seenNames = new Set<string>();
 
-            for (const smd of skillMds) {
-              const dir = smd.path === "SKILL.md" ? "." : smd.path.slice(0, -"/SKILL.md".length);
-              const prefix = dir === "." ? "" : `${dir}/`;
-              const relFiles = allFiles
-                .filter((f) => (prefix === "" ? true : f.path.startsWith(prefix)))
-                .map((f) => (prefix === "" ? f.path : f.path.slice(prefix.length)));
-              const rawText = new TextDecoder().decode(smd.bytes);
-              const parsed = parseSkillFrontmatter(rawText);
-              const fallbackName =
-                dir === "."
-                  ? repoUrl
-                      .replace(/\.git$/i, "")
-                      .split("/")
-                      .pop()!
-                  : dir.split("/").pop()!;
-              const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
-              if (!finalName || seenNames.has(finalName.toLowerCase())) continue;
-              seenNames.add(finalName.toLowerCase());
-              discovered.push({
-                name: finalName,
-                description: parsed.description || "",
-                disableModelInvocation: parsed.disableModelInvocation,
-                sourcePath: dir,
-                rawSkillMarkdown: rawText,
-                relativeFiles: relFiles,
-              });
-            }
-            return discovered;
-          },
-          catch: (err) =>
-            err instanceof UpstreamError || err instanceof AuthError
-              ? err
-              : new UpstreamError({ url: repoUrl, message: String(err) }),
-        }),
-
-      renderUpstreamFilesIndex: ({ repoUrl, commitSha, sourcePath, files }) => {
-        const gh = parseGitHubRepo(repoUrl);
-        const cleanSub = sourcePath.replace(/^\.\/+|^\/+|\/+$/g, "");
-        const prefix = cleanSub && cleanSub !== "." ? `${cleanSub}/` : "";
-        const subtreeDigest = computeSubtreeDigest(files);
-        const lines: string[] = [
-          `> 只读上游文件索引 · Commit \`${commitSha.slice(0, 12)}\` · Subtree \`${subtreeDigest}\` · Path \`${cleanSub || "."}\``,
-          "",
-        ];
-        for (const f of files) {
-          if (f.path === ".ntn-tree-ready") continue;
-          if (gh) {
-            const ghUrl = `https://github.com/${gh.owner}/${gh.repo}/blob/${commitSha}/${prefix}${f.path}`;
-            lines.push(`- [${f.path}](${ghUrl})${f.executable ? " *(executable)*" : ""}`);
-          } else {
-            lines.push(`- \`${f.path}\`${f.executable ? " *(executable)*" : ""}`);
-          }
-        }
-        return lines.join("\n");
-      },
-
-      downloadExternalAsset: ({ url, expectedSha256 }) =>
-        Effect.gen(function* () {
-          const normSha = expectedSha256?.trim().toLowerCase() ?? "";
-          if (normSha) {
-            const cached = yield* store.getCachedAsset(normSha);
-            if (cached) return cached;
-          }
-
-          const isGitHubApiAsset = /^https:\/\/api\.github\.com\//i.test(url);
-          const isGitHubHost = /^https:\/\/([^/]+\.)?github(usercontent)?\.com\//i.test(url);
-
-          const bytes = yield* Effect.tryPromise({
-            try: async () => {
-              const headers: Record<string, string> = {
-                "User-Agent": "ntn-skills-v2",
-              };
-              let token: string | null = null;
-              if (isGitHubApiAsset || isGitHubHost) {
-                token = await resolveGitHubToken(store.paths.configPath);
-                if (isGitHubApiAsset) {
-                  headers.Accept = "application/octet-stream";
+                let res = await fetchWithSafeAuthRedirect(doFetch, url, {
+                  headers,
+                  signal: AbortSignal.timeout(30_000),
+                });
+                if (
+                  (res.status === 401 || res.status === 403 || res.status === 404) &&
+                  isGitHubHost &&
+                  !headers.Authorization
+                ) {
+                  token = token ?? (await resolveGitHubToken(store.paths.configPath));
                   if (!token) {
                     throw new AuthError({
                       provider: "github",
-                      message: `Private GitHub API asset requires GITHUB_TOKEN or authenticated 'gh': ${url}`,
+                      message: `GitHub asset returned HTTP ${res.status} and no GITHUB_TOKEN is available: ${url}`,
                     });
                   }
-                }
-                if (token && isGitHubApiAsset) {
-                  headers.Authorization = `Bearer ${token}`;
-                }
-              }
-
-              if (shouldBypassProxyForUrl(url)) {
-                const tmpAsset = nodePath.join(
-                  store.paths.reposRoot,
-                  ".tmp",
-                  `asset-${process.pid}-${randomUUID()}`,
-                );
-                await fsp.mkdir(nodePath.dirname(tmpAsset), { recursive: true });
-                try {
-                  const dl = await runCmd(
-                    "curl",
-                    ["-fsSL", "--noproxy", "*", "--max-time", "30", "-o", tmpAsset, url],
-                    { timeoutMs: 35_000, bypassProxy: true },
-                  );
-                  if (dl.code === 0) {
-                    const buf = await fsp.readFile(tmpAsset);
-                    return new Uint8Array(buf);
-                  }
-                } finally {
-                  await removeInternalCachePath(tmpAsset).catch(() => undefined);
-                }
-              }
-
-              let res = await fetch(url, {
-                headers,
-                redirect: "follow",
-                signal: AbortSignal.timeout(30_000),
-              });
-              if (
-                (res.status === 401 || res.status === 403 || res.status === 404) &&
-                isGitHubHost &&
-                !headers.Authorization
-              ) {
-                token = token ?? (await resolveGitHubToken(store.paths.configPath));
-                if (!token) {
-                  throw new AuthError({
-                    provider: "github",
-                    message: `GitHub asset returned HTTP ${res.status} and no GITHUB_TOKEN is available: ${url}`,
+                  res = await fetchWithSafeAuthRedirect(doFetch, url, {
+                    headers: { ...headers, Authorization: `Bearer ${token}` },
+                    signal: AbortSignal.timeout(30_000),
                   });
                 }
-                res = await fetch(url, {
-                  headers: { ...headers, Authorization: `Bearer ${token}` },
-                  redirect: "follow",
-                });
-              }
 
-              if (res.status === 401 || res.status === 403) {
-                throw new AuthError({
-                  provider: isGitHubHost || isGitHubApiAsset ? "github" : "external",
-                  message: `Asset download unauthorized (HTTP ${res.status}): ${url}`,
-                });
-              }
-              if (!res.ok) {
-                throw new UpstreamError({
-                  url,
-                  message: `Asset download failed (HTTP ${res.status}): ${url}`,
-                });
-              }
-              return new Uint8Array(await res.arrayBuffer());
-            },
-            catch: (err) =>
-              err instanceof AuthError || err instanceof UpstreamError
-                ? err
-                : new UpstreamError({ url, message: String(err) }),
-          });
+                if (res.status === 401 || res.status === 403) {
+                  throw new AuthError({
+                    provider: isGitHubHost || isGitHubApiAsset ? "github" : "external",
+                    message: `Asset download unauthorized (HTTP ${res.status}): ${url}`,
+                  });
+                }
+                if (!res.ok) {
+                  throw new UpstreamError({
+                    url,
+                    message: `Asset download failed (HTTP ${res.status}): ${url}`,
+                  });
+                }
+                return new Uint8Array(await res.arrayBuffer());
+              },
+              catch: (err) =>
+                err instanceof AuthError || err instanceof UpstreamError
+                  ? err
+                  : new UpstreamError({ url, message: String(err) }),
+            });
 
-          if (normSha) {
-            const actual = sha256Hex(bytes);
-            if (actual !== normSha) {
-              return yield* Effect.fail(
-                new UpstreamError({
-                  url,
-                  message: `External asset SHA256 mismatch for ${url}: expected ${normSha}, got ${actual}`,
-                }),
-              );
+            if (normSha) {
+              const actual = sha256Hex(bytes);
+              if (actual !== normSha) {
+                return yield* Effect.fail(
+                  new UpstreamError({
+                    url,
+                    message: `External asset SHA256 mismatch for ${url}: expected ${normSha}, got ${actual}`,
+                  }),
+                );
+              }
+              yield* store.putCachedAsset(normSha, bytes);
             }
-            yield* store.putCachedAsset(normSha, bytes);
-          }
 
-          return bytes;
-        }),
-    });
-  }),
-);
+            return bytes;
+          }),
+      });
+    }),
+  );
+}
+
+export const UpstreamLiveLayer = makeUpstreamLiveLayer();

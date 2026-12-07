@@ -12,12 +12,13 @@ export const group = (v) => {
   if (
     v.repoAPaths.length > 1 ||
     (v.crossPhase !== "idle" && v.retired) ||
+    (v.relocatePhase === "idle" && v.crossPhase === "idle" && !v.externalDeleted && v.retired) ||
     (v.zeroForkCustom && v.retired)
   ) {
     return "Broken";
   }
+  if (v.crossPhase !== "idle" || v.relocatePhase !== "idle") return "Migrating";
   if (v.retired) return "Retired";
-  if (v.crossPhase !== "idle") return "Migrating";
   return v.origin === "notion" ? "NotionNative" : "GitAttached";
 };
 
@@ -39,8 +40,10 @@ export const step = (action) => {
       return "graduate draft to Repo A";
     case "EnableZeroForkCustom":
       return "set Custom Description or Local Patch";
-    case "RelocateInsideRepoA":
-      return "relocate subdir inside Repo A";
+    case "BeginSameRepoRelocate":
+      return "push atomic subdir move inside Repo A";
+    case "FinishSameRepoRelocate":
+      return "rebind Notion Source Path and heal active";
     case "BeginCrossMigrateToRepoB":
       return "start cross-repo migrate to Repo B";
     case "FinishCrossMigrateToRepoB":

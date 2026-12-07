@@ -2056,7 +2056,9 @@ export function syncCommand(
               })
               .pipe(Effect.catch(() => Effect.void));
 
-      const currentNowMs = options.nowMs ?? (yield* Clock.currentTimeMillis);
+      // Use authoritative server coordinates (`options.nowMs` override -> Notion HTTP Date header -> `maxServerMs`)
+      // for minute-settlement so a fast/skewed local OS clock never prematurely settles active server minutes!
+      const authoritativeServerNowMs = options.nowMs ?? delta.serverNowMs ?? maxServerMs;
       const hasPriorWatermark = Boolean(prevLib.watermark);
       const bodyCheckTasks: Array<{ readonly sk: SkillRecord; readonly settled: boolean }> = [];
       const staleMainCacheIds = new Set<string>();
@@ -2072,7 +2074,8 @@ export function syncCommand(
         const inCurrentDelta = deltaSkillIds.has(sk.id);
         const isMinuteSettled =
           maxServerMs - Date.parse(sk.lastEditedTime) >= 120_000 ||
-          currentNowMs - Date.parse(sk.lastEditedTime) >= 120_000;
+          (authoritativeServerNowMs > 0 &&
+            authoritativeServerNowMs - Date.parse(sk.lastEditedTime) >= 120_000);
         const needsSettleRecheck = Boolean(cached && cached.settled !== true && isMinuteSettled);
         const staleOrUnsettled =
           !cached ||

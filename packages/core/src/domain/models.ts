@@ -237,6 +237,7 @@ export const WorkMetaSchema = Schema.Struct({
   baseRemoteRawMainSha256: Schema.String,
   upstreamFilesPageId: Schema.NullOr(Schema.String),
   baseFiles: Schema.Record(Schema.String, WorkBaselineFileSchema),
+  deletedUpstreamShaByPath: Schema.optional(Schema.Record(Schema.String, Schema.String)),
   createdAt: Schema.String,
 });
 export type WorkMeta = typeof WorkMetaSchema.Type;

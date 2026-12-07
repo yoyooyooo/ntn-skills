@@ -105,12 +105,19 @@ async function ensureBundledStoreDir(
     )}\n`,
     { encoding: "utf8", mode: 0o444 },
   );
-  await fsp.chmod(stageDir, 0o555);
   try {
     await fsp.rename(stageDir, revDir);
-  } catch {
+    await fsp.chmod(revDir, 0o555);
+  } catch (err) {
     await fsp.chmod(stageDir, 0o755).catch(() => undefined);
     await moveToSystemTrash(stageDir).catch(() => undefined);
+    const landedOk = await fsp
+      .stat(nodePath.join(revDir, "SKILL.md"))
+      .then((s) => s.isFile())
+      .catch(() => false);
+    if (!landedOk) {
+      throw err;
+    }
   }
   return revDir;
 }
@@ -284,10 +291,7 @@ export async function uninstallBundledSkill(args: {
   if (lst.isSymbolicLink()) {
     const raw = await fsp.readlink(linkPath);
     const resolved = nodePath.resolve(destRoot, raw);
-    if (resolved.includes(`${nodePath.sep}_bundled${nodePath.sep}`)) {
-      await moveToSystemTrash(linkPath);
-      return { name: BUNDLED_SKILL_NAME, status: "removed", linkPath };
-    }
+    const realResolved = await fsp.realpath(resolved).catch(() => resolved);
     const realStoreRoot = await fsp
       .realpath(args.storeRoot)
       .catch(() => nodePath.resolve(args.storeRoot));
@@ -295,7 +299,17 @@ export async function uninstallBundledSkill(args: {
       `${nodePath.resolve(args.storeRoot)}${nodePath.sep}`,
       `${realStoreRoot}${nodePath.sep}`,
     ];
-    if (storePrefixes.some((p) => resolved.startsWith(p))) {
+    const inManagedStore = storePrefixes.some(
+      (p) => resolved.startsWith(p) || realResolved.startsWith(p),
+    );
+    if (inManagedStore) {
+      if (
+        resolved.includes(`${nodePath.sep}_bundled${nodePath.sep}`) ||
+        realResolved.includes(`${nodePath.sep}_bundled${nodePath.sep}`)
+      ) {
+        await moveToSystemTrash(linkPath);
+        return { name: BUNDLED_SKILL_NAME, status: "removed", linkPath };
+      }
       return { name: BUNDLED_SKILL_NAME, status: "managed_by_library", linkPath };
     }
   } else if (lst.isDirectory()) {

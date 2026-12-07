@@ -116,6 +116,7 @@ export class FakeNotionBackend {
             sources: [...self.sources.values()].filter((s) => inWin(s.lastEditedTime)),
             skills: [...self.skills.values()].filter((s) => inWin(s.lastEditedTime)),
             files: [...self.files.values()].filter((f) => inWin(f.lastEditedTime)),
+            serverNowMs: self.nowMs,
           };
         }),
 

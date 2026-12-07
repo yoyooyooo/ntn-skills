@@ -45,6 +45,7 @@ export {
   UpstreamLiveLayer,
   UpstreamPort,
   type UpstreamService,
+  makeUpstreamLiveLayer,
   parseGitHubRepo,
   shouldBypassProxyForUrl,
 } from "./upstream/upstream.ts";

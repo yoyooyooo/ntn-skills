@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Effect } from "effect";
 import {
   type AuthError,
   ConfigError,
-  type ConflictError,
+  ConflictError,
   NotFoundError,
   type NotionApiError,
   StoreError,
@@ -21,6 +22,7 @@ import type {
 import {
   applyAuthoritativeFrontmatter,
   computeSubtreeDigest,
+  libShortHash,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
@@ -29,7 +31,12 @@ import {
 } from "../domain/policy.ts";
 import { prepareSkillMarkdownForNotionBody } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
-import { StorePort, moveToSystemTrash, resolveHomePath } from "../store/store.ts";
+import {
+  StorePort,
+  moveToSystemTrash,
+  removeInternalCachePath,
+  resolveHomePath,
+} from "../store/store.ts";
 import { resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
 import {
   type DiscoveredRepoSkill,
@@ -920,6 +927,73 @@ async function readLocalOriginHeadSha(originUrl: string, branch: string): Promis
   return null;
 }
 
+async function findNestedSiblingSkillMarkdown(rootDir: string): Promise<string | null> {
+  const st = await fsp.stat(rootDir).catch(() => null);
+  if (!st?.isDirectory()) return null;
+  const walk = async (curDir: string, depth: number): Promise<string | null> => {
+    const entries = await fsp.readdir(curDir, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      if (e.name === ".git" || e.name === "node_modules") continue;
+      const full = nodePath.join(curDir, e.name);
+      if (depth > 0 && e.isFile() && e.name === "SKILL.md") {
+        return nodePath.relative(rootDir, full);
+      }
+      if (e.isDirectory()) {
+        const hit = await walk(full, depth + 1);
+        if (hit) return hit;
+      }
+    }
+    return null;
+  };
+  return walk(rootDir, 0);
+}
+
+function assertPathsNotNested(pathA: string, pathB: string, contextMsg: string): void {
+  const a = pathA.replace(/^\/+|\/+$/g, "");
+  const b = pathB.replace(/^\/+|\/+$/g, "");
+  if (!a || !b) return;
+  const al = a.toLowerCase();
+  const bl = b.toLowerCase();
+  if (al !== bl && (al.startsWith(`${bl}/`) || bl.startsWith(`${al}/`))) {
+    throw new ConflictError({
+      kind: "nested_skill_overlap",
+      message: `${contextMsg}: '${a}' and '${b}' overlap as parent/child directories.`,
+    });
+  }
+}
+
+function assertGitPathsCleanEffect(
+  repoDir: string,
+  relPaths: ReadonlyArray<string>,
+): Effect.Effect<void, ConflictError | UpstreamError> {
+  const unique = [...new Set(relPaths.map((p) => p.trim()).filter(Boolean))];
+  if (unique.length === 0) return Effect.void;
+  return Effect.tryPromise({
+    try: async () => {
+      const res = await runGitCmd(["status", "--porcelain", "--", ...unique], repoDir, true);
+      if (res.code !== 0) {
+        throw new UpstreamError({
+          message: `git status failed in '${repoDir}': ${res.stderr.trim() || res.stdout.trim()}`,
+        });
+      }
+      if (res.stdout.trim().length > 0) {
+        throw new ConflictError({
+          kind: "dirty_worktree",
+          message: `Refusing to overwrite or remove uncommitted Git changes in '${repoDir}' under [${unique.join(", ")}]. Commit, stash, or discard local edits first.`,
+          details: res.stdout
+            .trim()
+            .split("\n")
+            .map((l) => l.trim()),
+        });
+      }
+    },
+    catch: (e) =>
+      e instanceof ConflictError || e instanceof UpstreamError
+        ? e
+        : new UpstreamError({ message: String(e) }),
+  });
+}
+
 function preflightFastForwardPullIfClean(
   repoDir: string,
 ): Effect.Effect<void, ConfigError | UpstreamError> {
@@ -1256,6 +1330,63 @@ export function migrateSkillsCommand(args: {
         });
       }
 
+      // Upfront path safety: forbid duplicate destination paths, parent/child path overlaps, or nested sibling skills inside old dirs
+      yield* Effect.tryPromise({
+        try: async () => {
+          for (let i = 0; i < prepared.length; i++) {
+            const pi = prepared[i]!;
+            if (pi.sameRepoOldRelPath) {
+              assertPathsNotNested(
+                pi.sameRepoOldRelPath,
+                pi.destRelPath,
+                `Unsafe same-repo relocation for '${pi.skill.name}'`,
+              );
+            }
+            for (let j = i + 1; j < prepared.length; j++) {
+              const pj = prepared[j]!;
+              if (pi.destRelPath.toLowerCase() === pj.destRelPath.toLowerCase()) {
+                throw new ConflictError({
+                  kind: "duplicate_name",
+                  message: `Multiple skills ('${pi.skill.name}' and '${pj.skill.name}') map to the same destination directory '${pi.destRelPath}'.`,
+                });
+              }
+              assertPathsNotNested(
+                pi.destRelPath,
+                pj.destRelPath,
+                `Conflicting destination directories for '${pi.skill.name}' and '${pj.skill.name}'`,
+              );
+              if (pi.sameRepoOldRelPath) {
+                assertPathsNotNested(
+                  pi.sameRepoOldRelPath,
+                  pj.destRelPath,
+                  `Relocation of '${pi.skill.name}' overlaps '${pj.skill.name}'`,
+                );
+              }
+              if (pj.sameRepoOldRelPath) {
+                assertPathsNotNested(
+                  pj.sameRepoOldRelPath,
+                  pi.destRelPath,
+                  `Relocation of '${pj.skill.name}' overlaps '${pi.skill.name}'`,
+                );
+              }
+            }
+            if (args.push) {
+              for (const dirToRemove of [pi.candidateSameRepoOldDir, pi.candidateOldRemoveDir]) {
+                if (!dirToRemove) continue;
+                const nestedSibling = await findNestedSiblingSkillMarkdown(dirToRemove);
+                if (nestedSibling) {
+                  throw new ConflictError({
+                    kind: "nested_skill_overlap",
+                    message: `Refusing to remove old skill directory '${dirToRemove}' for '${pi.skill.name}' because it contains nested sibling skill '${nestedSibling}'. Relocate nested skills first.`,
+                  });
+                }
+              }
+            }
+          }
+        },
+        catch: (e) => (e instanceof ConflictError ? e : new StoreError({ message: String(e) })),
+      });
+
       if (isDryRun) {
         return {
           dryRun: true,
@@ -1280,28 +1411,52 @@ export function migrateSkillsCommand(args: {
             bakedLocalPatch: p.bakedLocalPatch,
             oldSourceId: p.skill.originSourceId,
             oldSourcePath: p.skill.sourcePath,
-            removedOldRepoDir: p.candidateOldRemoveDir ?? p.candidateSameRepoOldDir,
+            removedOldRepoDir: args.push
+              ? (p.candidateOldRemoveDir ?? p.candidateSameRepoOldDir)
+              : null,
           })),
         } satisfies MigrateSkillsReport;
       }
 
       // Step 1: Materialize clean baked skill trees into target Git repo working directory
       if (args.push) {
+        const targetTouchedRelPaths = [
+          ...prepared.map((p) => p.destRelPath),
+          ...prepared.map((p) => p.sameRepoOldRelPath).filter((x): x is string => Boolean(x)),
+        ];
+        yield* assertGitPathsCleanEffect(repoGitMeta.gitRoot, targetTouchedRelPaths);
         yield* preflightFastForwardPullIfClean(repoGitMeta.gitRoot);
         const needOldRepoCleanup =
           fromRepoAbs &&
           fromRepoAbs !== repoGitMeta.gitRoot &&
           prepared.some((p) => Boolean(p.candidateOldRemoveDir));
         if (needOldRepoCleanup) {
+          const oldRepoRelPaths = prepared
+            .filter((p) => Boolean(p.candidateOldRemoveDir))
+            .map((p) => normalizeSourcePathKey(p.skill.sourcePath));
+          yield* assertGitPathsCleanEffect(fromRepoAbs, oldRepoRelPaths);
           yield* preflightFastForwardPullIfClean(fromRepoAbs);
         }
       }
 
       const removedOldDirBySkillId = new Map<string, string>();
       const sameRepoRelocatedOldRelPaths: string[] = [];
+      const relocBackups: Array<{
+        readonly skillId: string;
+        readonly oldAbsDir: string;
+        readonly oldRelPath: string;
+        readonly backupDir: string;
+      }> = [];
+      const newlyCreatedDestDirs: string[] = [];
+      const relocStageRoot = nodePath.join(
+        repoGitMeta.gitRoot,
+        ".git",
+        `ntn-reloc-stage-${process.pid}-${randomUUID().slice(0, 8)}`,
+      );
 
-      for (const p of prepared) {
-        if (p.candidateSameRepoOldDir && p.sameRepoOldRelPath) {
+      for (let idx = 0; idx < prepared.length; idx++) {
+        const p = prepared[idx]!;
+        if (args.push && p.candidateSameRepoOldDir && p.sameRepoOldRelPath) {
           const oldExists = yield* Effect.promise(() =>
             fsp
               .stat(p.candidateSameRepoOldDir!)
@@ -1309,14 +1464,41 @@ export function migrateSkillsCommand(args: {
               .catch(() => false),
           );
           if (oldExists) {
-            yield* Effect.tryPromise(() => moveToSystemTrash(p.candidateSameRepoOldDir!)).pipe(
+            const backupDir = nodePath.join(relocStageRoot, String(idx));
+            yield* Effect.tryPromise(async () => {
+              await fsp.mkdir(relocStageRoot, { recursive: true });
+              await fsp.rename(p.candidateSameRepoOldDir!, backupDir);
+              if (p.sameRepoOldRelPath!.toLowerCase() === p.destRelPath.toLowerCase()) {
+                // Force Git index on case-insensitive FS (macOS APFS core.ignorecase=true) to drop old-case tree entry
+                await runGitCmd(
+                  ["rm", "-r", "--cached", "--ignore-unmatch", "--", p.sameRepoOldRelPath!],
+                  repoGitMeta.gitRoot,
+                  true,
+                );
+              }
+            }).pipe(
               Effect.mapError(
                 (e) => new StoreError({ path: p.candidateSameRepoOldDir!, message: String(e) }),
               ),
             );
+            relocBackups.push({
+              skillId: p.skill.id,
+              oldAbsDir: p.candidateSameRepoOldDir,
+              oldRelPath: p.sameRepoOldRelPath,
+              backupDir,
+            });
             removedOldDirBySkillId.set(p.skill.id, p.candidateSameRepoOldDir);
             sameRepoRelocatedOldRelPaths.push(p.sameRepoOldRelPath);
           }
+        }
+        const destPreExisted = yield* Effect.promise(() =>
+          fsp
+            .stat(p.destAbsDir)
+            .then(() => true)
+            .catch(() => false),
+        );
+        if (!destPreExisted) {
+          newlyCreatedDestDirs.push(p.destAbsDir);
         }
         yield* Effect.tryPromise(() => writeCleanSkillTreeToDir(p.destAbsDir, p.tree)).pipe(
           Effect.mapError((e) => new StoreError({ path: p.destAbsDir, message: String(e) })),
@@ -1349,16 +1531,64 @@ export function migrateSkillsCommand(args: {
         } satisfies MigrateSkillsReport;
       }
 
-      // Step 2: Commit & push target repository FIRST
+      // Step 2: Commit & push target repository FIRST (with transactional rollback of staged same-repo relocations on failure!)
+      const targetCommitRelPaths = [
+        ...new Set([...prepared.map((p) => p.destRelPath), ...sameRepoRelocatedOldRelPaths]),
+      ];
+      const preCommitHeadSha = yield* Effect.promise(async () => {
+        const info = await inspectGitRepoFast(repoGitMeta.gitRoot);
+        return info ? readGitHeadShaFast(info.gitDir, repoGitMeta.gitRoot) : null;
+      });
       const commitSha = (yield* commitAndPushPathsInRepo({
         repoDir: repoGitMeta.gitRoot,
-        relPaths: [
-          ...new Set([...prepared.map((p) => p.destRelPath), ...sameRepoRelocatedOldRelPaths]),
-        ],
+        relPaths: targetCommitRelPaths,
         message:
           args.commitMessage ??
           `feat(skills): sync ${prepared.map((p) => p.skill.name).join(", ")}`,
-      }))!;
+      }).pipe(
+        Effect.tapError(() =>
+          Effect.promise(async () => {
+            if (relocBackups.length > 0) {
+              if (preCommitHeadSha) {
+                await runGitCmd(
+                  ["reset", "--soft", preCommitHeadSha],
+                  repoGitMeta.gitRoot,
+                  true,
+                ).catch(() => undefined);
+              }
+              await runGitCmd(
+                ["reset", "-q", "HEAD", "--", ...targetCommitRelPaths],
+                repoGitMeta.gitRoot,
+                true,
+              ).catch(() => undefined);
+              for (const createdDir of newlyCreatedDestDirs) {
+                await removeInternalCachePath(createdDir).catch(() => undefined);
+              }
+              for (const b of relocBackups) {
+                await fsp
+                  .mkdir(nodePath.dirname(b.oldAbsDir), { recursive: true })
+                  .catch(() => undefined);
+                await fsp.rename(b.backupDir, b.oldAbsDir).catch(() => undefined);
+              }
+              await runGitCmd(
+                ["checkout", "-q", "HEAD", "--", ...relocBackups.map((b) => b.oldRelPath)],
+                repoGitMeta.gitRoot,
+                true,
+              ).catch(() => undefined);
+              await removeInternalCachePath(relocStageRoot).catch(() => undefined);
+            }
+          }),
+        ),
+      ))!;
+
+      if (relocBackups.length > 0) {
+        yield* Effect.promise(async () => {
+          for (const b of relocBackups) {
+            await moveToSystemTrash(b.backupDir).catch(() => undefined);
+          }
+          await removeInternalCachePath(relocStageRoot).catch(() => undefined);
+        });
+      }
 
       // Ensure target Source row exists in Notion (auto-register without creating duplicate skill rows!)
       let createdSource = false;
@@ -1423,6 +1653,8 @@ export function migrateSkillsCommand(args: {
             yield* notion.updateSkillProps({
               libraryId,
               skillId: p.skill.id,
+              enabled: true,
+              status: "active",
               originSourceId: activeTargetSource!.id,
               sourcePath: p.destRelPath,
               customMain: false,
@@ -1532,6 +1764,10 @@ export function migrateSkillsCommand(args: {
 
     return isDryRun
       ? yield* runMigrate
-      : yield* store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runMigrate);
+      : yield* store.withExclusiveLock(
+          `upstream-${libShortHash(libraryId)}`,
+          store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runMigrate, 120_000),
+          120_000,
+        );
   });
 }

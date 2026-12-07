@@ -1,21 +1,25 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as nodePath from "node:path";
+import { fileURLToPath } from "node:url";
+import { removeIsolatedExecTmpRoot, resolveExecutableTmpBase } from "../../../scripts/exec-tmp.ts";
 import { removeInternalCachePath } from "../src/core.public.ts";
 
 // Enforce production write-guard and per-process zero-IPC sandbox trash across all test workers.
 process.env.NTN_SKILLS_TEST_ONLY = "1";
 
+const repoRoot = nodePath.resolve(nodePath.dirname(fileURLToPath(import.meta.url)), "../../..");
+const execTmpBase = resolveExecutableTmpBase(repoRoot);
+if (execTmpBase !== os.tmpdir()) {
+  process.env.TMPDIR = execTmpBase;
+}
+
 if (!process.env.NTN_SKILLS_TRASH_DIR?.trim()) {
-  const procTrashDir = nodePath.join(os.tmpdir(), `ntn-skills-test-trash-${process.pid}`);
+  const procTrashDir = nodePath.join(execTmpBase, `ntn-skills-test-trash-${process.pid}`);
   fs.mkdirSync(procTrashDir, { recursive: true });
   process.env.NTN_SKILLS_TRASH_DIR = procTrashDir;
   process.on("exit", () => {
-    try {
-      fs.rmSync(procTrashDir, { recursive: true, force: true });
-    } catch {
-      // ignore exit cleanup errors
-    }
+    removeIsolatedExecTmpRoot(repoRoot, procTrashDir);
   });
 }
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env -S bun
 import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "./exec-tmp.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -27,7 +27,7 @@ const REQUIRED_LINE_FLOORS: Record<string, number> = {
   "packages/pi-extension/src/index.ts": 82.0,
 };
 
-const covTmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ntn-cov-run-"));
+const covTmpRoot = makeIsolatedExecTmpRoot(repoRoot, "ntn-cov-run-");
 const covTmpDir = path.join(covTmpRoot, "tmp");
 const covTrashDir = path.join(covTmpRoot, "trash");
 fs.mkdirSync(covTmpDir, { recursive: true });
@@ -63,7 +63,7 @@ try {
     },
   );
 } finally {
-  fs.rmSync(covTmpRoot, { recursive: true, force: true });
+  removeIsolatedExecTmpRoot(repoRoot, covTmpRoot);
 }
 
 const combined = `${r.stdout}\n${r.stderr}`;

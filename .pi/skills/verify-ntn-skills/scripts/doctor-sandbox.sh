@@ -15,11 +15,11 @@ fi
 
 # 2. Production write-guard check: attempting to init/mutate protected production library MUST fail closed with exit 2
 set +e
-GUARD_OUT="$($NTN_BIN rm non-existent-probe --library 40c5636c-236e-80e1-b440-c6d4b8310b72 </dev/null 2>&1)"
+GUARD_OUT="$($NTN_BIN init --root 40c5636c-236e-80e1-b440-c6d4b8310b72 </dev/null 2>&1)"
 GUARD_RC=$?
 set -e
-if [[ "$GUARD_RC" -eq 0 ]]; then
-  echo "[FAIL] Production guard did not block operation against protected library!" >&2
+if [[ "$GUARD_RC" -ne 2 || "$GUARD_OUT" != *"Blocked write to production library"* ]]; then
+  echo "[FAIL] Production guard did not fail closed with exit 2 & production_guard message (rc=$GUARD_RC): $GUARD_OUT" >&2
   exit 1
 fi
 

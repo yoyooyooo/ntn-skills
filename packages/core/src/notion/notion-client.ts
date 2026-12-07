@@ -38,6 +38,7 @@ export interface QueryDeltaResult {
   readonly sources: ReadonlyArray<SourceRecord>;
   readonly skills: ReadonlyArray<SkillRecord>;
   readonly files: ReadonlyArray<FileRecord>;
+  readonly serverNowMs?: number;
 }
 
 export interface UpsertFileInput {
@@ -232,6 +233,7 @@ export interface LowLevelNotionTransport {
     apiPath: string,
     body?: unknown,
   ) => Promise<any>;
+  readonly getLastServerTimeMs?: () => number | undefined;
 }
 
 function sleep(ms: number): Promise<void> {
@@ -269,6 +271,7 @@ export function makeHttpOrNtnTransport(options?: {
     return bridge ? bridge.sleepMs(ms) : sleep(ms);
   };
   let nextAllowedAt = 0;
+  let lastServerTimeMs: number | undefined;
 
   const acquireSlot = async (): Promise<void> => {
     if (minIntervalMs <= 0) return;
@@ -321,10 +324,27 @@ export function makeHttpOrNtnTransport(options?: {
                 "Notion-Version": "2025-09-03",
                 ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
               },
+              redirect: "manual",
               signal: ctrl.signal,
               ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
             };
             const res = await doFetch(url, init);
+            const exactServerHdr = res.headers.get("x-notion-server-time-ms");
+            if (exactServerHdr && /^\d+$/.test(exactServerHdr)) {
+              lastServerTimeMs = Number(exactServerHdr);
+            } else {
+              const dateHdr = res.headers.get("date");
+              if (dateHdr) {
+                const parsedDateMs = Date.parse(dateHdr);
+                if (!Number.isNaN(parsedDateMs)) lastServerTimeMs = parsedDateMs;
+              }
+            }
+            if (res.status >= 300 && res.status < 400) {
+              throw new AuthError({
+                provider: "notion",
+                message: `Refusing unexpected HTTP ${res.status} redirect from Notion endpoint on ${method} ${normalizedPath}.`,
+              });
+            }
             if (res.status === 429 && attempt <= 4) {
               const retryAfterSec = Number(res.headers.get("retry-after") ?? "1");
               await doSleep(Math.min(10_000, Math.max(500, retryAfterSec * 1000)));
@@ -502,6 +522,7 @@ export function makeHttpOrNtnTransport(options?: {
         });
       });
     },
+    getLastServerTimeMs: () => lastServerTimeMs,
   };
 }
 
@@ -1053,6 +1074,9 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
           sources: rawSources.filter((p) => !p.in_trash && !p.archived).map(decodeSourcePage),
           skills: rawSkills.map(decodeSkillPage),
           files: rawFiles.map(decodeFilePage).filter((f): f is FileRecord => f !== null),
+          ...(transport.getLastServerTimeMs?.() !== undefined
+            ? { serverNowMs: transport.getLastServerTimeMs() }
+            : {}),
         };
       }),
 
@@ -1147,6 +1171,9 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
             },
             Executable: { checkbox: input.executable },
             Skill: { relation: [{ id: normalizeUuid(input.skillId) }] },
+            ...((input.textContent !== null || input.status === "delete") && !input.externalUrl
+              ? { Attachment: { files: [] } }
+              : {}),
           };
 
           const bodyBlocks =

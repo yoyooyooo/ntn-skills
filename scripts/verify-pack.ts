@@ -1,14 +1,14 @@
 #!/usr/bin/env -S bun
 import { spawn } from "node:child_process";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "./exec-tmp.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const cliDir = path.join(repoRoot, "packages", "cli");
 const binPath = path.join(cliDir, "dist", "bin.js");
-const tmpPackDir = fs.mkdtempSync(path.join(os.tmpdir(), "ntn-verify-pack-"));
+const tmpPackDir = makeIsolatedExecTmpRoot(repoRoot, "ntn-verify-pack-");
 
 interface ExecResult {
   readonly code: number;
@@ -331,5 +331,5 @@ try {
     `[verify-pack] OK (${elapsedMs}ms): ${tarballName} verified + 3 Node binary smokes (--version=${verRes.stdout}, exit=2, mcp stdio) + ${installProbeSummary}`,
   );
 } finally {
-  fs.rmSync(tmpPackDir, { recursive: true, force: true });
+  removeIsolatedExecTmpRoot(repoRoot, tmpPackDir);
 }

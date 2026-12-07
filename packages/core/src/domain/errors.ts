@@ -26,8 +26,10 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
   readonly message: string;
   readonly kind:
     | "baseline_drift"
+    | "dirty_worktree"
     | "duplicate_name"
     | "foreign_target"
+    | "nested_skill_overlap"
     | "production_guard"
     | "sensitive_files";
   readonly details?: ReadonlyArray<string>;

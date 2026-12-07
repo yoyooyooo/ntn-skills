@@ -238,9 +238,10 @@ function execSubprocess(
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   const timeoutMs = opts?.timeoutMs ?? 30_000;
   return new Promise((resolve, reject) => {
+    const baseEnv = opts?.env ?? process.env;
     const child = spawn(bin, [...args], {
       cwd: opts?.cwd,
-      env: opts?.env ?? process.env,
+      env: opts?.cwd ? { ...baseEnv, PWD: opts.cwd } : baseEnv,
       stdio: ["ignore", "pipe", "pipe"],
     });
     let stdout = "";
@@ -491,8 +492,13 @@ export async function syncReleaseSnapshotIdempotent(
     const dstDir = nodePath.join(releaseRoot, "packages", pkg, "src");
     const wantedRels = new Set(await listRelativeFilesRecursive(srcDir));
     for (const rel of wantedRels) {
-      const bytes = await fsp.readFile(nodePath.join(srcDir, rel));
-      await writeFileIfChanged(nodePath.join(dstDir, rel), bytes, 0o644);
+      const srcFile = nodePath.join(srcDir, rel);
+      const [bytes, st] = await Promise.all([fsp.readFile(srcFile), fsp.stat(srcFile)]);
+      await writeFileIfChanged(
+        nodePath.join(dstDir, rel),
+        bytes,
+        (st.mode & 0o111) !== 0 ? 0o755 : 0o644,
+      );
     }
     const existingRels = await listRelativeFilesRecursive(dstDir);
     for (const rel of existingRels) {
@@ -517,8 +523,13 @@ export async function syncReleaseSnapshotIdempotent(
   const dstSkillsDir = nodePath.join(releaseRoot, "skills");
   const wantedSkillRels = new Set(await listRelativeFilesRecursive(srcSkillsDir));
   for (const rel of wantedSkillRels) {
-    const bytes = await fsp.readFile(nodePath.join(srcSkillsDir, rel));
-    await writeFileIfChanged(nodePath.join(dstSkillsDir, rel), bytes, 0o644);
+    const srcFile = nodePath.join(srcSkillsDir, rel);
+    const [bytes, st] = await Promise.all([fsp.readFile(srcFile), fsp.stat(srcFile)]);
+    await writeFileIfChanged(
+      nodePath.join(dstSkillsDir, rel),
+      bytes,
+      (st.mode & 0o111) !== 0 ? 0o755 : 0o644,
+    );
   }
   for (const rel of await listRelativeFilesRecursive(dstSkillsDir)) {
     if (!wantedSkillRels.has(rel)) {
@@ -531,8 +542,13 @@ export async function syncReleaseSnapshotIdempotent(
   const dstCliAssetsDir = nodePath.join(releaseRoot, "packages", "cli", "assets");
   const wantedAssetRels = new Set(await listRelativeFilesRecursive(srcCliAssetsDir));
   for (const rel of wantedAssetRels) {
-    const bytes = await fsp.readFile(nodePath.join(srcCliAssetsDir, rel));
-    await writeFileIfChanged(nodePath.join(dstCliAssetsDir, rel), bytes, 0o644);
+    const srcFile = nodePath.join(srcCliAssetsDir, rel);
+    const [bytes, st] = await Promise.all([fsp.readFile(srcFile), fsp.stat(srcFile)]);
+    await writeFileIfChanged(
+      nodePath.join(dstCliAssetsDir, rel),
+      bytes,
+      (st.mode & 0o111) !== 0 ? 0o755 : 0o644,
+    );
   }
   for (const rel of await listRelativeFilesRecursive(dstCliAssetsDir)) {
     if (!wantedAssetRels.has(rel)) {
@@ -566,7 +582,7 @@ export async function syncReleaseSnapshotIdempotent(
     .then((s) => s.isDirectory())
     .catch(() => false);
 
-  if (!hasNodeModules || (prevSha !== "" && prevSha !== lockSha)) {
+  if (!hasNodeModules || prevSha !== lockSha) {
     const installRes = await execSubprocess(
       bunBin,
       ["install", "--frozen-lockfile", "--production"],
