@@ -8,7 +8,7 @@ Covers read-only agent consumption surfaces (`ntn-skills mcp` JSON-RPC stdio ser
 - `ntn-skills mcp` (`initialize`, `tools/list`, `skill_find`, `skill_load`)
 - Auto-synthesized `skill-catalog/SKILL.md` + `references/<scene>.md` & `references/sources/<source>.md` pointing to `by-name/<slug>/SKILL.md` & `by-source/<source>/<slug>/SKILL.md`
 - `NTN_SKILLS_TEST_ONLY=1 bun run check` (`governance:verify` + `lint` + `typecheck` + `build+pack:verify` + `test`)
-- `verification/run-tlc.sh` (6 TLA+ models + 19 single-fault counterexamples: `SyncOverlapWindow.tla`, `ImmutableStorePublish.tla`, `PiPrefetchInFlight.tla`, `ProvenanceCausalMigrate.tla`, `PushOrderedCrashRecovery.tla`, `ExportCoexistenceAndCopyGuard.tla`)
+- `verification/run-tlc.sh` (6 TLA+ models + 21 single-fault counterexamples: `SyncOverlapWindow.tla`, `ImmutableStorePublish.tla`, `PiPrefetchInFlight.tla`, `ProvenanceCausalMigrate.tla`, `PushOrderedCrashRecovery.tla`, `ExportCoexistenceAndCopyGuard.tla`)
 
 ## How to get to it (user POV)
 

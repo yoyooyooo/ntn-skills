@@ -3562,6 +3562,8 @@ const VALUE_TAKING_CLI_FLAGS = new Set([
   "--hours",
 ]);
 
+const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json=false"]);
+
 export function normalizeCliArgvForJson(argv: ReadonlyArray<string>): {
   readonly asJson: boolean;
   readonly normalizedArgv: ReadonlyArray<string>;
@@ -3588,11 +3590,20 @@ export function normalizeCliArgvForJson(argv: ReadonlyArray<string>): {
       continue;
     }
     head.push(arg);
-    if (VALUE_TAKING_CLI_FLAGS.has(arg) && i + 1 < argv.length && argv[i + 1] !== "--") {
-      // `--path` is boolean on `skill` and `info`, value-taking only on `attach`
-      const isBooleanPathCmd = arg === "--path" && (head[0] === "skill" || head[0] === "info");
-      if (!isBooleanPathCmd) {
-        head.push(argv[i + 1]!);
+    const nextArg = argv[i + 1];
+    if (
+      VALUE_TAKING_CLI_FLAGS.has(arg) &&
+      nextArg !== undefined &&
+      nextArg !== "--" &&
+      !JSON_TOGGLE_FLAGS.has(nextArg)
+    ) {
+      // `--path` is boolean on `skill` and `info` (value-taking on `attach`);
+      // `--rm-from-repo` is boolean on `rm` (value-taking on `attach` and `detach`)
+      const isBooleanFlagForCmd =
+        (arg === "--path" && (head[0] === "skill" || head[0] === "info")) ||
+        (arg === "--rm-from-repo" && head[0] === "rm");
+      if (!isBooleanFlagForCmd) {
+        head.push(nextArg);
         i++;
       }
     }

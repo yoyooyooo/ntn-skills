@@ -34,6 +34,7 @@ import {
   initLibraryCommand,
   inspectAdoptTargetSafety,
   isDirectChildOfWorkRoot,
+  loadExportSpecFile,
   loadSkillCommand,
   looksLikeExplicitFilesystemPath,
   moveToSystemTrash,
@@ -47,6 +48,7 @@ import {
   resolveConfiguredExports,
   resolveHomePath,
   resolveSkillLocalPaths,
+  resolveSpecRelativePath,
   resolveStorePaths,
   resolveWorkdirTarget,
   setSkillMetaCommand,
@@ -118,6 +120,47 @@ describe("Round-1 blind-audit regressions: cross-platform safety, adopt/workdir 
           );
           expect(resolveHomePath("${XDG_DATA_HOME}\\ntn-skills\\")).toBe(
             nodePath.join(nodePath.resolve(fakeXdgData), "ntn-skills"),
+          );
+          // [P2-A1] Redundant leading separators (`~//foo`, `~\\foo`) never collapse to filesystem root `/foo`
+          expect(resolveHomePath("~//agents//skills//")).toBe(
+            nodePath.join(nodePath.resolve(fakeHome), "agents", "skills"),
+          );
+          expect(resolveHomePath("~\\\\agents\\\\skills\\\\")).toBe(
+            nodePath.join(nodePath.resolve(fakeHome), "agents", "skills"),
+          );
+          expect(resolveHomePath("$HOME//sub//leaf")).toBe(
+            nodePath.join(nodePath.resolve(fakeHome), "sub", "leaf"),
+          );
+          // [P1-A1] Windows backslash home/XDG prefixes inside external `--spec` / `include_exports` JSON expand to user home
+          const specDir = nodePath.join(tmp, "external-specs");
+          await fsp.mkdir(specDir, { recursive: true });
+          const winSpecFile = nodePath.join(specDir, "win-exports.json");
+          await fsp.writeFile(
+            winSpecFile,
+            JSON.stringify({
+              exports: [
+                { dir: "~\\.agents\\skills:copy" },
+                { dir: "$HOME\\.codex\\skills" },
+                { dir: "${XDG_CONFIG_HOME}\\ntn-skills\\custom" },
+              ],
+            }),
+            "utf8",
+          );
+          expect(resolveSpecRelativePath("~\\.agents\\skills", winSpecFile)).toBe(
+            nodePath.join(nodePath.resolve(fakeHome), ".agents", "skills"),
+          );
+          const loadedWinSpec = await Effect.runPromise(
+            loadExportSpecFile({ specPath: winSpecFile }),
+          );
+          expect(loadedWinSpec.targets[0]?.dir).toBe(
+            nodePath.join(nodePath.resolve(fakeHome), ".agents", "skills"),
+          );
+          expect(loadedWinSpec.targets[0]?.mode).toBe("copy");
+          expect(loadedWinSpec.targets[1]?.dir).toBe(
+            nodePath.join(nodePath.resolve(fakeHome), ".codex", "skills"),
+          );
+          expect(loadedWinSpec.targets[2]?.dir).toBe(
+            nodePath.join(nodePath.resolve(fakeXdgCfg), "ntn-skills", "custom"),
           );
         },
       );
@@ -317,10 +360,15 @@ describe("Round-1 blind-audit regressions: cross-platform safety, adopt/workdir 
             skills: ["clean-copy"],
           }),
         );
-        // Inject `.DS_Store` into exported `:copy` target and re-export: must NOT report dirty_managed_copy!
+        // Inject `.DS_Store`, `Thumbs.db`, and `desktop.ini` into exported `:copy` target and re-export: must NOT report dirty_managed_copy!
         const exportedCopySkillDir = nodePath.join(copyExportDir, "clean-copy");
         await fsp.chmod(exportedCopySkillDir, 0o755);
         await fsp.writeFile(nodePath.join(exportedCopySkillDir, ".DS_Store"), "finder-noise");
+        await fsp.writeFile(nodePath.join(exportedCopySkillDir, "Thumbs.db"), "explorer-thumbs");
+        await fsp.writeFile(
+          nodePath.join(exportedCopySkillDir, "desktop.ini"),
+          "[.ShellClassInfo]",
+        );
         await fsp.chmod(exportedCopySkillDir, 0o555);
         const reexportRep = await runWithFake(
           exportCommand({
@@ -840,6 +888,50 @@ describe("Round-1 blind-audit regressions: cross-platform safety, adopt/workdir 
         expect(syncSrcRep.warnings.filter((w) => w.includes("patch-absorb"))).toEqual([]);
         expect(fakeNotion.skills.get(patchSkill.id)?.customMain).toBe(false);
         expect(fakeNotion.skills.get(patchSkill.id)?.localPatch).toBe("");
+
+        // [P1-C1] `Custom Main = true` + `--no-bake-patch`: when upstream absorbs ONLY the raw customMain body
+        // (`rawMatches === true`) while a host-specific `localPatch` remains unbaked (`bakedMatches === false`),
+        // `sync --upstream` / `upstream apply` resets `customMain = false` WITHOUT wiping the unabsorbed `localPatch`!
+        const sha4 = "4444444444444444444444444444444444444444";
+        const hostOnlyPatch = "@append\n## Host-Only\nKeep this local-only rule.";
+        const skBeforeNoBake = fakeNotion.skills.get(patchSkill.id)!;
+        const prevBodyEntry = fakeNotion.skillBodies.get(patchSkill.id);
+        fakeNotion.skillBodies.set(patchSkill.id, {
+          rawMarkdown: "## Usage\nRun v3 body without host patch.\n",
+          upstreamPageId: prevBodyEntry?.upstreamPageId ?? null,
+          lastEditedTime: fakeNotion.minuteTruncatedIso(),
+        });
+        fakeNotion.skills.set(patchSkill.id, {
+          ...skBeforeNoBake,
+          customMain: true,
+          localPatch: hostOnlyPatch,
+        });
+        fakeUpstream.setRepo(repoA, "main", sha4, [
+          {
+            path: "skills/shared-helper/SKILL.md",
+            bytes: new TextEncoder().encode(
+              '---\nname: "shared-helper"\ndescription: "Alpha helper"\n---\n# Alpha Shared Helper\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/patch-absorb/SKILL.md",
+            bytes: new TextEncoder().encode(
+              '---\nname: "patch-absorb"\ndescription: "Patch absorb test"\n---\n## Usage\nRun v3 body without host patch.\n',
+            ),
+            executable: false,
+          },
+        ]);
+        const noBakeApplyRep = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "source-alpha" }),
+        );
+        expect(
+          noBakeApplyRep.sources
+            .flatMap((s: any) => s.driftWarnings ?? s.warnings ?? [])
+            .filter((w: string) => w.includes("patch-absorb")),
+        ).toEqual([]);
+        expect(fakeNotion.skills.get(patchSkill.id)?.customMain).toBe(false);
+        expect(fakeNotion.skills.get(patchSkill.id)?.localPatch).toBe(hostOnlyPatch);
       },
     );
   });

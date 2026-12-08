@@ -13,6 +13,8 @@ export const IGNORED_MANAGED_COPY_BASENAMES: ReadonlySet<string> = new Set([
   ".ntn-manifest.json",
   ".ntn-managed-copy.json",
   ".DS_Store",
+  "Thumbs.db",
+  "desktop.ini",
 ]);
 
 export function parseExportDirSpec(

@@ -376,33 +376,76 @@ export async function runVerifyGovernance(opts?: {
       errors.push(...scanTextForPublicRepoViolations(rel, buf.toString("utf8")));
     }
   }
-  const logRes = spawnSync("git", ["log", "main..HEAD", "--format=%H %B"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-  });
-  if (logRes.status === 0 && logRes.stdout.trim()) {
-    errors.push(...scanTextForPublicRepoViolations("git-log(main..HEAD)", logRes.stdout));
+  const githubBaseRef = process.env.GITHUB_BASE_REF?.trim();
+  const baseRefCandidates = githubBaseRef
+    ? [`origin/${githubBaseRef}`, githubBaseRef]
+    : ["main", "origin/main"];
+  let resolvedBaseRef: string | null = null;
+  for (const candidate of baseRefCandidates) {
+    const verifyRes = spawnSync(
+      "git",
+      ["rev-parse", "--verify", "--quiet", `${candidate}^{commit}`],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+      },
+    );
+    if (verifyRes.status === 0 && verifyRes.stdout.trim()) {
+      resolvedBaseRef = candidate;
+      break;
+    }
   }
-  const diffLogRes = spawnSync("git", ["log", "-p", "--unified=0", "main..HEAD"], {
-    cwd: repoRoot,
-    encoding: "utf8",
-    maxBuffer: 64 * 1024 * 1024,
-  });
-  if (diffLogRes.status === 0 && diffLogRes.stdout.trim()) {
-    let curCommit = "unknown";
-    let curFile = "unknown";
-    for (const rawLine of diffLogRes.stdout.split(/\r?\n/)) {
-      if (rawLine.startsWith("commit ")) {
-        curCommit = rawLine.slice(7, 19).trim();
-      } else if (rawLine.startsWith("+++ b/")) {
-        curFile = rawLine.slice(6).trim();
-      } else if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+  if (!resolvedBaseRef) {
+    if (process.env.CI === "true") {
+      errors.push(
+        `Unable to resolve Git base ref (${baseRefCandidates.join(", ")}) for commit/diff sanitization scan in CI (ensure checkout uses fetch-depth: 0)`,
+      );
+    }
+  } else {
+    const historyRange = `${resolvedBaseRef}..HEAD`;
+    const mergeBaseRes = spawnSync("git", ["merge-base", resolvedBaseRef, "HEAD"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const logRes = spawnSync("git", ["log", historyRange, "--format=%H %B"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+    });
+    const diffLogRes = spawnSync("git", ["log", "-p", "--unified=0", historyRange], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      maxBuffer: 64 * 1024 * 1024,
+    });
+    if (mergeBaseRes.status !== 0 || logRes.status !== 0 || diffLogRes.status !== 0) {
+      if (process.env.CI === "true") {
+        const errDetail =
+          (mergeBaseRes.stderr || logRes.stderr || diffLogRes.stderr || "").trim() ||
+          "git history range resolution failed";
         errors.push(
-          ...scanTextForPublicRepoViolations(
-            `git-diff-added(${curCommit}:${curFile})`,
-            rawLine.slice(1),
-          ),
+          `Git history sanitization scan failed for '${historyRange}' in CI (ensure checkout uses fetch-depth: 0): ${errDetail}`,
         );
+      }
+    } else {
+      if (logRes.stdout.trim()) {
+        errors.push(...scanTextForPublicRepoViolations(`git-log(${historyRange})`, logRes.stdout));
+      }
+      if (diffLogRes.stdout.trim()) {
+        let curCommit = "unknown";
+        let curFile = "unknown";
+        for (const rawLine of diffLogRes.stdout.split(/\r?\n/)) {
+          if (rawLine.startsWith("commit ")) {
+            curCommit = rawLine.slice(7, 19).trim();
+          } else if (rawLine.startsWith("+++ b/")) {
+            curFile = rawLine.slice(6).trim();
+          } else if (rawLine.startsWith("+") && !rawLine.startsWith("+++")) {
+            errors.push(
+              ...scanTextForPublicRepoViolations(
+                `git-diff-added(${curCommit}:${curFile})`,
+                rawLine.slice(1),
+              ),
+            );
+          }
+        }
       }
     }
   }

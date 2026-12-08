@@ -123,12 +123,12 @@ function isSameOrSubpath(candidate: string, root: string): boolean {
   return candidate === root || candidate.startsWith(`${root}${nodePath.sep}`);
 }
 
-function detectRepoExecTmpRoot(): string | null {
+function detectRepoRoot(): string | null {
   try {
     let dir = nodePath.dirname(fileURLToPath(import.meta.url));
     for (let depth = 0; depth < 7; depth++) {
       if (fs.existsSync(nodePath.join(dir, "bunfig.toml"))) {
-        return nodePath.join(dir, ".cache", "exec-tmp");
+        return dir;
       }
       const parent = nodePath.dirname(dir);
       if (parent === dir) break;
@@ -140,7 +140,10 @@ function detectRepoExecTmpRoot(): string | null {
   return null;
 }
 
-const REPO_EXEC_TMP_ROOT_ABS = detectRepoExecTmpRoot();
+const REPO_ROOT_ABS = detectRepoRoot();
+const REPO_EXEC_TMP_ROOT_ABS = REPO_ROOT_ABS
+  ? nodePath.join(REPO_ROOT_ABS, ".cache", "exec-tmp")
+  : null;
 
 /**
  * Hard kernel test-isolation guard: when `NTN_SKILLS_TEST_ONLY=1` is active, block any
@@ -162,8 +165,12 @@ export function assertTestModeSafeTargetPath(targetPath: string, operation = "wr
 
   const candidateAbs = nodePath.resolve(targetPath);
   const candidateReal = resolveCanonicalTargetPath(candidateAbs);
-  if (REPO_EXEC_TMP_ROOT_ABS) {
-    const canonicalRepoExecTmpRoot = resolveCanonicalTargetPath(REPO_EXEC_TMP_ROOT_ABS);
+  if (REPO_ROOT_ABS && REPO_EXEC_TMP_ROOT_ABS) {
+    const canonicalRepoExecTmpRoot = nodePath.join(
+      resolveCanonicalTargetPath(REPO_ROOT_ABS),
+      ".cache",
+      "exec-tmp",
+    );
     if (
       (isSameOrSubpath(candidateAbs, REPO_EXEC_TMP_ROOT_ABS) ||
         isSameOrSubpath(candidateAbs, canonicalRepoExecTmpRoot)) &&
@@ -243,7 +250,7 @@ export function currentXdgCacheHome(): string {
 
 function resolveRelativeSubpath(baseDir: string, rawSubpath: string, winStyle: boolean): string {
   const normalizedSub = winStyle ? rawSubpath.replace(/\\/g, nodePath.sep) : rawSubpath;
-  const cleaned = normalizedSub.replace(/[\\/]+$/, "");
+  const cleaned = normalizedSub.replace(/^[\\/]+|[\\/]+$/g, "");
   return cleaned ? nodePath.resolve(baseDir, cleaned) : nodePath.resolve(baseDir);
 }
 

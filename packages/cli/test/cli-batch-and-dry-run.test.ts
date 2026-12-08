@@ -14,7 +14,7 @@ import { Effect } from "effect";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
 import { cleanupSandboxTrashBucket, withProcessEnvLock } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
-import { runCli } from "../src/main.ts";
+import { normalizeCliArgvForJson, runCli } from "../src/main.ts";
 
 let cliConsoleMutex: Promise<unknown> = Promise.resolve();
 
@@ -1282,6 +1282,9 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
             ["find", "--unknown-flag-xyz", "--json"],
             ["--json", "unknown-subcmd-xyz"],
             ["source", "--json"],
+            // [P1-B1] Missing value before `--json` must NOT swallow `--json` as the value of `--days` / `--source`
+            ["work", "clean", "--days", "--json"],
+            ["attach", "nonexistent-skill", "--source", "--json"],
           ]) {
             const badRes = await invokeCli(badArgv, layer);
             expect(badRes.status).toBe(2);
@@ -1291,6 +1294,16 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
             expect(parsed.error.tag).toBe("UsageError");
             expect(parsed.error.exitCode).toBe(2);
           }
+          expect(normalizeCliArgvForJson(["work", "clean", "--days", "--json"])).toEqual({
+            asJson: true,
+            normalizedArgv: ["work", "clean", "--days", "--json"],
+          });
+          expect(
+            normalizeCliArgvForJson(["rm", "missing-skill", "--rm-from-repo", "--json"]),
+          ).toEqual({
+            asJson: true,
+            normalizedArgv: ["rm", "missing-skill", "--rm-from-repo", "--json"],
+          });
 
           // 4) Domain error includes BOTH code and tag
           const missLoad = await invokeCli(["load", "nonexistent-skill", "--json"], layer);
@@ -1299,6 +1312,18 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           expect(missParsed.ok).toBe(false);
           expect(missParsed.error.code).toBe("not_found");
           expect(missParsed.error.tag).toBe("NotFoundError");
+
+          // [P1-B1] Boolean `--rm-from-repo` on `rm` followed immediately by `--json` emits valid JSON error on stdout
+          const missRmRepoJson = await invokeCli(
+            ["rm", "missing-skill", "--rm-from-repo", "--json"],
+            layer,
+          );
+          expect(missRmRepoJson.status).toBe(2);
+          const missRmParsed = JSON.parse(missRmRepoJson.stdout);
+          expect(missRmParsed.ok).toBe(false);
+          expect(missRmParsed.error.code).toBe("not_found");
+          expect(missRmParsed.error.tag).toBe("NotFoundError");
+          expect(missRmParsed.error.exitCode).toBe(2);
 
           // 5) Multi-source duplicate skill: rm outputs qualified <source>/<skill> hints, info supports --profile & --all-profiles
           const repoA = "https://github.com/acme/cli-alpha";

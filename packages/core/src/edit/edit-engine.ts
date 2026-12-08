@@ -4222,7 +4222,7 @@ export function reconcileTrackedUpstreamSkill(
         const currentBody = yield* notion.readSkillBody(sk.id);
         const rawMatches = matchesPreparedOrRendered(currentBody.rawMarkdown);
         let bakedMatches = false;
-        if (!rawMatches && activeLocalPatchText.length > 0) {
+        if (activeLocalPatchText.length > 0) {
           const bakedFromCurrent = prepareSkillMarkdownForNotionBody(
             bakeLocalPatchPreservingFrontmatter(currentBody.rawMarkdown, activeLocalPatchText),
           ).cleanNotionMarkdown;
@@ -4231,8 +4231,6 @@ export function reconcileTrackedUpstreamSkill(
         if (rawMatches || bakedMatches) {
           autoResetCustomMain = true;
           if (bakedMatches) {
-            autoClearLocalPatch = true;
-          } else if (activeLocalPatchText.length > 0) {
             autoClearLocalPatch = true;
           }
           if (rawMatches) {

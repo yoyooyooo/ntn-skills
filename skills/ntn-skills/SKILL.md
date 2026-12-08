@@ -12,7 +12,7 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 | **① 零分叉改描述 / 宿主补丁** | `ntn-skills set "<name-or-source/name>" --description "..."` / `--patch '@replace "old" => "new"'` | 保持 `Custom Main = false`，上游 Git 更新时自动无损叠加本地描述锁与补丁 |
 | **② 改正文 / 脚本标准沙箱闭环** | `WORKDIR=$(ntn-skills edit "<name-or-source/name>")` -> 本地测试 -> `ntn-skills diff "<name-or-source/name>" --remote` -> `ntn-skills push "<name-or-source/name>"` | 在隔离 `work/` 沙箱修改并校验远端基线漂移，推送后自动刷新导出并回收工作区 |
 | **③ 误改消费目录一键收编抢救** | `ntn-skills push "<dir>" --to "<name-or-source/name>" --overwrite --adopt` | 将导出目录内被误改的实体目录或脏 `:copy` 收编回 Notion，移入废纸篓并重建受管软链/只读 `:copy` |
-| **④ 毕业沉淀回 Git 仓库** | 自有仓直推：`ntn-skills migrate "<name-or-source/name...>" --to-repo <repo> --push`（别名 `graduate`）<br>保护分支 PR：`ntn-skills migrate "<name-or-source/name...>" --to-repo <repo> --pr`，合并后跑 `ntn-skills sync --upstream [--all]` | `--push` 原地原子改绑清零覆盖层；`--pr` 合并前保留 Notion 覆盖层兜底，合并后 `sync --upstream` 自动将 `Custom Main`、`Local Patch` 与冗余 Overlay 归零 |
+| **④ 毕业沉淀回 Git 仓库** | 自有仓直推：`ntn-skills migrate "<name-or-source/name...>" --to-repo <repo> --push`（别名 `graduate`）<br>保护分支 PR：`ntn-skills migrate "<name-or-source/name...>" --to-repo <repo> --pr`（合并前禁 `reset-overlay`/`rm`；同源跑 `ntn-skills sync --upstream [--all]`，新草稿/跨仓跑 `ntn-skills attach <name> --source <src> --clear-patches`） | `--push` 原地原子改绑清零覆盖层；`--pr` 合并前保留 Notion 覆盖层兜底，合并后同源 `sync --upstream` 自动将 `Custom Main`、已烘焙 `Local Patch` 与冗余 Overlay 归零（新草稿/跨仓由 `attach --clear-patches` 原子绑定收口） |
 | **⑤ 按血缘精准退出 / 跨仓搬家** | 第三方仓：`ntn-skills rm "<name-or-source/name>"`<br>自有仓：`ntn-skills rm "<name-or-source/name...>" --rm-from-repo --push`<br>跨仓搬家：`ntn-skills migrate "<name-or-source/name...>" --to-repo <repo-B> --from-repo <repo-A> --push` | 第三方软退役保留防回流墓碑；自有仓双边物理删除并移入 Notion 回收站；**`--from-repo` 仅限跨仓 `Repo A != Repo B`**（同仓沉淀严禁传 `--from-repo`） |
 
 ### 两条操作红线（严禁触碰）
@@ -25,7 +25,7 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 
 1. **消费侧与管理侧严格分离**
    - **日常消费 Skill 时**：直接按系统提示词读取本地导出路径，或在 MCP / Pi 中用 `skill_find` / `skill_load` / `$skill`（跨源同名用 `$source/skill`）；**不要**在普通业务任务里调用本手册中的维护命令。
-   - **管理与运维时**：统一使用 CLI `ntn-skills`（若非登录 shell 未包含 `~/.local/bin`，使用 `~/.local/bin/ntn-skills`）。所有非交互 CLI 调用无需输入，建议追加 `</dev/null`；需要结构化解析时加 `--json`（失败时同样在 `stdout` 返回结构化 `{ ok: false, error: { code, kind, message, details, hints } }`）。
+   - **管理与运维时**：统一使用 CLI `ntn-skills`（若非登录 shell 未包含 `~/.local/bin`，使用 `~/.local/bin/ntn-skills`）。所有非交互 CLI 调用无需输入，建议追加 `</dev/null`；需要结构化解析时加 `--json`（失败时同样在 `stdout` 返回结构化 `{ ok: false, error: { code, tag, kind, exitCode, message, details, hints } }`）。
    - **全局 `--json` 错误码契约**：任何命令在任意位置传入 `--json`（无论业务冲突、参数缺失或未预期异常）均保证 `stdout` 输出唯一合法 JSON `{ ok: false, error: { code, tag, kind, exitCode, message, details, hints } }`。
 2. **只读不可变 `store/` 与默认只读封存 `:copy`**
    - `~/.local/share/ntn-skills/store/<lib8>/<skill-id>/<effectiveRev>/` 为 `0444/0555` 只读不可变快照；`:copy` 模式导出的受管副本目录默认同样执行 `0444/0555` 只读封存并写入 `.ntn-managed-copy.json`（v2 含全文件 SHA-256 清单，若被强行改写则由脏副本保护拦截，绝不静默覆写丢失改动）。

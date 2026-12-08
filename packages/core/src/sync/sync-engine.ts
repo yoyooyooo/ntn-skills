@@ -438,18 +438,25 @@ function isHomeOrEnvPrefixed(raw: string): boolean {
   return (
     raw === "~" ||
     raw.startsWith("~/") ||
+    raw.startsWith("~\\") ||
     raw === "$HOME" ||
     raw.startsWith("$HOME/") ||
+    raw.startsWith("$HOME\\") ||
     raw === "${HOME}" ||
     raw.startsWith("${HOME}/") ||
+    raw.startsWith("${HOME}\\") ||
     raw === "$XDG_CONFIG_HOME" ||
     raw.startsWith("$XDG_CONFIG_HOME/") ||
+    raw.startsWith("$XDG_CONFIG_HOME\\") ||
     raw === "${XDG_CONFIG_HOME}" ||
     raw.startsWith("${XDG_CONFIG_HOME}/") ||
+    raw.startsWith("${XDG_CONFIG_HOME}\\") ||
     raw === "$XDG_DATA_HOME" ||
     raw.startsWith("$XDG_DATA_HOME/") ||
+    raw.startsWith("$XDG_DATA_HOME\\") ||
     raw === "${XDG_DATA_HOME}" ||
-    raw.startsWith("${XDG_DATA_HOME}/")
+    raw.startsWith("${XDG_DATA_HOME}/") ||
+    raw.startsWith("${XDG_DATA_HOME}\\")
   );
 }
 
