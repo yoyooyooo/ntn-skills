@@ -8,7 +8,7 @@ All notable changes to `ntn-skills` are documented in this file.
 - **Per-Skill Fault Isolation & Cold-Sync Checkpoint Resume**: A single unreachable or force-pushed upstream Git source no longer aborts full-library `sync`; healthy skills materialize and export normally while surfacing targeted warnings, and intermediate Notion body caches checkpoint to disk so interrupted cold syncs resume with zero duplicate requests.
 - **Cold-Sync Pruning & Concurrency**: Initial cold sync now skips `readSkillBody` on non-prefetched `manual` skills and parallelizes Notion page reads and snapshot materializations (`concurrency: 4`).
 - **Source & Upstream Recovery Without Full-Sync Deadlock**: `source list`, `source set`, `source sync`, and `upstream check/apply` now query table metadata directly without requiring a prior full snapshot materialization.
-- **Automatic Proxy Bypass for Tailscale & LAN Remotes**: Upstream Git and asset fetches automatically bypass `HTTP(S)_PROXY` for `.ts.net`, `.local`, `localhost`, RFC1918 private IPs, and Tailscale CGNAT (`100.64.0.0/10`) hosts.
+- **Automatic Proxy Bypass for Tailscale & LAN Remotes**: Upstream Git and asset fetches automatically bypass `HTTP(S)_PROXY` for Tailscale MagicDNS, `.local`, `localhost`, RFC1918 private IPs, and Tailscale CGNAT (`100.64.0.0/10`) hosts.
 - **Release Tag Alignment in `scripts/install.sh`**: `install.sh` now defaults to the latest stable `vX.Y.Z` release tag so `ntn-skills --version` matches the published npm release.
 
 ## [2.0.0] - 2026-12-03

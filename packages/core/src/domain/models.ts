@@ -86,6 +86,7 @@ export const ExportTargetSchema = Schema.Struct({
   include_requires: Schema.optional(Schema.Boolean),
   router: Schema.optional(ExportRouterConfigSchema),
   mode: Schema.Literals(["symlink", "copy"]),
+  writable: Schema.optional(Schema.Boolean),
 });
 export type ExportTarget = typeof ExportTargetSchema.Type;
 
@@ -102,6 +103,7 @@ export const ExportSpecTargetSchema = Schema.Struct({
   include_requires: Schema.optional(Schema.Boolean),
   router: Schema.optional(ExportRouterConfigSchema),
   mode: Schema.optional(Schema.Literals(["symlink", "copy"])),
+  writable: Schema.optional(Schema.Boolean),
 });
 export type ExportSpecTarget = typeof ExportSpecTargetSchema.Type;
 
@@ -259,6 +261,16 @@ export interface MaterializedFile {
   readonly executable: boolean;
 }
 
+export interface ManagedCopyMarker {
+  readonly version?: 1 | 2;
+  readonly skillId: string;
+  readonly qualifiedName?: string;
+  readonly effectiveRev: string;
+  readonly bundled?: boolean;
+  readonly writable?: boolean;
+  readonly files?: Readonly<Record<string, string>>;
+}
+
 export interface SkillManifestItem {
   readonly id: string;
   readonly name: string;
@@ -289,6 +301,7 @@ export interface SkillManifestDocument {
   readonly exports: ReadonlyArray<{
     readonly dir: string;
     readonly mode: ExportMode;
+    readonly writable?: boolean;
     readonly routerSkill: string | null;
   }>;
   readonly skills: ReadonlyArray<SkillManifestItem>;

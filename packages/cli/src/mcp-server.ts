@@ -6,14 +6,13 @@ import {
   type StorePort,
   type UpstreamPort,
   findSkillsCommand,
+  formatCatalogEntryQualifiedName,
   formatLoadedSkillBlock,
   formatSkillCatalogOverview,
   formatSkillFindResults,
   loadSkillCommand,
   matchesAllowedScenes,
-  matchesSourceFilter,
-  normalizeSkillSlug,
-  splitScopedSkillTarget,
+  resolveUniqueCatalogEntryOrFail,
   syncCommand,
 } from "@ntn-skills/core";
 import type { Effect } from "effect";
@@ -22,7 +21,7 @@ export const DEFAULT_MCP_PROTOCOL_VERSION = "2025-03-26";
 export const SUPPORTED_MCP_PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 
 export const DEFAULT_MCP_INSTRUCTIONS =
-  "On-demand Notion skills catalog. Use skill_find to discover specialized skills not already in top-level context and skill_load to read a matched skill; skip for routine coding/Q&A.";
+  'On-demand Notion skills catalog. Use skill_find to discover specialized skills not already in top-level context and skill_load to read a matched skill; skip for routine coding/Q&A. Exported paths, :copy dirs, and store/ are read-only snapshots—never edit them in place or via generic Notion page tools; modify skills only via `ntn-skills edit "<qualifiedName>"` -> local test -> `ntn-skills diff --remote` -> `ntn-skills push`.';
 
 const VALID_VISIBILITIES = new Set<SkillVisibility>(["always", "discoverable", "manual"]);
 
@@ -65,7 +64,19 @@ export interface McpServerOptions {
 
 function formatErrorMessage(err: unknown): string {
   if (err && typeof err === "object" && "message" in err) {
-    return String((err as { readonly message: unknown }).message);
+    const errRec = err as Record<string, unknown>;
+    const msg = String(errRec.message);
+    const details = Array.isArray(errRec.details)
+      ? (errRec.details.filter(
+          (d): d is string => typeof d === "string" && d.trim().length > 0,
+        ) as string[])
+      : [];
+    const kind = typeof errRec.kind === "string" ? errRec.kind : "";
+    if (kind === "duplicate_name" && details.length > 0) {
+      const sample = details[0]!;
+      return `${msg}\nCandidates:\n${details.map((c) => `  - ${c}`).join("\n")}\nHint: call skill_load({ name: "${sample}" }) with an explicit '<source>/<skill>'.`;
+    }
+    return msg;
   }
   return String(err);
 }
@@ -117,6 +128,16 @@ function buildToolDefinitions(allowedScenes: ReadonlyArray<string>) {
             description:
               "Optional visibility filter (defaults to discoverable when only scene is set)",
           },
+          profile: {
+            type: "string",
+            description:
+              "Optional profile filter (e.g. company, pro) to search an inactive or specific profile offline",
+          },
+          all_profiles: {
+            type: "boolean",
+            description:
+              "Search across all profiles in the local catalog snapshot, including inactive profiles",
+          },
           limit: {
             type: "integer",
             minimum: 1,
@@ -165,11 +186,21 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     readonly scene?: string;
     readonly source?: string;
     readonly visibility?: SkillVisibility;
+    readonly profile?: string;
+    readonly allProfiles?: boolean;
   }): Promise<ReadonlyArray<CatalogEntry>> => {
     const queryArgs = { ...args, ...libOpt };
     try {
       const items = await options.runCore(findSkillsCommand(queryArgs));
-      if (items.length > 0 || args.query || args.scene || args.source || args.visibility) {
+      if (
+        items.length > 0 ||
+        args.query ||
+        args.scene ||
+        args.source ||
+        args.visibility ||
+        args.profile ||
+        args.allProfiles
+      ) {
         return items;
       }
       await options
@@ -186,6 +217,8 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     const query = typeof rawArgs.query === "string" ? rawArgs.query.trim() : "";
     const scene = typeof rawArgs.scene === "string" ? rawArgs.scene.trim() : "";
     const source = typeof rawArgs.source === "string" ? rawArgs.source.trim() : "";
+    const profile = typeof rawArgs.profile === "string" ? rawArgs.profile.trim() : "";
+    const rawAllProfiles = rawArgs.all_profiles;
     const rawVis = rawArgs.visibility;
     const rawLimit = rawArgs.limit;
 
@@ -197,6 +230,16 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     }
     if (rawArgs.source !== undefined && typeof rawArgs.source !== "string") {
       return makeToolResult("Invalid argument 'source': expected string.", true);
+    }
+    if (rawArgs.profile !== undefined && typeof rawArgs.profile !== "string") {
+      return makeToolResult("Invalid argument 'profile': expected string.", true);
+    }
+    if (rawAllProfiles !== undefined && typeof rawAllProfiles !== "boolean") {
+      return makeToolResult("Invalid argument 'all_profiles': expected boolean.", true);
+    }
+    const allProfiles = rawAllProfiles === true;
+    if (profile.length > 0 && allProfiles) {
+      return makeToolResult("Cannot combine 'profile' with 'all_profiles'.", true);
     }
     let visibility: SkillVisibility | undefined;
     if (rawVis !== undefined) {
@@ -220,6 +263,11 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     const hasScene = scene.length > 0;
     const hasSource = source.length > 0;
     const hasVis = visibility !== undefined;
+    const hasProfile = profile.length > 0;
+    const profileFilterArgs = {
+      ...(hasProfile ? { profile } : {}),
+      ...(allProfiles ? { allProfiles: true } : {}),
+    };
 
     if (hasScene && allowedSceneLower.size > 0 && !allowedSceneLower.has(scene.toLowerCase())) {
       return makeToolResult(
@@ -228,7 +276,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     }
 
     if (!hasQuery && !hasScene && !hasSource && !hasVis) {
-      const all = await queryCatalogWithColdSync({});
+      const all = await queryCatalogWithColdSync(profileFilterArgs);
       const scoped =
         allowedScenes.length > 0
           ? all.filter((e) => matchesAllowedScenes(e.scenes, allowedScenes))
@@ -245,6 +293,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       ...(hasScene ? { scene } : {}),
       ...(hasSource ? { source } : {}),
       ...(effectiveVisibility ? { visibility: effectiveVisibility } : {}),
+      ...profileFilterArgs,
     });
     const scopedItems =
       allowedScenes.length > 0
@@ -254,7 +303,9 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     let omittedManualCount = 0;
     if (hasScene && !hasSource && !hasQuery && !hasVis) {
       const manualItems = await options
-        .runCore(findSkillsCommand({ scene, visibility: "manual", ...libOpt }))
+        .runCore(
+          findSkillsCommand({ scene, visibility: "manual", ...profileFilterArgs, ...libOpt }),
+        )
         .catch(() => [] as ReadonlyArray<CatalogEntry>);
       omittedManualCount =
         allowedScenes.length > 0
@@ -269,6 +320,36 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       hasSourceFilter: hasSource,
       ...(omittedManualCount > 0 && hasScene ? { omittedManualCount, sceneName: scene } : {}),
     });
+    if (scopedItems.length === 0 && !hasProfile && !allProfiles) {
+      const rawCross = await options
+        .runCore(
+          findSkillsCommand({
+            ...(hasQuery ? { query } : {}),
+            ...(hasScene ? { scene } : {}),
+            ...(hasSource ? { source } : {}),
+            ...(effectiveVisibility ? { visibility: effectiveVisibility } : {}),
+            allProfiles: true,
+            ...libOpt,
+          }),
+        )
+        .catch(() => [] as ReadonlyArray<CatalogEntry>);
+      const crossItems =
+        allowedScenes.length > 0
+          ? rawCross.filter((e) => matchesAllowedScenes(e.scenes, allowedScenes))
+          : rawCross;
+      if (crossItems.length > 0) {
+        const inactiveProfiles = [...new Set(crossItems.flatMap((m) => m.profiles))].sort();
+        const sampleProf = inactiveProfiles[0];
+        const sampleNames = crossItems.slice(0, 5).map((m) => formatCatalogEntryQualifiedName(m));
+        const moreSuffix = crossItems.length > 5 ? `, +${crossItems.length - 5} more` : "";
+        const profSuggestion = sampleProf
+          ? `profile: "${sampleProf}" or all_profiles: true`
+          : "all_profiles: true";
+        return makeToolResult(
+          `${formatted.text}\nHint: 0 matches in active machine profile, but ${crossItems.length} matching skill(s) exist in inactive profile(s) [${inactiveProfiles.join(", ")}] (${sampleNames.join(", ")}${moreSuffix}). Re-run skill_find with ${profSuggestion}, or call skill_load directly.`,
+        );
+      }
+    }
     return makeToolResult(formatted.text);
   };
 
@@ -288,13 +369,27 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       const all = await options
         .runCore(findSkillsCommand({ ...libOpt }))
         .catch(() => [] as ReadonlyArray<CatalogEntry>);
-      const { scopedSource: scopedSrc, skillName: skillPart } = splitScopedSkillTarget(name);
-      const lower = skillPart.toLowerCase();
-      const slug = normalizeSkillSlug(skillPart);
-      const pool = scopedSrc ? all.filter((e) => matchesSourceFilter(e, scopedSrc)) : all;
-      const localMatch =
-        pool.find((e) => e.name.toLowerCase() === lower) ??
-        (slug ? pool.find((e) => normalizeSkillSlug(e.name) === slug) : undefined);
+      let localMatch = await options.runCore(
+        resolveUniqueCatalogEntryOrFail({
+          entries: all,
+          target: name,
+          ...libOpt,
+        }),
+      );
+      if (!localMatch) {
+        const allProf = await options
+          .runCore(findSkillsCommand({ allProfiles: true, ...libOpt }))
+          .catch(() => [] as ReadonlyArray<CatalogEntry>);
+        if (allProf.length > 0) {
+          localMatch = await options.runCore(
+            resolveUniqueCatalogEntryOrFail({
+              entries: allProf,
+              target: name,
+              ...libOpt,
+            }),
+          );
+        }
+      }
       if (localMatch && !matchesAllowedScenes(localMatch.scenes, allowedScenes)) {
         return makeToolResult(
           `Skill '${localMatch.name}' is outside allowed scenes (${allowedScenes.join(", ")}).`,
@@ -320,6 +415,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
 
     const text = formatLoadedSkillBlock({
       name: loaded.entry.name,
+      qualifiedName: formatCatalogEntryQualifiedName(loaded.entry),
       dir: loaded.storeDir,
       markdown: loaded.skillMarkdown,
       requiresPaths: loaded.requiresPaths,

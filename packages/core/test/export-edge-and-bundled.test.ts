@@ -7,8 +7,12 @@ import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "../../../scr
 import { installBundledSkill, uninstallBundledSkill } from "../../cli/src/bundled-skill.ts";
 import {
   ConflictError,
+  type ManagedCopyMarker,
+  StorePort,
   TEST_LIBRARY_ID,
   addSourceCommand,
+  assertTestModeSafeTargetPath,
+  atomicWriteJson,
   attachSkillsBatchCommand,
   classifySensitiveFile,
   createNewSkillCommand,
@@ -16,14 +20,19 @@ import {
   editOrPullSkillCommand,
   exportCommand,
   initLibraryCommand,
+  inspectManagedCopyDir,
   migrateSkillsCommand,
+  moveToSystemTrash,
   planExportTarget,
   publishExportTarget,
   pushWorkdirCommand,
   removeInternalCachePath,
+  removeSkillCommand,
+  resolveRealHostHomeDir,
   scanLocalSkillDirectory,
   setSkillMetaCommand,
   syncCommand,
+  unsealDirectoryTreeWritable,
   upstreamCheckOrApplyCommand,
 } from "../src/core.public.ts";
 import { FakeUpstreamBackend } from "./fakes.ts";
@@ -33,7 +42,7 @@ import {
   retainMasterGitPairTemplate,
   runTestGitAsync,
 } from "./git-cow-fixture.ts";
-import { cleanupSandboxTrashBucket } from "./preload.ts";
+import { cleanupSandboxTrashBucket, withProcessEnvLock } from "./preload.ts";
 import { AutoAdvanceClock } from "./test-clock.ts";
 import { WireNotionTransportTwin } from "./wire-notion-twin.ts";
 
@@ -187,7 +196,7 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
         expect(unLib.status).toBe("managed_by_library");
 
         // Non-managed plain file or directory rejects without --force, and replaces cleanly with --force
-        await fsp.rm(slot, { recursive: true, force: true });
+        await removeInternalCachePath(slot);
         await fsp.writeFile(slot, "plain-foreign-file\n", "utf8");
         await expect(
           installBundledSkill({ destDir, storeRoot, mode: "symlink", force: false }),
@@ -207,7 +216,7 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
         expect(symToCopy.status).toBe("installed");
 
         // #10 regression: External symlink containing `_bundled/ntn-skills` OUTSIDE storeRoot MUST NOT be treated as bundled!
-        await fsp.rm(slot, { recursive: true, force: true });
+        await removeInternalCachePath(slot);
         const fakeOutsideBundled = nodePath.join(tmpRoot, "outside-store/_bundled/ntn-skills/rev1");
         await fsp.mkdir(fakeOutsideBundled, { recursive: true });
         await fsp.symlink(fakeOutsideBundled, slot);
@@ -905,6 +914,438 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
           "utf8",
         );
         expect(sameMinMd).toContain("# Same-Minute V2");
+      } finally {
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
+        await cleanupSandboxTrashBucket(tmpRoot);
+      }
+    },
+  );
+
+  test.concurrent(
+    "6. NTN_SKILLS_REAL_HOME isolation & production_guard block all writes, symlinks, copies, and Trash operations targeting real host HOME",
+    async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-real-home-guard-"));
+      try {
+        const realHome = resolveRealHostHomeDir();
+        expect(realHome).toBeTruthy();
+        const activeHome = nodePath.resolve(process.env.HOME ?? "");
+        expect(activeHome).not.toBe(nodePath.resolve(realHome!));
+        expect(activeHome.startsWith(`${nodePath.resolve(realHome!)}${nodePath.sep}`)).toBe(false);
+        for (const xdgKey of [
+          "XDG_CONFIG_HOME",
+          "XDG_DATA_HOME",
+          "XDG_STATE_HOME",
+          "XDG_CACHE_HOME",
+          "NTN_SKILLS_TRASH_DIR",
+        ] as const) {
+          const val = nodePath.resolve(process.env[xdgKey] ?? "");
+          expect(val.startsWith(`${nodePath.resolve(realHome!)}${nodePath.sep}`)).toBe(false);
+        }
+
+        // Simulate a fake protected "real host HOME" directory inside tmpRoot so we never touch the actual host HOME even if a guard were buggy
+        const simulatedRealHome = nodePath.join(tmpRoot, "simulated-real-home");
+        const simulatedAgentsDir = nodePath.join(simulatedRealHome, ".agents/skills");
+        const escapeSymlinkParent = nodePath.join(tmpRoot, "symlink-into-real-home");
+        await fsp.mkdir(simulatedRealHome, { recursive: true });
+        await fsp.symlink(simulatedRealHome, escapeSymlinkParent);
+
+        await withProcessEnvLock(async () => {
+          const prevReal = process.env.NTN_SKILLS_REAL_HOME;
+          process.env.NTN_SKILLS_REAL_HOME = simulatedRealHome;
+          try {
+            // 1) Direct path & symlink-ancestor escape guard checks
+            expect(() =>
+              assertTestModeSafeTargetPath(simulatedAgentsDir, "test-export"),
+            ).toThrowError(/Blocked test-export targeting real host HOME/);
+            expect(() =>
+              assertTestModeSafeTargetPath(
+                nodePath.join(escapeSymlinkParent, ".agents/skills/foo"),
+                "symlink-escape",
+              ),
+            ).toThrowError(/Blocked symlink-escape targeting real host HOME/);
+
+            // 2) Store & filesystem write primitives fail closed with ConflictError(production_guard)
+            await expect(
+              atomicWriteJson(nodePath.join(simulatedRealHome, ".config/ntn-skills/config.json"), {
+                ok: true,
+              }),
+            ).rejects.toMatchObject({ _tag: "ConflictError", kind: "production_guard" });
+            await expect(moveToSystemTrash(simulatedRealHome)).rejects.toMatchObject({
+              _tag: "ConflictError",
+              kind: "production_guard",
+            });
+            await expect(removeInternalCachePath(simulatedRealHome)).rejects.toMatchObject({
+              _tag: "ConflictError",
+              kind: "production_guard",
+            });
+
+            // 3) Bundled skill install/uninstall into real HOME fails closed
+            await expect(
+              installBundledSkill({
+                destDir: simulatedAgentsDir,
+                storeRoot: nodePath.join(tmpRoot, "safe-store"),
+              }),
+            ).rejects.toMatchObject({ _tag: "ConflictError", kind: "production_guard" });
+            await expect(
+              uninstallBundledSkill({
+                destDir: simulatedAgentsDir,
+                storeRoot: nodePath.join(tmpRoot, "safe-store"),
+              }),
+            ).rejects.toMatchObject({ _tag: "ConflictError", kind: "production_guard" });
+
+            // 4) initLibraryCommand & syncCommand targeting real HOME export dir fail closed with zero directories created!
+            const twin = new WireNotionTransportTwin();
+            twin.seedRootPage(TEST_LIBRARY_ID);
+            const layer = twin.makeCoreWireLayer({
+              homeDir: nodePath.join(tmpRoot, "safe-home"),
+              configPath: nodePath.join(tmpRoot, "safe-config.json"),
+              fakeUpstream: new FakeUpstreamBackend(),
+            });
+            const initBlocked = await Effect.runPromise(
+              Effect.result(
+                initLibraryCommand({
+                  rootPageId: TEST_LIBRARY_ID,
+                  exportDirs: [simulatedAgentsDir],
+                }),
+              ).pipe(Effect.provide(layer)),
+            );
+            expect(initBlocked._tag).toBe("Failure");
+            if (initBlocked._tag === "Failure") {
+              expect(initBlocked.failure).toMatchObject({
+                _tag: "ConflictError",
+                kind: "production_guard",
+              });
+            }
+            expect(
+              await fsp
+                .stat(simulatedAgentsDir)
+                .then(() => true)
+                .catch(() => false),
+            ).toBe(false);
+          } finally {
+            if (prevReal === undefined) {
+              Reflect.deleteProperty(process.env, "NTN_SKILLS_REAL_HOME");
+            } else {
+              process.env.NTN_SKILLS_REAL_HOME = prevReal;
+            }
+          }
+        });
+      } finally {
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
+        await cleanupSandboxTrashBucket(tmpRoot);
+      }
+    },
+  );
+
+  test.concurrent(
+    "7. :copy default read-only sealing (0444/0555), :copy:writable opt-in, .ntn-managed-copy.json v2 SHA-256 manifest, v1 upgrade, and dirty_managed_copy protection across update, symlink switch & retirement",
+    async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-copy-v2-guard-"));
+      try {
+        const homeDir = nodePath.join(tmpRoot, "home");
+        const configPath = nodePath.join(tmpRoot, "config.json");
+        const sealedCopyRoot = nodePath.join(tmpRoot, "sealed-copy-exports");
+        const writableCopyRoot = nodePath.join(tmpRoot, "writable-copy-exports");
+        const adhocCopyRoot = nodePath.join(tmpRoot, "adhoc-copy-exports");
+
+        const twin = new WireNotionTransportTwin();
+        twin.seedRootPage(TEST_LIBRARY_ID);
+        const fakeUpstream = new FakeUpstreamBackend();
+        const enc = (s: string) => new TextEncoder().encode(s);
+        fakeUpstream.setRepo(
+          "https://github.com/acme/ops-kit",
+          "main",
+          "1111111111111111111111111111111111111111",
+          [
+            {
+              path: "skills/deploy-guard/SKILL.md",
+              bytes: enc(
+                '---\nname: "deploy-guard"\ndescription: "Deploy guard v1"\n---\n# Deploy Guard V1\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/deploy-guard/scripts/run.sh",
+              bytes: enc("#!/usr/bin/env bash\necho v1\n"),
+              executable: true,
+            },
+          ],
+        );
+        const layer = twin.makeCoreWireLayer({ homeDir, configPath, fakeUpstream });
+        const run = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+          Effect.runPromise(eff.pipe(Effect.provide(layer)));
+
+        // 1) Configure one default `:copy` target (read-only sealed) and one `:copy:writable` target
+        const initRes = await run(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [`${sealedCopyRoot}:copy`, `${writableCopyRoot}:copy:writable`],
+          }),
+        );
+        expect(initRes.exports[0]).toMatchObject({ dir: sealedCopyRoot, mode: "copy" });
+        expect(initRes.exports[0]?.writable).toBeUndefined();
+        expect(initRes.exports[1]).toMatchObject({
+          dir: writableCopyRoot,
+          mode: "copy",
+          writable: true,
+        });
+
+        await run(
+          addSourceCommand({
+            repoUrl: "https://github.com/acme/ops-kit",
+            name: "ops-kit",
+            ref: "main",
+            policy: "track",
+            visibility: "always",
+          }),
+        );
+        await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+        const sealedDir = nodePath.join(sealedCopyRoot, "deploy-guard");
+        const writableDir = nodePath.join(writableCopyRoot, "deploy-guard");
+
+        // 2) Verify default `:copy` permissions (dir=0555, SKILL.md=0444, scripts/run.sh=0555, marker=0444) & v2 manifest
+        const sealedDirMode = (await fsp.stat(sealedDir)).mode & 0o777;
+        const sealedScriptsDirMode =
+          (await fsp.stat(nodePath.join(sealedDir, "scripts"))).mode & 0o777;
+        const sealedMdMode = (await fsp.stat(nodePath.join(sealedDir, "SKILL.md"))).mode & 0o777;
+        const sealedShMode =
+          (await fsp.stat(nodePath.join(sealedDir, "scripts/run.sh"))).mode & 0o777;
+        const sealedMarkerMode =
+          (await fsp.stat(nodePath.join(sealedDir, ".ntn-managed-copy.json"))).mode & 0o777;
+        expect(sealedDirMode).toBe(0o555);
+        expect(sealedScriptsDirMode).toBe(0o555);
+        expect(sealedMdMode).toBe(0o444);
+        expect(sealedShMode).toBe(0o555);
+        expect(sealedMarkerMode).toBe(0o444);
+
+        // Silent unprivileged write or new file creation inside sealed `:copy` fails with EACCES
+        await expect(
+          fsp.writeFile(nodePath.join(sealedDir, "SKILL.md"), "hacked\n", "utf8"),
+        ).rejects.toThrow();
+        await expect(
+          fsp.writeFile(nodePath.join(sealedDir, "ROGUE.md"), "hacked\n", "utf8"),
+        ).rejects.toThrow();
+
+        const markerV2 = JSON.parse(
+          await fsp.readFile(nodePath.join(sealedDir, ".ntn-managed-copy.json"), "utf8"),
+        ) as ManagedCopyMarker;
+        expect(markerV2.version).toBe(2);
+        expect(markerV2.qualifiedName).toBe("ops-kit/deploy-guard");
+        expect(Object.keys(markerV2.files ?? {}).sort()).toEqual(["SKILL.md", "scripts/run.sh"]);
+        expect((await inspectManagedCopyDir(sealedDir)).dirty).toBe(false);
+
+        // Verify `:copy:writable` target remained writable (`0755` dir, `0644` SKILL.md, `0755` scripts/run.sh, `writable: true`)
+        expect((await fsp.stat(writableDir)).mode & 0o200).toBeGreaterThan(0);
+        expect(
+          (await fsp.stat(nodePath.join(writableDir, "SKILL.md"))).mode & 0o200,
+        ).toBeGreaterThan(0);
+        const writableMarker = JSON.parse(
+          await fsp.readFile(nodePath.join(writableDir, ".ntn-managed-copy.json"), "utf8"),
+        ) as ManagedCopyMarker;
+        expect(writableMarker.writable).toBe(true);
+
+        // 3) Backward compatibility: legacy v1 `.ntn-managed-copy.json` ({ skillId, effectiveRev }) upgrades cleanly to v2 + sealed
+        await unsealDirectoryTreeWritable(sealedDir);
+        await fsp.writeFile(
+          nodePath.join(sealedDir, ".ntn-managed-copy.json"),
+          JSON.stringify({ skillId: markerV2.skillId, effectiveRev: markerV2.effectiveRev }),
+          "utf8",
+        );
+        const v1Insp = await inspectManagedCopyDir(sealedDir);
+        expect(v1Insp.version).toBe(1);
+        expect(v1Insp.dirty).toBe(false);
+        await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        const upgradedInsp = await inspectManagedCopyDir(sealedDir);
+        expect(upgradedInsp.version).toBe(2);
+        expect((await fsp.stat(sealedDir)).mode & 0o777).toBe(0o555);
+
+        // 4) Clean upstream update (`c1 -> c2`) smoothly unseals old copy, atomically replaces, and re-seals new copy!
+        fakeUpstream.setRepo(
+          "https://github.com/acme/ops-kit",
+          "main",
+          "2222222222222222222222222222222222222222",
+          [
+            {
+              path: "skills/deploy-guard/SKILL.md",
+              bytes: enc(
+                '---\nname: "deploy-guard"\ndescription: "Deploy guard v2"\n---\n# Deploy Guard V2\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/deploy-guard/scripts/run.sh",
+              bytes: enc("#!/usr/bin/env bash\necho v2\n"),
+              executable: true,
+            },
+          ],
+        );
+        await run(upstreamCheckOrApplyCommand({ apply: true, syncLocal: true }));
+        expect(await fsp.readFile(nodePath.join(sealedDir, "SKILL.md"), "utf8")).toContain(
+          "# Deploy Guard V2",
+        );
+        expect((await fsp.stat(sealedDir)).mode & 0o777).toBe(0o555);
+
+        // 5) Local tampering (modified SKILL.md + added EXTRA.md + deleted scripts/run.sh):
+        //    a) syncCommand NEVER overwrites on upstream c3 update, preserves all local edits, and emits dirty_managed_copy rescue command!
+        await unsealDirectoryTreeWritable(sealedDir);
+        await fsp.writeFile(
+          nodePath.join(sealedDir, "SKILL.md"),
+          '---\nname: "deploy-guard"\ndescription: "Local unsaved edit"\n---\n# Local Precious Edits\n',
+          "utf8",
+        );
+        await fsp.writeFile(nodePath.join(sealedDir, "EXTRA.md"), "extra local note\n", "utf8");
+        await fsp.unlink(nodePath.join(sealedDir, "scripts/run.sh"));
+
+        const dirtyInsp = await inspectManagedCopyDir(sealedDir);
+        expect(dirtyInsp.dirty).toBe(true);
+        expect(dirtyInsp.modifiedFiles).toEqual(["SKILL.md"]);
+        expect(dirtyInsp.addedFiles).toEqual(["EXTRA.md"]);
+        expect(dirtyInsp.deletedFiles).toEqual(["scripts/run.sh"]);
+
+        fakeUpstream.setRepo(
+          "https://github.com/acme/ops-kit",
+          "main",
+          "3333333333333333333333333333333333333333",
+          [
+            {
+              path: "skills/deploy-guard/SKILL.md",
+              bytes: enc(
+                '---\nname: "deploy-guard"\ndescription: "Deploy guard v3"\n---\n# Deploy Guard V3\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/deploy-guard/scripts/run.sh",
+              bytes: enc("#!/usr/bin/env bash\necho v3\n"),
+              executable: true,
+            },
+          ],
+        );
+        await run(upstreamCheckOrApplyCommand({ apply: true }));
+        const syncOnDirty = await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        expect(
+          syncOnDirty.warnings.some(
+            (w) =>
+              w.includes("[dirty_managed_copy]") &&
+              w.includes(
+                `ntn-skills push "${sealedDir}" --to "ops-kit/deploy-guard" --overwrite --adopt`,
+              ),
+          ),
+        ).toBe(true);
+        // Sealed dir still holds local precious edits, while clean writableDir updated to V3!
+        expect(await fsp.readFile(nodePath.join(sealedDir, "SKILL.md"), "utf8")).toContain(
+          "# Local Precious Edits",
+        );
+        expect(await fsp.readFile(nodePath.join(sealedDir, "EXTRA.md"), "utf8")).toBe(
+          "extra local note\n",
+        );
+        expect(await fsp.readFile(nodePath.join(writableDir, "SKILL.md"), "utf8")).toContain(
+          "# Deploy Guard V3",
+        );
+
+        //    b) Switching sealedCopyRoot from `:copy` -> `:symlink` ALSO preserves dirty copy without trashing!
+        await run(
+          Effect.gen(function* () {
+            const store = yield* StorePort;
+            const cfg = yield* store.readConfig();
+            yield* store.writeConfig({
+              ...cfg,
+              exports: [
+                { dir: sealedCopyRoot, profiles: ["default"], default_only: true, mode: "symlink" },
+                ...cfg.exports.slice(1),
+              ],
+            });
+          }),
+        );
+        const syncSwitchBlocked = await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        expect(
+          syncSwitchBlocked.warnings.some(
+            (w) => w.includes("[dirty_managed_copy]") && w.includes("switching :copy -> :symlink"),
+          ),
+        ).toBe(true);
+        expect((await fsp.lstat(sealedDir)).isSymbolicLink()).toBe(false);
+        expect(await fsp.readFile(nodePath.join(sealedDir, "SKILL.md"), "utf8")).toContain(
+          "# Local Precious Edits",
+        );
+
+        //    c) Direct `exportCommand` (onConflict="error") fails closed with ConflictError(dirty_managed_copy), while `force: true` moves dirty copy to Trash and installs clean snapshot!
+        await run(
+          exportCommand({
+            toDir: `${adhocCopyRoot}:copy`,
+            skills: ["ops-kit/deploy-guard"],
+          }),
+        );
+        const adhocSkillDir = nodePath.join(adhocCopyRoot, "deploy-guard");
+        await unsealDirectoryTreeWritable(adhocSkillDir);
+        await fsp.writeFile(nodePath.join(adhocSkillDir, "TAMPERED.txt"), "dirty\n", "utf8");
+        await expect(
+          run(
+            exportCommand({
+              toDir: adhocCopyRoot,
+              skills: ["ops-kit/deploy-guard"],
+              mode: "copy",
+            }),
+          ),
+        ).rejects.toMatchObject({
+          _tag: "ConflictError",
+          kind: "dirty_managed_copy",
+          details: ["added: TAMPERED.txt"],
+        });
+        await run(
+          exportCommand({
+            toDir: adhocCopyRoot,
+            skills: ["ops-kit/deploy-guard"],
+            mode: "copy",
+            force: true,
+          }),
+        );
+        expect(
+          await fsp
+            .stat(nodePath.join(adhocSkillDir, "TAMPERED.txt"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+        expect((await fsp.stat(adhocSkillDir)).mode & 0o777).toBe(0o555);
+
+        //    d) Retirement / withdrawal (`removeSkillCommand`): clean writableDir is withdrawn to Trash, while dirty sealedDir is preserved untouched with rescue warning!
+        await run(removeSkillCommand({ name: "ops-kit/deploy-guard" }));
+        const afterRetireSync = await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        expect(
+          afterRetireSync.warnings.some(
+            (w) => w.includes("[dirty_managed_copy]") && w.includes("retiring"),
+          ),
+        ).toBe(true);
+        expect(
+          await fsp
+            .stat(writableDir)
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+        expect(await fsp.readFile(nodePath.join(sealedDir, "SKILL.md"), "utf8")).toContain(
+          "# Local Precious Edits",
+        );
+
+        // 6) Bundled skill `:copy` mode also enforces v2 dirty check unless `force: true`
+        const bundledDest = nodePath.join(tmpRoot, "bundled-copy-dest");
+        const storeRoot = nodePath.join(homeDir, "store");
+        await installBundledSkill({ destDir: `${bundledDest}:copy`, storeRoot });
+        const bundledCopyDir = nodePath.join(bundledDest, "ntn-skills");
+        expect((await fsp.stat(bundledCopyDir)).mode & 0o777).toBe(0o555);
+        await unsealDirectoryTreeWritable(bundledCopyDir);
+        await fsp.writeFile(nodePath.join(bundledCopyDir, "SKILL.md"), "# Tampered bundled\n");
+        await expect(
+          installBundledSkill({ destDir: bundledDest, storeRoot, mode: "copy" }),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "dirty_managed_copy" });
+        await expect(
+          uninstallBundledSkill({ destDir: bundledDest, storeRoot }),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "dirty_managed_copy" });
+        const forcedBundledUninst = await uninstallBundledSkill({
+          destDir: bundledDest,
+          storeRoot,
+          force: true,
+        });
+        expect(forcedBundledUninst.status).toBe("removed");
       } finally {
         await removeInternalCachePath(tmpRoot).catch(() => undefined);
         await cleanupSandboxTrashBucket(tmpRoot);

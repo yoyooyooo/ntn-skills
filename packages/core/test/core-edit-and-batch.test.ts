@@ -126,7 +126,9 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
 
           // Pull isolated workspace A and workspace B concurrently
           const workA = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
-          const workB = await runWithFake(editOrPullSkillCommand({ name: "web-tool" }));
+          const workB = await runWithFake(
+            editOrPullSkillCommand({ name: "web-tool", forceNewWorkdir: true }),
+          );
           expect(workA.workdir).not.toBe(workB.workdir);
 
           // Modify guide.md and delete obsolete.md in workA; inject simulated 503 AFTER server persisted write to prove readback recovery!

@@ -24,8 +24,8 @@
 - `packages/core/src/{domain,notion,upstream,store,sync,edit,schedule,runtime}`: Effect-based core engine (`core.public.ts` is the sole package barrel).
 - `packages/cli/src`: CLI commands, pure release semver state machine (`release-policy.ts`), bundled self-contained `ntn-skills` guide (`assets/ntn-skills/SKILL.md`), and stdio MCP server (`mcp-server.ts`).
 - `packages/pi-extension/src`: Thin Pi extension (`$skill` inline injection + `skill_find` / `skill_load`).
-- `ops/dagu/`: Reference Dagu DAG template exported by `ntn-skills schedule export --target dagu`.
-- `verification/`: 6 TLA+ formal models, 19 single-fault counterexample configs, `/statechart` views (`verification/views/*.view.mjs`), and code-sync manifest (`verification/manifest.json`).
+- `ops/dagu/`: Reference Dagu DAG template exported by `ntn-skills schedule export dagu`.
+- `verification/`: 6 TLA+ formal models, 21 single-fault counterexample configs, `/statechart` views (`verification/views/*.view.mjs`), and code-sync manifest (`verification/manifest.json`).
 - `.pi/skills/` (mirrored at `.cursor/skills/`):
   - `verify-ntn-skills`: End-to-end CLI & 7-card feature map verification skill (offline loopback `--twin` mode or live Notion test library).
   - `verify-ntn-skills-formal`: Formal TLA+ & `/statechart` verification skill (`verification/run-tlc.sh`).
@@ -47,7 +47,7 @@ Every architectural invariant is enforced mechanically before or during CI (`scr
 | Pi `$skill` prefetch keys by `effectiveRev` and ref-counts `Escape` cancellation; TUI gated on `ctx.mode === "tui"` | `verification/PiPrefetchInFlight.tla`, `packages/pi-extension/src/index.ts`, `packages/pi-extension/test/pi-extension.test.ts` |
 | Zero wall-clock `setTimeout` flake in core concurrency/backoff/TTL & isolated `TMPDIR`/`NTN_SKILLS_TRASH_DIR` per test run | `packages/core/test/test-clock-semantics.test.ts`, `scripts/run-tests-parallel.ts`, `scripts/verify-coverage.ts` |
 | Tarball dependency hygiene, Node binary smokes, offline `install.sh` idempotency & immutable release tags | `scripts/verify-pack.ts`, `packages/cli/src/release-policy.ts`, `packages/cli/test/release-semver-state.test.ts` |
-| Dagu XDG template, bundled `SKILL.md`, 25 CLI commands, Feature Map & TLA+ code-sync digests never drift | `scripts/verify-governance.ts`, `ops/dagu/ntn-skills-upstream-sync.yaml`, `packages/core/test/scheduler-and-release-sync.test.ts` |
+| Dagu XDG template, bundled `SKILL.md` parity & red lines, all CLI commands, Feature Map, public-repo sanitization & TLA+ code-sync digests never drift | `scripts/verify-governance.ts`, `ops/dagu/ntn-skills-upstream-sync.yaml`, `packages/core/test/scheduler-and-release-sync.test.ts` |
 
 ## Quality Gates
 

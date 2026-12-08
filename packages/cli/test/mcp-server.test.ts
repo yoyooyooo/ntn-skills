@@ -456,4 +456,212 @@ describe("ntn-skills stdio MCP server contracts", () => {
       ).toEqual(["skill_find", "skill_load"]);
     });
   });
+
+  test("5. Batch 3 MCP contracts: read-only edit boundary, multi-source duplicate skill_load disambiguation, and cross-profile skill_find hints", async () => {
+    const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-mcp-batch3-"));
+    const homeDir = nodePath.join(tmpRoot, "home");
+    const configPath = nodePath.join(tmpRoot, "config", "config.json");
+    const fakeNotion = new FakeNotionBackend();
+    const fakeUpstream = new FakeUpstreamBackend();
+    fakeNotion.seedLibrary(TEST_LIBRARY_ID);
+    const enc = (s: string) => new TextEncoder().encode(s);
+
+    fakeUpstream.setRepo(
+      "https://github.com/acme/source-alpha",
+      "main",
+      "1111111111111111111111111111111111111111",
+      [
+        {
+          path: "skills/shared-linter/SKILL.md",
+          bytes: enc(
+            '---\nname: "shared-linter"\ndescription: "Alpha linter"\n---\n# Alpha Linter\n',
+          ),
+          executable: false,
+        },
+      ],
+    );
+    fakeUpstream.setRepo(
+      "https://github.com/acme/source-beta",
+      "main",
+      "2222222222222222222222222222222222222222",
+      [
+        {
+          path: "skills/shared-linter/SKILL.md",
+          bytes: enc(
+            '---\nname: "shared-linter"\ndescription: "Beta linter"\n---\n# Beta Linter\n',
+          ),
+          executable: false,
+        },
+      ],
+    );
+
+    const store = makeStoreService({ homeDir, configPath });
+    await Effect.runPromise(
+      store.writeConfig({
+        version: 2,
+        default_library: TEST_LIBRARY_ID,
+        libraries: { [TEST_LIBRARY_ID]: fakeNotion.bindings.get(TEST_LIBRARY_ID)! },
+        profiles: ["default"],
+        prefetch: "discoverable",
+        exports: [],
+      }),
+    );
+    const layer = makeCoreFakeLayer({ homeDir, configPath, fakeNotion, fakeUpstream });
+    const runCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+      Effect.runPromise(eff.pipe(Effect.provide(layer)));
+
+    try {
+      const { addSourceCommand } = await import("@ntn-skills/core");
+      await runCore(
+        addSourceCommand({
+          repoUrl: "https://github.com/acme/source-alpha",
+          name: "source-alpha",
+          visibility: "discoverable",
+          scenes: ["ops"],
+        }),
+      );
+      const betaAdded = await runCore(
+        addSourceCommand({
+          repoUrl: "https://github.com/acme/source-beta",
+          name: "source-beta",
+          visibility: "discoverable",
+          scenes: ["ops"],
+        }),
+      );
+      // Seed second active colliding skill row under source-beta + company-only skill
+      const dupId = "00000000-0000-4000-8000-000000009991";
+      const nowIso = new Date().toISOString();
+      fakeNotion.skills.set(dupId, {
+        id: dupId,
+        name: "shared-linter",
+        description: "Beta linter",
+        enabled: true,
+        status: "active",
+        visibility: "discoverable",
+        profiles: ["default"],
+        scenes: ["ops"],
+        requiresIds: [],
+        originSourceId: betaAdded.source.id,
+        sourcePath: "skills/shared-linter",
+        customMain: false,
+        customDescription: false,
+        localPatch: "",
+        revision: "rev-beta-1",
+        previewHash: "hash-beta-1",
+        lastEditedTime: nowIso,
+      });
+      fakeNotion.skillBodies.set(dupId, {
+        rawMarkdown: "# Beta Linter\n",
+        upstreamFilesMarkdown: null,
+        upstreamPageId: null,
+        lastEditedTime: nowIso,
+      });
+
+      const compDir = nodePath.join(tmpRoot, "company-runbook");
+      await fsp.mkdir(compDir, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(compDir, "SKILL.md"),
+        '---\nname: "company-runbook"\ndescription: "Enterprise deploy playbook"\n---\n# Company Runbook\n',
+        "utf8",
+      );
+      await runCore(
+        createNewSkillCommand({
+          dir: compDir,
+          visibility: "discoverable",
+          profiles: ["company"],
+          scenes: ["ops"],
+          adopt: false,
+        }),
+      );
+      await runCore(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+      expect(DEFAULT_MCP_INSTRUCTIONS).toContain('ntn-skills edit "<qualifiedName>"');
+      expect(DEFAULT_MCP_INSTRUCTIONS).toContain("read-only snapshots");
+
+      const responses = await exchangeStdio({
+        options: { version: "0.3.0", allowedScenes: ["ops"], runCore },
+        lines: [
+          // 1) Bare colliding skill_load -> isError with explicit <source>/<skill> candidates
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "tools/call",
+            params: { name: "skill_load", arguments: { name: "shared-linter" } },
+          }),
+          // 2) Scoped skill_load -> succeeds and injects read-only boundary with source-beta/shared-linter
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 2,
+            method: "tools/call",
+            params: { name: "skill_load", arguments: { name: "source-beta/shared-linter" } },
+          }),
+          // 3) Active-profile skill_find for company skill -> 0 matches + cross-profile hint
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 3,
+            method: "tools/call",
+            params: { name: "skill_find", arguments: { query: "company-runbook" } },
+          }),
+          // 4) skill_find with profile: "company" -> matches offline
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 4,
+            method: "tools/call",
+            params: {
+              name: "skill_find",
+              arguments: { query: "company-runbook", profile: "company" },
+            },
+          }),
+          // 5) skill_find with all_profiles: true -> matches across default + company
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 5,
+            method: "tools/call",
+            params: {
+              name: "skill_find",
+              arguments: { query: "company-runbook", all_profiles: true },
+            },
+          }),
+          // 6) Combining profile + all_profiles -> validation error
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 6,
+            method: "tools/call",
+            params: {
+              name: "skill_find",
+              arguments: { query: "company", profile: "company", all_profiles: true },
+            },
+          }),
+        ],
+      });
+
+      const r1 = responses[0]!.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(r1.isError).toBe(true);
+      expect(r1.content[0]!.text).toContain("source-alpha/shared-linter");
+      expect(r1.content[0]!.text).toContain("source-beta/shared-linter");
+
+      const r2 = responses[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(r2.isError).toBeUndefined();
+      expect(r2.content[0]!.text).toContain("# Beta Linter");
+      expect(r2.content[0]!.text).toContain('ntn-skills edit "source-beta/shared-linter"');
+
+      const r3 = responses[2]!.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(r3.content[0]!.text).toContain("No matching skills found");
+      expect(r3.content[0]!.text).toContain('profile: "company"');
+      expect(r3.content[0]!.text).toContain("all_profiles: true");
+
+      const r4 = responses[3]!.result as { content: Array<{ text: string }> };
+      expect(r4.content[0]!.text).toContain("- company-runbook (ops):");
+
+      const r5 = responses[4]!.result as { content: Array<{ text: string }> };
+      expect(r5.content[0]!.text).toContain("- company-runbook (ops):");
+
+      const r6 = responses[5]!.result as { content: Array<{ text: string }>; isError?: boolean };
+      expect(r6.isError).toBe(true);
+      expect(r6.content[0]!.text).toContain("Cannot combine 'profile' with 'all_profiles'");
+    } finally {
+      await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpRoot);
+    }
+  });
 });

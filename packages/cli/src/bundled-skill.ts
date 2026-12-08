@@ -1,15 +1,22 @@
 import { createHash, randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
-import * as os from "node:os";
 import * as nodePath from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   ConflictError,
   type ExportMode,
+  type ManagedCopyMarker,
   StoreError,
+  assertTestModeSafeTargetPath,
+  atomicReplaceDirectorySymlink,
+  inspectManagedCopyDir,
   moveToSystemTrash,
+  parseExportDirSpec,
+  removeInternalCachePath,
   resolveHomePath,
+  sealDirectoryTreeReadOnly,
+  unsealDirectoryTreeWritable,
 } from "@ntn-skills/core";
 
 export const BUNDLED_SKILL_NAME = "ntn-skills";
@@ -73,6 +80,7 @@ async function ensureBundledStoreDir(
   storeRoot: string,
   payload: BundledSkillPayload,
 ): Promise<string> {
+  assertTestModeSafeTargetPath(storeRoot, "ensure-bundled-store");
   const revDir = nodePath.join(storeRoot, "_bundled", BUNDLED_SKILL_NAME, payload.sha256);
   const mdFile = nodePath.join(revDir, "SKILL.md");
   const existing = await fsp.stat(mdFile).catch(() => null);
@@ -126,10 +134,19 @@ export async function installBundledSkill(args: {
   readonly destDir?: string;
   readonly storeRoot: string;
   readonly mode?: ExportMode;
+  readonly writable?: boolean;
   readonly force?: boolean;
 }): Promise<BundledSkillInstallResult> {
   const payload = await readBundledSkill();
-  const destRoot = expandHome(args.destDir ?? "~/.agents/skills");
+  const parsedDest = parseExportDirSpec(
+    args.destDir ?? "~/.agents/skills",
+    args.mode ?? "symlink",
+    args.writable,
+  );
+  const effectiveMode = parsedDest.mode;
+  const effectiveWritable = Boolean(parsedDest.writable);
+  const destRoot = expandHome(parsedDest.dir);
+  assertTestModeSafeTargetPath(destRoot, "install-bundled-skill");
   await fsp.mkdir(destRoot, { recursive: true });
 
   const realStoreRoot = await fsp
@@ -175,7 +192,7 @@ export async function installBundledSkill(args: {
             sha256: payload.sha256,
           };
         }
-        if ((args.mode ?? "symlink") === "symlink" && resolved === bundledDir) {
+        if (effectiveMode === "symlink" && resolved === bundledDir) {
           return {
             name: BUNDLED_SKILL_NAME,
             status: "up_to_date",
@@ -186,12 +203,25 @@ export async function installBundledSkill(args: {
         }
       }
     } else if (lst.isDirectory()) {
-      const marker = await fsp
-        .readFile(nodePath.join(linkPath, ".ntn-managed-copy.json"), "utf8")
-        .then((raw) => JSON.parse(raw))
-        .catch(() => null);
+      const copyInspection = await inspectManagedCopyDir(linkPath);
+      const marker = copyInspection.marker;
       if (marker && marker.skillId === BUNDLED_SKILL_NAME && marker.bundled === true) {
-        if ((args.mode ?? "symlink") === "copy" && marker.effectiveRev === payload.sha256) {
+        if (copyInspection.dirty && !args.force) {
+          throw new ConflictError({
+            kind: "dirty_managed_copy",
+            message: `Refusing to overwrite modified bundled copy '${linkPath}' (${copyInspection.dirtyDetails.join(", ")}). Run 'ntn-skills skill --install --dest "${destRoot}:copy" --force' to move it to Trash and reinstall.`,
+            details: copyInspection.dirtyDetails,
+            hints: [`ntn-skills skill --install --dest "${destRoot}:copy" --force`],
+          });
+        }
+        if (
+          !args.force &&
+          !copyInspection.dirty &&
+          copyInspection.version === 2 &&
+          effectiveMode === "copy" &&
+          marker.effectiveRev === payload.sha256 &&
+          Boolean(marker.writable) === effectiveWritable
+        ) {
           return {
             name: BUNDLED_SKILL_NAME,
             status: "up_to_date",
@@ -200,9 +230,10 @@ export async function installBundledSkill(args: {
             sha256: payload.sha256,
           };
         }
+        await unsealDirectoryTreeWritable(linkPath);
         await moveToSystemTrash(linkPath);
         existingRemoved = true;
-      } else if (marker && !args.force) {
+      } else if (copyInspection.isManaged && !args.force) {
         return {
           name: BUNDLED_SKILL_NAME,
           status: "managed_by_library",
@@ -216,6 +247,7 @@ export async function installBundledSkill(args: {
           message: `Refusing to overwrite non-managed entry '${linkPath}'. Pass --force to move it to Trash and install bundled skill.`,
         });
       } else {
+        await unsealDirectoryTreeWritable(linkPath);
         await moveToSystemTrash(linkPath);
         existingRemoved = true;
       }
@@ -230,7 +262,7 @@ export async function installBundledSkill(args: {
     }
   }
 
-  if ((args.mode ?? "symlink") === "copy") {
+  if (effectiveMode === "copy") {
     if (!existingRemoved && lst?.isSymbolicLink()) {
       await moveToSystemTrash(linkPath);
     }
@@ -238,21 +270,34 @@ export async function installBundledSkill(args: {
       destRoot,
       `.ntn-copy-${BUNDLED_SKILL_NAME}-${process.pid}-${randomUUID().slice(0, 8)}`,
     );
-    await fsp.mkdir(stageCopy, { recursive: true });
-    await fsp.writeFile(nodePath.join(stageCopy, "SKILL.md"), payload.markdown, {
-      encoding: "utf8",
-      mode: 0o644,
-    });
-    await fsp.writeFile(
-      nodePath.join(stageCopy, ".ntn-managed-copy.json"),
-      `${JSON.stringify(
-        { skillId: BUNDLED_SKILL_NAME, effectiveRev: payload.sha256, bundled: true },
-        null,
-        2,
-      )}\n`,
-      "utf8",
-    );
-    await fsp.rename(stageCopy, linkPath);
+    try {
+      await fsp.mkdir(stageCopy, { recursive: true });
+      await fsp.writeFile(nodePath.join(stageCopy, "SKILL.md"), payload.markdown, {
+        encoding: "utf8",
+        mode: effectiveWritable ? 0o644 : 0o444,
+      });
+      const markerPayload: ManagedCopyMarker = {
+        version: 2,
+        skillId: BUNDLED_SKILL_NAME,
+        qualifiedName: BUNDLED_SKILL_NAME,
+        effectiveRev: payload.sha256,
+        bundled: true,
+        ...(effectiveWritable ? { writable: true } : {}),
+        files: { "SKILL.md": payload.sha256 },
+      };
+      await fsp.writeFile(
+        nodePath.join(stageCopy, ".ntn-managed-copy.json"),
+        `${JSON.stringify(markerPayload, null, 2)}\n`,
+        { encoding: "utf8", mode: effectiveWritable ? 0o644 : 0o444 },
+      );
+      await fsp.rename(stageCopy, linkPath);
+      if (!effectiveWritable) {
+        await sealDirectoryTreeReadOnly(linkPath);
+      }
+    } catch (err) {
+      await removeInternalCachePath(stageCopy).catch(() => undefined);
+      throw err;
+    }
     return {
       name: BUNDLED_SKILL_NAME,
       status: "installed",
@@ -262,12 +307,7 @@ export async function installBundledSkill(args: {
     };
   }
 
-  const tmpLink = nodePath.join(
-    destRoot,
-    `.ntn-link-${BUNDLED_SKILL_NAME}-${process.pid}-${randomUUID().slice(0, 8)}`,
-  );
-  await fsp.symlink(bundledDir, tmpLink);
-  await fsp.rename(tmpLink, linkPath);
+  await atomicReplaceDirectorySymlink(bundledDir, linkPath);
 
   return {
     name: BUNDLED_SKILL_NAME,
@@ -281,8 +321,11 @@ export async function installBundledSkill(args: {
 export async function uninstallBundledSkill(args: {
   readonly destDir?: string;
   readonly storeRoot: string;
+  readonly force?: boolean;
 }): Promise<BundledSkillUninstallResult> {
-  const destRoot = expandHome(args.destDir ?? "~/.agents/skills");
+  const parsedDest = parseExportDirSpec(args.destDir ?? "~/.agents/skills", "symlink");
+  const destRoot = expandHome(parsedDest.dir);
+  assertTestModeSafeTargetPath(destRoot, "uninstall-bundled-skill");
   const linkPath = nodePath.join(destRoot, BUNDLED_SKILL_NAME);
   const lst = await fsp.lstat(linkPath).catch(() => null);
   if (!lst) {
@@ -313,14 +356,28 @@ export async function uninstallBundledSkill(args: {
       return { name: BUNDLED_SKILL_NAME, status: "managed_by_library", linkPath };
     }
   } else if (lst.isDirectory()) {
-    const marker = await fsp
-      .readFile(nodePath.join(linkPath, ".ntn-managed-copy.json"), "utf8")
-      .then((raw) => JSON.parse(raw) as { skillId?: string; bundled?: boolean })
-      .catch(() => null);
-    if (marker) {
-      if (marker.skillId === BUNDLED_SKILL_NAME && marker.bundled === true) {
+    const copyInspection = await inspectManagedCopyDir(linkPath);
+    const marker = copyInspection.marker;
+    if (copyInspection.isManaged) {
+      if (marker && marker.skillId === BUNDLED_SKILL_NAME && marker.bundled === true) {
+        if (copyInspection.dirty && !args.force) {
+          throw new ConflictError({
+            kind: "dirty_managed_copy",
+            message: `Refusing to remove modified bundled copy '${linkPath}' (${copyInspection.dirtyDetails.join(", ")}). Pass --force to move it to Trash.`,
+            details: copyInspection.dirtyDetails,
+            hints: [`ntn-skills skill --uninstall --dest "${destRoot}" --force`],
+          });
+        }
+        await unsealDirectoryTreeWritable(linkPath);
         await moveToSystemTrash(linkPath);
         return { name: BUNDLED_SKILL_NAME, status: "removed", linkPath };
+      }
+      if (!marker && copyInspection.dirty) {
+        throw new ConflictError({
+          kind: "dirty_managed_copy",
+          message: `Refusing to remove directory '${linkPath}' with corrupted .ntn-managed-copy.json.`,
+          details: copyInspection.dirtyDetails,
+        });
       }
       return { name: BUNDLED_SKILL_NAME, status: "managed_by_library", linkPath };
     }

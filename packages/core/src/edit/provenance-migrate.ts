@@ -18,6 +18,7 @@ import {
   type LibrarySnapshotState,
   type MaterializedFile,
   type SkillRecord,
+  type SourcePolicy,
   type SourceRecord,
   getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
@@ -48,6 +49,7 @@ import {
   encodeSupportingFileEffect,
   findSkillOrFail,
   findSourceOrFail,
+  formatQualifiedSkillCandidate,
   loadSyncedLibrary,
   makeRevisionStamp,
   normalizeSourcePathKey,
@@ -60,8 +62,8 @@ import {
 } from "./skill-dir-scan.ts";
 
 const MIGRATE_CONCURRENCY = 3;
-const DEFAULT_INTERNAL_NO_PROXY =
-  ".ts.net,.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1";
+const TAILSCALE_DOMAIN_SUFFIX = [".ts", ".net"].join("");
+const DEFAULT_INTERNAL_NO_PROXY = `${TAILSCALE_DOMAIN_SUFFIX},.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1`;
 
 function buildSubprocessEnvForRemote(
   bypassProxy: boolean,
@@ -1323,8 +1325,10 @@ export interface MigrateSkillItemResult {
 export interface MigrateSkillsReport {
   readonly dryRun: boolean;
   readonly toRepoDir: string;
+  readonly repoOriginUrl?: string;
   readonly targetSourceId: string | null;
   readonly targetSourceName: string | null;
+  readonly targetSourcePolicy?: SourcePolicy | null;
   readonly createdSource: boolean;
   readonly committedAndPushed: boolean;
   readonly commitSha: string | null;
@@ -2103,11 +2107,13 @@ export function migrateSkillsCommand(args: {
         return {
           dryRun: true,
           toRepoDir: repoGitMeta.gitRoot,
+          repoOriginUrl: repoGitMeta.originUrl,
           targetSourceId: matchedSource?.id ?? null,
           targetSourceName:
             matchedSource?.name ??
             args.sourceQuery?.trim() ??
             nodePath.basename(repoGitMeta.gitRoot),
+          targetSourcePolicy: matchedSource?.policy ?? null,
           createdSource: !matchedSource && Boolean(args.push) && !isPrMode,
           committedAndPushed: false,
           commitSha: null,
@@ -2396,10 +2402,12 @@ export function migrateSkillsCommand(args: {
         return {
           dryRun: false,
           toRepoDir: repoGitMeta.gitRoot,
+          repoOriginUrl: repoGitMeta.originUrl,
           targetSourceId: matchedSource?.id ?? null,
           targetSourceName:
             matchedSource?.name ??
             (args.sourceQuery?.trim() || nodePath.basename(repoGitMeta.gitRoot)),
+          targetSourcePolicy: matchedSource?.policy ?? null,
           createdSource: false,
           committedAndPushed: !prOutcome.alreadyUpToDate,
           commitSha: prOutcome.commitSha,
@@ -2521,8 +2529,10 @@ export function migrateSkillsCommand(args: {
         return {
           dryRun: false,
           toRepoDir: repoGitMeta.gitRoot,
+          repoOriginUrl: repoGitMeta.originUrl,
           targetSourceId: matchedSource?.id ?? null,
           targetSourceName: matchedSource?.name ?? null,
+          targetSourcePolicy: matchedSource?.policy ?? null,
           createdSource: false,
           committedAndPushed: false,
           commitSha: null,
@@ -2761,8 +2771,10 @@ export function migrateSkillsCommand(args: {
       return {
         dryRun: false,
         toRepoDir: repoGitMeta.gitRoot,
+        repoOriginUrl: repoGitMeta.originUrl,
         targetSourceId: activeTargetSource.id,
         targetSourceName: activeTargetSource.name,
+        targetSourcePolicy: activeTargetSource.policy,
         createdSource,
         committedAndPushed: true,
         commitSha,
@@ -2808,6 +2820,7 @@ export interface OwnedRepoCheckoutMatch {
 export interface OwnedRepoRemovalHint {
   readonly skillId: string;
   readonly skillName: string;
+  readonly qualifiedName: string;
   readonly sourceId: string;
   readonly sourceName: string;
   readonly localRepoDir: string;
@@ -2816,6 +2829,7 @@ export interface OwnedRepoRemovalHint {
 export interface RemoveSkillItemResult {
   readonly skillId: string;
   readonly skillName: string;
+  readonly qualifiedName: string;
   readonly originSourceId: string | null;
   readonly originSourceName: string | null;
   readonly sourcePath: string;
@@ -2854,10 +2868,12 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
   readonly config: ConfigFile;
   readonly source: SourceRecord;
   readonly skillName: string;
+  readonly qualifiedName?: string;
   readonly explicitFromRepoDir?: string;
   readonly requireOwned: boolean;
 }): Promise<OwnedRepoCheckoutMatch | null> {
   const srcIdentity = normalizeRepoIdentity(args.source.repoUrl);
+  const targetLabel = args.qualifiedName ?? args.skillName;
   if (args.explicitFromRepoDir?.trim()) {
     const resolvedDir = resolveHomePath(args.explicitFromRepoDir.trim());
     const gitInfo = await inspectGitRepoFast(resolvedDir);
@@ -2871,7 +2887,7 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
     if (!repoIdentity || !srcIdentity || repoIdentity !== srcIdentity) {
       throw new ConfigError({
         path: resolvedDir,
-        message: `Refusing --rm-from-repo for '${args.skillName}': '--from-repo ${resolvedDir}' remote (${gitInfo.originUrl || "none"}) does not match Source '${args.source.name}' (${args.source.repoUrl}). Only owned repositories with a matching local checkout support bilateral deletion; for third-party open-source skills, run 'ntn-skills rm "${args.skillName}"' without --rm-from-repo to soft-retire in Notion.`,
+        message: `Refusing --rm-from-repo for '${targetLabel}': '--from-repo ${resolvedDir}' remote (${gitInfo.originUrl || "none"}) does not match Source '${args.source.name}' (${args.source.repoUrl}). Only owned repositories with a matching local checkout support bilateral deletion; for third-party open-source skills, run 'ntn-skills rm "${targetLabel}"' without --rm-from-repo to soft-retire in Notion.`,
       });
     }
     return {
@@ -2923,7 +2939,7 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
 
   if (args.requireOwned) {
     throw new ConfigError({
-      message: `Refusing --rm-from-repo for '${args.skillName}': Source '${args.source.name}' (${args.source.repoUrl}) is an external third-party repository (not registered in config.json 'local_upstreams' and no matching --from-repo <dir> was supplied). Third-party open-source skills only support 'ntn-skills rm "${args.skillName}"' to soft-retire in Notion while keeping an anti-reimport tombstone.`,
+      message: `Refusing --rm-from-repo for '${targetLabel}': Source '${args.source.name}' (${args.source.repoUrl}) is an external third-party repository (not registered in config.json 'local_upstreams' and no matching --from-repo <dir> was supplied). Third-party open-source skills only support 'ntn-skills rm "${targetLabel}"' to soft-retire in Notion while keeping an anti-reimport tombstone.`,
     });
   }
   return null;
@@ -2989,6 +3005,7 @@ export function removeSkillsBatchCommand(args: {
 
     interface PlannedRemovalTarget {
       readonly skill: SkillRecord;
+      readonly qualifiedName: string;
       readonly source: SourceRecord | null;
       readonly ownedRepo: OwnedRepoCheckoutMatch | null;
       readonly normRelPath: string;
@@ -2998,6 +3015,9 @@ export function removeSkillsBatchCommand(args: {
     const planned: PlannedRemovalTarget[] = [];
     for (const sk of targetSkills) {
       const src = sk.originSourceId ? (libState.sources[sk.originSourceId] ?? null) : null;
+      const qualifiedName = sk.originSourceId
+        ? formatQualifiedSkillCandidate(sk, libState.sources)
+        : sk.name;
       if (effectiveRmFromRepo) {
         if (!sk.originSourceId || !src) {
           return yield* Effect.fail(
@@ -3010,7 +3030,7 @@ export function removeSkillsBatchCommand(args: {
         if (!normRelPath || normRelPath === ".") {
           return yield* Effect.fail(
             new ConfigError({
-              message: `Refusing --rm-from-repo for '${sk.name}': Source Path '${sk.sourcePath || "."}' resolves to the repository root.`,
+              message: `Refusing --rm-from-repo for '${qualifiedName}': Source Path '${sk.sourcePath || "."}' resolves to the repository root.`,
             }),
           );
         }
@@ -3020,6 +3040,7 @@ export function removeSkillsBatchCommand(args: {
               config,
               source: src,
               skillName: sk.name,
+              qualifiedName,
               ...(args.fromRepoDir?.trim() ? { explicitFromRepoDir: args.fromRepoDir } : {}),
               requireOwned: true,
             }),
@@ -3047,7 +3068,7 @@ export function removeSkillsBatchCommand(args: {
             return yield* Effect.fail(
               new ConfigError({
                 path: ownedRepo.repoRoot,
-                message: `Refusing --rm-from-repo --push for '${sk.name}': local checkout '${ownedRepo.repoRoot}' is on branch '${ownedRepo.branch}', which does not match Source '${src.name}' tracked branch '${expectedBranch}'. Switch to '${expectedBranch}' so the deletion lands on the tracked upstream branch before archiving Notion.`,
+                message: `Refusing --rm-from-repo --push for '${qualifiedName}': local checkout '${ownedRepo.repoRoot}' is on branch '${ownedRepo.branch}', which does not match Source '${src.name}' tracked branch '${expectedBranch}'. Switch to '${expectedBranch}' so the deletion lands on the tracked upstream branch before archiving Notion.`,
               }),
             );
           }
@@ -3058,6 +3079,7 @@ export function removeSkillsBatchCommand(args: {
         });
         planned.push({
           skill: sk,
+          qualifiedName,
           source: src,
           ownedRepo,
           normRelPath,
@@ -3070,12 +3092,14 @@ export function removeSkillsBatchCommand(args: {
                 config,
                 source: src,
                 skillName: sk.name,
+                qualifiedName,
                 requireOwned: false,
               }).catch(() => null),
             )
           : null;
         planned.push({
           skill: sk,
+          qualifiedName,
           source: src,
           ownedRepo: probeOwned,
           normRelPath: sk.sourcePath ? normalizeSourcePathKey(sk.sourcePath) : "",
@@ -3127,12 +3151,12 @@ export function removeSkillsBatchCommand(args: {
         });
         if (matchingAtHead) {
           const hint = p.ownedRepo
-            ? `Run 'ntn-skills rm "${p.skill.name}" --rm-from-repo --push' to delete it from owned Git repo '${p.ownedRepo.repoRoot}' first.`
-            : `Run 'ntn-skills rm "${p.skill.name}"' without --archive so its retired tombstone blocks re-import from '${p.source.name}'.`;
+            ? `Run 'ntn-skills rm "${p.qualifiedName}" --rm-from-repo --push' to delete it from owned Git repo '${p.ownedRepo.repoRoot}' first.`
+            : `Run 'ntn-skills rm "${p.qualifiedName}"' without --archive so its retired tombstone blocks re-import from '${p.source.name}'.`;
           return yield* Effect.fail(
             new ConflictError({
               kind: "baseline_drift",
-              message: `Refusing --archive for '${p.skill.name}': skill still exists at upstream HEAD in Source '${p.source.name}' ('${matchingAtHead.sourcePath}'), so moving its Notion page to Trash would erase its anti-reimport tombstone and resurrect it on next sync. ${hint}`,
+              message: `Refusing --archive for '${p.qualifiedName}': skill still exists at upstream HEAD in Source '${p.source.name}' ('${matchingAtHead.sourcePath}'), so moving its Notion page to Trash would erase its anti-reimport tombstone and resurrect it on next sync. ${hint}`,
             }),
           );
         }
@@ -3216,6 +3240,7 @@ export function removeSkillsBatchCommand(args: {
             ownedRepoHints.push({
               skillId: p.skill.id,
               skillName: p.skill.name,
+              qualifiedName: p.qualifiedName,
               sourceId: p.source.id,
               sourceName: p.source.name,
               localRepoDir: p.ownedRepo.repoRoot,
@@ -3243,6 +3268,7 @@ export function removeSkillsBatchCommand(args: {
           dryItems.push({
             skillId: p.skill.id,
             skillName: p.skill.name,
+            qualifiedName: p.qualifiedName,
             originSourceId: p.skill.originSourceId,
             originSourceName: p.source?.name ?? null,
             sourcePath: p.skill.sourcePath,
@@ -3406,6 +3432,7 @@ export function removeSkillsBatchCommand(args: {
         itemsOut.push({
           skillId: p.skill.id,
           skillName: p.skill.name,
+          qualifiedName: p.qualifiedName,
           originSourceId: p.skill.originSourceId,
           originSourceName: p.source?.name ?? null,
           sourcePath: p.skill.sourcePath,

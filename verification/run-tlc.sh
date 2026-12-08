@@ -60,6 +60,8 @@ CHECKS=(
   "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_ForeignClobber.cfg|InvForeignEntryUntouchedBySync"
   "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_DoubleTrash.cfg|InvNoBundledTransitionCrash"
   "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_CopyUninstall.cfg|InvBundledCopyCleanUninstall"
+  "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_UnsealedCopy.cfg|InvDefaultCopySealedAgainstSilentWrite"
+  "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_DirtyCopyClobber.cfg|InvDirtyManagedCopyNeverSilentlyLost"
 )
 
 CPU_CORES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"

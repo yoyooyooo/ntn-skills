@@ -9,6 +9,7 @@ import {
   type NotionApiError,
   StoreError,
   type UpstreamError,
+  classifyErrorExitCode,
 } from "../domain/errors.ts";
 import type {
   FileRecord,
@@ -29,6 +30,7 @@ import {
   normalizeUuid,
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
+  resolveEntrySourceInfo,
   resolveExportSelection,
   sha256Hex,
   splitScopedSkillTarget,
@@ -38,7 +40,7 @@ import {
   prepareSkillMarkdownForNotionBody,
 } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
-import { StorePort, resolveHomePath } from "../store/store.ts";
+import { StorePort, resolveHomePath, unsealDirectoryTreeWritable } from "../store/store.ts";
 import {
   type ResolvedExportTarget,
   loadResolvedLibrary,
@@ -48,19 +50,25 @@ import {
 } from "../sync/sync-engine.ts";
 import { UpstreamPort } from "../upstream/upstream.ts";
 import {
+  type AdoptTargetSafetyContext,
   type LocalWorkDiffItem,
   type PushReport,
   type PushSingleWorkdirInternalResult,
+  assertSafeAdoptTargetEffect,
   encodeSupportingFileEffect,
   formatQualifiedSkillCandidate,
+  inspectAdoptTargetSafety,
+  isDirectChildOfWorkRoot,
   isSkillAndSourceEnabled,
   loadTableMetadataLibrary,
   makeRevisionStamp,
   pushSingleWorkdirInternal,
   readWorkMeta,
+  resolveWorkdirTarget,
   trashPathEffect,
   withRetryableReadback,
 } from "./edit-engine.ts";
+import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
 import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
@@ -160,6 +168,8 @@ export interface NewSkillBatchFailedItem {
   readonly conflictSkillId?: string;
   readonly code: string;
   readonly error: string;
+  readonly exitCode?: 1 | 2 | 3 | 75;
+  readonly retryable?: boolean;
 }
 
 export interface CreateNewSkillsBatchReport {
@@ -168,6 +178,8 @@ export interface CreateNewSkillsBatchReport {
   readonly skipped: ReadonlyArray<NewSkillBatchSkippedItem>;
   readonly failed: ReadonlyArray<NewSkillBatchFailedItem>;
   readonly synced: boolean;
+  readonly recommendedExitCode: 0 | 2 | 75;
+  readonly warnings: ReadonlyArray<string>;
 }
 
 export interface CreateNewSkillsBatchOptions {
@@ -245,6 +257,18 @@ export function createNewSkillsBatchCommand(
       args.libraryId,
     );
     const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const adoptSafetyCtx: AdoptTargetSafetyContext = {
+      storePaths: store.paths,
+      configuredExportDirs: [
+        ...config.exports.map((e) => e.dir),
+        ...resolvedExports.targets.map((r) => r.target.dir),
+      ],
+    };
+    if (args.adopt === true && explicitDirs.length > 0) {
+      for (const rawDir of explicitDirs) {
+        yield* assertSafeAdoptTargetEffect(resolveHomePath(rawDir), adoptSafetyCtx);
+      }
+    }
 
     // Precompute real paths for store root and configured export roots
     const realStoreRoot = yield* Effect.promise(() =>
@@ -468,6 +492,9 @@ export function createNewSkillsBatchCommand(
 
     for (const absDir of candidateDirs) {
       const fallbackName = nodePath.basename(absDir);
+      if (args.adopt === true) {
+        yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
+      }
 
       // 1. Scan directory (including fail-closed sensitive file & symlink escape check)
       const scanRes = yield* Effect.tryPromise({
@@ -480,6 +507,7 @@ export function createNewSkillsBatchCommand(
       }).pipe(Effect.result);
 
       if (scanRes._tag === "Failure") {
+        const codeExit = classifyErrorExitCode(scanRes.failure);
         failed.push({
           dir: absDir,
           name: fallbackName,
@@ -488,6 +516,8 @@ export function createNewSkillsBatchCommand(
           conflict: false,
           code: scanRes.failure._tag,
           error: scanRes.failure.message,
+          exitCode: codeExit,
+          retryable: codeExit === 75,
         });
         continue;
       }
@@ -516,6 +546,8 @@ export function createNewSkillsBatchCommand(
           conflict: false,
           code: "sensitive_files",
           error: formatBlockedFilesMessage(absDir, scan.blockedFiles),
+          exitCode: 2,
+          retryable: false,
         });
         continue;
       }
@@ -532,6 +564,8 @@ export function createNewSkillsBatchCommand(
           conflict: false,
           code: "missing_skill_md",
           error: `Missing SKILL.md in ${absDir}.`,
+          exitCode: 2,
+          retryable: false,
         });
         continue;
       }
@@ -548,6 +582,8 @@ export function createNewSkillsBatchCommand(
           conflict: false,
           code: "invalid_skill_name",
           error: `Skill name for ${absDir} must form a lowercase hyphenated English slug (a-z, 0-9, -).`,
+          exitCode: 2,
+          retryable: false,
         });
         continue;
       }
@@ -568,7 +604,9 @@ export function createNewSkillsBatchCommand(
           conflict: true,
           conflictSkillId: dup.id,
           code: "duplicate_name",
-          error: `Skill '${skillName}' already exists (${dup.id}). Use 'ntn-skills push "${absDir}" --overwrite' (or 'ntn-skills edit "${dup.name}"') instead.`,
+          error: `Skill '${skillName}' already exists (${dup.id}). Use 'ntn-skills push "${absDir}" --to "${dup.name}" --overwrite --adopt' (or 'ntn-skills edit "${dup.name}"') instead.`,
+          exitCode: 2,
+          retryable: false,
         });
         continue;
       }
@@ -607,13 +645,18 @@ export function createNewSkillsBatchCommand(
           conflict: false,
           code: "invalid_supporting_file",
           error: encodeErr,
+          exitCode: 2,
+          retryable: false,
         });
         continue;
       }
 
       const matchingExportRoots = yield* Effect.promise(() => findMatchingExportRoots(absDir));
       const isInExportRoot = matchingExportRoots.length > 0;
-      const willAdopt = args.adopt === undefined ? isInExportRoot : args.adopt;
+      const adoptSafety = yield* Effect.promise(() =>
+        inspectAdoptTargetSafety(absDir, adoptSafetyCtx),
+      );
+      const willAdopt = args.adopt === undefined ? isInExportRoot && adoptSafety.safe : args.adopt;
       const willExportAtSourcePath =
         willAdopt &&
         isInExportRoot &&
@@ -689,6 +732,7 @@ export function createNewSkillsBatchCommand(
 
       if (uploadRes._tag === "Failure") {
         const err = uploadRes.failure;
+        const itemExit = classifyErrorExitCode(err);
         failed.push({
           dir: absDir,
           name: skillName,
@@ -700,6 +744,8 @@ export function createNewSkillsBatchCommand(
           conflict: err._tag === "ConflictError" && err.kind === "duplicate_name",
           code: err._tag,
           error: err.message,
+          exitCode: itemExit,
+          retryable: itemExit === 75,
         });
         continue;
       }
@@ -712,6 +758,7 @@ export function createNewSkillsBatchCommand(
       // 5. Adopt BEFORE final coalesced syncCommand so sync can cleanly recreate managed symlinks/copies in-place
       let adoptedSourceDir = false;
       if (willAdopt) {
+        yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
         const trashRes = yield* trashPathEffect(absDir).pipe(Effect.result);
         if (trashRes._tag === "Success") {
           adoptedSourceDir = true;
@@ -739,13 +786,15 @@ export function createNewSkillsBatchCommand(
 
     // 6. Run ONE coalesced syncCommand if at least one skill was created
     let synced = false;
+    const syncWarnings: string[] = [];
     if (!isDryRun && created.length > 0) {
-      yield* syncCommand({
+      const syncRep = yield* syncCommand({
         libraryId,
         dedupeWindowMs: 0,
         readYourWrites: { skillIds: createdSkillIds, fileIds: createdFileIds },
       });
       synced = true;
+      syncWarnings.push(...syncRep.warnings);
 
       for (const item of created) {
         if (item.adoptedSourceDir && item.adoptedFromExportRoot) {
@@ -754,12 +803,21 @@ export function createNewSkillsBatchCommand(
       }
     }
 
+    const recommendedExitCode: 0 | 2 | 75 =
+      failed.length === 0
+        ? 0
+        : failed.every((f) => f.exitCode === 75 || f.retryable === true)
+          ? 75
+          : 2;
+
     return {
       dryRun: isDryRun,
       created,
       skipped,
       failed,
       synced,
+      recommendedExitCode,
+      warnings: syncWarnings,
     };
   });
 }
@@ -776,6 +834,8 @@ export interface PushBatchFailedItem {
   readonly code: string;
   readonly error: string;
   readonly details?: ReadonlyArray<string>;
+  readonly exitCode?: 1 | 2 | 3 | 75;
+  readonly retryable?: boolean;
 }
 
 export interface PushWorkdirsBatchReport {
@@ -784,6 +844,8 @@ export interface PushWorkdirsBatchReport {
   readonly skipped: ReadonlyArray<PushBatchSkippedItem>;
   readonly failed: ReadonlyArray<PushBatchFailedItem>;
   readonly synced: boolean;
+  readonly recommendedExitCode: 0 | 2 | 75;
+  readonly warnings: ReadonlyArray<string>;
 }
 
 export interface PushWorkdirsBatchOptions {
@@ -832,24 +894,34 @@ export function pushWorkdirsBatchCommand(
 
     const skipped: PushBatchSkippedItem[] = [];
     const candidates: Array<{ readonly dir: string; readonly hintSkillName: string | null }> = [];
+    const failed: PushBatchFailedItem[] = [];
     const seenAbsDirs = new Set<string>();
 
-    const inspectWorkdirMetaSkillName = async (dirPath: string): Promise<string | null> => {
-      try {
-        const raw = JSON.parse(
-          await fsp.readFile(nodePath.join(dirPath, ".ntn-skill.json"), "utf8"),
-        );
-        return raw?.skillName ? String(raw.skillName) : null;
-      } catch {
-        return null;
-      }
-    };
-
     for (const rawDir of explicitDirs) {
-      const absDir = resolveHomePath(rawDir);
+      const resolvedRes = yield* resolveWorkdirTarget({
+        target: rawDir,
+        mode: "push",
+        libraryId: resolvedLibId,
+      }).pipe(Effect.result);
+      if (resolvedRes._tag === "Failure") {
+        const err = resolvedRes.failure;
+        const itemExit = classifyErrorExitCode(err);
+        const details = err._tag === "ConflictError" && err.details ? err.details : undefined;
+        failed.push({
+          workdir: rawDir,
+          skillName: null,
+          code: err._tag === "ConflictError" ? err.kind : err._tag,
+          error: err.message,
+          ...(details ? { details } : {}),
+          exitCode: itemExit,
+          retryable: itemExit === 75,
+        });
+        continue;
+      }
+      const absDir = resolvedRes.success.workdir;
+      const hintSkillName = resolvedRes.success.meta.skillName;
       if (seenAbsDirs.has(absDir)) continue;
       seenAbsDirs.add(absDir);
-      const hintSkillName = yield* Effect.promise(() => inspectWorkdirMetaSkillName(absDir));
       if (matchesExclude(excludeSet, [nodePath.basename(absDir), hintSkillName ?? undefined])) {
         skipped.push({ workdir: absDir, skillName: hintSkillName, reason: "excluded" });
         continue;
@@ -890,7 +962,6 @@ export function pushWorkdirsBatchCommand(
       readonly internal: PushSingleWorkdirInternalResult;
       report: PushReport;
     }> = [];
-    const failed: PushBatchFailedItem[] = [];
 
     for (const cand of candidates) {
       const res = yield* pushSingleWorkdirInternal({
@@ -898,10 +969,12 @@ export function pushWorkdirsBatchCommand(
         ...(isDryRun ? { dryRun: true } : {}),
         ...(args.force ? { force: true } : {}),
         deferSyncAndTrash: true,
+        libraryId: resolvedLibId,
       }).pipe(Effect.result);
 
       if (res._tag === "Failure") {
         const err = res.failure;
+        const itemExit = classifyErrorExitCode(err);
         const details = err._tag === "ConflictError" && err.details ? err.details : undefined;
         failed.push({
           workdir: cand.dir,
@@ -909,6 +982,8 @@ export function pushWorkdirsBatchCommand(
           code: err._tag === "ConflictError" ? err.kind : err._tag,
           error: err.message,
           ...(details ? { details } : {}),
+          exitCode: itemExit,
+          retryable: itemExit === 75,
         });
         continue;
       }
@@ -920,6 +995,7 @@ export function pushWorkdirsBatchCommand(
     }
 
     let synced = false;
+    const syncWarnings: string[] = [];
     if (!isDryRun && pushedResults.length > 0) {
       // Group remote writes by libraryId and coalesce into 1 syncCommand per library
       const rywByLib = new Map<
@@ -940,7 +1016,7 @@ export function pushWorkdirsBatchCommand(
       }
 
       for (const [libId, bucket] of rywByLib) {
-        yield* syncCommand({
+        const syncRep = yield* syncCommand({
           libraryId: libId,
           dedupeWindowMs: 0,
           readYourWrites: {
@@ -950,16 +1026,31 @@ export function pushWorkdirsBatchCommand(
           },
         });
         synced = true;
+        syncWarnings.push(...syncRep.warnings);
       }
 
       // Trash successfully pushed / clean workdirs AFTER coalesced sync succeeds
       for (const item of pushedResults) {
         if (item.internal.shouldTrash) {
-          yield* trashPathEffect(item.report.workdir);
-          item.report = { ...item.report, workdirCleaned: true };
+          const inWorkRoot = yield* Effect.promise(() =>
+            isDirectChildOfWorkRoot(item.report.workdir, store.paths.workRoot),
+          );
+          if (inWorkRoot) {
+            yield* trashPathEffect(item.report.workdir);
+            item.report = { ...item.report, workdirCleaned: true };
+          } else {
+            item.report = { ...item.report, workdirCleaned: false };
+          }
         }
       }
     }
+
+    const recommendedExitCode: 0 | 2 | 75 =
+      failed.length === 0
+        ? 0
+        : failed.every((f) => f.exitCode === 75 || f.retryable === true)
+          ? 75
+          : 2;
 
     return {
       dryRun: isDryRun,
@@ -967,6 +1058,8 @@ export function pushWorkdirsBatchCommand(
       skipped,
       failed,
       synced,
+      recommendedExitCode,
+      warnings: syncWarnings,
     };
   });
 }
@@ -977,6 +1070,7 @@ export interface PushOverwriteReport {
   readonly targetSkillName: string;
   readonly overwrite: true;
   readonly dryRun: boolean;
+  readonly noChanges?: boolean;
   readonly descriptionChanged: { readonly from: string; readonly to: string } | null;
   readonly descriptionSkippedLocked?: boolean;
   readonly willSetCustomMain: boolean;
@@ -985,7 +1079,17 @@ export interface PushOverwriteReport {
   readonly items: ReadonlyArray<LocalWorkDiffItem>;
   readonly newRevision: string | null;
   readonly workdirCleaned: false;
-  readonly sourceDirPreserved: true;
+  readonly sourceDirPreserved: boolean;
+  readonly adoptedSourceDir: boolean;
+  readonly adoptedFromExportRoot: boolean;
+  readonly exportedAtSourcePath: boolean;
+  readonly willAdopt: boolean;
+  readonly customMainActive?: boolean;
+  readonly originSourceId?: string | null;
+  readonly originSourceName?: string | null;
+  readonly qualifiedName?: string;
+  readonly ownedRepoDir?: string | null;
+  readonly warnings: ReadonlyArray<string>;
   readonly blocked: boolean;
   readonly blockedFiles: ReadonlyArray<BlockedSkillFile>;
 }
@@ -993,6 +1097,7 @@ export interface PushOverwriteReport {
 export interface PushOverwriteDirectoryOptions {
   readonly dir: string;
   readonly toSkillName?: string;
+  readonly adopt?: boolean;
   readonly dryRun?: boolean;
   readonly forceDescription?: boolean;
   readonly libraryId?: string;
@@ -1097,7 +1202,39 @@ export function pushOverwriteDirectoryCommand(
     }
 
     // Resolve target active skill in Notion (read-only metadata query, zero disk writes)
-    const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
+    const { config, libraryId, binding, libState } = yield* loadTableMetadataLibrary(
+      args.libraryId,
+    );
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const adoptSafetyCtx: AdoptTargetSafetyContext = {
+      storePaths: store.paths,
+      configuredExportDirs: [
+        ...config.exports.map((e) => e.dir),
+        ...resolvedExports.targets.map((r) => r.target.dir),
+      ],
+    };
+    if (args.adopt === true) {
+      yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
+    }
+    const adoptSafety = yield* Effect.promise(() =>
+      inspectAdoptTargetSafety(absDir, adoptSafetyCtx),
+    );
+    const isInExportRoot = yield* Effect.tryPromise(async () => {
+      const lst = await fsp.lstat(absDir).catch(() => null);
+      if (!lst || lst.isSymbolicLink()) return false;
+      const parentAbs = nodePath.dirname(absDir);
+      const realParent = await fsp.realpath(parentAbs).catch(() => parentAbs);
+      for (const { target: exp } of resolvedExports.targets) {
+        const expRoot = resolveHomePath(exp.dir);
+        const realExpRoot = await fsp.realpath(expRoot).catch(() => expRoot);
+        if (parentAbs === expRoot || realParent === realExpRoot) {
+          return true;
+        }
+      }
+      return false;
+    }).pipe(Effect.catch(() => Effect.succeed(false)));
+    const shouldAdopt = args.adopt === undefined ? isInExportRoot && adoptSafety.safe : args.adopt;
+
     const {
       scopedSource,
       skillName: parsedTargetName,
@@ -1138,6 +1275,8 @@ export function pushOverwriteDirectoryCommand(
         new ConflictError({
           kind: "duplicate_name",
           message: `Multiple active skills match '${targetQuery}' (${labels.join(", ")}); specify --to '<source>/<skill>'.`,
+          details: labels,
+          hints: labels.map((c) => `ntn-skills push "${absDir}" --to "${c}" --overwrite`),
         }),
       );
     }
@@ -1152,6 +1291,8 @@ export function pushOverwriteDirectoryCommand(
           new ConflictError({
             kind: "duplicate_name",
             message: `Multiple active skills match slug '${querySlug}' (${labels.join(", ")}); specify --to '<source>/<skill>'.`,
+            details: labels,
+            hints: labels.map((c) => `ntn-skills push "${absDir}" --to "${c}" --overwrite`),
           }),
         );
       }
@@ -1187,6 +1328,11 @@ export function pushOverwriteDirectoryCommand(
         newRevision: null,
         workdirCleaned: false,
         sourceDirPreserved: true,
+        adoptedSourceDir: false,
+        adoptedFromExportRoot: false,
+        exportedAtSourcePath: false,
+        willAdopt: shouldAdopt,
+        warnings: [],
         blocked: true,
         blockedFiles: scan.blockedFiles,
       };
@@ -1212,6 +1358,22 @@ export function pushOverwriteDirectoryCommand(
       const src = liveSkill.originSourceId
         ? (libState.sources[liveSkill.originSourceId] ?? null)
         : null;
+      const qualifiedName = src
+        ? formatQualifiedSkillCandidate(liveSkill, libState.sources)
+        : liveSkill.name;
+      let ownedRepoDir: string | null = null;
+      if (src) {
+        const ownedMatch = yield* Effect.promise(() =>
+          resolveOwnedRepoCheckoutForSource({
+            config,
+            source: src,
+            skillName: liveSkill.name,
+            qualifiedName,
+            requireOwned: false,
+          }).catch(() => null),
+        );
+        ownedRepoDir = ownedMatch?.repoRoot ?? null;
+      }
 
       // Synthesize live effective remote file tree (upstream + Files overlays + Custom Main)
       const remoteEffectiveFiles = new Map<string, WorkBaselineFile>();
@@ -1361,6 +1523,7 @@ export function pushOverwriteDirectoryCommand(
           targetSkillName: liveSkill.name,
           overwrite: true as const,
           dryRun: true,
+          noChanges: items.length === 0 && !descriptionChanged,
           descriptionChanged,
           ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
           willSetCustomMain,
@@ -1369,19 +1532,54 @@ export function pushOverwriteDirectoryCommand(
           items,
           newRevision: null,
           workdirCleaned: false as const,
-          sourceDirPreserved: true as const,
+          sourceDirPreserved: true,
+          adoptedSourceDir: false,
+          adoptedFromExportRoot: false,
+          exportedAtSourcePath: false,
+          willAdopt: shouldAdopt,
+          customMainActive: Boolean(
+            liveSkill.originSourceId && (updatedMain || liveSkill.customMain),
+          ),
+          originSourceId: liveSkill.originSourceId,
+          originSourceName: src?.name ?? null,
+          qualifiedName,
+          ownedRepoDir,
+          warnings: [],
           blocked: false,
           blockedFiles: [],
         };
       }
 
       if (items.length === 0 && !descriptionChanged) {
+        let adoptedSourceDir = false;
+        let exportedAtSourcePath = false;
+        let syncWarnings: ReadonlyArray<string> = [];
+        if (shouldAdopt) {
+          const verifiedSafety = yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
+          if (!verifiedSafety.isSymlink) {
+            yield* Effect.promise(() =>
+              unsealDirectoryTreeWritable(verifiedSafety.resolvedPath).catch(() => undefined),
+            );
+          }
+          yield* trashPathEffect(absDir);
+          adoptedSourceDir = true;
+          const syncRep = yield* syncCommand({
+            libraryId,
+            dedupeWindowMs: 0,
+            readYourWrites: { skillIds: [liveSkill.id] },
+          });
+          syncWarnings = syncRep.warnings;
+          if (isInExportRoot) {
+            exportedAtSourcePath = yield* Effect.promise(() => isManagedExportAtPath(absDir));
+          }
+        }
         return {
           dir: absDir,
           targetSkillId: liveSkill.id,
           targetSkillName: liveSkill.name,
           overwrite: true as const,
           dryRun: false,
+          noChanges: true,
           descriptionChanged: null,
           ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
           willSetCustomMain: false,
@@ -1390,7 +1588,17 @@ export function pushOverwriteDirectoryCommand(
           items: [],
           newRevision: null,
           workdirCleaned: false as const,
-          sourceDirPreserved: true as const,
+          sourceDirPreserved: !adoptedSourceDir,
+          adoptedSourceDir,
+          adoptedFromExportRoot: adoptedSourceDir && isInExportRoot,
+          exportedAtSourcePath,
+          willAdopt: shouldAdopt,
+          customMainActive: Boolean(liveSkill.originSourceId && liveSkill.customMain),
+          originSourceId: liveSkill.originSourceId,
+          originSourceName: src?.name ?? null,
+          qualifiedName,
+          ownedRepoDir,
+          warnings: syncWarnings,
           blocked: false,
           blockedFiles: [],
         };
@@ -1543,12 +1751,27 @@ export function pushOverwriteDirectoryCommand(
         revision: newRevision,
       });
 
-      // 4. Refresh local catalog / store / exports (NEVER trash or modify source dir!)
-      yield* syncCommand({
+      // 4. Optional adopt (after Notion writes succeed!) + refresh local catalog / store / exports
+      let adoptedSourceDir = false;
+      if (shouldAdopt) {
+        const verifiedSafety = yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
+        if (!verifiedSafety.isSymlink) {
+          yield* Effect.promise(() =>
+            unsealDirectoryTreeWritable(verifiedSafety.resolvedPath).catch(() => undefined),
+          );
+        }
+        yield* trashPathEffect(absDir);
+        adoptedSourceDir = true;
+      }
+      const syncRep = yield* syncCommand({
         libraryId,
         dedupeWindowMs: 0,
         readYourWrites: { skillIds: [liveSkill.id], fileIds: touchedFileIds, archivedFileIds },
       });
+      const exportedAtSourcePath =
+        adoptedSourceDir && isInExportRoot
+          ? yield* Effect.promise(() => isManagedExportAtPath(absDir))
+          : false;
 
       return {
         dir: absDir,
@@ -1556,6 +1779,7 @@ export function pushOverwriteDirectoryCommand(
         targetSkillName: liveSkill.name,
         overwrite: true as const,
         dryRun: false,
+        noChanges: false,
         descriptionChanged,
         ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
         willSetCustomMain,
@@ -1564,7 +1788,19 @@ export function pushOverwriteDirectoryCommand(
         items,
         newRevision,
         workdirCleaned: false as const,
-        sourceDirPreserved: true as const,
+        sourceDirPreserved: !adoptedSourceDir,
+        adoptedSourceDir,
+        adoptedFromExportRoot: adoptedSourceDir && isInExportRoot,
+        exportedAtSourcePath,
+        willAdopt: shouldAdopt,
+        customMainActive: Boolean(
+          liveSkill.originSourceId && (updatedMain || liveSkill.customMain),
+        ),
+        originSourceId: liveSkill.originSourceId,
+        originSourceName: src?.name ?? null,
+        qualifiedName,
+        ownedRepoDir,
+        warnings: syncRep.warnings,
         blocked: false,
         blockedFiles: [],
       };

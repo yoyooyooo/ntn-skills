@@ -14,9 +14,12 @@ EXPECTED_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p
 ($NTN_BIN --version </dev/null | awk '{print $NF}' | sed 's/^v//' > "$PROBE_DIR/ver.txt") &
 P_VER=$!
 
+PRIMARY_PROTECTED_ID="${NTN_SKILLS_PROTECTED_LIBRARY_IDS:-00000000-0000-4000-8000-000000000001}"
+PRIMARY_PROTECTED_ID="${PRIMARY_PROTECTED_ID%%,*}"
+
 (
   set +e
-  $NTN_BIN init --root 40c5636c-236e-80e1-b440-c6d4b8310b72 </dev/null > "$PROBE_DIR/guard.out" 2>&1
+  $NTN_BIN init --root "$PRIMARY_PROTECTED_ID" </dev/null > "$PROBE_DIR/guard.out" 2>&1
   printf '%s' "$?" > "$PROBE_DIR/guard.rc"
 ) &
 P_GUARD=$!

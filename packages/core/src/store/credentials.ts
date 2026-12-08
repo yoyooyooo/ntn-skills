@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
-import { resolveHomePath, resolveStorePaths } from "./store.ts";
+import { assertTestModeSafeTargetPath, resolveHomePath, resolveStorePaths } from "./store.ts";
 
 export interface StoredCredentials {
   readonly notionToken?: string;
@@ -71,7 +71,12 @@ export async function readStoredCredentials(configPath?: string): Promise<Stored
   try {
     const st = await fsp.stat(credPath);
     if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
-      await fsp.chmod(credPath, 0o600).catch(() => undefined);
+      try {
+        assertTestModeSafeTargetPath(credPath, "chmod-credentials");
+        await fsp.chmod(credPath, 0o600);
+      } catch {
+        // ignore chmod failure on read path
+      }
     }
     const text = await fsp.readFile(credPath, "utf8");
     return parseCredentialsEnvText(text);
@@ -113,6 +118,7 @@ export async function writeStoredCredentials(args: {
   readonly mergeExisting?: boolean;
 }): Promise<string> {
   const credPath = resolveCredentialsEnvPath(args.configPath);
+  assertTestModeSafeTargetPath(credPath, "write-credentials");
   const existing = args.mergeExisting === false ? {} : await readStoredCredentials(args.configPath);
   const notionToken = args.notionToken?.trim() || existing.notionToken;
   const githubToken = args.githubToken?.trim() || existing.githubToken;

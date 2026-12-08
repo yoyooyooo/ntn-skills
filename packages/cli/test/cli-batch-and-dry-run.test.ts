@@ -3,12 +3,18 @@ import { spawnSync } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { TEST_LIBRARY_ID, removeInternalCachePath } from "@ntn-skills/core";
+import {
+  TEST_LIBRARY_ID,
+  addSourceCommand,
+  initLibraryCommand,
+  removeInternalCachePath,
+  syncCommand,
+} from "@ntn-skills/core";
 import { Effect } from "effect";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
 import { cleanupSandboxTrashBucket, withProcessEnvLock } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
-import { runCli } from "../src/main.ts";
+import { normalizeCliArgvForJson, runCli } from "../src/main.ts";
 
 let cliConsoleMutex: Promise<unknown> = Promise.resolve();
 
@@ -258,7 +264,7 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         expect(rInfoOk.stdout).not.toContain("Kind:");
 
         const rInfoMiss = await invokeCli(["info", "no-such-skill"], layer);
-        expect(rInfoMiss.status).toBe(1);
+        expect(rInfoMiss.status).toBe(2);
 
         // info --no-materialize keeps manual skill unmaterialized; plain `info` auto-materializes by default!
         const rInfoNoMat = await invokeCli(["info", "native-two", "--no-materialize"], layer);
@@ -441,7 +447,7 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           ).status,
         ).toBe(0);
         fakeUpstream.setRepo(
-          "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git",
+          "https://git.example.com/acme/team-docs.git",
           "master",
           "4444444444444444444444444444444444444444",
           [
@@ -458,7 +464,7 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           [
             "source",
             "add",
-            "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git",
+            "https://git.example.com/acme/team-docs.git",
             "--name",
             "team-docs",
             "--ref",
@@ -721,5 +727,718 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         await cleanupSandboxTrashBucket(tmp);
       }
     });
+  });
+
+  test("3. Batch 2 lifecycle UX: export collision triage, push --overwrite --adopt, multi-source duplicate guard, --json structured errors, skill-name workdirs, stderr hints & offline status/doctor", async () => {
+    await withProcessEnvLock(async () => {
+      const tmp = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-cli-batch2-"));
+      const prevHome = process.env.NTN_SKILLS_HOME;
+      const prevCfg = process.env.NTN_SKILLS_CONFIG;
+      const prevTok = process.env.NOTION_TOKEN;
+      const homeDir = nodePath.join(tmp, "home");
+      const configPath = nodePath.join(tmp, "config.json");
+      const expDir = nodePath.join(tmp, "agents-skills");
+      const copyExpDir = nodePath.join(tmp, "box-workflows");
+      process.env.NTN_SKILLS_HOME = homeDir;
+      process.env.NTN_SKILLS_CONFIG = configPath;
+      process.env.NOTION_TOKEN = "ntn_cli_batch2_token";
+
+      try {
+        const twin = new WireNotionTransportTwin();
+        twin.seedRootPage(TEST_LIBRARY_ID);
+        const fakeUpstream = new FakeUpstreamBackend();
+        const enc = (s: string) => new TextEncoder().encode(s);
+        fakeUpstream.setRepo(
+          "https://github.com/acme/source-alpha",
+          "main",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          [
+            {
+              path: "skills/shared-linter/SKILL.md",
+              bytes: enc(
+                '---\nname: "shared-linter"\ndescription: "Alpha linter"\n---\n# Alpha Linter\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/third-party-helper/SKILL.md",
+              bytes: enc(
+                '---\nname: "third-party-helper"\ndescription: "Helper"\n---\n# Helper v1\n',
+              ),
+              executable: false,
+            },
+          ],
+        );
+        fakeUpstream.setRepo(
+          "https://github.com/acme/source-beta",
+          "main",
+          "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+          [
+            {
+              path: "skills/shared-linter/SKILL.md",
+              bytes: enc(
+                '---\nname: "shared-linter"\ndescription: "Beta linter"\n---\n# Beta Linter\n',
+              ),
+              executable: false,
+            },
+          ],
+        );
+        const layer = twin.makeCoreWireLayer({ homeDir, configPath, fakeUpstream });
+
+        expect(
+          (
+            await invokeCli(
+              [
+                "init",
+                "--root",
+                TEST_LIBRARY_ID,
+                "--export",
+                `${expDir},${copyExpDir}:copy`,
+                "--profile",
+                "default",
+                "--no-seed-self",
+              ],
+              layer,
+            )
+          ).status,
+        ).toBe(0);
+
+        // 2.3: --json structured error on missing skill in `info` -> exit 2 + JSON on stdout
+        const missJson = await invokeCli(["info", "ghost-skill", "--json"], layer);
+        expect(missJson.status).toBe(2);
+        const parsedMiss = JSON.parse(missJson.stdout);
+        expect(parsedMiss.ok).toBe(false);
+        expect(parsedMiss.error.tag).toBe("NotFoundError");
+        expect(parsedMiss.error.exitCode).toBe(2);
+        expect(Array.isArray(parsedMiss.error.hints)).toBe(true);
+
+        // Seed native skill `ops-runner` (always) + inactive-profile skill `vault-only` (profile=ops-team)
+        const opsSrc = nodePath.join(tmp, "src-ops-runner");
+        const vaultSrc = nodePath.join(tmp, "src-vault-only");
+        await fsp.mkdir(opsSrc, { recursive: true });
+        await fsp.mkdir(vaultSrc, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(opsSrc, "SKILL.md"),
+          '---\nname: "ops-runner"\ndescription: "Ops runner v1"\n---\n# Ops Runner v1\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(vaultSrc, "SKILL.md"),
+          '---\nname: "vault-only"\ndescription: "Ops team only"\n---\n# Vault Only\n',
+          "utf8",
+        );
+        const newSingleJson = await invokeCli(
+          ["new", opsSrc, "--always", "--no-adopt", "--json"],
+          layer,
+        );
+        expect(newSingleJson.status).toBe(0);
+        const parsedNewSingle = JSON.parse(newSingleJson.stdout);
+        expect(parsedNewSingle.ok).toBe(true);
+        expect(parsedNewSingle.name).toBe("ops-runner");
+        expect(parsedNewSingle.created).toHaveLength(1);
+
+        expect(
+          (
+            await invokeCli(
+              ["new", vaultSrc, "--discoverable", "--profiles", "ops-team", "--no-adopt"],
+              layer,
+            )
+          ).status,
+        ).toBe(0);
+
+        // 2.5: `find` 0 matches in active profile -> offline cross-profile hint on stderr, valid JSON [] on stdout
+        const findCrossJson = await invokeCli(["find", "vault-only", "--json"], layer);
+        expect(findCrossJson.status).toBe(0);
+        expect(JSON.parse(findCrossJson.stdout)).toEqual([]);
+        expect(findCrossJson.stderr).toContain("--profile ops-team");
+        expect(findCrossJson.stderr).toContain("--all-profiles");
+
+        // 2.1: Export-root 3-way split (colliding plain dir, brand-new dir, broken managed link) + push --overwrite --adopt self-heal
+        await fsp.unlink(nodePath.join(expDir, "ops-runner"));
+        await fsp.mkdir(nodePath.join(expDir, "ops-runner"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(expDir, "ops-runner", "SKILL.md"),
+          '---\nname: "ops-runner"\ndescription: "Ops runner rescued"\n---\n# Ops Runner Rescued\n',
+          "utf8",
+        );
+        await fsp.mkdir(nodePath.join(expDir, "brand-new-local"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(expDir, "brand-new-local", "SKILL.md"),
+          '---\nname: "brand-new-local"\ndescription: "New"\n---\n# New\n',
+          "utf8",
+        );
+        await fsp.symlink(
+          nodePath.join(tmp, "external-missing-target"),
+          nodePath.join(expDir, "external-dead"),
+        );
+
+        const syncPending = await invokeCli(["sync", "--full", "--json"], layer);
+        expect(syncPending.status).toBe(0);
+        const parsedSync = JSON.parse(syncPending.stdout);
+        expect(parsedSync.localPending.unmanagedNewSkills.map((u: any) => u.name)).toEqual([
+          "brand-new-local",
+        ]);
+        expect(parsedSync.localPending.unmanagedLocalSkills.map((u: any) => u.name)).toEqual([
+          "brand-new-local",
+        ]);
+        expect(
+          parsedSync.localPending.danglingLinks.some((d: any) => d.name === "external-dead"),
+        ).toBe(true);
+        expect(
+          parsedSync.localPending.collidingExportDirs.some(
+            (c: any) => c.name === "ops-runner" && c.rescueCommand.includes("--overwrite --adopt"),
+          ),
+        ).toBe(true);
+        expect(
+          parsedSync.warnings.some((w: string) => w.includes("migrate via 'ntn-skills new'")),
+        ).toBe(false);
+
+        // Broken managed store link detected by doctor as FAIL!
+        await fsp.symlink(
+          nodePath.join(homeDir, "store", "dead-pkg"),
+          nodePath.join(expDir, "broken-managed"),
+        );
+        const docBroken = await invokeCli(["doctor", "--json"], layer);
+        expect(docBroken.status).toBe(1);
+        expect(
+          JSON.parse(docBroken.stdout).checks.some(
+            (c: any) => c.name.startsWith("export:") && c.status === "fail",
+          ),
+        ).toBe(true);
+        await fsp.unlink(nodePath.join(expDir, "external-dead"));
+        await fsp.unlink(nodePath.join(expDir, "broken-managed"));
+
+        // Self-heal colliding dir inside configured export root via `push <dir> --to ops-runner --overwrite` (default adopt=true!)
+        const pushHeal = await invokeCli(
+          [
+            "push",
+            nodePath.join(expDir, "ops-runner"),
+            "--to",
+            "ops-runner",
+            "--overwrite",
+            "--json",
+          ],
+          layer,
+        );
+        expect(pushHeal.status).toBe(0);
+        const parsedHeal = JSON.parse(pushHeal.stdout);
+        expect(parsedHeal.adoptedSourceDir).toBe(true);
+        expect(parsedHeal.exportedAtSourcePath).toBe(true);
+        expect((await fsp.lstat(nodePath.join(expDir, "ops-runner"))).isSymbolicLink()).toBe(true);
+        await removeInternalCachePath(nodePath.join(expDir, "brand-new-local"));
+
+        // 2.2: Multi-source duplicate active skill name (`source-alpha/shared-linter` vs `source-beta/shared-linter`)
+        expect(
+          (
+            await invokeCli(
+              [
+                "source",
+                "add",
+                "https://github.com/acme/source-alpha",
+                "--name",
+                "source-alpha",
+                "--always",
+              ],
+              layer,
+            )
+          ).status,
+        ).toBe(0);
+        // Force second source with colliding active skill via Notion table row + sync
+        const addBeta = await invokeCli(
+          [
+            "source",
+            "add",
+            "https://github.com/acme/source-beta",
+            "--name",
+            "source-beta",
+            "--always",
+          ],
+          layer,
+        );
+        expect(addBeta.status).toBe(0);
+        // Register colliding skill under source-beta in Notion twin so both sources have active `shared-linter`
+        const catBeforeDup = JSON.parse(
+          await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+        );
+        const libSnap = catBeforeDup.libraries[TEST_LIBRARY_ID];
+        const betaSrcId = (Object.values(libSnap.sources) as any[]).find(
+          (s) => s.name === "source-beta",
+        ).id as string;
+        const alphaLinter = (Object.values(libSnap.skills) as any[]).find(
+          (s) => s.name === "shared-linter",
+        );
+        const cfgRaw = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        const skillsDs = cfgRaw.libraries[TEST_LIBRARY_ID].skills_ds as string;
+        const seedRes = await twin.fetchImpl("https://api.notion.com/v1/pages", {
+          method: "POST",
+          headers: {
+            authorization: "Bearer ntn_cli_batch2_token",
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({
+            parent: { type: "data_source_id", data_source_id: skillsDs },
+            properties: {
+              Name: { type: "title", title: [{ text: { content: "shared-linter" } }] },
+              Description: { type: "rich_text", rich_text: [{ text: { content: "Beta linter" } }] },
+              Enabled: { type: "checkbox", checkbox: true },
+              Status: { type: "select", select: { name: "active" } },
+              Visibility: { type: "select", select: { name: "always" } },
+              Profiles: { type: "multi_select", multi_select: [{ name: "default" }] },
+              Origin: { type: "relation", relation: [{ id: betaSrcId }] },
+              "Source Path": {
+                type: "rich_text",
+                rich_text: [{ text: { content: "skills/shared-linter" } }],
+              },
+              "Custom Main": { type: "checkbox", checkbox: false },
+              Revision: { type: "rich_text", rich_text: [{ text: { content: "rev-beta-1" } }] },
+            },
+            children: [
+              {
+                object: "block",
+                type: "heading_1",
+                heading_1: { rich_text: [{ type: "text", text: { content: "Beta Linter" } }] },
+              },
+            ],
+          }),
+        });
+        expect(seedRes.status).toBe(200);
+        expect(alphaLinter).toBeTruthy();
+        const syncDup = await invokeCli(["sync", "--full", "--json"], layer);
+        expect(syncDup.status).toBe(0);
+        const syncDupParsed = JSON.parse(syncDup.stdout);
+        expect(
+          syncDupParsed.warnings.some(
+            (w: string) =>
+              w.includes("source-alpha/shared-linter") &&
+              w.includes("source-beta/shared-linter") &&
+              w.includes("ntn-skills rm"),
+          ),
+        ).toBe(true);
+        // Bare `by-name/shared-linter` MUST be skipped, while `by-source/<src>/shared-linter` exist!
+        expect(
+          await fsp
+            .lstat(nodePath.join(homeDir, "by-name", "shared-linter"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+        expect(
+          (
+            await fsp.lstat(nodePath.join(homeDir, "by-source", "source-alpha", "shared-linter"))
+          ).isSymbolicLink(),
+        ).toBe(true);
+        expect(
+          (
+            await fsp.lstat(nodePath.join(homeDir, "by-source", "source-beta", "shared-linter"))
+          ).isSymbolicLink(),
+        ).toBe(true);
+
+        for (const sub of ["info", "load", "pack"] as const) {
+          const rJson = await invokeCli([sub, "shared-linter", "--json"], layer);
+          expect(rJson.status).toBe(2);
+          const errObj = JSON.parse(rJson.stdout);
+          expect(errObj.ok).toBe(false);
+          expect(errObj.error.kind).toBe("duplicate_name");
+          expect(errObj.error.details).toEqual([
+            "source-alpha/shared-linter",
+            "source-beta/shared-linter",
+          ]);
+        }
+        const rHumanDup = await invokeCli(["info", "shared-linter"], layer);
+        expect(rHumanDup.status).toBe(2);
+        expect(rHumanDup.stderr).toContain("  - source-alpha/shared-linter");
+        expect(rHumanDup.stderr).toContain("Hint:");
+        expect((await invokeCli(["info", "source-alpha/shared-linter"], layer)).status).toBe(0);
+
+        // 2.4 & 2.5: Duplicate `edit` protection, pipe-safe single-line stdout + stderr hints, skill-name diff/push/abort & dirty work clean guard
+        await invokeCli(
+          ["set", "source-alpha/third-party-helper", "--patch", '@append "\\nPatched footer"'],
+          layer,
+        );
+        const editUp = await invokeCli(["edit", "source-alpha/third-party-helper"], layer);
+        expect(editUp.status).toBe(0);
+        expect(editUp.stdout.trim().split("\n")).toHaveLength(1);
+        expect(editUp.stderr).toContain("diff");
+        expect(editUp.stderr).toContain("zero-fork");
+        expect(editUp.stderr).toContain("Local Patch");
+        const upWorkdir = editUp.stdout.trim();
+
+        // Second `edit` on clean workdir reuses it by default!
+        const editReuseClean = await invokeCli(["edit", "third-party-helper"], layer);
+        expect(editReuseClean.status).toBe(0);
+        expect(editReuseClean.stdout.trim()).toBe(upWorkdir);
+        expect(editReuseClean.stderr).toContain("Reused existing clean workspace");
+
+        // Modify workdir -> plain `edit` blocks with ConflictError, `--reuse` succeeds, `diff <skill>` works by skill name!
+        await fsp.writeFile(
+          nodePath.join(upWorkdir, "SKILL.md"),
+          '---\nname: "third-party-helper"\ndescription: "Helper"\n---\n# Helper Custom Overlay\n',
+          "utf8",
+        );
+        const editDirtyBlocked = await invokeCli(["edit", "third-party-helper", "--json"], layer);
+        expect(editDirtyBlocked.status).toBe(2);
+        expect(JSON.parse(editDirtyBlocked.stdout).error.kind).toBe("dirty_worktree");
+
+        const editDirtyReuse = await invokeCli(["edit", "third-party-helper", "--reuse"], layer);
+        expect(editDirtyReuse.status).toBe(0);
+        expect(editDirtyReuse.stdout.trim()).toBe(upWorkdir);
+
+        const diffByName = await invokeCli(["diff", "third-party-helper"], layer);
+        expect(diffByName.status).toBe(0);
+        expect(diffByName.stdout).toContain("SKILL.md");
+
+        // `work clean --days 0` skips dirty workdir unless `--force-dirty`!
+        const cleanSkipDirty = await invokeCli(["work", "clean", "--days", "0", "--json"], layer);
+        expect(cleanSkipDirty.status).toBe(0);
+        expect(JSON.parse(cleanSkipDirty.stdout).skippedDirty).toHaveLength(1);
+
+        // `abort --unchanged` skips dirty workdir!
+        const abortUnchanged = await invokeCli(["abort", "--unchanged", "--json"], layer);
+        expect(abortUnchanged.status).toBe(0);
+        expect(JSON.parse(abortUnchanged.stdout).skippedDirty).toHaveLength(1);
+
+        // `push <skill>` by skill name pushes and emits Custom Main=true overlay hint on stderr!
+        const pushByName = await invokeCli(["push", "third-party-helper"], layer);
+        expect(pushByName.status).toBe(0);
+        expect(pushByName.stderr).toContain("Custom Main=true");
+        expect(pushByName.stderr).toContain("reset-overlay");
+
+        // Missing workdir by skill name suggests `ntn-skills edit`, never `push --overwrite`!
+        const diffNoWork = await invokeCli(["diff", "ops-runner"], layer);
+        expect(diffNoWork.status).toBe(2);
+        expect(diffNoWork.stderr).toContain('ntn-skills edit "ops-runner"');
+        expect(diffNoWork.stderr).not.toContain("--overwrite");
+
+        // 2.3: Batch `push` all-transient 503 preserves exit code 75!
+        const editTransient = await invokeCli(["edit", "ops-runner"], layer);
+        const transientWd = editTransient.stdout.trim();
+        await fsp.writeFile(
+          nodePath.join(transientWd, "SKILL.md"),
+          '---\nname: "ops-runner"\ndescription: "Ops v3"\n---\n# Ops v3\n',
+          "utf8",
+        );
+        twin.enqueueFault({
+          method: "POST",
+          pathIncludes: "/query",
+          mode: { kind: "http", status: 503, message: "Temporary outage" },
+          count: 20,
+        });
+        twin.enqueueFault({
+          method: "GET",
+          pathIncludes: "/v1/pages/",
+          mode: { kind: "http", status: 503, message: "Temporary outage" },
+          count: 20,
+        });
+        const batchTransient = await invokeCli(["push", "--pending", "--json"], layer);
+        expect(batchTransient.status).toBe(75);
+        expect(JSON.parse(batchTransient.stdout).recommendedExitCode).toBe(75);
+        twin.faults = [];
+
+        // 2.6: `schedule run sync-full` persists `logs/sync-last-report.json` & skips dirty workdir, and offline `status --all-profiles` surfaces all 4 dimensions!
+        const schedSync = await invokeCli(["schedule", "run", "sync-full", "--json"], layer);
+        expect(schedSync.status).toBe(0);
+        const lastSyncFile = nodePath.join(homeDir, "logs", "sync-last-report.json");
+        expect((await fsp.stat(lastSyncFile)).isFile()).toBe(true);
+
+        const statusOffline = await invokeCli(["status", "--all-profiles", "--json"], layer);
+        expect(statusOffline.status).toBe(0);
+        const parsedStatus = JSON.parse(statusOffline.stdout);
+        expect(parsedStatus.profileScope.mode).toBe("all-profiles");
+        expect(parsedStatus.openWorkdirs.dirty).toBe(1);
+        expect(parsedStatus.backgroundReports.lastSync.job).toBe("sync-full");
+        expect(parsedStatus.catalogWarnings.length).toBeGreaterThan(0);
+
+        // `abort <skill>` by skill name cleans up `ops-runner` workdir
+        expect((await invokeCli(["abort", "ops-runner"], layer)).status).toBe(0);
+
+        // 2.5: `rm` on third-party upstream skill emits soft-retired anti-reimport tombstone notice!
+        const rmThirdParty = await invokeCli(["rm", "third-party-helper"], layer);
+        expect(rmThirdParty.status).toBe(0);
+        expect(rmThirdParty.stdout).toContain("anti-reimport tombstone");
+        expect(rmThirdParty.stderr).toContain("anti-reimport tombstone");
+
+        // 2.5: `graduate --pr` to unregistered repo (`targetSourceId === null`) emits pre-merge warning, `source add "<repoUrl>"`, and `sync --upstream`!
+        const prBare = nodePath.join(tmp, "unreg-bare.git");
+        const prWork = nodePath.join(tmp, "unreg-work");
+        await fsp.mkdir(prBare, { recursive: true });
+        await fsp.mkdir(prWork, { recursive: true });
+        const gitEnv = {
+          ...process.env,
+          GIT_AUTHOR_NAME: "Test",
+          GIT_AUTHOR_EMAIL: "t@e.com",
+          GIT_COMMITTER_NAME: "Test",
+          GIT_COMMITTER_EMAIL: "t@e.com",
+        };
+        spawnSync("git", ["init", "--bare", "-q", "-b", "main"], { cwd: prBare, env: gitEnv });
+        spawnSync("git", ["init", "-q", "-b", "main"], { cwd: prWork, env: gitEnv });
+        spawnSync("git", ["config", "user.name", "Test"], { cwd: prWork, env: gitEnv });
+        spawnSync("git", ["config", "user.email", "t@e.com"], { cwd: prWork, env: gitEnv });
+        spawnSync("git", ["config", "commit.gpgsign", "false"], { cwd: prWork, env: gitEnv });
+        spawnSync("git", ["remote", "add", "origin", `file://${prBare}`], {
+          cwd: prWork,
+          env: gitEnv,
+        });
+        await fsp.writeFile(nodePath.join(prWork, "README.md"), "# unreg\n", "utf8");
+        spawnSync("git", ["add", "README.md"], { cwd: prWork, env: gitEnv });
+        spawnSync("git", ["commit", "-q", "-m", "init"], { cwd: prWork, env: gitEnv });
+        spawnSync("git", ["push", "-q", "origin", "main"], { cwd: prWork, env: gitEnv });
+
+        const fakeGh = nodePath.join(tmp, "fake-gh-b2");
+        await fsp.writeFile(
+          fakeGh,
+          '#!/usr/bin/env bash\necho "https://github.com/acme/unreg-repo/pull/1"\n',
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const prevGh = process.env.NTN_SKILLS_GH_BIN;
+        process.env.NTN_SKILLS_GH_BIN = fakeGh;
+        try {
+          const gradPr = await invokeCli(
+            [
+              "graduate",
+              "ops-runner",
+              "--to-repo",
+              prWork,
+              "--pr",
+              "--base",
+              "main",
+              "--branch",
+              "feat/grad-ops",
+            ],
+            layer,
+          );
+          expect(gradPr.status).toBe(0);
+          expect(gradPr.stdout).toContain(
+            "Do NOT run 'ntn-skills reset-overlay' or 'ntn-skills rm'",
+          );
+          expect(gradPr.stdout).toContain(`ntn-skills source add "file://${prBare}"`);
+          expect(gradPr.stdout).toContain("ntn-skills sync --upstream");
+        } finally {
+          if (prevGh === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_GH_BIN");
+          else process.env.NTN_SKILLS_GH_BIN = prevGh;
+        }
+      } finally {
+        if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+        else process.env.NTN_SKILLS_HOME = prevHome;
+        if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+        else process.env.NTN_SKILLS_CONFIG = prevCfg;
+        if (prevTok === undefined) Reflect.deleteProperty(process.env, "NOTION_TOKEN");
+        else process.env.NOTION_TOKEN = prevTok;
+        await removeInternalCachePath(tmp).catch(() => undefined);
+        await cleanupSandboxTrashBucket(tmp);
+      }
+    });
+  });
+  test("10. [P0-B3/B4 & P1-B5/B7/B8] Global --json error trap ({ code, tag }), pre-subcommand --json, rm <source>/<skill> hints & info --profile/--all-profiles", async () => {
+    const tmp = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-cli-r1-json-"));
+    try {
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const fakeUpstream = new FakeUpstreamBackend();
+      const homeDir = nodePath.join(tmp, "home");
+      const configPath = nodePath.join(tmp, "config.json");
+      const exportDir = nodePath.join(tmp, "exports");
+      const layer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        fakeUpstream,
+      });
+
+      await withProcessEnvLock(async () => {
+        const prevHome = process.env.NTN_SKILLS_HOME;
+        const prevCfg = process.env.NTN_SKILLS_CONFIG;
+        const prevTok = process.env.NOTION_TOKEN;
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        process.env.NOTION_TOKEN = "ntn_test_token";
+        try {
+          await Effect.runPromise(
+            initLibraryCommand({
+              rootPageId: TEST_LIBRARY_ID,
+              addDefaultExports: false,
+              exportDirs: [exportDir],
+              profiles: ["default"],
+            }).pipe(Effect.provide(layer)),
+          );
+
+          // 1) Pre-subcommand and mid-command --json normalization
+          const preJson = await invokeCli(["--json", "find"], layer);
+          expect(preJson.status).toBe(0);
+          expect(Array.isArray(JSON.parse(preJson.stdout))).toBe(true);
+
+          const midJson = await invokeCli(["source", "--json", "list"], layer);
+          expect(midJson.status).toBe(0);
+          expect(Array.isArray(JSON.parse(midJson.stdout))).toBe(true);
+
+          // 2) --help --json and --version --json emit valid JSON on stdout
+          const helpJson = await invokeCli(["find", "--help", "--json"], layer);
+          expect(helpJson.status).toBe(0);
+          expect(JSON.parse(helpJson.stdout).ok).toBe(true);
+
+          const verJson = await invokeCli(["--version", "--json"], layer);
+          expect(verJson.status).toBe(0);
+          expect(JSON.parse(verJson.stdout).ok).toBe(true);
+
+          // 3) Usage errors with --json ALWAYS output 100% JSON.parse-able { ok: false, error: { code: "usage_error", tag: "UsageError" } }
+          for (const badArgv of [
+            ["find", "--unknown-flag-xyz", "--json"],
+            ["--json", "unknown-subcmd-xyz"],
+            ["source", "--json"],
+            // [P1-B1] Missing value before `--json` must NOT swallow `--json` as the value of `--days` / `--source`
+            ["work", "clean", "--days", "--json"],
+            ["attach", "nonexistent-skill", "--source", "--json"],
+          ]) {
+            const badRes = await invokeCli(badArgv, layer);
+            expect(badRes.status).toBe(2);
+            const parsed = JSON.parse(badRes.stdout);
+            expect(parsed.ok).toBe(false);
+            expect(parsed.error.code).toBe("usage_error");
+            expect(parsed.error.tag).toBe("UsageError");
+            expect(parsed.error.exitCode).toBe(2);
+          }
+          expect(normalizeCliArgvForJson(["work", "clean", "--days", "--json"])).toEqual({
+            asJson: true,
+            normalizedArgv: ["work", "clean", "--days", "--json"],
+          });
+          expect(
+            normalizeCliArgvForJson(["rm", "missing-skill", "--rm-from-repo", "--json"]),
+          ).toEqual({
+            asJson: true,
+            normalizedArgv: ["rm", "missing-skill", "--rm-from-repo", "--json"],
+          });
+
+          // 4) Domain error includes BOTH code and tag
+          const missLoad = await invokeCli(["load", "nonexistent-skill", "--json"], layer);
+          expect(missLoad.status).toBe(2);
+          const missParsed = JSON.parse(missLoad.stdout);
+          expect(missParsed.ok).toBe(false);
+          expect(missParsed.error.code).toBe("not_found");
+          expect(missParsed.error.tag).toBe("NotFoundError");
+
+          // [P1-B1] Boolean `--rm-from-repo` on `rm` followed immediately by `--json` emits valid JSON error on stdout
+          const missRmRepoJson = await invokeCli(
+            ["rm", "missing-skill", "--rm-from-repo", "--json"],
+            layer,
+          );
+          expect(missRmRepoJson.status).toBe(2);
+          const missRmParsed = JSON.parse(missRmRepoJson.stdout);
+          expect(missRmParsed.ok).toBe(false);
+          expect(missRmParsed.error.code).toBe("not_found");
+          expect(missRmParsed.error.tag).toBe("NotFoundError");
+          expect(missRmParsed.error.exitCode).toBe(2);
+
+          // 5) Multi-source duplicate skill: rm outputs qualified <source>/<skill> hints, info supports --profile & --all-profiles
+          const repoA = "https://github.com/acme/cli-alpha";
+          const repoB = "https://github.com/acme/cli-beta";
+          const sha = "1111111111111111111111111111111111111111";
+          fakeUpstream.setRepo(repoA, "main", sha, [
+            {
+              path: "skills/dup-tool/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "dup-tool"\ndescription: "Alpha dup"\n---\n# Alpha\n',
+              ),
+              executable: false,
+            },
+          ]);
+          fakeUpstream.setRepo(repoB, "main", sha, [
+            {
+              path: "skills/dup-tool/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "dup-tool"\ndescription: "Beta dup"\n---\n# Beta\n',
+              ),
+              executable: false,
+            },
+          ]);
+          await Effect.runPromise(
+            addSourceCommand({
+              name: "cli-alpha",
+              repoUrl: repoA,
+              ref: "main",
+              policy: "manual",
+              registerAll: true,
+              profiles: ["work"],
+            }).pipe(Effect.provide(layer)),
+          );
+          await Effect.runPromise(
+            addSourceCommand({
+              name: "cli-beta",
+              repoUrl: repoB,
+              ref: "main",
+              policy: "track",
+              registerAll: true,
+            }).pipe(Effect.provide(layer)),
+          );
+          // Force second colliding `dup-tool` under cli-beta in WireNotionTransportTwin (addSourceCommand guards duplicates by default)
+          const catBeforeDup = JSON.parse(
+            await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+          );
+          const libSnap = catBeforeDup.libraries[TEST_LIBRARY_ID];
+          const betaSrcId = (Object.values(libSnap.sources) as any[]).find(
+            (s) => s.name === "cli-beta",
+          ).id as string;
+          const cfgRaw = JSON.parse(await fsp.readFile(configPath, "utf8"));
+          const skillsDs = cfgRaw.libraries[TEST_LIBRARY_ID].skills_ds as string;
+          await twin.fetchImpl("https://api.notion.com/v1/pages", {
+            method: "POST",
+            headers: {
+              authorization: "Bearer ntn_test_token",
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              parent: { type: "data_source_id", data_source_id: skillsDs },
+              properties: {
+                Name: { type: "title", title: [{ text: { content: "dup-tool" } }] },
+                Description: { type: "rich_text", rich_text: [{ text: { content: "Beta dup" } }] },
+                Enabled: { type: "checkbox", checkbox: true },
+                Status: { type: "select", select: { name: "active" } },
+                Visibility: { type: "select", select: { name: "always" } },
+                Profiles: { type: "multi_select", multi_select: [{ name: "default" }] },
+                Origin: { type: "relation", relation: [{ id: betaSrcId }] },
+                "Source Path": {
+                  type: "rich_text",
+                  rich_text: [{ text: { content: "skills/dup-tool" } }],
+                },
+              },
+            }),
+          });
+          await Effect.runPromise(
+            syncCommand({ full: true, force: true, dedupeWindowMs: 0 }).pipe(Effect.provide(layer)),
+          );
+
+          // Active profile is default, so bare `info dup-tool` resolves active-profile `cli-beta/dup-tool` cleanly!
+          const infoActive = await invokeCli(["info", "dup-tool", "--json"], layer);
+          expect(infoActive.status).toBe(0);
+          expect(JSON.parse(infoActive.stdout).originRepoUrl).toBe(repoB);
+
+          // `--profile work` resolves `cli-alpha/dup-tool`, while `--all-profiles` detects ambiguity across both!
+          const infoWork = await invokeCli(
+            ["info", "dup-tool", "--profile", "work", "--json"],
+            layer,
+          );
+          expect(infoWork.status).toBe(0);
+          expect(JSON.parse(infoWork.stdout).originRepoUrl).toBe(repoA);
+
+          const infoAllAmbig = await invokeCli(
+            ["info", "dup-tool", "--all-profiles", "--json"],
+            layer,
+          );
+          expect(infoAllAmbig.status).toBe(2);
+          expect(JSON.parse(infoAllAmbig.stdout).error.code).toBe("duplicate_name");
+
+          // `rm cli-beta/dup-tool` preserves qualified `cli-beta/dup-tool` in output & nextActions
+          const rmScoped = await invokeCli(["rm", "cli-beta/dup-tool"], layer);
+          expect(rmScoped.status).toBe(0);
+          expect(rmScoped.stdout).toContain("cli-beta/dup-tool");
+        } finally {
+          if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          else process.env.NTN_SKILLS_HOME = prevHome;
+          if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          else process.env.NTN_SKILLS_CONFIG = prevCfg;
+          if (prevTok === undefined) Reflect.deleteProperty(process.env, "NOTION_TOKEN");
+          else process.env.NOTION_TOKEN = prevTok;
+        }
+      });
+    } finally {
+      await removeInternalCachePath(tmp).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmp);
+    }
   });
 });

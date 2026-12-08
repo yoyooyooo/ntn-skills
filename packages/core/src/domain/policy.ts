@@ -1,12 +1,62 @@
 import { createHash } from "node:crypto";
 import type {
   CatalogEntry,
+  ExportMode,
   ExportTarget,
   FileRecord,
   MaterializedFile,
   SkillRecord,
   SourceRecord,
 } from "./models.ts";
+
+export const IGNORED_MANAGED_COPY_BASENAMES: ReadonlySet<string> = new Set([
+  ".ntn-manifest.json",
+  ".ntn-managed-copy.json",
+  ".DS_Store",
+  "Thumbs.db",
+  "desktop.ini",
+]);
+
+export function parseExportDirSpec(
+  rawSpec: string,
+  defaultMode: ExportMode = "symlink",
+  explicitWritable?: boolean,
+): {
+  readonly dir: string;
+  readonly mode: ExportMode;
+  readonly writable?: boolean;
+} {
+  const trimmed = rawSpec.trim();
+  if (trimmed.endsWith(":copy:writable")) {
+    return {
+      dir: trimmed.slice(0, -":copy:writable".length),
+      mode: "copy",
+      writable: explicitWritable ?? true,
+    };
+  }
+  if (trimmed.endsWith(":copy:readonly")) {
+    return {
+      dir: trimmed.slice(0, -":copy:readonly".length),
+      mode: "copy",
+      ...(explicitWritable ? { writable: true } : {}),
+    };
+  }
+  if (trimmed.endsWith(":copy")) {
+    return {
+      dir: trimmed.slice(0, -5),
+      mode: "copy",
+      ...(explicitWritable ? { writable: true } : {}),
+    };
+  }
+  if (trimmed.endsWith(":symlink")) {
+    return { dir: trimmed.slice(0, -8), mode: "symlink" };
+  }
+  return {
+    dir: trimmed,
+    mode: defaultMode,
+    ...(defaultMode === "copy" && explicitWritable ? { writable: true } : {}),
+  };
+}
 
 export function sha256Hex(input: string | Uint8Array): string {
   return createHash("sha256").update(input).digest("hex");
@@ -1105,15 +1155,34 @@ export function matchesSkillNameOrSlug(skillName: string, query: string): boolea
 export function findSkillByNameOrSlug(
   skills: ReadonlyArray<SkillRecord>,
   query: string,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
 ): SkillRecord | undefined {
   const trimmed = query.trim();
   if (!trimmed) return undefined;
-  const lower = trimmed.toLowerCase();
-  const exact = skills.find((sk) => sk.name.toLowerCase() === lower);
+  const { scopedSource, skillName, invalid } = splitScopedSkillTarget(trimmed);
+  if (invalid || !skillName) return undefined;
+  const scopedPool = scopedSource
+    ? skills.filter((sk) => {
+        let repoUrl: string | null = null;
+        if (sk.originSourceId && sourcesById) {
+          const src = isSourceRecordMap(sourcesById)
+            ? sourcesById.get(sk.originSourceId)
+            : sourcesById[sk.originSourceId];
+          repoUrl = src?.repoUrl ?? null;
+        }
+        return matchesSourceFilter(
+          { originSourceId: sk.originSourceId, originRepoUrl: repoUrl },
+          scopedSource,
+          sourcesById,
+        );
+      })
+    : skills;
+  const lower = skillName.toLowerCase();
+  const exact = scopedPool.find((sk) => sk.name.toLowerCase() === lower);
   if (exact) return exact;
-  const slug = normalizeSkillSlug(trimmed);
+  const slug = normalizeSkillSlug(skillName);
   if (!slug) return undefined;
-  return skills.find((sk) => normalizeSkillSlug(sk.name) === slug);
+  return scopedPool.find((sk) => normalizeSkillSlug(sk.name) === slug);
 }
 
 function isSkillExcluded(
@@ -1195,6 +1264,7 @@ export interface ResolveExportSelectionInput {
   readonly catalogSkills: ReadonlyArray<SkillRecord>;
   readonly target: ExportTarget;
   readonly bundles?: Readonly<Record<string, ReadonlyArray<string>>>;
+  readonly sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>;
 }
 
 export interface ResolveExportSelectionResult {
@@ -1210,7 +1280,7 @@ export interface ResolveExportSelectionResult {
 export function resolveExportSelection(
   input: ResolveExportSelectionInput,
 ): ResolveExportSelectionResult {
-  const { allEffectiveSkills, catalogSkills, target, bundles } = input;
+  const { allEffectiveSkills, catalogSkills, target, bundles, sourcesById } = input;
   const effectiveById = new Map(allEffectiveSkills.map((sk) => [sk.id, sk]));
   const expanded = expandBundlesAndSkills(target, bundles);
 
@@ -1220,7 +1290,7 @@ export function resolveExportSelection(
     const seenMissing = new Set<string>();
 
     for (const rawName of expanded.explicitNames) {
-      const matched = findSkillByNameOrSlug(allEffectiveSkills, rawName);
+      const matched = findSkillByNameOrSlug(allEffectiveSkills, rawName, sourcesById);
       if (matched) {
         seedIds.add(matched.id);
       } else if (!seenMissing.has(rawName)) {
@@ -1339,6 +1409,8 @@ export function synthesizeSkillCatalogPackage(args: {
   readonly routerName: string;
   readonly discoverableEntries: ReadonlyArray<CatalogEntry>;
   readonly allEntriesById: ReadonlyMap<string, CatalogEntry>;
+  readonly conflictingSlugs?: ReadonlySet<string>;
+  readonly byNameEligibleIds?: ReadonlySet<string>;
   readonly byNameRoot?: string;
   readonly bySourceRoot?: string;
   readonly cliCommand?: string;
@@ -1347,23 +1419,74 @@ export function synthesizeSkillCatalogPackage(args: {
   const normalizedByNameRoot = args.byNameRoot?.trim().replace(/\/+$/, "");
   const normalizedBySourceRoot = args.bySourceRoot?.trim().replace(/\/+$/, "");
   const cliCmd = args.cliCommand?.trim() || "ntn-skills";
-  const sorted = [...args.discoverableEntries].sort((a, b) => a.name.localeCompare(b.name));
+  const allKnownPool = new Map<string, CatalogEntry>();
+  for (const [id, entry] of args.allEntriesById) {
+    allKnownPool.set(id, entry);
+  }
+  for (const entry of args.discoverableEntries) {
+    if (!allKnownPool.has(entry.skillId)) {
+      allKnownPool.set(entry.skillId, entry);
+    }
+  }
+  const disambiguatedPool = disambiguateCatalogEntriesSourceSlugs([...allKnownPool.values()]);
+  const disambiguatedById = new Map(disambiguatedPool.map((e) => [e.skillId, e]));
+  const slugCounts = new Map<string, number>();
+  for (const e of disambiguatedPool) {
+    if (!e.enabled) continue;
+    const sl = normalizeSkillSlug(e.name) || e.name.toLowerCase();
+    slugCounts.set(sl, (slugCounts.get(sl) ?? 0) + 1);
+  }
 
-  const formatEntryBullet = (e: CatalogEntry, sourceSlug?: string): string => {
+  const sorted = args.discoverableEntries
+    .map((e) => disambiguatedById.get(e.skillId) ?? e)
+    .sort((a, b) => {
+      const byName = a.name.localeCompare(b.name);
+      if (byName !== 0) return byName;
+      const sa = resolveEntrySourceInfo(a).sourceSlug ?? "";
+      const sb = resolveEntrySourceInfo(b).sourceSlug ?? "";
+      return sa.localeCompare(sb);
+    });
+
+  const isCollidingEntry = (e: CatalogEntry): boolean => {
+    const sl = normalizeSkillSlug(e.name) || e.name.toLowerCase();
+    if (args.conflictingSlugs?.has(sl)) return true;
+    if (args.byNameEligibleIds && !args.byNameEligibleIds.has(e.skillId)) return true;
+    return (slugCounts.get(sl) ?? 0) > 1;
+  };
+
+  const formatDisplayLabel = (e: CatalogEntry, forceBare = false): string => {
     const slug = normalizeSkillSlug(e.name) || e.name;
+    if (!forceBare && isCollidingEntry(e)) {
+      const srcSlug = resolveEntrySourceInfo(e).sourceSlug ?? "native";
+      return `${srcSlug}/${slug}`;
+    }
+    return slug;
+  };
+
+  const formatEntryBullet = (e: CatalogEntry, explicitSourceBucketSlug?: string): string => {
+    const slug = normalizeSkillSlug(e.name) || e.name;
+    const colliding = !explicitSourceBucketSlug && isCollidingEntry(e);
+    const entrySourceSlug = resolveEntrySourceInfo(e).sourceSlug;
+    const bucketSourceSlug = entrySourceSlug ?? "native";
+    const sourceSlug = explicitSourceBucketSlug ?? (colliding ? bucketSourceSlug : undefined);
     const loadTarget = sourceSlug ? `${sourceSlug}/${slug}` : slug;
+    const bulletLabel = colliding && sourceSlug ? `${sourceSlug}/${slug}` : slug;
     const reqNames = e.requiresIds
       .map((id) => {
-        const n = args.allEntriesById.get(id)?.name;
-        return n ? normalizeSkillSlug(n) || n : undefined;
+        const dep = disambiguatedById.get(id) ?? args.allEntriesById.get(id);
+        return dep ? formatDisplayLabel(dep) : undefined;
       })
       .filter((n): n is string => Boolean(n));
     const desc = summarizeCatalogDescription(e.description, 140);
     const reqSuffix = reqNames.length > 0 ? ` *(requires: ${reqNames.join(", ")})*` : "";
+    const bySourcePathSuffix =
+      colliding && e.materializedPath && normalizedBySourceRoot
+        ? ` *(path: \`${normalizedBySourceRoot}/${bucketSourceSlug}/${slug}/SKILL.md\`)*`
+        : "";
     const unmaterializedSuffix = !e.materializedPath
       ? ` *(load via \`${cliCmd} load "${loadTarget}" --path-only </dev/null\`)*`
       : "";
-    return `- **${slug}**: ${desc}${reqSuffix}${unmaterializedSuffix}`;
+    return `- **${bulletLabel}**: ${desc}${reqSuffix}${bySourcePathSuffix}${unmaterializedSuffix}`;
   };
 
   const groups = new Map<string, CatalogEntry[]>();
@@ -1412,14 +1535,19 @@ export function synthesizeSkillCatalogPackage(args: {
   for (const gk of orderedGroupKeys) {
     const items = groups.get(gk)!;
     const relPath = `references/${gk}.md`;
-    const sampleNames = items.slice(0, 4).map((i) => normalizeSkillSlug(i.name) || i.name);
+    const sampleNames = items.slice(0, 4).map((i) => formatDisplayLabel(i));
     const sampleSuffix =
       sampleNames.length > 0 ? `: ${sampleNames.join(", ")}${items.length > 4 ? "..." : ""}` : "";
     groupSummaryLines.push(`- \`${relPath}\` (${items.length})${sampleSuffix}`);
+    const hasCollidingInScene = items.some((i) => isCollidingEntry(i));
+    const perSceneLoadLine =
+      hasCollidingInScene && normalizedByNameRoot && normalizedBySourceRoot
+        ? `Load a skill by reading \`${normalizedByNameRoot}/<name>/SKILL.md\` (for \`<source>/<slug>\` entries, read \`${normalizedBySourceRoot}/<source>/<slug>/SKILL.md\`).`
+        : sceneLoadLine;
 
     const refMd = [
       `# ${gk} (${items.length})`,
-      sceneLoadLine,
+      perSceneLoadLine,
       "",
       ...items.map((e) => formatEntryBullet(e)),
       "",
@@ -1466,6 +1594,7 @@ export function synthesizeSkillCatalogPackage(args: {
       ? `Open the matching scene or source file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`
       : `Open the matching scene file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`;
   const cliSearchInstruction = `To search all skills (including manual skills) or materialize on demand, run \`${cliCmd} find "<query>" [--source <source>] </dev/null\` and \`${cliCmd} load "<name>" --path-only </dev/null\`.`;
+  const readOnlyBoundaryInstruction = `Read-only snapshot: never edit exports/\`:copy\`/\`store/\` in place or via generic Notion page tools; modify skills only via \`${cliCmd} edit "<qualifiedName>"\` -> local test -> \`${cliCmd} diff --remote\` -> \`${cliCmd} push\`.`;
 
   const byNameDescClause = normalizedByNameRoot
     ? `; skill files live at ${normalizedByNameRoot}/<name>/SKILL.md`
@@ -1492,6 +1621,7 @@ export function synthesizeSkillCatalogPackage(args: {
     `# ${args.routerName} (${sorted.length})`,
     topLoadInstruction,
     cliSearchInstruction,
+    readOnlyBoundaryInstruction,
     "",
     ...sections,
   ].join("\n");
@@ -1625,6 +1755,7 @@ export function formatLoadedSkillBlock(args: {
   readonly dir: string;
   readonly markdown: string;
   readonly requiresPaths?: Readonly<Record<string, string>>;
+  readonly qualifiedName?: string;
 }): string {
   const parsed = parseSkillFrontmatter(args.markdown);
   let bodyText = parsed.hasFrontmatter ? parsed.body.replace(/^\n+/, "") : args.markdown;
@@ -1637,12 +1768,14 @@ export function formatLoadedSkillBlock(args: {
   const pairs = Object.entries(args.requiresPaths ?? {}).map(([k, v]) => `${k}=${v}`);
   const mergedReq = pairs.length > 0 ? pairs.join(", ") : inlineReqLine;
   const reqLine = mergedReq ? `\nRequires: ${mergedReq}` : "";
+  const editTarget = args.qualifiedName?.trim() || args.name;
+  const readOnlyLine = `\nRead-only snapshot (never edit exports/:copy/store/ in place or via generic Notion page tools); modify only via: ntn-skills edit "${editTarget}" -> test -> ntn-skills diff --remote -> ntn-skills push.`;
   const extraFrontmatter =
     parsed.hasFrontmatter && parsed.extraLines.length > 0
       ? `---\n${parsed.extraLines.join("\n")}\n---\n\n`
       : "";
   const cleanPayload = `${extraFrontmatter}${bodyText.trim()}`.trim();
-  return `<skill name="${args.name}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}\n\n${cleanPayload}\n</skill>`;
+  return `<skill name="${args.name}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}${readOnlyLine}\n\n${cleanPayload}\n</skill>`;
 }
 
 export function formatLoadedSourceBlock(args: {

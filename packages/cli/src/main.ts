@@ -4,6 +4,7 @@ import {
   type ConfigFile,
   ConflictError,
   type ExportMode,
+  NotFoundError,
   type NotionPort,
   type PackArchiveFormat,
   type ScheduleExportTarget,
@@ -11,14 +12,14 @@ import {
   type SkillVisibility,
   StoreError,
   StorePort,
+  type StructuredCliErrorPayload,
   type SyncReport,
   type UpstreamBatchReport,
   type UpstreamPort,
-  abortWorkdirCommand,
+  abortWorkdirsBatchCommand,
   addSourceCommand,
   attachSkillsBatchCommand,
-  classifyErrorExitCode,
-  cleanWorkdirsCommand,
+  cleanWorkdirsWithReportCommand,
   createNewSkillCommand,
   createNewSkillsBatchCommand,
   detachSkillsBatchCommand,
@@ -28,6 +29,9 @@ import {
   exportCommand,
   exportScheduleTemplateCommand,
   findSkillsCommand,
+  formatCatalogEntryQualifiedName,
+  formatLoadedSkillBlock,
+  formatStructuredCliError,
   infoSourceCommand,
   initLibraryCommand,
   installScheduleCommand,
@@ -35,9 +39,7 @@ import {
   listWorkdirsCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
-  matchesSourceFilter,
   migrateSkillsCommand,
-  normalizeSkillSlug,
   packSkillCommand,
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
@@ -45,7 +47,9 @@ import {
   removeSkillsBatchCommand,
   resetOverlayCommand,
   resolveEntrySourceInfo,
+  resolveHomePath,
   resolveSkillLocalPaths,
+  resolveUniqueCatalogEntryOrFail,
   runScheduledJobCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
@@ -59,8 +63,8 @@ import {
   upstreamCheckOrApplyCommand,
   validateLocalPatchSyntax,
 } from "@ntn-skills/core";
-import { Console, Effect, Layer, Option } from "effect";
-import { Argument, Command, Flag } from "effect/cli";
+import { Cause, Console, Effect, Layer, Option } from "effect";
+import { Argument, CliError, CliOutput, Command, Flag } from "effect/cli";
 import {
   BUNDLED_SKILL_VERSION,
   installBundledSkill,
@@ -124,13 +128,30 @@ function formatSyncHuman(r: SyncReport): string {
   if (lp.openWorkdirs.length > 0) {
     const wList = lp.openWorkdirs.map((w) => `${w.skillName} (${w.workdir})`).join(", ");
     pendingLines.push(
-      `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push --pending' (or 'push <workdir>' / 'abort')`,
+      `  - ${lp.openWorkdirs.length} unpushed edit workdir(s): ${wList} -> run 'ntn-skills push --pending' (or 'push <skill>' / 'abort --unchanged')`,
     );
   }
-  if (lp.unmanagedLocalSkills.length > 0) {
-    const uList = lp.unmanagedLocalSkills.map((u) => `${u.name} (${u.path})`).join(", ");
+  const newDirs = lp.unmanagedNewSkills ?? lp.unmanagedLocalSkills;
+  if (newDirs.length > 0) {
+    const uList = newDirs.map((u) => `${u.name} (${u.path})`).join(", ");
     pendingLines.push(
-      `  - ${lp.unmanagedLocalSkills.length} local skill(s) not in Notion: ${uList} -> run 'ntn-skills new --pending --always' (or '--discoverable', preview with '--dry-run')`,
+      `  - ${newDirs.length} brand-new local skill dir(s) not in Notion: ${uList} -> run 'ntn-skills new --pending --discoverable' (or '--always', preview with '--dry-run')`,
+    );
+  }
+  if (lp.collidingExportDirs && lp.collidingExportDirs.length > 0) {
+    const cList = lp.collidingExportDirs
+      .map((c) => `${c.name}->${c.qualifiedName} [${c.kind}] (${c.path})`)
+      .join(", ");
+    pendingLines.push(
+      `  - ${lp.collidingExportDirs.length} colliding/modified export dir(s) matching known Notion skill(s): ${cList} -> run '${lp.collidingExportDirs[0]!.rescueCommand}'`,
+    );
+  }
+  if (lp.danglingLinks && lp.danglingLinks.length > 0) {
+    const dList = lp.danglingLinks
+      .map((d) => `${d.name}${d.managedStoreLink ? " [managed-store]" : " [external]"} (${d.path})`)
+      .join(", ");
+    pendingLines.push(
+      `  - ${lp.danglingLinks.length} broken/dangling symlink(s): ${dList} -> run 'ntn-skills sync --full' (or 'ntn-skills doctor')`,
     );
   }
   if (lp.uninitializedSources.length > 0) {
@@ -183,13 +204,13 @@ const initCmd = Command.make(
     ),
     exportDirs: Flag.String("export").pipe(
       Flag.withDescription(
-        "Export directory (repeatable or comma-separated; append :copy or :symlink per target, e.g. '${HOME}/agent-data/workflows:copy')",
+        "Export directory (repeatable or comma-separated; append :symlink, :copy, or :copy:writable per target, e.g. '${HOME}/agent-data/workflows:copy')",
       ),
       Flag.atLeast(0),
     ),
     mode: Flag.Literals("mode", ["symlink", "copy"]).pipe(
       Flag.withDescription(
-        "Default export mode for targets without explicit :copy/:symlink suffix (default: symlink; use copy for Grok Box workflows)",
+        "Default export mode for targets without explicit :copy/:symlink suffix (default: symlink; copy seals directories read-only unless :copy:writable)",
       ),
       Flag.optional,
     ),
@@ -297,6 +318,7 @@ const initCmd = Command.make(
               destDir: exp.dir,
               storeRoot: store.paths.storeRoot,
               mode: exp.mode,
+              ...(exp.writable ? { writable: true } : {}),
             }),
           ).pipe(Effect.result);
           if (linkRes._tag === "Success") {
@@ -554,6 +576,31 @@ const findCmd = Command.make(
         ...(cfg.allProfiles ? { allProfiles: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
+      if (items.length === 0 && !prof && !cfg.allProfiles) {
+        const crossProfileItems = yield* findSkillsCommand({
+          ...(q ? { query: q } : {}),
+          ...(sc ? { scene: sc } : {}),
+          ...(src ? { source: src } : {}),
+          ...(vis ? { visibility: vis } : {}),
+          allProfiles: true,
+          ...(lib ? { libraryId: lib } : {}),
+        }).pipe(Effect.catch(() => Effect.succeed([] as typeof items)));
+        if (crossProfileItems.length > 0) {
+          const inactiveProfiles = [
+            ...new Set(crossProfileItems.flatMap((m) => m.profiles)),
+          ].sort();
+          const sampleProf = inactiveProfiles[0];
+          const sampleCmd = sampleProf
+            ? `ntn-skills find${q ? ` "${q}"` : ""} --profile ${sampleProf}`
+            : `ntn-skills find${q ? ` "${q}"` : ""} --all-profiles`;
+          yield* Console.error(
+            `[ntn-skills] Hint: 0 matches in active machine profile, but ${crossProfileItems.length} matching skill(s) exist in inactive profile(s) [${inactiveProfiles.join(", ")}] (${fmtShortList(
+              crossProfileItems.map((m) => m.name),
+              5,
+            )}). Re-run with '${sampleCmd}' or '--all-profiles'.`,
+          );
+        }
+      }
       const lines =
         items.length === 0
           ? "No matching skills in local catalog."
@@ -590,17 +637,14 @@ const loadCmd = Command.make(
         yield* Console.log(res.storeDir);
         return;
       }
-      const reqStr =
-        Object.keys(res.requiresPaths).length > 0
-          ? `\nRequires: ${Object.entries(res.requiresPaths)
-              .map(([k, v]) => `${k}=${v}`)
-              .join(", ")}`
-          : "";
-      yield* printOut(
-        cfg.json,
-        res,
-        `Path: ${res.storeDir}\nSKILL.md: ${res.skillMarkdownPath}${reqStr}\n\n${res.skillMarkdown}`,
-      );
+      const loadedBlock = formatLoadedSkillBlock({
+        name: res.entry.name,
+        qualifiedName: formatCatalogEntryQualifiedName(res.entry),
+        dir: res.storeDir,
+        markdown: res.skillMarkdown,
+        requiresPaths: res.requiresPaths,
+      });
+      yield* printOut(cfg.json, res, loadedBlock);
     }),
 ).pipe(
   Command.withDescription(
@@ -625,6 +669,16 @@ const infoCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    profile: Flag.String("profile").pipe(
+      Flag.withDescription("Inspect skill within a specific machine profile"),
+      Flag.optional,
+    ),
+    allProfiles: Flag.Boolean("all-profiles").pipe(
+      Flag.withDescription(
+        "Resolve across all profiles simultaneously (instead of preferring active machine profile first)",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -634,6 +688,14 @@ const infoCmd = Command.make(
         return yield* Effect.fail(
           new ConfigError({
             message: "Cannot combine --path with --no-materialize.",
+          }),
+        );
+      }
+      const prof = Option.getOrUndefined(cfg.profile)?.trim() || undefined;
+      if (prof && cfg.allProfiles) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine --profile with --all-profiles.",
           }),
         );
       }
@@ -648,31 +710,41 @@ const infoCmd = Command.make(
         );
       }
       const scopedSrc = scopedSource || undefined;
-      const findExactInPool = (pool: ReadonlyArray<(typeof items)[number]>) =>
-        pool.find(
-          (i) =>
-            i.name.toLowerCase() === skillPart.toLowerCase() &&
-            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
-        ) ??
-        pool.find(
-          (i) =>
-            normalizeSkillSlug(i.name) === normalizeSkillSlug(skillPart) &&
-            (!scopedSrc || matchesSourceFilter(i, scopedSrc)),
-        );
-      const items = yield* findSkillsCommand({
-        query: skillPart,
-        ...(scopedSrc ? { source: scopedSrc } : {}),
-        ...(lib ? { libraryId: lib } : {}),
-      });
-      let foundExact = findExactInPool(items);
-      if (!foundExact) {
-        const allProfileItems = yield* findSkillsCommand({
+      let foundExact = null;
+      if (prof || cfg.allProfiles) {
+        const scopedItems = yield* findSkillsCommand({
           query: skillPart,
-          allProfiles: true,
+          ...(prof ? { profile: prof } : { allProfiles: true }),
           ...(scopedSrc ? { source: scopedSrc } : {}),
           ...(lib ? { libraryId: lib } : {}),
         });
-        foundExact = findExactInPool(allProfileItems);
+        foundExact = yield* resolveUniqueCatalogEntryOrFail({
+          entries: scopedItems,
+          target: cfg.name,
+        });
+      } else {
+        // Match `load` resolution order: active host profile catalog first, then allProfiles fallback
+        const activeItems = yield* findSkillsCommand({
+          query: skillPart,
+          ...(scopedSrc ? { source: scopedSrc } : {}),
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        foundExact = yield* resolveUniqueCatalogEntryOrFail({
+          entries: activeItems,
+          target: cfg.name,
+        });
+        if (!foundExact) {
+          const allProfileItems = yield* findSkillsCommand({
+            query: skillPart,
+            allProfiles: true,
+            ...(scopedSrc ? { source: scopedSrc } : {}),
+            ...(lib ? { libraryId: lib } : {}),
+          });
+          foundExact = yield* resolveUniqueCatalogEntryOrFail({
+            entries: allProfileItems,
+            target: cfg.name,
+          });
+        }
       }
       if (!foundExact && cfg.path) {
         const coldLoaded = yield* loadSkillCommand({
@@ -682,9 +754,14 @@ const infoCmd = Command.make(
         foundExact = coldLoaded.entry;
       }
       if (!foundExact) {
-        yield* Console.error(`Skill '${cfg.name}' not found in local catalog.`);
-        process.exitCode = 1;
-        return;
+        return yield* Effect.fail(
+          new NotFoundError({
+            entity: "skill",
+            target: cfg.name,
+            message: `Skill '${cfg.name}' not found in local catalog.`,
+            hints: [`ntn-skills find "${skillPart}" --all-profiles`, "ntn-skills sync"],
+          }),
+        );
       }
       let exact = foundExact;
       let materializeWarn: string | null = null;
@@ -837,18 +914,70 @@ const statusCmd = Command.make(
       Flag.withDescription("Lookback window in days for local on-demand load frequency"),
       Flag.withDefault(30),
     ),
+    profile: Flag.String("profile").pipe(
+      Flag.withDescription("Inspect status for a specific profile offline (zero network)"),
+      Flag.optional,
+    ),
+    allProfiles: Flag.Boolean("all-profiles").pipe(
+      Flag.withDescription(
+        "Inspect status across all enabled library skills regardless of machine config.profiles",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
+      const prof = Option.getOrUndefined(cfg.profile);
       const rep = yield* statusCommand({
         days: cfg.days,
+        ...(prof ? { profile: prof } : {}),
+        ...(cfg.allProfiles ? { allProfiles: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
+      const scopeText =
+        rep.profileScope.mode === "all-profiles"
+          ? "all-profiles"
+          : `${rep.profileScope.mode} [${rep.profileScope.profiles.join(", ") || "default"}]`;
+      const workSummary =
+        rep.openWorkdirs.total === 0
+          ? "0 open workspaces"
+          : `${rep.openWorkdirs.total} open [clean=${rep.openWorkdirs.clean}, dirty=${rep.openWorkdirs.dirty}, drifted=${rep.openWorkdirs.drifted}]: ${rep.openWorkdirs.items
+              .slice(0, 5)
+              .map((w) => `${w.qualifiedName}[${w.status}]`)
+              .join(
+                ", ",
+              )}${rep.openWorkdirs.total > 5 ? ` (+${rep.openWorkdirs.total - 5} more)` : ""}`;
+      const ea = rep.exportAudit;
+      const healthyExports = ea.targets.reduce((sum, t) => sum + t.healthyManagedCount, 0);
+      const exportIssues: string[] = [];
+      if (ea.brokenManagedLinks.length > 0) {
+        exportIssues.push(`brokenManaged=${ea.brokenManagedLinks.length}`);
+      }
+      if (ea.externalDanglingLinks.length > 0) {
+        exportIssues.push(`danglingExternal=${ea.externalDanglingLinks.length}`);
+      }
+      const plainCollisions = ea.collidingDirs.filter((c) => c.kind !== "dirty_managed_copy");
+      if (plainCollisions.length > 0) {
+        exportIssues.push(`colliding=${plainCollisions.length}`);
+      }
+      if (ea.dirtyManagedCopies.length > 0) {
+        exportIssues.push(`dirtyCopy=${ea.dirtyManagedCopies.length}`);
+      }
+      if (ea.unmanagedNewDirs.length > 0) {
+        exportIssues.push(`unmanagedNew=${ea.unmanagedNewDirs.length}`);
+      }
+      const exportSummary =
+        ea.targets.length === 0
+          ? "(no export targets configured)"
+          : exportIssues.length === 0
+            ? `${ea.targets.length} target(s) clean (${healthyExports} managed skill(s))`
+            : `${ea.targets.length} target(s), ${healthyExports} healthy managed · issues: ${exportIssues.join(", ")}`;
+
       const lines = [
-        `Library:      ${rep.libraryId}`,
+        `Library:      ${rep.libraryId} (scope: ${scopeText})`,
         `Manifest:     ${rep.manifestPath}`,
         `Catalog:      ${rep.counts.totalEnabled} enabled skill(s) across ${rep.counts.sources} source(s) [always=${rep.counts.always}, discoverable=${rep.counts.discoverable}, manual=${rep.counts.manual}]`,
         `Draft Buffer: ${rep.drafts.total} Notion-native skill(s)${
@@ -869,6 +998,47 @@ const statusCmd = Command.make(
                 )
                 .join(", ")}`
         }`,
+        `Workspaces:   ${workSummary}`,
+        `Exports:      ${exportSummary}`,
+        ...(rep.localUpstreams.length > 0
+          ? [
+              `Local Repos:  ${
+                rep.localUpstreams.every((u) => u.healthy)
+                  ? `${rep.localUpstreams.length} local_upstreams clean & aligned`
+                  : rep.localUpstreams
+                      .map((u) =>
+                        u.healthy
+                          ? `${u.matchedSourceName ?? u.dir}[ok]`
+                          : `${u.matchedSourceName ?? u.dir}[${u.issues.join("; ")}]`,
+                      )
+                      .join(", ")
+              }`,
+            ]
+          : []),
+        ...(rep.backgroundReports.lastSync || rep.backgroundReports.lastUpstream
+          ? [
+              `Background:   ${[
+                rep.backgroundReports.lastSync
+                  ? `${rep.backgroundReports.lastSync.job}@${rep.backgroundReports.lastSync.finishedAt}(ok=${rep.backgroundReports.lastSync.ok}, warnings=${rep.backgroundReports.lastSync.warningsCount})`
+                  : null,
+                rep.backgroundReports.lastUpstream
+                  ? `upstream@${rep.backgroundReports.lastUpstream.finishedAt}(checked=${rep.backgroundReports.lastUpstream.checked}, applied=${rep.backgroundReports.lastUpstream.applied}, failed=${rep.backgroundReports.lastUpstream.failed})`
+                  : null,
+              ]
+                .filter(Boolean)
+                .join(" | ")}`,
+            ]
+          : []),
+        ...(rep.catalogWarnings.length > 0
+          ? [
+              `Warnings:     ${rep.catalogWarnings.length} active warning(s)\n${rep.catalogWarnings
+                .slice(0, 6)
+                .map((w) => `  - ${w}`)
+                .join(
+                  "\n",
+                )}${rep.catalogWarnings.length > 6 ? `\n  - ... (+${rep.catalogWarnings.length - 6} more)` : ""}`,
+            ]
+          : []),
         `Hot Loads (${cfg.days}d): ${
           rep.topOnDemandLoads.length === 0
             ? "none recorded yet"
@@ -882,7 +1052,7 @@ const statusCmd = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "Show Visibility distribution, draft buffer, active upstream overlays, and on-demand load frequency",
+    "Show offline workbench status (Visibility distribution, open workspaces, export root health, local_upstreams Git status, warnings, and load frequency)",
   ),
 );
 
@@ -927,6 +1097,18 @@ const exportCmd = Command.make(
     profile: Flag.String("profile").pipe(Flag.optional),
     scene: Flag.String("scene").pipe(Flag.optional),
     mode: Flag.Literals("mode", ["symlink", "copy"]).pipe(Flag.optional),
+    writable: Flag.Boolean("writable").pipe(
+      Flag.withDescription(
+        "Keep :copy exported files writable instead of default read-only 0444/0555 sealing",
+      ),
+      Flag.withDefault(false),
+    ),
+    force: Flag.Boolean("force").pipe(
+      Flag.withDescription(
+        "Move locally modified (:copy dirty_managed_copy) directories to system Trash and re-export clean snapshots",
+      ),
+      Flag.withDefault(false),
+    ),
     includeNonDefault: Flag.Boolean("include-non-default").pipe(Flag.withDefault(false)),
     dryRun: Flag.Boolean("dry-run").pipe(
       Flag.withDescription(
@@ -965,6 +1147,8 @@ const exportCmd = Command.make(
         ...(prof ? { profile: prof } : {}),
         ...(sc ? { scene: sc } : {}),
         ...(md ? { mode: md } : {}),
+        ...(cfg.writable ? { writable: true } : {}),
+        ...(cfg.force ? { force: true } : {}),
         ...(cfg.includeNonDefault ? { includeNonDefault: true } : {}),
         ...(cfg.dryRun ? { dryRun: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
@@ -1002,6 +1186,18 @@ const editCmd = Command.make(
   "edit",
   {
     name: Argument.String("name"),
+    reuse: Flag.Boolean("reuse").pipe(
+      Flag.withDescription(
+        "Explicitly reuse an existing open workspace for this skill even if modified or baseline-drifted",
+      ),
+      Flag.withDefault(false),
+    ),
+    new: Flag.Boolean("new").pipe(
+      Flag.withDescription(
+        "Force creating a brand-new isolated work/<name>-<id>/ workspace even if one is already open",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -1010,9 +1206,50 @@ const editCmd = Command.make(
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* editOrPullSkillCommand({
         name: cfg.name,
+        ...(cfg.reuse ? { reuseExisting: true } : {}),
+        ...(cfg.new ? { forceNewWorkdir: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(cfg.json, res, res.workdir);
+      const qName = res.qualifiedName ?? res.meta.skillName;
+      const nextActions: string[] = [
+        `ntn-skills diff "${res.workdir}" --remote`,
+        `ntn-skills push "${res.workdir}"`,
+        `ntn-skills abort "${res.workdir}"`,
+      ];
+      if (res.meta.originSourceId) {
+        nextActions.push(`ntn-skills set "${qName}" --description "..."`);
+      }
+      if (!cfg.json) {
+        const stderrLines: string[] = [];
+        if (res.reused) {
+          const stateLabel =
+            res.reusedDirty && res.reusedDrifted
+              ? "modified & drifted "
+              : res.reusedDirty
+                ? "modified "
+                : res.reusedDrifted
+                  ? "drifted "
+                  : "clean ";
+          stderrLines.push(
+            `[ntn-skills] Reused existing ${stateLabel}workspace for '${qName}': ${res.workdir}`,
+          );
+        }
+        stderrLines.push(
+          `[ntn-skills] Next: inspect with 'ntn-skills diff "${res.workdir}" --remote', then apply with 'ntn-skills push "${res.workdir}"' (or discard with 'ntn-skills abort "${res.workdir}"').`,
+        );
+        if (res.meta.originSourceId) {
+          stderrLines.push(
+            `[ntn-skills] Hint: for lightweight description or text tweaks without forking Custom Main=true, prefer zero-fork 'ntn-skills set "${qName}" --description "..."' or '--patch "..."'.`,
+          );
+        }
+        if (res.activeLocalPatch) {
+          stderrLines.push(
+            `[ntn-skills] Note: '${qName}' has an active Local Patch; SKILL.md in this workspace is the unbaked raw baseline (Local Patch is applied automatically on sync/materialize).`,
+          );
+        }
+        yield* Console.error(stderrLines.join("\n"));
+      }
+      yield* printOut(cfg.json, { ok: true, ...res, nextActions }, res.workdir);
     }),
 ).pipe(
   Command.withDescription(
@@ -1065,24 +1302,34 @@ const diffCmd = Command.make(
   {
     workdir: Argument.String("workdir"),
     remote: Flag.Boolean("remote").pipe(Flag.withDefault(false)),
+    library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
-      const res = yield* diffWorkdirCommand({ workdir: cfg.workdir, remote: cfg.remote });
+      const lib = Option.getOrUndefined(cfg.library);
+      const res = yield* diffWorkdirCommand({
+        workdir: cfg.workdir,
+        remote: cfg.remote,
+        ...(lib ? { libraryId: lib } : {}),
+      });
       const lines: string[] = [`Workdir: ${res.workdir} (skill: ${res.skillName})`];
       if (res.descriptionChanged) {
         lines.push(
           `  description: '${res.descriptionChanged.from}' -> '${res.descriptionChanged.to}'`,
         );
       }
-      if (res.items.length === 0 && !res.descriptionChanged) {
+      const blockedList = res.blockedFiles ?? [];
+      if (res.items.length === 0 && !res.descriptionChanged && blockedList.length === 0) {
         lines.push("  (clean — no local changes)");
       } else {
         for (const it of res.items) {
           lines.push(
             `  [${it.change}] ${it.path} -> ${it.plannedAction}${it.executable ? " (+x)" : ""}`,
           );
+        }
+        for (const bf of blockedList) {
+          lines.push(`  [blocked] ${bf.path} (${bf.reason})`);
         }
       }
       if (res.remoteDrifted !== undefined) {
@@ -1101,6 +1348,36 @@ const diffCmd = Command.make(
 );
 
 // 9. push
+function buildCustomMainOverlayHint(info: {
+  readonly customMainActive?: boolean;
+  readonly dryRun?: boolean;
+  readonly skillName: string;
+  readonly qualifiedName?: string;
+  readonly originSourceId?: string | null;
+  readonly originSourceName?: string | null;
+  readonly ownedRepoDir?: string | null;
+}): { readonly hintLine: string | null; readonly nextActions: string[] } {
+  if (!info.customMainActive || info.dryRun || !info.originSourceId) {
+    return { hintLine: null, nextActions: [] };
+  }
+  const qName = info.qualifiedName ?? info.skillName;
+  if (info.ownedRepoDir) {
+    const gradPush = `ntn-skills graduate "${qName}" --to-repo "${info.ownedRepoDir}" --push`;
+    const gradPr = `ntn-skills graduate "${qName}" --to-repo "${info.ownedRepoDir}" --pr`;
+    const resetCmd = `ntn-skills reset-overlay "${qName}"`;
+    return {
+      hintLine: `[ntn-skills] Hint: '${qName}' now has Custom Main=true over owned repo '${info.originSourceName ?? "source"}' (${info.ownedRepoDir}). Solidify changes back to Git via '${gradPush}' (or '--pr'), or revert to upstream via '${resetCmd}'.`,
+      nextActions: [gradPush, gradPr, resetCmd],
+    };
+  }
+  const migCmd = `ntn-skills migrate "${qName}" --to-repo <repo-dir> --pr`;
+  const resetCmd = `ntn-skills reset-overlay "${qName}"`;
+  return {
+    hintLine: `[ntn-skills] Hint: '${qName}' now has Custom Main=true overlay over upstream '${info.originSourceName ?? info.originSourceId}'. Solidify into a Git repo via 'ntn-skills migrate "${qName}" --to-repo <repo-dir> [--push|--pr]', or revert to upstream via '${resetCmd}'.`,
+    nextActions: [migCmd, resetCmd],
+  };
+}
+
 const pushCmd = Command.make(
   "push",
   {
@@ -1121,7 +1398,19 @@ const pushCmd = Command.make(
     ),
     overwrite: Flag.Boolean("overwrite").pipe(
       Flag.withDescription(
-        "Overwrite an existing Notion skill directly from a plain local directory without .ntn-skill.json (preserves source dir)",
+        "Overwrite an existing Notion skill directly from a plain local directory without .ntn-skill.json (auto-adopts when <dir> is inside a configured export root unless --no-adopt)",
+      ),
+      Flag.withDefault(false),
+    ),
+    adopt: Flag.Boolean("adopt").pipe(
+      Flag.withDescription(
+        "With --overwrite / --to, move <dir> to system Trash after Notion push succeeds so sync rebuilds a managed symlink or sealed :copy (default when <dir> is inside a configured export root)",
+      ),
+      Flag.withDefault(false),
+    ),
+    noAdopt: Flag.Boolean("no-adopt").pipe(
+      Flag.withDescription(
+        "With --overwrite / --to, preserve <dir> untouched even when it lives inside a configured export root",
       ),
       Flag.withDefault(false),
     ),
@@ -1138,10 +1427,23 @@ const pushCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
+      if (cfg.adopt && cfg.noAdopt) {
+        return yield* Effect.fail(
+          new ConfigError({ message: "Cannot pass both --adopt and --no-adopt." }),
+        );
+      }
       const toOpt = Option.getOrUndefined(cfg.to)?.trim() || undefined;
       const libOpt = Option.getOrUndefined(cfg.library);
       const excludeList = splitMulti(cfg.exclude);
       const isOverwriteMode = Boolean(cfg.overwrite || toOpt);
+      if (!isOverwriteMode && (cfg.adopt || cfg.noAdopt)) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "--adopt and --no-adopt require --overwrite or --to <skill-name>.",
+          }),
+        );
+      }
+      const adoptOpt: boolean | undefined = cfg.adopt ? true : cfg.noAdopt ? false : undefined;
 
       if (isOverwriteMode) {
         if (cfg.pending || cfg.dirs.length !== 1) {
@@ -1162,6 +1464,7 @@ const pushCmd = Command.make(
         const res = yield* pushOverwriteDirectoryCommand({
           dir: cfg.dirs[0]!,
           ...(toOpt ? { toSkillName: toOpt } : {}),
+          ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
           dryRun: cfg.dryRun,
           ...(cfg.forceDescription ? { forceDescription: true } : {}),
           ...(libOpt ? { libraryId: libOpt } : {}),
@@ -1178,8 +1481,11 @@ const pushCmd = Command.make(
             lines.push(`  - ${bf.path} (${bf.reason})`);
           }
         } else if (res.dryRun) {
+          const adoptPreview = res.willAdopt
+            ? "willAdopt=true (move colliding dir -> Trash & rebuild managed export)"
+            : "source directory preserved";
           lines.push(
-            `[dry-run] Overwrite preview for '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir}: updatedMain=${res.updatedMain}, updatedFiles=${res.updatedFiles}, willSetCustomMain=${res.willSetCustomMain} (source directory preserved)${lockSuffix}`,
+            `[dry-run] Overwrite preview for '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir}: updatedMain=${res.updatedMain}, updatedFiles=${res.updatedFiles}, willSetCustomMain=${res.willSetCustomMain} (${adoptPreview})${lockSuffix}`,
           );
           if (res.descriptionChanged) {
             lines.push(
@@ -1192,12 +1498,50 @@ const pushCmd = Command.make(
           if (res.items.length === 0 && !res.descriptionChanged) {
             lines.push("  (no differences against remote skill)");
           }
-        } else {
+        } else if (res.noChanges) {
+          const adoptSuffix = res.adoptedSourceDir
+            ? res.exportedAtSourcePath
+              ? " [adopted colliding directory -> Trash; restored managed export]"
+              : " [adopted directory -> Trash]"
+            : " (sourceDirPreserved=true)";
           lines.push(
-            `Overwrote '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir} (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, sourceDirPreserved=true)${lockSuffix}`,
+            `No content differences against '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir} — nothing written to Notion${adoptSuffix}${lockSuffix}`,
+          );
+        } else {
+          const adoptSuffix = res.adoptedSourceDir
+            ? res.exportedAtSourcePath
+              ? ", adoptedSourceDir=true, exportedAtSourcePath=true"
+              : ", adoptedSourceDir=true"
+            : ", sourceDirPreserved=true";
+          lines.push(
+            `Overwrote '${res.targetSkillName}' (${res.targetSkillId}) from ${res.dir} (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}${adoptSuffix})${lockSuffix}`,
           );
         }
-        yield* printOut(cfg.json, res, lines.join("\n"));
+        if (res.warnings.length > 0) {
+          lines.push("Warnings:");
+          for (const w of res.warnings) lines.push(`  - ${w}`);
+        }
+        const overlayHint = buildCustomMainOverlayHint({
+          customMainActive: res.customMainActive,
+          dryRun: res.dryRun,
+          skillName: res.targetSkillName,
+          qualifiedName: res.qualifiedName,
+          originSourceId: res.originSourceId,
+          originSourceName: res.originSourceName,
+          ownedRepoDir: res.ownedRepoDir,
+        });
+        if (!cfg.json && overlayHint.hintLine) {
+          yield* Console.error(overlayHint.hintLine);
+        }
+        yield* printOut(
+          cfg.json,
+          {
+            ok: !res.blocked,
+            ...res,
+            nextActions: overlayHint.nextActions,
+          },
+          lines.join("\n"),
+        );
         if (res.blocked) {
           process.exitCode = 2;
         }
@@ -1210,13 +1554,44 @@ const pushCmd = Command.make(
           workdir: cfg.dirs[0]!,
           dryRun: cfg.dryRun,
           force: cfg.force,
+          ...(libOpt ? { libraryId: libOpt } : {}),
         });
+        const overlayHint = buildCustomMainOverlayHint({
+          customMainActive: res.customMainActive,
+          dryRun: res.dryRun,
+          skillName: res.skillName,
+          qualifiedName: res.qualifiedName,
+          originSourceId: res.originSourceId,
+          originSourceName: res.originSourceName,
+          ownedRepoDir: res.ownedRepoDir,
+        });
+        if (!cfg.json && overlayHint.hintLine) {
+          yield* Console.error(overlayHint.hintLine);
+        }
+        const humanLines: string[] = [
+          res.dryRun
+            ? `[dry-run] Skill '${res.skillName}': updatedFiles=${res.updatedFiles}, updatedMain=${res.updatedMain}${res.noChanges ? " (no local changes)" : ""} (workdir retained)`
+            : res.noChanges
+              ? `No local changes in '${res.skillName}' — nothing pushed to Notion (workdirCleaned=${res.workdirCleaned})`
+              : `Pushed '${res.skillName}' (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, workdirCleaned=${res.workdirCleaned})`,
+        ];
+        if (res.warnings && res.warnings.length > 0) {
+          humanLines.push("Warnings:");
+          for (const w of res.warnings) humanLines.push(`  - ${w}`);
+        }
         yield* printOut(
           cfg.json,
-          res,
-          res.dryRun
-            ? `[dry-run] Skill '${res.skillName}': updatedFiles=${res.updatedFiles}, updatedMain=${res.updatedMain} (workdir retained)`
-            : `Pushed '${res.skillName}' (files=${res.updatedFiles}, main=${res.updatedMain}, rev=${res.newRevision ?? "none"}, workdirCleaned=${res.workdirCleaned})`,
+          {
+            ok: true,
+            ...res,
+            pushed: [res],
+            skipped: [],
+            failed: [],
+            synced: Boolean(!res.dryRun && !res.noChanges),
+            warnings: res.warnings ?? [],
+            nextActions: overlayHint.nextActions,
+          },
+          humanLines.join("\n"),
         );
         return;
       }
@@ -1235,8 +1610,9 @@ const pushCmd = Command.make(
           : `Batch push complete: pushed=${res.pushed.length}, skipped=${res.skipped.length}, failed=${res.failed.length}, synced=${res.synced}`,
       ];
       for (const item of res.pushed) {
+        const noChgTag = item.noChanges ? " [noChanges]" : "";
         lines.push(
-          `  [ok] ${item.skillName}: files=${item.updatedFiles}, main=${item.updatedMain}, rev=${item.newRevision ?? "none"}, cleaned=${item.workdirCleaned}`,
+          `  [ok] ${item.skillName}${noChgTag}: files=${item.updatedFiles}, main=${item.updatedMain}, rev=${item.newRevision ?? "none"}, cleaned=${item.workdirCleaned}`,
         );
       }
       for (const sk of res.skipped) {
@@ -1245,9 +1621,37 @@ const pushCmd = Command.make(
       for (const fl of res.failed) {
         lines.push(`  [fail] ${fl.skillName ?? fl.workdir} (${fl.code}): ${fl.error}`);
       }
-      yield* printOut(cfg.json, res, lines.join("\n"));
+      if (res.warnings.length > 0) {
+        lines.push("Warnings:");
+        for (const w of res.warnings) lines.push(`  - ${w}`);
+      }
+      const batchHints: string[] = [];
+      const batchNextActions: string[] = [];
+      for (const item of res.pushed) {
+        const h = buildCustomMainOverlayHint({
+          customMainActive: item.customMainActive,
+          dryRun: res.dryRun,
+          skillName: item.skillName,
+          qualifiedName: item.qualifiedName,
+          originSourceId: item.originSourceId,
+          originSourceName: item.originSourceName,
+          ownedRepoDir: item.ownedRepoDir,
+        });
+        if (h.hintLine) batchHints.push(h.hintLine);
+        for (const act of h.nextActions) {
+          if (!batchNextActions.includes(act)) batchNextActions.push(act);
+        }
+      }
+      if (!cfg.json && batchHints.length > 0) {
+        yield* Console.error(batchHints.join("\n"));
+      }
+      yield* printOut(
+        cfg.json,
+        { ok: res.failed.length === 0, ...res, nextActions: batchNextActions },
+        lines.join("\n"),
+      );
       if (res.failed.length > 0) {
-        process.exitCode = 2;
+        process.exitCode = res.recommendedExitCode;
       }
     }),
 ).pipe(
@@ -1260,49 +1664,139 @@ const pushCmd = Command.make(
 const abortCmd = Command.make(
   "abort",
   {
-    workdir: Argument.String("workdir"),
+    targets: Argument.String("workdir").pipe(Argument.atLeast(0)),
+    unchanged: Flag.Boolean("unchanged").pipe(
+      Flag.withDescription(
+        "Only discard clean workspaces without local edits (when no <target...> is passed, scans all open workspaces)",
+      ),
+      Flag.withDefault(false),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription("Preview workspaces that would be moved to system Trash"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
-      const trashed = yield* abortWorkdirCommand(cfg.workdir);
-      yield* printOut(cfg.json, { trashed }, `Moved workdir to system trash: ${trashed}`);
+      const lib = Option.getOrUndefined(cfg.library);
+      const targetList = splitMulti(cfg.targets);
+      const rep = yield* abortWorkdirsBatchCommand({
+        targets: targetList,
+        unchanged: cfg.unchanged,
+        dryRun: cfg.dryRun,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (
+        !cfg.unchanged &&
+        !cfg.dryRun &&
+        targetList.length === 1 &&
+        rep.trashedWorkdirs.length === 1
+      ) {
+        const trashed = rep.trashedWorkdirs[0]!;
+        yield* printOut(
+          cfg.json,
+          {
+            ok: true,
+            trashed,
+            ...rep,
+          },
+          `Moved workdir to system trash: ${trashed}`,
+        );
+        return;
+      }
+      const lines: string[] = [
+        rep.dryRun
+          ? `[dry-run] Abort preview: wouldTrash=${rep.trashedWorkdirs.length}, skippedDirty=${rep.skippedDirty.length}`
+          : `Aborted ${rep.trashedWorkdirs.length} workspace(s) -> Trash${rep.skippedDirty.length > 0 ? ` (retained ${rep.skippedDirty.length} dirty workspace(s))` : ""}:`,
+        ...rep.items.map((it) =>
+          it.action === "skipped_dirty"
+            ? `  [keep-dirty] ${it.workdir} (${it.skillName}, ${it.changedFilesCount} unpushed change(s))`
+            : `  [${rep.dryRun ? "plan" : "trashed"}] ${it.workdir} (${it.skillName})`,
+        ),
+      ];
+      yield* printOut(
+        cfg.json,
+        {
+          ok: true,
+          ...(rep.trashedWorkdirs.length === 1 ? { trashed: rep.trashedWorkdirs[0] } : {}),
+          ...rep,
+        },
+        lines.join("\n"),
+      );
     }),
-).pipe(Command.withDescription("Discard an edit workdir by moving it to the system trash"));
+).pipe(
+  Command.withDescription(
+    "Discard one or more edit workspaces (by path or [<source>/]<skill>, or --unchanged) by moving them to system Trash",
+  ),
+);
 
-const workListCmd = Command.make("list", { json: jsonFlag }, (cfg) =>
-  Effect.gen(function* () {
-    const items = yield* listWorkdirsCommand();
-    yield* printOut(
-      cfg.json,
-      items,
-      items.length === 0
-        ? "No active edit workdirs."
-        : items
-            .map((i) => `${i.workdir} (${i.meta.skillName}, created ${i.meta.createdAt})`)
-            .join("\n"),
-    );
-  }),
+const workListCmd = Command.make(
+  "list",
+  {
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const items = yield* listWorkdirsCommand(lib ? { libraryId: lib } : undefined);
+      yield* printOut(
+        cfg.json,
+        items,
+        items.length === 0
+          ? "No active edit workdirs."
+          : items
+              .map((i) => `${i.workdir} (${i.meta.skillName}, created ${i.meta.createdAt})`)
+              .join("\n"),
+      );
+    }),
 );
 
 const workCleanCmd = Command.make(
   "clean",
   {
     days: Flag.Int("days").pipe(Flag.withDefault(7)),
+    forceDirty: Flag.Boolean("force-dirty").pipe(
+      Flag.withDescription(
+        "Also move expired workspaces with unpushed local modifications to system Trash (skipped by default)",
+      ),
+      Flag.withDefault(false),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription("Preview expired workspaces that would be cleaned or retained"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
-      const cleaned = yield* cleanWorkdirsCommand(cfg.days);
+      const lib = Option.getOrUndefined(cfg.library);
+      const rep = yield* cleanWorkdirsWithReportCommand({
+        olderThanDays: cfg.days,
+        forceDirty: cfg.forceDirty,
+        dryRun: cfg.dryRun,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (!cfg.json && rep.warnings.length > 0) {
+        yield* Console.error(rep.warnings.map((w) => `[ntn-skills] Warning: ${w}`).join("\n"));
+      }
+      const prefix = rep.dryRun ? "[dry-run] Would clean" : "Cleaned";
+      const dirtySuffix =
+        rep.skippedDirty.length > 0
+          ? ` (retained ${rep.skippedDirty.length} dirty workspace(s) with unpushed edits; pass --force-dirty to clean)`
+          : "";
       yield* printOut(
         cfg.json,
-        { cleaned },
-        `Cleaned ${cleaned.length} orphan workdir(s) older than ${cfg.days} day(s).`,
+        { ok: true, ...rep },
+        `${prefix} ${rep.cleaned.length} orphan workdir(s) older than ${cfg.days} day(s)${dirtySuffix}.`,
       );
     }),
 );
 
-const workCmd = Command.make("work").pipe(
+const workCmd = Command.make("work", { json: jsonFlag }).pipe(
   Command.withDescription("Inspect or clean isolated edit workspaces"),
   Command.withSubcommands([workListCmd, workCleanCmd]),
 );
@@ -1418,7 +1912,26 @@ const newCmd = Command.make(
           : "";
         yield* printOut(
           cfg.json,
-          res,
+          {
+            ok: true,
+            ...res,
+            dryRun: false,
+            created: [
+              {
+                dir: resolveHomePath(cfg.dirs[0]!),
+                skillId: res.skillId,
+                name: res.name,
+                visibility: res.visibility,
+                uploadedFiles: res.uploadedFiles,
+                adoptedSourceDir: res.adoptedSourceDir,
+                adoptedFromExportRoot: res.adoptedFromExportRoot,
+                exportedAtSourcePath: res.exportedAtSourcePath,
+              },
+            ],
+            skipped: [],
+            failed: [],
+            synced: true,
+          },
           `Created native skill '${res.name}' (${res.skillId}, visibility=${res.visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
         );
         return;
@@ -1463,9 +1976,13 @@ const newCmd = Command.make(
         const tag = fl.blocked ? "blocked" : fl.conflict ? "conflict" : "fail";
         lines.push(`  [${tag}] ${fl.name ?? fl.dir}: ${fl.error}`);
       }
-      yield* printOut(cfg.json, res, lines.join("\n"));
+      if (res.warnings.length > 0) {
+        lines.push("Warnings:");
+        for (const w of res.warnings) lines.push(`  - ${w}`);
+      }
+      yield* printOut(cfg.json, { ok: res.failed.length === 0, ...res }, lines.join("\n"));
       if (res.failed.length > 0) {
-        process.exitCode = 2;
+        process.exitCode = res.recommendedExitCode;
       }
     }),
 ).pipe(
@@ -1771,9 +2288,7 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
     {
       names: Argument.String("name").pipe(Argument.atLeast(1)),
       toRepo: Flag.String("to-repo").pipe(
-        Flag.withDescription(
-          "Target local Git repository checkout path (e.g. ~/Documents/code/personal/my-skills)",
-        ),
+        Flag.withDescription("Target local Git repository checkout path (e.g. ~/code/my-skills)"),
       ),
       source: Flag.String("source").pipe(
         Flag.optional,
@@ -1899,23 +2414,56 @@ function makeMigrateSubcommand(cmdName: "migrate" | "graduate", desc: string) {
             `  [${res.dryRun ? "plan" : "ok"}] ${it.skillName} (${it.transition}) -> ${it.destRelPath} (files=${it.fileCount}, bakedPatch=${it.bakedLocalPatch}${it.removedOldRepoDir ? `, oldDir->Trash=${it.removedOldRepoDir}` : ""})`,
           );
         }
+        const prWarnings: string[] = [];
+        const nextActions: string[] = [];
         if (!res.dryRun && res.prMode && !res.alreadyUpToDate) {
+          const preMergeWarn = `Do NOT run 'ntn-skills reset-overlay' or 'ntn-skills rm' before this PR merges into '${res.prBase}', or active Notion content/overlays will be lost prematurely.`;
+          prWarnings.push(preMergeWarn);
+          lines.push(`  ! Warning: ${preMergeWarn}`);
+          if (!cfg.json) {
+            yield* Console.error(`[ntn-skills] Warning: ${preMergeWarn}`);
+          }
           const srcLabel = res.targetSourceName ?? "<source>";
+          if (res.targetSourceId === null) {
+            const repoUrl = res.repoOriginUrl || res.toRepoDir;
+            const addSrcCmd = `ntn-skills source add "${repoUrl}"${res.targetSourceName ? ` --name "${res.targetSourceName}"` : ""}${res.prBase ? ` --ref "${res.prBase}"` : ""}`;
+            lines.push(
+              `  Next (after PR merges into ${res.prBase}, step 1 — register Source): ${addSrcCmd}`,
+            );
+            nextActions.push(addSrcCmd);
+          }
           const roundtripItems = res.items.filter((i) => i.transition === "roundtrip");
           const attachItems = res.items.filter((i) => i.transition !== "roundtrip");
           const hasCrossRepo = attachItems.some((i) => i.transition === "cross_repo");
+          const isManualSource = res.targetSourcePolicy === "manual";
+          const syncUpCmd =
+            isManualSource && res.targetSourceName
+              ? `ntn-skills upstream apply "${res.targetSourceName}" --sync`
+              : "ntn-skills sync --upstream";
           if (roundtripItems.length > 0) {
             lines.push(
-              `  Next (after PR merges into ${res.prBase}): ntn-skills upstream apply "${srcLabel}" </dev/null`,
+              `  Next (after PR merges into ${res.prBase}): ${syncUpCmd}${isManualSource ? " (or 'ntn-skills sync --upstream --all'; once remote Git matches Notion, Custom Main / baked Local Patch automatically resets)" : " (once remote Git matches Notion, Custom Main / baked Local Patch automatically resets)"}`,
             );
+            nextActions.push(syncUpCmd);
           }
           if (attachItems.length > 0) {
+            const attachCmdStr = `ntn-skills attach ${attachItems.map((i) => i.skillName).join(" ")} --source "${srcLabel}" --clear-patches${hasCrossRepo ? " --rm-from-repo <old-repo> --push" : ""}`;
             lines.push(
-              `  Next (after PR merges into ${res.prBase}): ntn-skills attach ${attachItems.map((i) => i.skillName).join(" ")} --source "${srcLabel}" --clear-patches${hasCrossRepo ? " --rm-from-repo <old-repo> --push" : ""} </dev/null`,
+              `  Next (after PR merges into ${res.prBase}): ${attachCmdStr} && ${syncUpCmd}`,
             );
+            nextActions.push(attachCmdStr, syncUpCmd);
           }
         }
-        yield* printOut(cfg.json, res, lines.join("\n"));
+        yield* printOut(
+          cfg.json,
+          {
+            ok: true,
+            ...res,
+            ...(prWarnings.length > 0 ? { warnings: prWarnings } : {}),
+            ...(nextActions.length > 0 ? { nextActions } : {}),
+          },
+          lines.join("\n"),
+        );
       }),
   ).pipe(Command.withDescription(desc));
 }
@@ -2019,19 +2567,48 @@ const rmCmd = Command.make(
         ...(lib ? { libraryId: lib } : {}),
       });
 
+      const ownedHintIds = new Set(batchRes.ownedRepoHints.map((h) => h.skillId));
+      const thirdPartyRetired = batchRes.items.filter(
+        (it) =>
+          it.action === "retired" && it.originSourceId !== null && !ownedHintIds.has(it.skillId),
+      );
+      const nextActions = batchRes.ownedRepoHints.map(
+        (h) => `ntn-skills rm "${h.qualifiedName}" --rm-from-repo --push`,
+      );
+
       if (isSimpleSingle) {
         const one = batchRes.items[0]!;
         const hint = batchRes.ownedRepoHints[0];
+        const isThirdPartyTombstone = Boolean(one.originSourceId && !hint);
+        if (!cfg.json) {
+          if (hint) {
+            yield* Console.error(
+              `[ntn-skills] Hint: '${hint.qualifiedName}' belongs to your owned local upstream repository '${hint.sourceName}' (${hint.localRepoDir}). Run 'ntn-skills rm "${hint.qualifiedName}" --rm-from-repo --push' to delete it from Git and Notion Trash in one step.`,
+            );
+          } else if (isThirdPartyTombstone) {
+            yield* Console.error(
+              `[ntn-skills] Note: wrote soft-retired anti-reimport tombstone for third-party upstream skill '${one.qualifiedName}' (source '${one.originSourceName ?? one.originSourceId}'); future upstream syncs will not resurrect it.`,
+            );
+          }
+        }
         const hintText = hint
-          ? `\nHint: '${one.skillName}' belongs to your owned local upstream repository '${hint.sourceName}' (${hint.localRepoDir}). Run 'ntn-skills rm "${one.skillName}" --rm-from-repo --push' to delete it from Git and Notion Trash in one step.`
+          ? `\nHint: '${hint.qualifiedName}' belongs to your owned local upstream repository '${hint.sourceName}' (${hint.localRepoDir}). Run 'ntn-skills rm "${hint.qualifiedName}" --rm-from-repo --push' to delete it from Git and Notion Trash in one step.`
           : "";
+        const baseLine = isThirdPartyTombstone
+          ? `Soft-retired upstream skill '${one.qualifiedName}' (source '${one.originSourceName ?? one.originSourceId}'): wrote anti-reimport tombstone and withdrew local exports (future upstream syncs will not resurrect it).`
+          : `Retired skill '${one.qualifiedName}' and withdrew local exports.`;
         yield* printOut(
           cfg.json,
           {
+            ok: true,
             removed: one.skillName,
+            removedQualified: one.qualifiedName,
+            tombstoneProtected: isThirdPartyTombstone,
+            ...batchRes,
             ...(hint ? { ownedRepoHint: hint } : {}),
+            ...(nextActions.length > 0 ? { nextActions } : {}),
           },
-          `Retired skill '${one.skillName}' and withdrew local exports.${hintText}`,
+          `${baseLine}${hintText}`,
         );
         return;
       }
@@ -2044,13 +2621,42 @@ const rmCmd = Command.make(
         : `Processed removal for ${batchRes.items.length} skill(s)${commitsSummary ? ` (pushedCommit=${commitsSummary})` : ""}:`;
       const rows = batchRes.items.map(
         (it) =>
-          `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.skillName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, removedRepoDir=${it.removedRepoDir}` : ""}`,
+          `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.qualifiedName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, removedRepoDir=${it.removedRepoDir}` : ""}`,
       );
+      const tombstoneRows =
+        !batchRes.dryRun && thirdPartyRetired.length > 0
+          ? [
+              `  Note: Soft-retired upstream skill(s) (${thirdPartyRetired.map((i) => i.qualifiedName).join(", ")}) keep anti-reimport tombstones in Notion so future upstream syncs will not resurrect them.`,
+            ]
+          : [];
       const hintRows = batchRes.ownedRepoHints.map(
         (h) =>
-          `  Hint: '${h.skillName}' belongs to owned repo '${h.sourceName}' (${h.localRepoDir}); add '--rm-from-repo --push' for bilateral Git + Notion Trash removal.`,
+          `  Hint: '${h.qualifiedName}' belongs to owned repo '${h.sourceName}' (${h.localRepoDir}); run 'ntn-skills rm "${h.qualifiedName}" --rm-from-repo --push' for bilateral Git + Notion Trash removal.`,
       );
-      yield* printOut(cfg.json, batchRes, [header, ...rows, ...hintRows].join("\n"));
+      if (!cfg.json && !batchRes.dryRun) {
+        const stderrNotes = [
+          ...tombstoneRows.map((r) => `[ntn-skills] ${r.trim()}`),
+          ...hintRows.map((r) => `[ntn-skills] ${r.trim()}`),
+        ];
+        if (stderrNotes.length > 0) {
+          yield* Console.error(stderrNotes.join("\n"));
+        }
+      }
+      yield* printOut(
+        cfg.json,
+        {
+          ok: true,
+          ...batchRes,
+          ...(batchRes.items.length === 1
+            ? {
+                removed: batchRes.items[0]!.skillName,
+                removedQualified: batchRes.items[0]!.qualifiedName,
+              }
+            : {}),
+          ...(nextActions.length > 0 ? { nextActions } : {}),
+        },
+        [header, ...rows, ...tombstoneRows, ...hintRows].join("\n"),
+      );
     }),
 ).pipe(
   Command.withDescription(
@@ -2296,7 +2902,7 @@ const sourceSyncCmd = Command.make(
   ),
 );
 
-const sourceCmd = Command.make("source").pipe(
+const sourceCmd = Command.make("source", { json: jsonFlag }).pipe(
   Command.withDescription("Manage upstream Git repositories in Notion Sources table"),
   Command.withSubcommands([
     sourceListCmd,
@@ -2484,7 +3090,7 @@ const upstreamApplyCmd = Command.make(
     }),
 );
 
-const upstreamCmd = Command.make("upstream").pipe(
+const upstreamCmd = Command.make("upstream", { json: jsonFlag }).pipe(
   Command.withDescription(
     "Unattended-ready check or apply for upstream Git commits and row-1 Upstream Files index",
   ),
@@ -2661,7 +3267,7 @@ const scheduleExportCmd = Command.make(
   ),
 );
 
-const scheduleCmd = Command.make("schedule").pipe(
+const scheduleCmd = Command.make("schedule", { json: jsonFlag }).pipe(
   Command.withDescription(
     "Manage native OS background sync timers or export external scheduler templates",
   ),
@@ -2766,6 +3372,7 @@ const skillCmd = Command.make(
             uninstallBundledSkill({
               ...(destDir ? { destDir } : {}),
               storeRoot: store.paths.storeRoot,
+              force: cfg.force,
             }),
           catch: (e) =>
             e instanceof ConflictError || e instanceof StoreError
@@ -2850,7 +3457,7 @@ const mcpCmd = Command.make(
   ),
 );
 
-const rootCommand = Command.make("ntn-skills").pipe(
+const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
   Command.withDescription(
     "Notion 3-table skill control-plane synchronizer & local-native CLI (v2)",
   ),
@@ -2902,22 +3509,274 @@ export interface RunCliOptions {
   readonly coreLayer?: Layer.Layer<NotionPort | StorePort | UpstreamPort>;
 }
 
-export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
-  const appLayer = Layer.mergeAll(NodeServices.layer, options?.coreLayer ?? makeCoreLiveLayer());
-  return Command.runWith(rootCommand, { version: BUNDLED_SKILL_VERSION })(argv).pipe(
-    Effect.provide(appLayer),
-    Effect.catch((err) => {
-      const tag = (err as { readonly _tag?: string } | null)?._tag;
-      if (!tag || !DOMAIN_ERROR_TAGS.has(tag)) {
-        return Effect.fail(err);
+const VALUE_TAKING_CLI_FLAGS = new Set([
+  "--root",
+  "--export",
+  "--mode",
+  "--profile",
+  "--profiles",
+  "--prefetch",
+  "--dest",
+  "--library",
+  "--scenes",
+  "--scene",
+  "--instructions",
+  "--source",
+  "--visibility",
+  "--out",
+  "-o",
+  "--format",
+  "--days",
+  "--exclude",
+  "--to",
+  "--name",
+  "--require",
+  "--description",
+  "--patch",
+  "--add-profile",
+  "--rm-profile",
+  "--add-scene",
+  "--rm-scene",
+  "--path",
+  "--rm-from-repo",
+  "--message",
+  "--to-repo",
+  "--subdir",
+  "--from-repo",
+  "--branch",
+  "--base",
+  "--title",
+  "--body",
+  "--spec",
+  "--skills",
+  "--ref",
+  "--policy",
+  "--concurrency",
+  "--max-sources",
+  "--timeout-sec",
+  "--report-file",
+  "--sync-every",
+  "--full-at",
+  "--upstream-every",
+  "--every",
+  "--hours",
+]);
+
+const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json=false"]);
+
+export function normalizeCliArgvForJson(argv: ReadonlyArray<string>): {
+  readonly asJson: boolean;
+  readonly normalizedArgv: ReadonlyArray<string>;
+} {
+  let asJson = false;
+  let sawJsonToggle = false;
+  const head: string[] = [];
+  let tailFromDoubleDash: ReadonlyArray<string> = [];
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      tailFromDoubleDash = argv.slice(i);
+      break;
+    }
+    if (arg === "--json" || arg === "--json=true") {
+      asJson = true;
+      sawJsonToggle = true;
+      continue;
+    }
+    if (arg === "--no-json" || arg === "--json=false") {
+      asJson = false;
+      sawJsonToggle = true;
+      continue;
+    }
+    head.push(arg);
+    const nextArg = argv[i + 1];
+    if (
+      VALUE_TAKING_CLI_FLAGS.has(arg) &&
+      nextArg !== undefined &&
+      nextArg !== "--" &&
+      !JSON_TOGGLE_FLAGS.has(nextArg)
+    ) {
+      // `--path` is boolean on `skill` and `info` (value-taking on `attach`);
+      // `--rm-from-repo` is boolean on `rm` (value-taking on `attach` and `detach`)
+      const isBooleanFlagForCmd =
+        (arg === "--path" && (head[0] === "skill" || head[0] === "info")) ||
+        (arg === "--rm-from-repo" && head[0] === "rm");
+      if (!isBooleanFlagForCmd) {
+        head.push(nextArg);
+        i++;
       }
-      const code = classifyErrorExitCode(err);
-      const msg =
-        err && typeof err === "object" && "message" in err
-          ? String((err as { readonly message: unknown }).message)
-          : String(err);
-      process.exitCode = code;
-      return Console.error(`[${tag}] ${msg}`);
+    }
+  }
+
+  if (!sawJsonToggle) {
+    return { asJson: false, normalizedArgv: argv };
+  }
+  const normalizedArgv = asJson
+    ? [...head, "--json", ...tailFromDoubleDash]
+    : [...head, ...tailFromDoubleDash];
+  return { asJson, normalizedArgv };
+}
+
+function formatCliErrorItem(errItem: unknown): string {
+  if (!errItem || typeof errItem !== "object") return String(errItem);
+  const e = errItem as Record<string, unknown>;
+  if (typeof e.message === "string" && e.message.trim().length > 0) {
+    return e.message.trim();
+  }
+  switch (e._tag) {
+    case "UnrecognizedOption":
+      return `Unrecognized option '${String(e.option ?? "")}'.`;
+    case "MissingOption":
+      return `Missing required option '--${String(e.option ?? "")}'.`;
+    case "MissingArgument":
+      return `Missing required argument '<${String(e.argument ?? "")}>'.`;
+    case "UnknownSubcommand":
+      return `Unknown subcommand '${String(e.subcommand ?? "")}'.`;
+    case "InvalidValue":
+      return `Invalid value '${String(e.value ?? "")}' for '${String(e.option ?? e.argument ?? "argument")}'.`;
+    default:
+      return String(e._tag ?? errItem);
+  }
+}
+
+export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
+  const { asJson, normalizedArgv } = normalizeCliArgvForJson(argv);
+  const capturedUsage = {
+    commandPath: ["ntn-skills"] as ReadonlyArray<string>,
+    errors: [] as string[],
+    implicitHelp: false,
+  };
+
+  const jsonPresenterLayer = asJson
+    ? CliOutput.layerPresenter({
+        present: (out) => {
+          if (out._tag === "InvalidInvocation") {
+            capturedUsage.commandPath = out.commandPath;
+            capturedUsage.errors = out.errors.map(formatCliErrorItem);
+            return Effect.void;
+          }
+          if (out._tag === "Help") {
+            capturedUsage.commandPath = out.commandPath;
+            if (out.reason !== "Requested") {
+              capturedUsage.implicitHelp = true;
+              capturedUsage.errors = [
+                `Missing required subcommand for '${out.commandPath.join(" ")}'.`,
+              ];
+              return Effect.void;
+            }
+            const helpText = CliOutput.defaultFormatter({ colors: false }).formatHelpDoc(
+              out.helpDoc,
+            );
+            return Console.log(
+              JSON.stringify(
+                {
+                  ok: true,
+                  command: out.commandPath.join(" "),
+                  help: helpText.trimEnd(),
+                },
+                null,
+                2,
+              ),
+            );
+          }
+          if (out._tag === "Version") {
+            return Console.log(
+              JSON.stringify(
+                {
+                  ok: true,
+                  name: out.name,
+                  version: out.version,
+                },
+                null,
+                2,
+              ),
+            );
+          }
+          return Effect.void;
+        },
+      })
+    : Layer.empty;
+
+  const appLayer = Layer.mergeAll(
+    NodeServices.layer,
+    options?.coreLayer ?? makeCoreLiveLayer(),
+    jsonPresenterLayer,
+  );
+
+  return Command.runWith(rootCommand, { version: BUNDLED_SKILL_VERSION })(normalizedArgv).pipe(
+    Effect.provide(appLayer),
+    Effect.catchCause((cause) => {
+      const err = Cause.squash(cause);
+      const tag = (err as { readonly _tag?: string } | null)?._tag;
+      if (tag && DOMAIN_ERROR_TAGS.has(tag)) {
+        const structured = formatStructuredCliError(err);
+        process.exitCode = structured.exitCode;
+        if (asJson) {
+          return Console.log(JSON.stringify({ ok: false, error: structured }, null, 2));
+        }
+        const errLines = [
+          `[${structured.tag}] ${structured.message}`,
+          ...structured.details.map((d) => `  - ${d}`),
+          ...structured.hints.map((h) => `Hint: ${h}`),
+        ];
+        return Console.error(errLines.join("\n"));
+      }
+
+      if (CliError.isCliError(err)) {
+        process.exitCode = 2;
+        if (!asJson) {
+          return Effect.failCause(cause);
+        }
+        const errObj = err as unknown as {
+          readonly errors?: ReadonlyArray<unknown>;
+          readonly commandPath?: ReadonlyArray<string>;
+        };
+        const details =
+          capturedUsage.errors.length > 0
+            ? capturedUsage.errors
+            : Array.isArray(errObj.errors) && errObj.errors.length > 0
+              ? errObj.errors.map(formatCliErrorItem)
+              : [formatCliErrorItem(err)];
+        const cmdPath =
+          capturedUsage.commandPath.length > 0
+            ? capturedUsage.commandPath
+            : Array.isArray(errObj.commandPath) && errObj.commandPath.length > 0
+              ? errObj.commandPath
+              : ["ntn-skills"];
+        const usagePayload: StructuredCliErrorPayload = {
+          code: "usage_error",
+          tag: "UsageError",
+          kind: "permanent",
+          exitCode: 2,
+          message: details[0] ?? "Invalid CLI invocation.",
+          details,
+          hints: [`${cmdPath.join(" ")} --help`],
+        };
+        return Console.log(JSON.stringify({ ok: false, error: usagePayload }, null, 2));
+      }
+
+      if (asJson) {
+        process.exitCode = 1;
+        const rawMsg =
+          err instanceof Error
+            ? err.message
+            : err && typeof err === "object" && "message" in err
+              ? String((err as { message: unknown }).message)
+              : String(err);
+        const internalPayload: StructuredCliErrorPayload = {
+          code: "internal_error",
+          tag: "UnexpectedError",
+          kind: "internal_error",
+          exitCode: 1,
+          message: rawMsg || "Unexpected internal error.",
+          details: [],
+          hints: [],
+        };
+        return Console.log(JSON.stringify({ ok: false, error: internalPayload }, null, 2));
+      }
+
+      return Effect.failCause(cause);
     }),
   );
 }

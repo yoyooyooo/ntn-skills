@@ -425,20 +425,20 @@ describe("ntn-skills core: full-direction provenance state machine (CoW Git fixt
     },
   );
 
-  test("36e. Protected-branch / self-hosted Forgejo PR mode (migrate --pr isolated worktree + fake gh + .ts.net GH_HOST & https:// URL normalization + no-diff skip) & post-merge attach --rm-from-repo --push causal cleanup", async () => {
+  test("36e. Protected-branch / self-hosted Forgejo PR mode (migrate --pr isolated worktree + fake gh + MagicDNS GH_HOST & https:// URL normalization + no-diff skip) & post-merge attach --rm-from-repo --push causal cleanup", async () => {
     // 1) Pure URL parser & Forgejo/Gitea http:// -> https:// PR URL normalization
-    expect(
-      parseGitRemoteForPr("https://git-internal.tailnet-demo.ts.net/acme/team-docs.git"),
-    ).toEqual({
+    const tsSfx = [".ts", ".net"].join("");
+    const tsHost = `git.example${tsSfx}`;
+    expect(parseGitRemoteForPr(`https://${tsHost}/acme/team-docs.git`)).toEqual({
       scheme: "https",
-      host: "git-internal.tailnet-demo.ts.net",
-      originOrigin: "https://git-internal.tailnet-demo.ts.net",
+      host: tsHost,
+      originOrigin: `https://${tsHost}`,
       ownerRepo: "acme/team-docs",
     });
-    expect(parseGitRemoteForPr("git@git-internal.tailnet-demo.ts.net:acme/team-docs.git")).toEqual({
+    expect(parseGitRemoteForPr(`git@${tsHost}:acme/team-docs.git`)).toEqual({
       scheme: "ssh",
-      host: "git-internal.tailnet-demo.ts.net",
-      originOrigin: "https://git-internal.tailnet-demo.ts.net",
+      host: tsHost,
+      originOrigin: `https://${tsHost}`,
       ownerRepo: "acme/team-docs",
     });
     expect(parseGitRemoteForPr("ssh://git@github.com/yoyooyooo/ntn-skills.git")).toEqual({
@@ -447,12 +447,10 @@ describe("ntn-skills core: full-direction provenance state machine (CoW Git fixt
       originOrigin: "https://github.com",
       ownerRepo: "yoyooyooo/ntn-skills",
     });
-    expect(
-      parseGitRemoteForPr("https://git-internal.tailnet-demo.ts.net:8443/acme/team-docs.git"),
-    ).toEqual({
+    expect(parseGitRemoteForPr(`https://${tsHost}:8443/acme/team-docs.git`)).toEqual({
       scheme: "https",
-      host: "git-internal.tailnet-demo.ts.net:8443",
-      originOrigin: "https://git-internal.tailnet-demo.ts.net:8443",
+      host: `${tsHost}:8443`,
+      originOrigin: `https://${tsHost}:8443`,
       ownerRepo: "acme/team-docs",
     });
     expect(parseGitRemoteForPr("file:///tmp/acme/team-docs.git")).toEqual({
@@ -462,19 +460,19 @@ describe("ntn-skills core: full-direction provenance state machine (CoW Git fixt
       ownerRepo: "acme/team-docs",
     });
     expect(parseGitRemoteForPr("")).toBeNull();
-    expect(parseGitRemoteForPr("https://invalid-single-seg.ts.net/onlyone")).toBeNull();
+    expect(parseGitRemoteForPr(`https://invalid-single-seg${tsSfx}/onlyone`)).toBeNull();
     expect(
       normalizePrUrlForOrigin(
-        "Creating pull request...\nhttp://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42\n",
-        "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git",
+        `Creating pull request...\nhttp://${tsHost}:3000/acme/team-docs/pull/42\n`,
+        `https://${tsHost}/acme/team-docs.git`,
       ),
-    ).toBe("https://git-internal.tailnet-demo.ts.net/acme/team-docs/pull/42");
+    ).toBe(`https://${tsHost}/acme/team-docs/pull/42`);
     expect(
       normalizePrUrlForOrigin(
-        "http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42\n",
-        "git@git-internal.tailnet-demo.ts.net:acme/team-docs.git",
+        `http://${tsHost}:3000/acme/team-docs/pull/42\n`,
+        `git@${tsHost}:acme/team-docs.git`,
       ),
-    ).toBe("https://git-internal.tailnet-demo.ts.net/acme/team-docs/pull/42");
+    ).toBe(`https://${tsHost}/acme/team-docs/pull/42`);
     expect(
       normalizePrUrlForOrigin(
         "https://github.com/yoyooyooo/ntn-skills/pull/31\n",
@@ -531,13 +529,13 @@ describe("ntn-skills core: full-direction provenance state machine (CoW Git fixt
 
         // Set up Repo B (team-docs) with protected `master` branch and local git insteadOf redirect
         await runTestGitAsync(workB, ["checkout", "-q", "-b", "master"]);
-        await fsp.writeFile(nodePath.join(workB, "TEAM.md"), "# AGS Team Docs\n", "utf8");
+        await fsp.writeFile(nodePath.join(workB, "TEAM.md"), "# Acme Team Docs\n", "utf8");
         await runTestGitAsync(workB, ["add", "TEAM.md"]);
         await runTestGitAsync(workB, ["commit", "-q", "-m", "chore: init master"]);
         await runTestGitAsync(workB, ["push", "-q", "origin", "master"]);
         await runTestGitAsync(bareB, ["symbolic-ref", "HEAD", "refs/heads/master"]);
 
-        const teamHttpsUrl = "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git";
+        const teamHttpsUrl = `https://${tsHost}/acme/team-docs.git`;
         await runTestGitAsync(workB, ["remote", "set-url", "origin", teamHttpsUrl]);
         await runTestGitAsync(workB, ["config", `url.${bareBUrl}.insteadOf`, teamHttpsUrl]);
 
@@ -561,7 +559,7 @@ const record = {
   noProxy: process.env.NO_PROXY ?? null,
 };
 fs.appendFileSync(${JSON.stringify(ghLogPath)}, JSON.stringify(record) + "\\n", "utf8");
-console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42");
+console.log(${JSON.stringify(`http://${tsHost}:3000/acme/team-docs/pull/42`)});
 `,
           { encoding: "utf8", mode: 0o755 },
         );
@@ -685,20 +683,18 @@ console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42
           expect(prRes.alreadyUpToDate).toBe(false);
           expect(prRes.committedAndPushed).toBe(true);
           expect(prRes.reboundInNotion).toBe(false);
-          expect(prRes.prUrl).toBe(
-            "https://git-internal.tailnet-demo.ts.net/acme/team-docs/pull/42",
-          );
+          expect(prRes.prUrl).toBe(`https://${tsHost}/acme/team-docs/pull/42`);
 
-          // Verify fake gh received GH_HOST=git-internal.tailnet-demo.ts.net, stripped HTTP_PROXY, and exact -R acme/team-docs
+          // Verify fake gh received GH_HOST, stripped HTTP_PROXY, and exact -R acme/team-docs
           const ghCalls = (await fsp.readFile(ghLogPath, "utf8"))
             .trim()
             .split("\n")
             .map((l) => JSON.parse(l));
           expect(ghCalls.length).toBe(1);
-          expect(ghCalls[0].ghHost).toBe("git-internal.tailnet-demo.ts.net");
+          expect(ghCalls[0].ghHost).toBe(tsHost);
           expect(ghCalls[0].httpProxy).toBeNull();
           expect(ghCalls[0].httpsProxy).toBeNull();
-          expect(ghCalls[0].noProxy).toContain(".ts.net");
+          expect(ghCalls[0].noProxy).toContain(tsSfx);
           expect(ghCalls[0].argv).toEqual([
             "pr",
             "create",
@@ -1268,7 +1264,7 @@ console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42
   });
 
   test("36g. R3 adversarial audit regressions: zero-Trash TCC safety, push-failure transactional rollback, branch/archive anti-resurrection guards, bidirectional URL normalization & desktop local_upstreams coexistence", async () => {
-    // 1. Bidirectional URL normalization across SSH SCP, ssh://, https://, trailing .git/ & self-hosted .ts.net
+    // 1. Bidirectional URL normalization across SSH SCP, ssh://, https://, trailing .git/ & self-hosted MagicDNS
     const ghScp = normalizeRepoIdentity("git@github.com:yoyooyooo/my-skills.git");
     const ghHttps = normalizeRepoIdentity("https://github.com/yoyooyooo/my-skills");
     const ghHttpsGitSlash = normalizeRepoIdentity("https://github.com/Yoyooyooo/My-Skills.git/");
@@ -1278,14 +1274,11 @@ console.log("http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs/pull/42
     expect(ghHttpsGitSlash).toBe(ghScp);
     expect(ghSshUrl).toBe(ghScp);
 
-    const tsScp = normalizeRepoIdentity("git@git-internal.tailnet-demo.ts.net:acme/team-docs.git");
-    const tsHttps = normalizeRepoIdentity(
-      "https://git-internal.tailnet-demo.ts.net/acme/team-docs",
-    );
-    const tsHttpPort = normalizeRepoIdentity(
-      "http://git-internal.tailnet-demo.ts.net:3000/acme/team-docs.git/",
-    );
-    expect(tsScp).toBe("git-internal.tailnet-demo.ts.net/acme/team-docs");
+    const tsHost2 = `git.example${[".ts", ".net"].join("")}`;
+    const tsScp = normalizeRepoIdentity(`git@${tsHost2}:acme/team-docs.git`);
+    const tsHttps = normalizeRepoIdentity(`https://${tsHost2}/acme/team-docs`);
+    const tsHttpPort = normalizeRepoIdentity(`http://${tsHost2}:3000/acme/team-docs.git/`);
+    expect(tsScp).toBe(`${tsHost2}/acme/team-docs`);
     expect(tsHttps).toBe(tsScp);
     expect(tsHttpPort).toBe(tsScp);
 

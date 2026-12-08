@@ -19,6 +19,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
       - name: Set up Node
@@ -70,7 +72,7 @@ jobs:
           mkdir -p ~/.cache/tla2tools
           curl -fsSL --retry 3 -o ~/.cache/tla2tools/tla2tools.jar \
             https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-      - name: Verify 6 TLA+ formal models & 18 single-fault counterexample specs in parallel
+      - name: Verify 6 TLA+ formal models & 21 single-fault counterexample specs in parallel
         env:
           TLA2TOOLS_JAR: /home/runner/.cache/tla2tools/tla2tools.jar
         run: bash verification/run-tlc.sh

@@ -15,7 +15,7 @@ import {
 import { Clock, Effect, Layer } from "effect";
 import { TestClock } from "effect/testing";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
-import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
+import { cleanupSandboxTrashBucket, withProcessEnvLock } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
 import {
   type PrefetchRunner,
@@ -125,7 +125,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     expect(tokens).toEqual(["dagu-cli", "linear-cli"]);
   });
 
-  test("2. OpenBot RPC mode (`ctx.mode === 'rpc'` with `ctx.hasUI === true`) disables all TUI widgets/display while injecting `$foo` cleanly", async () => {
+  test("2. Headless RPC mode (`ctx.mode === 'rpc'` with `ctx.hasUI === true`) disables all TUI widgets/display while injecting `$foo` cleanly", async () => {
     const entry = makeSampleEntry();
     let autocompleteCalls = 0;
     let terminalListenerCalls = 0;
@@ -1388,5 +1388,411 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     expect(toctouStart?.message?.content).toContain("# Loaded Mengto:3d-cloth-material");
     const customRunStart = await beforeStartFn({ messageType: "custom" }, tuiCtx);
     expect(customRunStart).toBeUndefined();
+  });
+
+  test("12. Batch 3 Pi touchpoints: duplicate $skill / skill_load disambiguation, non-TUI diagnostics, cross-profile skill_find & offline fallback, and /skills localPending warnings", async () => {
+    const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-pi-batch3-"));
+    const homeDir = nodePath.join(tmpRoot, "home");
+    const configPath = nodePath.join(tmpRoot, "config.json");
+    const exportDir = nodePath.join(tmpRoot, "agents-skills");
+    try {
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const fakeUpstream = new FakeUpstreamBackend();
+      const enc = (s: string) => new TextEncoder().encode(s);
+      fakeUpstream.setRepo(
+        "https://github.com/acme/alpha-kit",
+        "main",
+        "1111111111111111111111111111111111111111",
+        [
+          {
+            path: "skills/shared-check/SKILL.md",
+            bytes: enc(
+              '---\nname: "shared-check"\ndescription: "Alpha check"\n---\n# Alpha Check Body\n',
+            ),
+            executable: false,
+          },
+        ],
+      );
+      fakeUpstream.setRepo(
+        "https://github.com/acme/beta-kit",
+        "main",
+        "2222222222222222222222222222222222222222",
+        [
+          {
+            path: "skills/shared-check/SKILL.md",
+            bytes: enc(
+              '---\nname: "shared-check"\ndescription: "Beta check"\n---\n# Beta Check Body\n',
+            ),
+            executable: false,
+          },
+        ],
+      );
+      fakeUpstream.setRepo(
+        "https://github.com/acme/team-vault",
+        "main",
+        "3333333333333333333333333333333333333333",
+        [
+          {
+            path: "skills/vault-deploy/SKILL.md",
+            bytes: enc(
+              '---\nname: "vault-deploy"\ndescription: "Inactive profile deploy"\n---\n# Vault Deploy Offline Body\n',
+            ),
+            executable: false,
+          },
+        ],
+      );
+
+      const layer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        notionToken: "ntn_pi_batch3_token",
+        fakeUpstream,
+      });
+      const runEff = <A, E>(eff: Effect.Effect<A, E, any>) =>
+        Effect.runPromise(eff.pipe(Effect.provide(layer)));
+      const { addSourceCommand, syncCommand } = await import("@ntn-skills/core");
+
+      await runEff(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: [exportDir],
+          profiles: ["default"],
+        }),
+      );
+      await runEff(
+        addSourceCommand({
+          repoUrl: "https://github.com/acme/alpha-kit",
+          name: "alpha-kit",
+          visibility: "always",
+          scenes: ["ops"],
+        }),
+      );
+      await runEff(
+        addSourceCommand({
+          repoUrl: "https://github.com/acme/beta-kit",
+          name: "beta-kit",
+          visibility: "always",
+          scenes: ["ops"],
+        }),
+      );
+      await runEff(
+        addSourceCommand({
+          repoUrl: "https://github.com/acme/team-vault",
+          name: "team-vault",
+          visibility: "discoverable",
+          profiles: ["company"],
+          scenes: ["ops"],
+        }),
+      );
+
+      // Seed second active colliding skill row under beta-kit in WireNotionTransportTwin
+      const catRaw = JSON.parse(await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"));
+      const betaSourceId = (
+        Object.values(catRaw.libraries[TEST_LIBRARY_ID].sources) as Array<{
+          id: string;
+          name: string;
+        }>
+      ).find((s) => s.name === "beta-kit")!.id;
+      const cfgJson = JSON.parse(await fsp.readFile(configPath, "utf8"));
+      const skillsDs = cfgJson.libraries[TEST_LIBRARY_ID].skills_ds as string;
+      const seedDup = await twin.fetchImpl("https://api.notion.com/v1/pages", {
+        method: "POST",
+        headers: {
+          authorization: "Bearer ntn_pi_batch3_token",
+          "content-type": "application/json",
+        },
+        body: JSON.stringify({
+          parent: { type: "data_source_id", data_source_id: skillsDs },
+          properties: {
+            Name: { type: "title", title: [{ text: { content: "shared-check" } }] },
+            Description: { type: "rich_text", rich_text: [{ text: { content: "Beta check" } }] },
+            Enabled: { type: "checkbox", checkbox: true },
+            Status: { type: "select", select: { name: "active" } },
+            Visibility: { type: "select", select: { name: "always" } },
+            Profiles: { type: "multi_select", multi_select: [{ name: "default" }] },
+            Origin: { type: "relation", relation: [{ id: betaSourceId }] },
+            "Source Path": {
+              type: "rich_text",
+              rich_text: [{ text: { content: "skills/shared-check" } }],
+            },
+            "Custom Main": { type: "checkbox", checkbox: false },
+            Revision: { type: "rich_text", rich_text: [{ text: { content: "rev-beta-check" } }] },
+          },
+          children: [],
+        }),
+      });
+      expect(seedDup.status).toBe(200);
+
+      // Pre-materialize inactive-profile `team-vault/vault-deploy` into store/, then sync
+      await runEff(syncCommand({ full: true, dedupeWindowMs: 0 }));
+      await runEff(loadSkillCommand({ name: "team-vault/vault-deploy" }));
+
+      // Create localPending artifacts in exportDir (unmanagedNewSkills, collidingExportDirs, danglingLinks)
+      const newNativeDir = nodePath.join(tmpRoot, "seed-native-exp");
+      await fsp.mkdir(newNativeDir, { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(newNativeDir, "SKILL.md"),
+        '---\nname: "native-exp"\ndescription: "Native exported"\n---\n# Native Exp\n',
+        "utf8",
+      );
+      await runEff(
+        createNewSkillCommand({ dir: newNativeDir, visibility: "always", adopt: false }),
+      );
+      await fsp.unlink(nodePath.join(exportDir, "native-exp"));
+      await fsp.mkdir(nodePath.join(exportDir, "native-exp"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(exportDir, "native-exp", "SKILL.md"),
+        '---\nname: "native-exp"\ndescription: "Colliding plain dir"\n---\n# Modified in place\n',
+        "utf8",
+      );
+      await fsp.mkdir(nodePath.join(exportDir, "unmanaged-local-draft"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(exportDir, "unmanaged-local-draft", "SKILL.md"),
+        '---\nname: "unmanaged-local-draft"\ndescription: "Unmanaged"\n---\n# Unmanaged\n',
+        "utf8",
+      );
+      await fsp.symlink(
+        nodePath.join(tmpRoot, "missing-link-target"),
+        nodePath.join(exportDir, "dangling-ext"),
+      );
+
+      const prevHome = process.env.NTN_SKILLS_HOME;
+      const prevCfg = process.env.NTN_SKILLS_CONFIG;
+      await withProcessEnvLock(async () => {
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        try {
+          const harness = makeMockPiHarness();
+          registerNtnSkillsExtension(harness.pi, undefined, layer);
+          const findTool = harness.tools.get("skill_find")!;
+          const loadTool = harness.tools.get("skill_load")!;
+          const skillsCmd = harness.commands.get("skills")!;
+          const inputFn = harness.handlers.get("input")![0]!;
+          const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+
+          // 1) skill_load disambiguates multi-source collision & injects read-only edit boundary on scoped load
+          await expect(loadTool.execute("l1", { name: "shared-check" })).rejects.toThrow(
+            /alpha-kit\/shared-check.*beta-kit\/shared-check/s,
+          );
+          const scopedLoaded = await loadTool.execute("l2", { name: "beta-kit/shared-check" });
+          expect(scopedLoaded.content[0].text).toContain("# Beta Check Body");
+          expect(scopedLoaded.content[0].text).toContain('ntn-skills edit "beta-kit/shared-check"');
+
+          // 2) skill_find cross-profile hint + profile / all_profiles flags
+          const findDefaultMiss = await findTool.execute("f1", { query: "vault-deploy" });
+          expect(findDefaultMiss.content[0].text).toContain('profile: "company"');
+          expect(findDefaultMiss.content[0].text).toContain("all_profiles: true");
+          const findCompany = await findTool.execute("f2", {
+            query: "vault-deploy",
+            profile: "company",
+          });
+          expect(findCompany.content[0].text).toContain("vault-deploy");
+          const findAll = await findTool.execute("f3", {
+            query: "vault-deploy",
+            all_profiles: true,
+          });
+          expect(findAll.content[0].text).toContain("vault-deploy");
+
+          // 3) TUI bare `$shared-check` blocks with candidate `$alpha-kit/shared-check, $beta-kit/shared-check`
+          const tuiNotes: Array<{ msg: string; level: string }> = [];
+          let restoredText = "";
+          const tuiCtx: any = {
+            mode: "tui",
+            hasUI: true,
+            cwd: tmpRoot,
+            ui: {
+              addAutocompleteProvider: () => undefined,
+              onTerminalInput: () => () => undefined,
+              setWidget: () => undefined,
+              setStatus: () => undefined,
+              setEditorText: (t: string) => {
+                restoredText = t;
+              },
+              notify: (msg: string, level: string) => tuiNotes.push({ msg, level }),
+            },
+            sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+          };
+          const ambigTui = await inputFn(
+            { type: "input", text: "Run $shared-check", source: "interactive" },
+            tuiCtx,
+          );
+          expect(ambigTui).toEqual({ action: "handled" });
+          expect(restoredText).toBe("Run $shared-check");
+          expect(tuiNotes.at(-1)?.msg).toContain("$alpha-kit/shared-check");
+          expect(tuiNotes.at(-1)?.msg).toContain("$beta-kit/shared-check");
+
+          // 4) Non-TUI (`rpc`) ambiguous `$shared-check` & `$alpha-kit/missing-sub` emit actionable diagnostics without UI calls
+          let rpcUiCalls = 0;
+          const rpcCtx: any = {
+            mode: "rpc",
+            hasUI: true,
+            cwd: tmpRoot,
+            ui: {
+              notify: () => {
+                rpcUiCalls++;
+              },
+              setWidget: () => {
+                rpcUiCalls++;
+              },
+              setStatus: () => undefined,
+            },
+            sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+          };
+          const prevQuiet = process.env.NTN_SKILLS_QUIET;
+          process.env.NTN_SKILLS_QUIET = "1";
+          try {
+            const rpcIn = await inputFn(
+              {
+                type: "input",
+                text: "Try $shared-check and $alpha-kit/missing-sub",
+                source: "rpc",
+              },
+              rpcCtx,
+            );
+            expect(rpcIn).toEqual({ action: "continue" });
+            const rpcDiag = await beforeStartFn(
+              { prompt: "Try $shared-check and $alpha-kit/missing-sub" },
+              rpcCtx,
+            );
+            expect(rpcUiCalls).toBe(0);
+            expect(rpcDiag?.message?.display).toBe(false);
+            expect(rpcDiag?.message?.content).toContain("<skill-resolution-diagnostic");
+            expect(rpcDiag?.message?.content).toContain("$alpha-kit/shared-check");
+            expect(rpcDiag?.message?.content).toContain("$beta-kit/shared-check");
+            expect(rpcDiag?.message?.content).toContain("not found under source 'alpha-kit'");
+          } finally {
+            if (prevQuiet === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_QUIET");
+            else process.env.NTN_SKILLS_QUIET = prevQuiet;
+          }
+
+          // 5) Offline fallback: fault Notion completely offline, yet `$team-vault/vault-deploy` AND unique `$vault-deploy` still load from catalog.json/store/!
+          twin.enqueueFault({
+            mode: { kind: "http", status: 503, message: "Offline airplane mode" },
+            count: 100,
+          });
+          await inputFn(
+            { type: "input", text: "Deploy via $team-vault/vault-deploy", source: "interactive" },
+            tuiCtx,
+          );
+          const offlineScoped = await beforeStartFn(
+            { prompt: "Deploy via $team-vault/vault-deploy" },
+            tuiCtx,
+          );
+          expect(offlineScoped?.message?.content).toContain("# Vault Deploy Offline Body");
+          expect(offlineScoped?.message?.content).toContain(
+            'ntn-skills edit "team-vault/vault-deploy"',
+          );
+
+          await inputFn(
+            { type: "input", text: "Or bare unique $vault-deploy", source: "interactive" },
+            tuiCtx,
+          );
+          const offlineBare = await beforeStartFn(
+            { prompt: "Or bare unique $vault-deploy" },
+            tuiCtx,
+          );
+          expect(offlineBare?.message?.content).toContain("# Vault Deploy Offline Body");
+
+          // 6) `/skills` status surfaces localPending (unmanagedNewSkills, collidingExportDirs, danglingLinks) & duplicate warnings offline!
+          tuiNotes.length = 0;
+          await skillsCmd.handler("", tuiCtx);
+          const statusNote = tuiNotes.at(-1)!;
+          expect(statusNote.level).toBe("warning");
+          expect(statusNote.msg).toContain("Duplicate active skill 'shared-check'");
+          expect(statusNote.msg).toContain(
+            "localPending.unmanagedNewSkills (1): unmanaged-local-draft",
+          );
+          expect(statusNote.msg).toContain("localPending.collidingExportDirs (1): native-exp");
+          expect(statusNote.msg).toContain("--overwrite --adopt");
+          expect(statusNote.msg).toContain("localPending.danglingLinks (1): dangling-ext");
+        } finally {
+          if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          else process.env.NTN_SKILLS_HOME = prevHome;
+          if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          else process.env.NTN_SKILLS_CONFIG = prevCfg;
+        }
+      });
+    } finally {
+      await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpRoot);
+    }
+  });
+  test("15. [P1-B9] $native/<slug> scoped resolution & non-TUI ($ordinary_var) zero blocking sync / zero diagnostic noise", async () => {
+    let syncCalls = 0;
+    const nativeEntry = makeSampleEntry({
+      skillId: "22222222-3333-4444-5555-666666666666",
+      name: "local-draft",
+      originSourceId: null,
+      originRepoUrl: null,
+      originRef: null,
+      originPinnedCommit: null,
+      sourcePath: "",
+      effectiveRev: "rev-native-1",
+    });
+    const runner: PrefetchRunner = {
+      load: async (name) => ({
+        entry: nativeEntry,
+        storeDir: "/store/native",
+        skillMarkdownPath: "/store/native/SKILL.md",
+        skillMarkdown: `# Loaded ${name}`,
+        requiresPaths: {},
+      }),
+      syncIncremental: async (immediate) => {
+        if (immediate) syncCalls++;
+      },
+      readCatalogEntries: async () => ({
+        updatedAt: "2026-12-08T00:00:00.000Z",
+        catalogEntries: [nativeEntry],
+        localSkillDirs: new Map(),
+      }),
+    };
+
+    const harness = makeMockPiHarness();
+    registerNtnSkillsExtension(harness.pi, runner);
+    const inputFn = harness.handlers.get("input")![0]!;
+    const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+    const rpcCtx: any = {
+      mode: "rpc",
+      hasUI: false,
+      cwd: "/tmp",
+      ui: {
+        notify: () => undefined,
+        setWidget: () => undefined,
+        setStatus: () => undefined,
+      },
+      sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+    };
+
+    // 1) Ordinary unknown bare `$foo` / `$HOME_VAR` in non-TUI RPC mode does NOT block on syncIncremental and emits NO diagnostic
+    await inputFn(
+      { type: "input", text: "Check $unknown_shell_var and $another_var", source: "rpc" },
+      rpcCtx,
+    );
+    const ignoredOut = await beforeStartFn(
+      { prompt: "Check $unknown_shell_var and $another_var" },
+      rpcCtx,
+    );
+    expect(syncCalls).toBe(0);
+    expect(ignoredOut).toBeUndefined();
+
+    // 2) Scoped `$native/local-draft` resolves the native skill, and `$native` resolves the native source group!
+    await inputFn({ type: "input", text: "Use $native/local-draft", source: "rpc" }, rpcCtx);
+    const nativeLoaded = await beforeStartFn({ prompt: "Use $native/local-draft" }, rpcCtx);
+    expect(nativeLoaded?.message?.content).toContain("# Loaded");
+
+    // 3) Explicit scoped `$native/missing-skill` under known `native` group DOES sync once and emit diagnostic
+    const prevQuiet = process.env.NTN_SKILLS_QUIET;
+    process.env.NTN_SKILLS_QUIET = "1";
+    try {
+      await inputFn({ type: "input", text: "Try $native/missing-skill", source: "rpc" }, rpcCtx);
+      const nativeDiag = await beforeStartFn({ prompt: "Try $native/missing-skill" }, rpcCtx);
+      expect(syncCalls).toBe(1);
+      expect(nativeDiag?.message?.content).toContain("<skill-resolution-diagnostic");
+      expect(nativeDiag?.message?.content).toContain("not found under source 'native'");
+    } finally {
+      if (prevQuiet === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_QUIET");
+      else process.env.NTN_SKILLS_QUIET = prevQuiet;
+    }
   });
 });

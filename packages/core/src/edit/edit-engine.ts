@@ -27,6 +27,7 @@ import {
   getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
+  IGNORED_MANAGED_COPY_BASENAMES,
   applyAuthoritativeFrontmatter,
   applyLocalPatchWithDiagnostics,
   buildDisambiguatedSourceSlugMap,
@@ -43,6 +44,7 @@ import {
   normalizeSkillSlug,
   normalizeSourceSlug,
   normalizeUuid,
+  parseExportDirSpec,
   parseLocalPatch,
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
@@ -60,11 +62,15 @@ import {
 } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import {
+  type StorePaths,
   StorePort,
+  assertTestModeSafeTargetPath,
   atomicWriteJson,
+  currentHomeDir,
   moveToSystemTrash,
   pruneExpiredRepoTrees,
   resolveHomePath,
+  resolveRealHostHomeDir,
 } from "../store/store.ts";
 import { appendSkillUsageEvent } from "../store/telemetry.ts";
 import {
@@ -80,7 +86,12 @@ import {
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
 } from "./local-upstreams.ts";
-import { assertNoBlockedSkillFiles, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
+import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
+import {
+  type BlockedSkillFile,
+  assertNoBlockedSkillFiles,
+  scanLocalSkillDirectory,
+} from "./skill-dir-scan.ts";
 
 function bakeLocalPatchPreservingFrontmatter(rawMarkdown: string, patchSpec: string): string {
   const parsed = parseSkillFrontmatter(rawMarkdown);
@@ -113,7 +124,7 @@ async function readFallbackMaterializedSkillFiles(
   const walk = async (curDir: string, relPrefix: string): Promise<void> => {
     const entries = await fsp.readdir(curDir, { withFileTypes: true });
     for (const e of entries) {
-      if (e.name === ".ntn-manifest.json" || e.name === ".ntn-managed-copy.json") continue;
+      if (IGNORED_MANAGED_COPY_BASENAMES.has(e.name)) continue;
       const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
       const full = nodePath.join(curDir, e.name);
       if (e.isDirectory()) {
@@ -152,6 +163,7 @@ export interface DiffReport {
   readonly libraryId: string;
   readonly descriptionChanged: { readonly from: string; readonly to: string } | null;
   readonly items: ReadonlyArray<LocalWorkDiffItem>;
+  readonly blockedFiles?: ReadonlyArray<BlockedSkillFile>;
   readonly remoteDrifted?: boolean;
   readonly remoteDriftDetails?: ReadonlyArray<string>;
 }
@@ -160,10 +172,17 @@ export interface PushReport {
   readonly workdir: string;
   readonly skillName: string;
   readonly dryRun: boolean;
+  readonly noChanges?: boolean;
   readonly updatedFiles: number;
   readonly updatedMain: boolean;
   readonly newRevision: string | null;
   readonly workdirCleaned: boolean;
+  readonly customMainActive?: boolean;
+  readonly originSourceId?: string | null;
+  readonly originSourceName?: string | null;
+  readonly qualifiedName?: string;
+  readonly ownedRepoDir?: string | null;
+  readonly warnings?: ReadonlyArray<string>;
 }
 
 export type UpstreamSourceStatus =
@@ -250,6 +269,257 @@ export interface UpstreamCommandOptions {
 async function scanWorkdirFiles(workdir: string): Promise<Map<string, MaterializedFile>> {
   const scanned = await scanLocalSkillDirectory(workdir);
   return new Map(scanned.files);
+}
+
+function isSameOrAncestorPath(ancestorCandidate: string, protectedPath: string): boolean {
+  const anc = nodePath.resolve(ancestorCandidate);
+  const prot = nodePath.resolve(protectedPath);
+  if (process.platform === "win32") {
+    const la = anc.toLowerCase();
+    const lp = prot.toLowerCase();
+    const prefix = la.endsWith(nodePath.sep) ? la : `${la}${nodePath.sep}`;
+    return la === lp || lp.startsWith(prefix);
+  }
+  const prefix = anc.endsWith(nodePath.sep) ? anc : `${anc}${nodePath.sep}`;
+  return anc === prot || prot.startsWith(prefix);
+}
+
+function isSameOrDescendantPath(descendantCandidate: string, rootPath: string): boolean {
+  return isSameOrAncestorPath(rootPath, descendantCandidate);
+}
+
+export interface AdoptTargetSafetyContext {
+  readonly storePaths: StorePaths;
+  readonly configuredExportDirs: ReadonlyArray<string>;
+  readonly homeDir?: string;
+  readonly cwd?: string;
+}
+
+export interface AdoptTargetSafetyInspection {
+  readonly safe: boolean;
+  readonly isSymlink: boolean;
+  readonly resolvedPath: string;
+  readonly reason?: string;
+}
+
+export async function inspectAdoptTargetSafety(
+  rawTargetDir: string,
+  ctx: AdoptTargetSafetyContext,
+): Promise<AdoptTargetSafetyInspection> {
+  const candLex = nodePath.resolve(rawTargetDir);
+  const lst = await fsp.lstat(candLex).catch(() => null);
+  const isSymlink = Boolean(lst?.isSymbolicLink());
+  const parentReal = await fsp
+    .realpath(nodePath.dirname(candLex))
+    .catch(() => nodePath.dirname(candLex));
+  const candCanonical = isSymlink
+    ? nodePath.join(parentReal, nodePath.basename(candLex))
+    : await fsp
+        .realpath(candLex)
+        .catch(() => nodePath.join(parentReal, nodePath.basename(candLex)));
+  const candidates = Array.from(new Set([candLex, candCanonical]));
+
+  const resolveBoth = async (p: string): Promise<string[]> => {
+    const lex = nodePath.resolve(p);
+    const real = await fsp.realpath(lex).catch(() => lex);
+    return lex === real ? [lex] : [lex, real];
+  };
+
+  for (const c of candidates) {
+    if (nodePath.parse(c).root === c) {
+      return {
+        safe: false,
+        isSymlink,
+        resolvedPath: candLex,
+        reason: `target '${candLex}' resolves to filesystem root '${c}'`,
+      };
+    }
+  }
+
+  const homeVariants = new Set<string>(await resolveBoth(ctx.homeDir ?? currentHomeDir()));
+  const realHostHome = resolveRealHostHomeDir();
+  if (realHostHome) {
+    for (const v of await resolveBoth(realHostHome)) homeVariants.add(v);
+  }
+  for (const c of candidates) {
+    for (const hv of homeVariants) {
+      if (isSameOrAncestorPath(c, hv)) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' is user HOME directory '${hv}' (or its ancestor)`,
+        };
+      }
+    }
+  }
+
+  const cwdVariants = await resolveBoth(ctx.cwd ?? process.cwd());
+  for (const c of candidates) {
+    for (const cv of cwdVariants) {
+      if (isSameOrAncestorPath(c, cv)) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' is current working directory '${cv}' (or its ancestor)`,
+        };
+      }
+    }
+  }
+
+  const storeRootVariants = await resolveBoth(ctx.storePaths.storeRoot);
+  const storeHomeVariants = await resolveBoth(ctx.storePaths.homeDir);
+  for (const c of candidates) {
+    for (const sv of storeRootVariants) {
+      if (isSameOrAncestorPath(c, sv) || isSameOrDescendantPath(c, sv)) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' overlaps internal store directory '${sv}'`,
+        };
+      }
+    }
+    for (const hv of storeHomeVariants) {
+      if (isSameOrAncestorPath(c, hv)) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' is ntn-skills data root '${hv}' (or its ancestor)`,
+        };
+      }
+    }
+  }
+
+  const internalSubroots = [
+    ctx.storePaths.byNameRoot,
+    ctx.storePaths.bySourceRoot,
+    ctx.storePaths.reposRoot,
+    ctx.storePaths.assetsRoot,
+    ctx.storePaths.locksRoot,
+  ];
+  for (const sub of internalSubroots) {
+    for (const sv of await resolveBoth(sub)) {
+      for (const c of candidates) {
+        if (isSameOrAncestorPath(c, sv) || isSameOrDescendantPath(c, sv)) {
+          return {
+            safe: false,
+            isSymlink,
+            resolvedPath: candLex,
+            reason: `target '${candLex}' overlaps internal managed directory '${sv}'`,
+          };
+        }
+      }
+    }
+  }
+
+  for (const wv of await resolveBoth(ctx.storePaths.workRoot)) {
+    for (const c of candidates) {
+      if (isSameOrAncestorPath(c, wv)) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' is workspaces root '${wv}' (or its ancestor)`,
+        };
+      }
+    }
+  }
+
+  const configRootVariants = await resolveBoth(nodePath.dirname(ctx.storePaths.configPath));
+  for (const c of candidates) {
+    for (const cfgRoot of configRootVariants) {
+      if (isSameOrAncestorPath(c, cfgRoot)) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' is config directory '${cfgRoot}' (or its ancestor)`,
+        };
+      }
+    }
+  }
+
+  for (const rawExp of ctx.configuredExportDirs) {
+    const parsed = parseExportDirSpec(rawExp);
+    const expResolved = resolveHomePath(parsed.dir);
+    for (const ev of await resolveBoth(expResolved)) {
+      for (const c of candidates) {
+        if (isSameOrAncestorPath(c, ev)) {
+          return {
+            safe: false,
+            isSymlink,
+            resolvedPath: candLex,
+            reason: `target '${candLex}' is configured export root '${ev}' (or its ancestor)`,
+          };
+        }
+      }
+    }
+  }
+
+  if (!isSymlink) {
+    const dotGitLst = await fsp.lstat(nodePath.join(candCanonical, ".git")).catch(() => null);
+    if (dotGitLst !== null) {
+      return {
+        safe: false,
+        isSymlink,
+        resolvedPath: candLex,
+        reason: `target '${candLex}' is a Git repository root (contains .git)`,
+      };
+    }
+  }
+
+  return { safe: true, isSymlink, resolvedPath: candLex };
+}
+
+export async function assertSafeAdoptTarget(
+  rawTargetDir: string,
+  ctx: AdoptTargetSafetyContext,
+): Promise<AdoptTargetSafetyInspection> {
+  const inspection = await inspectAdoptTargetSafety(rawTargetDir, ctx);
+  if (!inspection.safe) {
+    throw new ConflictError({
+      kind: "unsafe_adopt_target",
+      message: `Refusing --adopt on protected directory '${inspection.resolvedPath}': ${inspection.reason}. Omit --adopt (or pass --no-adopt) so the directory is never moved to Trash.`,
+      details: inspection.reason ? [inspection.reason] : [],
+    });
+  }
+  return inspection;
+}
+
+export function assertSafeAdoptTargetEffect(
+  rawTargetDir: string,
+  ctx: AdoptTargetSafetyContext,
+): Effect.Effect<AdoptTargetSafetyInspection, ConflictError> {
+  return Effect.tryPromise({
+    try: () => assertSafeAdoptTarget(rawTargetDir, ctx),
+    catch: (e) =>
+      e instanceof ConflictError
+        ? e
+        : new ConflictError({
+            kind: "unsafe_adopt_target",
+            message: String(e),
+          }),
+  });
+}
+
+export async function isDirectChildOfWorkRoot(
+  candidateDir: string,
+  workRoot: string,
+): Promise<boolean> {
+  const candLex = nodePath.resolve(candidateDir);
+  const workLex = nodePath.resolve(workRoot);
+  if (candLex === workLex) return false;
+  const lst = await fsp.lstat(candLex).catch(() => null);
+  if (lst?.isSymbolicLink()) return false;
+  if (nodePath.dirname(candLex) === workLex) return true;
+  const [parentReal, workReal] = await Promise.all([
+    fsp.realpath(nodePath.dirname(candLex)).catch(() => nodePath.dirname(candLex)),
+    fsp.realpath(workLex).catch(() => workLex),
+  ]);
+  return candLex !== workReal && parentReal === workReal;
 }
 
 const UPSTREAM_SKILL_CONCURRENCY = 3;
@@ -588,6 +858,8 @@ export function findSkillOrFail(
         new ConflictError({
           kind: "duplicate_name",
           message: `Multiple active skills match '${name}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
+          details: labels,
+          hints: labels.map((c) => `ntn-skills info "${c}"`),
         }),
       );
     }
@@ -603,6 +875,8 @@ export function findSkillOrFail(
         new ConflictError({
           kind: "duplicate_name",
           message: `Multiple active skills match '${name}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
+          details: labels,
+          hints: labels.map((c) => `ntn-skills info "${c}"`),
         }),
       );
     }
@@ -660,9 +934,21 @@ export function editOrPullSkillCommand(args: {
   readonly targetDir?: string;
   readonly clean?: boolean;
   readonly bakePatch?: boolean;
+  readonly reuseExisting?: boolean;
+  readonly forceNewWorkdir?: boolean;
   readonly libraryId?: string;
 }): Effect.Effect<
-  { readonly workdir: string; readonly meta: WorkMeta; readonly removedStaleFiles?: number },
+  {
+    readonly workdir: string;
+    readonly meta: WorkMeta;
+    readonly removedStaleFiles?: number;
+    readonly reused?: boolean;
+    readonly reusedDirty?: boolean;
+    readonly reusedDrifted?: boolean;
+    readonly driftDetails?: ReadonlyArray<string>;
+    readonly activeLocalPatch?: boolean;
+    readonly qualifiedName?: string;
+  },
   | ConfigError
   | NotFoundError
   | NotionApiError
@@ -673,6 +959,13 @@ export function editOrPullSkillCommand(args: {
   NotionPort | StorePort | UpstreamPort
 > {
   return Effect.gen(function* () {
+    if (args.reuseExisting && args.forceNewWorkdir) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --reuse with --new.",
+        }),
+      );
+    }
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
@@ -789,6 +1082,176 @@ export function editOrPullSkillCommand(args: {
       );
     }
 
+    const activeLocalPatch = Boolean(liveSkill.localPatch?.trim());
+    const qualifiedName = src
+      ? formatQualifiedSkillCandidate(liveSkill, libState.sources)
+      : liveSkill.name;
+    const liveRawMainSha = sha256Hex(liveBody.rawMarkdown);
+
+    // Duplicate `edit <name>` protection: inspect existing open workdirs for this skill
+    if (!args.targetDir && !args.clean && !args.forceNewWorkdir) {
+      const openWorkdirs = yield* listWorkdirsCommand({ libraryId });
+      const existingForSkill = openWorkdirs
+        .filter((w) => normalizeUuid(w.meta.skillId) === normalizeUuid(liveSkill.id))
+        .sort((a, b) => b.meta.createdAt.localeCompare(a.meta.createdAt));
+
+      if (existingForSkill.length > 0) {
+        const inspected = yield* Effect.promise(async () => {
+          const list: Array<{
+            readonly workdir: string;
+            readonly meta: WorkMeta;
+            readonly isDirty: boolean;
+            readonly changedPaths: ReadonlyArray<string>;
+            readonly isDrifted: boolean;
+            readonly drifts: ReadonlyArray<string>;
+          }> = [];
+          for (const w of existingForSkill) {
+            let isDirty = false;
+            let changedPaths: string[] = [];
+            try {
+              const diff = await computeLocalDiff(w.workdir, w.meta);
+              changedPaths = diff.items.map((it) => it.path);
+              if (diff.descriptionChanged && !changedPaths.includes("SKILL.md")) {
+                changedPaths.push("SKILL.md (description)");
+              }
+              for (const bf of diff.blockedFiles) {
+                changedPaths.push(`${bf.path} (blocked: ${bf.reason})`);
+              }
+              isDirty =
+                diff.items.length > 0 ||
+                diff.descriptionChanged !== null ||
+                diff.blockedFiles.length > 0;
+            } catch {
+              isDirty = true;
+              changedPaths = ["SKILL.md (missing or unreadable)"];
+            }
+
+            const drifts: string[] = [];
+            if (liveSkill.description !== w.meta.baseDescription) {
+              drifts.push(
+                `Notion Description changed ('${w.meta.baseDescription}' -> '${liveSkill.description}').`,
+              );
+            }
+            if (liveSkill.revision !== w.meta.baseRevision) {
+              drifts.push(
+                `Notion Revision changed ('${w.meta.baseRevision}' -> '${liveSkill.revision}').`,
+              );
+            }
+            if (liveRawMainSha !== w.meta.baseRemoteRawMainSha256) {
+              drifts.push(
+                `Notion SKILL.md body changed since edit baseline (${w.meta.baseRemoteRawMainSha256.slice(0, 8)} -> ${liveRawMainSha.slice(0, 8)}).`,
+              );
+            }
+            const allFileKeys = new Set([
+              ...Object.keys(w.meta.baseFiles),
+              ...Object.keys(baseFiles),
+            ]);
+            for (const p of [...allFileKeys].sort()) {
+              const oldBf = w.meta.baseFiles[p];
+              const newBf = baseFiles[p];
+              if (oldBf && !newBf) {
+                drifts.push(`Remote file '${p}' was removed since edit baseline.`);
+              } else if (!oldBf && newBf) {
+                drifts.push(`Remote file '${p}' was added since edit baseline.`);
+              } else if (oldBf && newBf && oldBf.sha256 !== newBf.sha256) {
+                drifts.push(
+                  `Remote file '${p}' SHA256 changed (${oldBf.sha256.slice(0, 8)} -> ${newBf.sha256.slice(0, 8)}).`,
+                );
+              }
+            }
+
+            list.push({
+              workdir: w.workdir,
+              meta: w.meta,
+              isDirty,
+              changedPaths,
+              isDrifted: drifts.length > 0,
+              drifts,
+            });
+          }
+          return list;
+        });
+
+        if (args.reuseExisting) {
+          if (inspected.length > 1) {
+            return yield* Effect.fail(
+              new ConflictError({
+                kind: "duplicate_name",
+                message: `Skill '${liveSkill.name}' has ${inspected.length} open workspaces; abort duplicates first or address a specific workdir path.`,
+                details: inspected.map(
+                  (x) => `${x.workdir} [dirty=${x.isDirty}, drifted=${x.isDrifted}]`,
+                ),
+                hints: inspected.map((x) => `ntn-skills diff "${x.workdir}" --remote`),
+              }),
+            );
+          }
+          const chosen = inspected[0]!;
+          return {
+            workdir: chosen.workdir,
+            meta: chosen.meta,
+            reused: true,
+            reusedDirty: chosen.isDirty,
+            reusedDrifted: chosen.isDrifted,
+            driftDetails: chosen.drifts,
+            activeLocalPatch,
+            qualifiedName,
+          };
+        }
+
+        const problem = inspected.find((x) => x.isDirty || x.isDrifted);
+        if (problem) {
+          const stateDesc =
+            problem.isDirty && problem.isDrifted
+              ? "unpushed local modifications and remote baseline drift"
+              : problem.isDirty
+                ? "unpushed local modifications"
+                : "remote baseline drift";
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: problem.isDirty ? "dirty_worktree" : "baseline_drift",
+              message: `Skill '${liveSkill.name}' already has an open workspace with ${stateDesc} at '${problem.workdir}'. Inspect, push, or abort it before opening another workspace (or pass --reuse to continue in it, or --new to force a separate workspace).`,
+              details: [
+                ...inspected.map(
+                  (x) => `workdir: ${x.workdir} [dirty=${x.isDirty}, drifted=${x.isDrifted}]`,
+                ),
+                ...problem.changedPaths.map((p) => `modified: ${p}`),
+                ...problem.drifts,
+              ],
+              hints: [
+                `ntn-skills diff "${problem.workdir}" --remote`,
+                `ntn-skills push "${problem.workdir}"`,
+                `ntn-skills abort "${problem.workdir}"`,
+                `ntn-skills edit "${qualifiedName}" --reuse`,
+              ],
+            }),
+          );
+        }
+
+        if (inspected.length > 1) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "duplicate_name",
+              message: `Skill '${liveSkill.name}' has ${inspected.length} open clean workspaces; run 'ntn-skills abort "${qualifiedName}" --unchanged' or pass an explicit path.`,
+              details: inspected.map((x) => x.workdir),
+              hints: ["ntn-skills abort --unchanged"],
+            }),
+          );
+        }
+
+        const cleanExisting = inspected[0]!;
+        return {
+          workdir: cleanExisting.workdir,
+          meta: cleanExisting.meta,
+          reused: true,
+          reusedDirty: false,
+          reusedDrifted: false,
+          driftDetails: [],
+          activeLocalPatch,
+          qualifiedName,
+        };
+      }
+    }
+
     const safeSlug =
       liveSkill.name.replace(/[^A-Za-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "") || "skill";
     const workdir = args.targetDir
@@ -808,7 +1271,7 @@ export function editOrPullSkillCommand(args: {
       baseDescription: liveSkill.description,
       baseRevision: liveSkill.revision,
       baseMainSha256: sha256Hex(mainBytes),
-      baseRemoteRawMainSha256: sha256Hex(liveBody.rawMarkdown),
+      baseRemoteRawMainSha256: liveRawMainSha,
       upstreamFilesPageId: liveBody.upstreamFilesPageId,
       baseFiles,
       ...(Object.keys(deletedUpstreamShaByPath).length > 0 ? { deletedUpstreamShaByPath } : {}),
@@ -817,6 +1280,7 @@ export function editOrPullSkillCommand(args: {
 
     const removedStaleFiles = yield* Effect.tryPromise({
       try: async () => {
+        assertTestModeSafeTargetPath(workdir, "create-workdir");
         let staleCount = 0;
         if (args.clean) {
           const existingStat = await fsp.stat(workdir).catch(() => null);
@@ -853,10 +1317,19 @@ export function editOrPullSkillCommand(args: {
         return staleCount;
       },
       catch: (e) =>
-        new StoreError({ path: workdir, message: `Failed creating workdir: ${String(e)}` }),
+        e instanceof ConflictError
+          ? e
+          : new StoreError({ path: workdir, message: `Failed creating workdir: ${String(e)}` }),
     });
 
-    return { workdir, meta, ...(args.clean ? { removedStaleFiles } : {}) };
+    return {
+      workdir,
+      meta,
+      ...(args.clean ? { removedStaleFiles } : {}),
+      reused: false,
+      activeLocalPatch,
+      qualifiedName,
+    };
   });
 }
 
@@ -878,7 +1351,9 @@ export function readWorkMeta(workdir: string): Effect.Effect<WorkMeta, NotFoundE
 }
 
 export async function computeLocalDiff(workdir: string, meta: WorkMeta) {
-  const currentFiles = await scanWorkdirFiles(workdir);
+  const scanned = await scanLocalSkillDirectory(workdir);
+  const currentFiles = new Map(scanned.files);
+  const blockedFiles = scanned.blockedFiles;
   const items: LocalWorkDiffItem[] = [];
   let descriptionChanged: { readonly from: string; readonly to: string } | null = null;
 
@@ -949,7 +1424,7 @@ export async function computeLocalDiff(workdir: string, meta: WorkMeta) {
       }
     }
   }
-  return { items, currentFiles, descriptionChanged };
+  return { items, currentFiles, descriptionChanged, blockedFiles };
 }
 
 export function inspectRemoteDrift(args: {
@@ -1086,17 +1561,210 @@ export function inspectRemoteDrift(args: {
   });
 }
 
+export function looksLikeExplicitFilesystemPath(rawTarget: string): boolean {
+  if (
+    rawTarget === "." ||
+    rawTarget === ".." ||
+    rawTarget === "~" ||
+    rawTarget.startsWith("./") ||
+    rawTarget.startsWith("../") ||
+    rawTarget.startsWith("~/") ||
+    rawTarget.startsWith("~\\") ||
+    rawTarget.startsWith("$HOME/") ||
+    rawTarget.startsWith("$HOME\\") ||
+    rawTarget.startsWith("${HOME}/") ||
+    rawTarget.startsWith("${HOME}\\") ||
+    rawTarget.startsWith("$XDG_") ||
+    rawTarget.startsWith("${XDG_") ||
+    /^[A-Za-z]:[\\/]/.test(rawTarget) ||
+    nodePath.isAbsolute(rawTarget) ||
+    rawTarget.includes("\\")
+  ) {
+    return true;
+  }
+  if (rawTarget.endsWith("/")) return true;
+  const slashSegments = rawTarget.split("/").filter(Boolean);
+  return slashSegments.length > 2;
+}
+
+export function resolveWorkdirTarget(args: {
+  readonly target: string;
+  readonly mode: "diff" | "push" | "abort";
+  readonly libraryId?: string;
+}): Effect.Effect<
+  { readonly workdir: string; readonly meta: WorkMeta },
+  ConfigError | NotFoundError | ConflictError | StoreError,
+  StorePort
+> {
+  return Effect.gen(function* () {
+    const rawTarget = args.target.trim();
+    if (!rawTarget) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Empty target passed to 'ntn-skills ${args.mode}'. Expected an open workdir path or '[<source>/]<skill>'.`,
+        }),
+      );
+    }
+
+    const store = yield* StorePort;
+    const isExplicitPath = looksLikeExplicitFilesystemPath(rawTarget);
+    if (isExplicitPath) {
+      const absCandidate = resolveHomePath(rawTarget);
+      const st = yield* Effect.promise(() => fsp.stat(absCandidate).catch(() => null));
+      if (st) {
+        if (!st.isDirectory()) {
+          return yield* Effect.fail(
+            new ConfigError({
+              path: absCandidate,
+              message: `Target path '${absCandidate}' is not a directory.`,
+            }),
+          );
+        }
+        const metaRes = yield* readWorkMeta(absCandidate).pipe(Effect.result);
+        if (metaRes._tag === "Success") {
+          return { workdir: absCandidate, meta: metaRes.success };
+        }
+        if (metaRes.failure._tag === "StoreError") {
+          return yield* Effect.fail(metaRes.failure);
+        }
+        if (args.mode === "push") {
+          return yield* Effect.fail(
+            new ConfigError({
+              path: absCandidate,
+              message: `Directory '${absCandidate}' is not an 'ntn-skills edit' workspace (missing ${WORK_META_FILE}). To overwrite an existing Notion skill directly from a plain local directory, pass --overwrite or --to <skill-name> (preview changes first with --dry-run).`,
+              hints: [`ntn-skills push "${absCandidate}" --overwrite --dry-run`],
+            }),
+          );
+        }
+        return yield* Effect.fail(
+          new NotFoundError({
+            entity: "workdir",
+            target: absCandidate,
+            message: `Directory '${absCandidate}' is not an 'ntn-skills edit' workspace (missing ${WORK_META_FILE}).`,
+            hints: ["ntn-skills work list"],
+          }),
+        );
+      }
+      return yield* Effect.fail(
+        new NotFoundError({
+          entity: "workdir",
+          target: absCandidate,
+          message: `Edit workspace directory not found: '${absCandidate}'. Run 'ntn-skills work list' to inspect open workspaces or 'ntn-skills edit <skill>' to start one.`,
+          hints: ["ntn-skills work list"],
+        }),
+      );
+    }
+
+    // Non-path bare target (`<skill>`, `<source>/<skill>`, or managed workdir folder name inside workRoot):
+    // strictly look up inside `store.paths.workRoot` and NEVER resolve against same-named plain directories in `cwd`!
+    if (!rawTarget.includes("/") && nodePath.basename(rawTarget) === rawTarget) {
+      const directManagedCandidate = nodePath.join(store.paths.workRoot, rawTarget);
+      const directStat = yield* Effect.promise(() =>
+        fsp.stat(directManagedCandidate).catch(() => null),
+      );
+      if (directStat?.isDirectory()) {
+        const directMeta = yield* readWorkMeta(directManagedCandidate).pipe(Effect.result);
+        if (directMeta._tag === "Success") {
+          return { workdir: directManagedCandidate, meta: directMeta.success };
+        }
+      }
+    }
+
+    const parsed = splitScopedSkillTarget(rawTarget);
+    if (parsed.invalid || !parsed.skillName) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Invalid skill or workspace target '${rawTarget}'. Expected an open workdir path, '<skill>', or '<source>/<skill>'.`,
+        }),
+      );
+    }
+
+    const cfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    const resolvedLibId = args.libraryId
+      ? normalizeUuid(args.libraryId)
+      : cfg
+        ? normalizeUuid(process.env.NTN_SKILLS_LIBRARY ?? cfg.default_library)
+        : undefined;
+    const cat = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+    const sourcesRecord = resolvedLibId ? cat?.libraries[resolvedLibId]?.sources : undefined;
+
+    const openWorkdirs = yield* listWorkdirsCommand(
+      resolvedLibId ? { libraryId: resolvedLibId } : undefined,
+    );
+    const scopedPool = openWorkdirs.filter(
+      (w) =>
+        !parsed.scopedSource ||
+        matchesSourceFilter(
+          {
+            originSourceId: w.meta.originSourceId,
+            originRepoUrl: w.meta.originRepoUrl,
+          },
+          parsed.scopedSource,
+          sourcesRecord,
+        ),
+    );
+
+    const needleLower = parsed.skillName.toLowerCase();
+    const exact = scopedPool.filter((w) => w.meta.skillName.toLowerCase() === needleLower);
+    const needleSlug = normalizeSkillSlug(parsed.skillName);
+    const matches =
+      exact.length > 0
+        ? exact
+        : needleSlug
+          ? scopedPool.filter((w) => normalizeSkillSlug(w.meta.skillName) === needleSlug)
+          : [];
+
+    if (matches.length === 1) {
+      return matches[0]!;
+    }
+    if (matches.length > 1) {
+      const sorted = [...matches].sort((a, b) => a.workdir.localeCompare(b.workdir));
+      const details = sorted.map((m) => {
+        const srcSlug = resolveEntrySourceInfo(
+          { originSourceId: m.meta.originSourceId, originRepoUrl: m.meta.originRepoUrl },
+          sourcesRecord,
+        ).sourceSlug;
+        const label = srcSlug ? `${srcSlug}/${m.meta.skillName}` : m.meta.skillName;
+        return `${m.workdir} (${label}, created ${m.meta.createdAt})`;
+      });
+      return yield* Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple open edit workspaces match '${rawTarget}'; pass an explicit workdir path${!parsed.scopedSource ? " or '<source>/<skill>'" : ""}:`,
+          details,
+          hints: sorted.map((m) => `ntn-skills ${args.mode} "${m.workdir}"`),
+        }),
+      );
+    }
+
+    return yield* Effect.fail(
+      new NotFoundError({
+        entity: "workdir",
+        target: rawTarget,
+        message: `No open edit workspace found for '${rawTarget}'. Run 'ntn-skills edit "${rawTarget}"' to open a workspace first.`,
+        hints: [`ntn-skills edit "${rawTarget}"`, "ntn-skills work list"],
+      }),
+    );
+  });
+}
+
 export function diffWorkdirCommand(args: {
   readonly workdir: string;
   readonly remote?: boolean;
+  readonly libraryId?: string;
 }): Effect.Effect<
   DiffReport,
-  ConfigError | NotFoundError | NotionApiError | AuthError | StoreError,
+  ConfigError | NotFoundError | ConflictError | NotionApiError | AuthError | StoreError,
   NotionPort | StorePort
 > {
   return Effect.gen(function* () {
-    const absWork = nodePath.resolve(args.workdir);
-    const meta = yield* readWorkMeta(absWork);
+    const resolved = yield* resolveWorkdirTarget({
+      target: args.workdir,
+      mode: "diff",
+      ...(args.libraryId ? { libraryId: args.libraryId } : {}),
+    });
+    const absWork = resolved.workdir;
+    const meta = resolved.meta;
     const local = yield* Effect.tryPromise({
       try: () => computeLocalDiff(absWork, meta),
       catch: (e) => new StoreError({ path: absWork, message: String(e) }),
@@ -1107,6 +1775,7 @@ export function diffWorkdirCommand(args: {
       libraryId: meta.libraryId,
       descriptionChanged: local.descriptionChanged,
       items: local.items,
+      ...(local.blockedFiles.length > 0 ? { blockedFiles: local.blockedFiles } : {}),
     };
     if (!args.remote) return baseReport;
 
@@ -1131,6 +1800,7 @@ export function pushSingleWorkdirInternal(args: {
   readonly dryRun?: boolean;
   readonly force?: boolean;
   readonly deferSyncAndTrash?: boolean;
+  readonly libraryId?: string;
 }): Effect.Effect<
   PushSingleWorkdirInternalResult,
   | ConfigError
@@ -1145,18 +1815,17 @@ export function pushSingleWorkdirInternal(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
-    const absWork = nodePath.resolve(args.workdir);
-    const meta = yield* readWorkMeta(absWork).pipe(
-      Effect.catchTag("NotFoundError", () =>
-        Effect.fail(
-          new ConfigError({
-            path: absWork,
-            message: `Directory '${absWork}' is not an 'ntn-skills edit' workspace (missing ${WORK_META_FILE}). To overwrite an existing Notion skill directly from a plain local directory, pass --overwrite or --to <skill-name> (preview changes first with --dry-run).`,
-          }),
-        ),
-      ),
+    const resolvedTarget = yield* resolveWorkdirTarget({
+      target: args.workdir,
+      mode: "push",
+      ...(args.libraryId ? { libraryId: args.libraryId } : {}),
+    });
+    const absWork = resolvedTarget.workdir;
+    const meta = resolvedTarget.meta;
+    const { config, libraryId, binding } = yield* loadResolvedLibrary(meta.libraryId);
+    const inManagedWorkRoot = yield* Effect.promise(() =>
+      isDirectChildOfWorkRoot(absWork, store.paths.workRoot),
     );
-    const { libraryId, binding } = yield* loadResolvedLibrary(meta.libraryId);
 
     const runPush = Effect.gen(function* () {
       const scan = yield* Effect.tryPromise({
@@ -1176,10 +1845,16 @@ export function pushSingleWorkdirInternal(args: {
             workdir: absWork,
             skillName: meta.skillName,
             dryRun: true,
+            noChanges: local.items.length === 0 && !local.descriptionChanged,
             updatedFiles: local.items.filter((i) => i.path !== "SKILL.md").length,
             updatedMain: local.items.some((i) => i.path === "SKILL.md"),
             newRevision: null,
             workdirCleaned: false,
+            customMainActive: Boolean(
+              meta.originSourceId &&
+                (meta.baseCustomMain || local.items.some((i) => i.path === "SKILL.md")),
+            ),
+            originSourceId: meta.originSourceId,
           },
           libraryId,
           skillId: meta.skillId,
@@ -1191,7 +1866,7 @@ export function pushSingleWorkdirInternal(args: {
       }
 
       if (local.items.length === 0 && !local.descriptionChanged) {
-        if (!args.deferSyncAndTrash) {
+        if (!args.deferSyncAndTrash && inManagedWorkRoot) {
           yield* trashPathEffect(absWork);
         }
         return {
@@ -1199,17 +1874,20 @@ export function pushSingleWorkdirInternal(args: {
             workdir: absWork,
             skillName: meta.skillName,
             dryRun: false,
+            noChanges: true,
             updatedFiles: 0,
             updatedMain: false,
             newRevision: null,
-            workdirCleaned: !args.deferSyncAndTrash,
+            workdirCleaned: Boolean(!args.deferSyncAndTrash && inManagedWorkRoot),
+            customMainActive: Boolean(meta.originSourceId && meta.baseCustomMain),
+            originSourceId: meta.originSourceId,
           },
           libraryId,
           skillId: meta.skillId,
           touchedFileIds: [],
           archivedFileIds: [],
           wroteRemote: false,
-          shouldTrash: true,
+          shouldTrash: inManagedWorkRoot,
         };
       }
 
@@ -1398,13 +2076,49 @@ export function pushSingleWorkdirInternal(args: {
         revision: newRevision,
       });
 
+      let syncWarnings: ReadonlyArray<string> = [];
       if (!args.deferSyncAndTrash) {
-        yield* syncCommand({
+        const syncRep = yield* syncCommand({
           libraryId,
           dedupeWindowMs: 0,
           readYourWrites: { skillIds: [meta.skillId], fileIds: touchedFileIds, archivedFileIds },
         });
-        yield* trashPathEffect(absWork);
+        syncWarnings = syncRep.warnings;
+        if (inManagedWorkRoot) {
+          yield* trashPathEffect(absWork);
+        }
+      }
+
+      const customMainActive = Boolean(meta.originSourceId && (updatedMain || meta.baseCustomMain));
+      let originSourceName: string | null = null;
+      let qualifiedName = meta.skillName;
+      let ownedRepoDir: string | null = null;
+      if (meta.originSourceId) {
+        const cat = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+        const sourcesRecord = cat?.libraries[libraryId]?.sources ?? {};
+        const srcRec = sourcesRecord[meta.originSourceId];
+        originSourceName = srcRec?.name ?? null;
+        const srcSlug = resolveEntrySourceInfo(
+          {
+            originSourceId: meta.originSourceId,
+            originSourceName,
+            originRepoUrl: meta.originRepoUrl,
+          },
+          sourcesRecord,
+        ).sourceSlug;
+        if (srcSlug) qualifiedName = `${srcSlug}/${meta.skillName}`;
+        if (srcRec) {
+          const ownedMatch = yield* Effect.promise(() =>
+            resolveOwnedRepoCheckoutForSource({
+              config,
+              source: srcRec,
+              skillName: meta.skillName,
+              qualifiedName,
+              requireOwned: false,
+            }).catch(() => null),
+          );
+          ownedRepoDir = ownedMatch?.repoRoot ?? null;
+        }
       }
 
       return {
@@ -1412,17 +2126,24 @@ export function pushSingleWorkdirInternal(args: {
           workdir: absWork,
           skillName: meta.skillName,
           dryRun: false,
+          noChanges: false,
           updatedFiles: updatedFilesCount,
           updatedMain,
           newRevision,
-          workdirCleaned: !args.deferSyncAndTrash,
+          workdirCleaned: Boolean(!args.deferSyncAndTrash && inManagedWorkRoot),
+          customMainActive,
+          originSourceId: meta.originSourceId,
+          originSourceName,
+          qualifiedName,
+          ownedRepoDir,
+          ...(syncWarnings.length > 0 ? { warnings: syncWarnings } : {}),
         },
         libraryId,
         skillId: meta.skillId,
         touchedFileIds,
         archivedFileIds,
         wroteRemote: true,
-        shouldTrash: true,
+        shouldTrash: inManagedWorkRoot,
       };
     });
 
@@ -1436,6 +2157,7 @@ export function pushWorkdirCommand(args: {
   readonly workdir: string;
   readonly dryRun?: boolean;
   readonly force?: boolean;
+  readonly libraryId?: string;
 }): Effect.Effect<
   PushReport,
   | ConfigError
@@ -1452,35 +2174,217 @@ export function pushWorkdirCommand(args: {
 
 export function abortWorkdirCommand(
   workdir: string,
-): Effect.Effect<string, NotFoundError | StoreError> {
+  options?: { readonly libraryId?: string },
+): Effect.Effect<string, ConfigError | NotFoundError | ConflictError | StoreError, StorePort> {
   return Effect.gen(function* () {
-    const abs = nodePath.resolve(workdir);
-    yield* readWorkMeta(abs);
+    const store = yield* StorePort;
+    const resolved = yield* resolveWorkdirTarget({
+      target: workdir,
+      mode: "abort",
+      ...(options?.libraryId ? { libraryId: options.libraryId } : {}),
+    });
+    const abs = resolved.workdir;
+    const inWorkRoot = yield* Effect.promise(() =>
+      isDirectChildOfWorkRoot(abs, store.paths.workRoot),
+    );
+    if (!inWorkRoot) {
+      return yield* Effect.fail(
+        new ConflictError({
+          kind: "foreign_target",
+          message: `Refusing to abort directory '${abs}' because it is outside managed workspaces root '${store.paths.workRoot}'. Remove external directories manually if no longer needed.`,
+        }),
+      );
+    }
     yield* trashPathEffect(abs);
     return abs;
   });
 }
 
-export function listWorkdirsCommand(): Effect.Effect<
+export interface AbortWorkdirsBatchItem {
+  readonly workdir: string;
+  readonly skillName: string;
+  readonly action: "trashed" | "would_trash" | "skipped_dirty";
+  readonly changedFilesCount: number;
+}
+
+export interface AbortWorkdirsBatchReport {
+  readonly dryRun: boolean;
+  readonly unchangedOnly: boolean;
+  readonly trashedWorkdirs: ReadonlyArray<string>;
+  readonly items: ReadonlyArray<AbortWorkdirsBatchItem>;
+  readonly skippedDirty: ReadonlyArray<{
+    readonly workdir: string;
+    readonly skillName: string;
+    readonly changedFilesCount: number;
+  }>;
+}
+
+export function abortWorkdirsBatchCommand(args: {
+  readonly targets?: ReadonlyArray<string>;
+  readonly unchanged?: boolean;
+  readonly dryRun?: boolean;
+  readonly libraryId?: string;
+}): Effect.Effect<
+  AbortWorkdirsBatchReport,
+  ConfigError | NotFoundError | ConflictError | StoreError,
+  StorePort
+> {
+  return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const explicitTargets = (args.targets ?? []).map((t) => t.trim()).filter(Boolean);
+    const unchangedOnly = Boolean(args.unchanged);
+    const isDryRun = Boolean(args.dryRun);
+
+    if (explicitTargets.length === 0 && !unchangedOnly) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "Specify at least one workspace/skill <target...> or pass --unchanged to discard all clean open workspaces.",
+        }),
+      );
+    }
+
+    const cfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    const resolvedLibId = args.libraryId
+      ? normalizeUuid(args.libraryId)
+      : cfg
+        ? normalizeUuid(process.env.NTN_SKILLS_LIBRARY ?? cfg.default_library)
+        : undefined;
+
+    const candidates: Array<{ readonly workdir: string; readonly meta: WorkMeta }> = [];
+    const seenWorkdirs = new Set<string>();
+    if (explicitTargets.length > 0) {
+      for (const rawTarget of explicitTargets) {
+        const resolved = yield* resolveWorkdirTarget({
+          target: rawTarget,
+          mode: "abort",
+          ...(resolvedLibId ? { libraryId: resolvedLibId } : {}),
+        });
+        const inWorkRoot = yield* Effect.promise(() =>
+          isDirectChildOfWorkRoot(resolved.workdir, store.paths.workRoot),
+        );
+        if (!inWorkRoot) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "foreign_target",
+              message: `Refusing to abort directory '${resolved.workdir}' because it is outside managed workspaces root '${store.paths.workRoot}'. Remove external directories manually if no longer needed.`,
+            }),
+          );
+        }
+        if (!seenWorkdirs.has(resolved.workdir)) {
+          seenWorkdirs.add(resolved.workdir);
+          candidates.push(resolved);
+        }
+      }
+    } else {
+      const open = yield* listWorkdirsCommand(
+        resolvedLibId ? { libraryId: resolvedLibId } : undefined,
+      );
+      for (const w of open) {
+        if (!seenWorkdirs.has(w.workdir)) {
+          seenWorkdirs.add(w.workdir);
+          candidates.push(w);
+        }
+      }
+    }
+
+    const trashedWorkdirs: string[] = [];
+    const items: AbortWorkdirsBatchItem[] = [];
+    const skippedDirty: Array<{ workdir: string; skillName: string; changedFilesCount: number }> =
+      [];
+
+    for (const cand of candidates) {
+      const inWorkRoot = yield* Effect.promise(() =>
+        isDirectChildOfWorkRoot(cand.workdir, store.paths.workRoot),
+      );
+      if (!inWorkRoot) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "foreign_target",
+            message: `Refusing to abort directory '${cand.workdir}' because it is outside managed workspaces root '${store.paths.workRoot}'.`,
+          }),
+        );
+      }
+      let changedFilesCount = 0;
+      let isDirty = false;
+      if (unchangedOnly || isDryRun) {
+        const diff = yield* Effect.promise(async () => {
+          try {
+            const res = await computeLocalDiff(cand.workdir, cand.meta);
+            const count =
+              res.items.length +
+              res.blockedFiles.length +
+              (res.descriptionChanged && !res.items.some((i) => i.path === "SKILL.md") ? 1 : 0);
+            return { isDirty: count > 0, count };
+          } catch {
+            return { isDirty: true, count: 1 };
+          }
+        });
+        isDirty = diff.isDirty;
+        changedFilesCount = diff.count;
+      }
+
+      if (unchangedOnly && isDirty) {
+        skippedDirty.push({
+          workdir: cand.workdir,
+          skillName: cand.meta.skillName,
+          changedFilesCount,
+        });
+        items.push({
+          workdir: cand.workdir,
+          skillName: cand.meta.skillName,
+          action: "skipped_dirty",
+          changedFilesCount,
+        });
+        continue;
+      }
+
+      if (!isDryRun) {
+        yield* trashPathEffect(cand.workdir);
+      }
+      trashedWorkdirs.push(cand.workdir);
+      items.push({
+        workdir: cand.workdir,
+        skillName: cand.meta.skillName,
+        action: isDryRun ? "would_trash" : "trashed",
+        changedFilesCount,
+      });
+    }
+
+    return {
+      dryRun: isDryRun,
+      unchangedOnly,
+      trashedWorkdirs,
+      items,
+      skippedDirty,
+    };
+  });
+}
+
+export function listWorkdirsCommand(args?: {
+  readonly libraryId?: string;
+}): Effect.Effect<
   ReadonlyArray<{ readonly workdir: string; readonly meta: WorkMeta }>,
   StoreError,
   StorePort
 > {
   return Effect.gen(function* () {
     const store = yield* StorePort;
+    const targetLib = args?.libraryId ? normalizeUuid(args.libraryId) : undefined;
     return yield* Effect.tryPromise({
       try: async () => {
         const dirs = await fsp.readdir(store.paths.workRoot).catch(() => [] as string[]);
         const out: Array<{ workdir: string; meta: WorkMeta }> = [];
-        for (const d of dirs) {
+        for (const d of dirs.sort()) {
           if (d.startsWith(".")) continue;
           const full = nodePath.join(store.paths.workRoot, d);
           try {
             const raw = await fsp.readFile(nodePath.join(full, WORK_META_FILE), "utf8");
-            out.push({
-              workdir: full,
-              meta: Schema.decodeUnknownSync(WorkMetaSchema)(JSON.parse(raw)),
-            });
+            const meta = Schema.decodeUnknownSync(WorkMetaSchema)(JSON.parse(raw));
+            if (targetLib && meta.libraryId && normalizeUuid(meta.libraryId) !== targetLib) {
+              continue;
+            }
+            out.push({ workdir: full, meta });
           } catch {
             // ignore non-workdir
           }
@@ -1492,22 +2396,94 @@ export function listWorkdirsCommand(): Effect.Effect<
   });
 }
 
-export function cleanWorkdirsCommand(
-  olderThanDays = 7,
-): Effect.Effect<ReadonlyArray<string>, StoreError, StorePort> {
+export interface CleanWorkdirsReport {
+  readonly olderThanDays: number;
+  readonly forceDirty: boolean;
+  readonly dryRun: boolean;
+  readonly cleaned: ReadonlyArray<string>;
+  readonly skippedDirty: ReadonlyArray<{
+    readonly workdir: string;
+    readonly skillName: string;
+    readonly changedFilesCount: number;
+  }>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export function cleanWorkdirsWithReportCommand(args?: {
+  readonly olderThanDays?: number;
+  readonly forceDirty?: boolean;
+  readonly dryRun?: boolean;
+  readonly libraryId?: string;
+}): Effect.Effect<CleanWorkdirsReport, StoreError, StorePort> {
   return Effect.gen(function* () {
-    const all = yield* listWorkdirsCommand();
+    const olderThanDays = args?.olderThanDays ?? 7;
+    const forceDirty = Boolean(args?.forceDirty);
+    const dryRun = Boolean(args?.dryRun);
+    const all = yield* listWorkdirsCommand(
+      args?.libraryId ? { libraryId: args.libraryId } : undefined,
+    );
     const cutoff = (yield* Clock.currentTimeMillis) - olderThanDays * 86_400_000;
     const cleaned: string[] = [];
+    const skippedDirty: Array<{ workdir: string; skillName: string; changedFilesCount: number }> =
+      [];
+    const warnings: string[] = [];
+
     for (const item of all) {
       const created = Date.parse(item.meta.createdAt);
-      if (!Number.isNaN(created) && created < cutoff) {
-        yield* trashPathEffect(item.workdir);
-        cleaned.push(item.workdir);
+      if (Number.isNaN(created) || created > cutoff) {
+        continue;
       }
+      const diffInfo = yield* Effect.promise(async () => {
+        try {
+          const diff = await computeLocalDiff(item.workdir, item.meta);
+          const count =
+            diff.items.length +
+            diff.blockedFiles.length +
+            (diff.descriptionChanged && !diff.items.some((i) => i.path === "SKILL.md") ? 1 : 0);
+          return { isDirty: count > 0, count };
+        } catch {
+          return { isDirty: true, count: 1 };
+        }
+      });
+
+      if (diffInfo.isDirty && !forceDirty) {
+        skippedDirty.push({
+          workdir: item.workdir,
+          skillName: item.meta.skillName,
+          changedFilesCount: diffInfo.count,
+        });
+        warnings.push(
+          `Retained expired dirty workspace '${item.workdir}' (skill '${item.meta.skillName}', ${diffInfo.count} unpushed change(s)); inspect with 'ntn-skills diff "${item.workdir}"', push, or pass --force-dirty to clean.`,
+        );
+        continue;
+      }
+
+      if (!dryRun) {
+        yield* trashPathEffect(item.workdir);
+      }
+      cleaned.push(item.workdir);
     }
-    return cleaned;
+
+    return {
+      olderThanDays,
+      forceDirty,
+      dryRun,
+      cleaned,
+      skippedDirty,
+      warnings,
+    };
   });
+}
+
+export function cleanWorkdirsCommand(
+  olderThanDays = 7,
+  options?: { readonly forceDirty?: boolean; readonly libraryId?: string },
+): Effect.Effect<ReadonlyArray<string>, StoreError, StorePort> {
+  return cleanWorkdirsWithReportCommand({
+    olderThanDays,
+    ...(options?.forceDirty ? { forceDirty: true } : {}),
+    ...(options?.libraryId ? { libraryId: options.libraryId } : {}),
+  }).pipe(Effect.map((rep) => rep.cleaned));
 }
 
 function resolveImportedSkillVisibility(
@@ -1550,7 +2526,18 @@ export function createNewSkillCommand(args: {
     const store = yield* StorePort;
     const config = yield* store.readConfig();
     const { libraryId, binding, catalog, libState } = yield* loadSyncedLibrary(args.libraryId);
-    const absDir = nodePath.resolve(args.dir);
+    const absDir = resolveHomePath(args.dir);
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const adoptSafetyCtx: AdoptTargetSafetyContext = {
+      storePaths: store.paths,
+      configuredExportDirs: [
+        ...config.exports.map((e) => e.dir),
+        ...resolvedExports.targets.map((r) => r.target.dir),
+      ],
+    };
+    if (args.adopt === true) {
+      yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
+    }
 
     const scan = yield* Effect.tryPromise({
       try: () => scanLocalSkillDirectory(absDir),
@@ -1586,14 +2573,15 @@ export function createNewSkillCommand(args: {
         (e.name.toLowerCase() === skillName.toLowerCase() ||
           normalizeSkillSlug(e.name) === normalizeSkillSlug(skillName)),
     );
-    const duplicateLibSkill = !duplicateEntry
-      ? Object.values(libState.skills).find(
-          (s) =>
-            s.enabled &&
-            (s.name.toLowerCase() === skillName.toLowerCase() ||
-              normalizeSkillSlug(s.name) === normalizeSkillSlug(skillName)),
-        )
-      : undefined;
+    const duplicateLibSkill =
+      !duplicateEntry && libState
+        ? Object.values(libState.skills).find(
+            (s) =>
+              s.enabled &&
+              (s.name.toLowerCase() === skillName.toLowerCase() ||
+                normalizeSkillSlug(s.name) === normalizeSkillSlug(skillName)),
+          )
+        : undefined;
     const duplicateId = duplicateEntry?.skillId ?? duplicateLibSkill?.id;
     if (duplicateId) {
       return yield* Effect.fail(
@@ -1673,7 +2661,9 @@ export function createNewSkillCommand(args: {
     // If the incubated directory lives directly inside a configured export root (e.g. ~/.agents/skills/<name>)
     // or caller explicitly passed --adopt, move the local unmanaged directory to OS Trash AFTER Notion upload succeeds
     // and BEFORE syncCommand reconciles symlinks / skill-catalog!
-    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const adoptSafety = yield* Effect.promise(() =>
+      inspectAdoptTargetSafety(absDir, adoptSafetyCtx),
+    );
     const isInExportRoot = yield* Effect.tryPromise(async () => {
       const lst = await fsp.lstat(absDir).catch(() => null);
       if (!lst || lst.isSymbolicLink()) return false;
@@ -1690,9 +2680,10 @@ export function createNewSkillCommand(args: {
       return false;
     }).pipe(Effect.catch(() => Effect.succeed(false)));
 
-    const shouldAdopt = args.adopt === undefined ? isInExportRoot : args.adopt;
+    const shouldAdopt = args.adopt === undefined ? isInExportRoot && adoptSafety.safe : args.adopt;
     let adoptedSourceDir = false;
     if (shouldAdopt) {
+      yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
       yield* trashPathEffect(absDir);
       adoptedSourceDir = true;
     }
@@ -2005,7 +2996,11 @@ export function detachSkillCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const { libraryId, binding } = yield* loadResolvedLibrary(args.libraryId);
-    const pulled = yield* editOrPullSkillCommand({ name: args.name, libraryId });
+    const pulled = yield* editOrPullSkillCommand({
+      name: args.name,
+      libraryId,
+      forceNewWorkdir: true,
+    });
 
     try {
       const files = yield* Effect.tryPromise({
@@ -3150,7 +4145,9 @@ export function reconcileTrackedUpstreamSkill(
       !sourcePathChanged &&
       Boolean(src.pinnedCommit) &&
       src.pinnedCommit !== latestCommit &&
-      (!prevRevDigest || overrideRows.some((ov) => !ov.baseSha256));
+      (!prevRevDigest ||
+        Boolean(sk.localPatch?.trim()) ||
+        overrideRows.some((ov) => !ov.baseSha256));
     const oldSubtreeFiles =
       needsOldSubtree && src.pinnedCommit
         ? yield* upstream
@@ -3202,25 +4199,52 @@ export function reconcileTrackedUpstreamSkill(
     }
 
     let autoResetCustomMain = false;
+    let autoClearLocalPatch = false;
     let autoResetPreviewHash: string | undefined;
     let autoResetSyncedDesc: string | undefined;
     let autoResetUnlockedDesc = false;
-    if (sk.customMain) {
-      const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
-      if (upstreamMain) {
-        const rawUpText = new TextDecoder().decode(upstreamMain.bytes);
-        const preparedUp = prepareSkillMarkdownForNotionBody(rawUpText).cleanNotionMarkdown;
-        const renderedUp = yield* Effect.tryPromise(() =>
-          renderBlocksToMarkdown(markdownToBlocks(preparedUp), async () => []),
-        ).pipe(Effect.catch(() => Effect.succeed("")));
+    const activeLocalPatchText = sk.localPatch?.trim() ?? "";
+    const upstreamMainForCheck = subtreeFiles.find((f) => f.path === "SKILL.md");
+    if (upstreamMainForCheck && (sk.customMain || activeLocalPatchText.length > 0)) {
+      const rawUpText = new TextDecoder().decode(upstreamMainForCheck.bytes);
+      const preparedUp = prepareSkillMarkdownForNotionBody(rawUpText).cleanNotionMarkdown;
+      const renderedUp = yield* Effect.tryPromise(() =>
+        renderBlocksToMarkdown(markdownToBlocks(preparedUp), async () => []),
+      ).pipe(Effect.catch(() => Effect.succeed("")));
+      const matchesPreparedOrRendered = (candidateCleanMd: string): boolean => {
+        const trimmed = candidateCleanMd.trim();
+        return (
+          trimmed === preparedUp.trim() || (renderedUp.length > 0 && trimmed === renderedUp.trim())
+        );
+      };
+
+      if (sk.customMain) {
         const currentBody = yield* notion.readSkillBody(sk.id);
-        const trimmedCurrent = currentBody.rawMarkdown.trim();
-        if (
-          trimmedCurrent === preparedUp.trim() ||
-          (renderedUp.length > 0 && trimmedCurrent === renderedUp.trim())
-        ) {
+        const rawMatches = matchesPreparedOrRendered(currentBody.rawMarkdown);
+        let bakedMatches = false;
+        if (activeLocalPatchText.length > 0) {
+          const bakedFromCurrent = prepareSkillMarkdownForNotionBody(
+            bakeLocalPatchPreservingFrontmatter(currentBody.rawMarkdown, activeLocalPatchText),
+          ).cleanNotionMarkdown;
+          bakedMatches = matchesPreparedOrRendered(bakedFromCurrent);
+        }
+        if (rawMatches || bakedMatches) {
           autoResetCustomMain = true;
-          autoResetPreviewHash = sha256Hex(currentBody.rawMarkdown);
+          if (bakedMatches) {
+            autoClearLocalPatch = true;
+          }
+          if (rawMatches) {
+            autoResetPreviewHash = sha256Hex(currentBody.rawMarkdown);
+          } else if (!args.dryRun) {
+            yield* notion.writeSkillBody({
+              libraryId,
+              skillId: sk.id,
+              markdownBody: rawUpText,
+              preserveUpstreamChild: true,
+            });
+            const syncedBody = yield* notion.readSkillBody(sk.id);
+            autoResetPreviewHash = sha256Hex(syncedBody.rawMarkdown);
+          }
           const parsedUp = parseSkillFrontmatter(rawUpText);
           if (
             sk.customDescription &&
@@ -3236,6 +4260,28 @@ export function reconcileTrackedUpstreamSkill(
             autoResetSyncedDesc = parsedUp.description;
           }
         }
+      } else if (activeLocalPatchText.length > 0) {
+        const oldUpMain = oldSubtreeFiles?.find((f) => f.path === "SKILL.md");
+        const candidateBases: string[] = [];
+        if (oldUpMain) {
+          candidateBases.push(new TextDecoder().decode(oldUpMain.bytes));
+        }
+        const currentPreview = yield* notion
+          .readSkillBody(sk.id)
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        if (currentPreview) {
+          candidateBases.push(currentPreview.rawMarkdown);
+        }
+        for (const baseMd of candidateBases) {
+          const unbakedClean = prepareSkillMarkdownForNotionBody(baseMd).cleanNotionMarkdown;
+          const bakedClean = prepareSkillMarkdownForNotionBody(
+            bakeLocalPatchPreservingFrontmatter(baseMd, activeLocalPatchText),
+          ).cleanNotionMarkdown;
+          if (bakedClean.trim() !== unbakedClean.trim() && matchesPreparedOrRendered(bakedClean)) {
+            autoClearLocalPatch = true;
+            break;
+          }
+        }
       }
     }
 
@@ -3244,7 +4290,8 @@ export function reconcileTrackedUpstreamSkill(
       !sourcePathChanged &&
       effectivePrevDigest === newDigest &&
       archivedOverlayCount === 0 &&
-      !autoResetCustomMain
+      !autoResetCustomMain &&
+      !autoClearLocalPatch
     ) {
       return { changed: false, archivedFileIds: [], warnings };
     }
@@ -3340,16 +4387,18 @@ export function reconcileTrackedUpstreamSkill(
         skillId: sk.id,
         ...(sourcePathChanged ? { sourcePath: targetSourcePath } : {}),
         ...(autoResetCustomMain ? { customMain: false } : {}),
+        ...(autoClearLocalPatch ? { localPatch: "" } : {}),
         ...(autoResetCustomDesc ? { customDescription: false } : {}),
         ...(nextDesc !== undefined ? { description: nextDesc } : {}),
         ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
         revision: makeRevisionStamp(newDigest),
       });
-    } else if (archivedOverlayCount > 0 || autoResetCustomMain) {
+    } else if (archivedOverlayCount > 0 || autoResetCustomMain || autoClearLocalPatch) {
       yield* notion.updateSkillProps({
         libraryId,
         skillId: sk.id,
         ...(autoResetCustomMain ? { customMain: false } : {}),
+        ...(autoClearLocalPatch ? { localPatch: "" } : {}),
         ...(autoResetUnlockedDesc ? { customDescription: false } : {}),
         ...(autoResetSyncedDesc !== undefined ? { description: autoResetSyncedDesc } : {}),
         ...(autoResetPreviewHash !== undefined ? { previewHash: autoResetPreviewHash } : {}),

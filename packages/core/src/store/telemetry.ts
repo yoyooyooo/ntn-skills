@@ -1,6 +1,6 @@
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
-import { resolveStorePaths } from "./store.ts";
+import { assertTestModeSafeTargetPath, resolveStorePaths } from "./store.ts";
 
 const MAX_TELEMETRY_BYTES = 5 * 1024 * 1024; // 5 MiB active + 5 MiB .1 = 10 MiB hard cap
 
@@ -32,6 +32,7 @@ export async function appendBoundedTelemetry(
     const baseHome = homeDirOverride ?? resolveStorePaths().homeDir;
     const dir = nodePath.join(baseHome, "telemetry");
     const file = nodePath.join(dir, "requests.jsonl");
+    assertTestModeSafeTargetPath(file, "write-telemetry");
     await fsp.mkdir(dir, { recursive: true });
     const st = await fsp.stat(file).catch(() => null);
     if (st && st.size >= MAX_TELEMETRY_BYTES) {
@@ -121,8 +122,9 @@ export async function appendSkillUsageEvent(
   try {
     const baseHome = homeDirOverride ?? resolveStorePaths().homeDir;
     const dir = nodePath.join(baseHome, "telemetry");
-    await fsp.mkdir(dir, { recursive: true });
     const file = nodePath.join(dir, "usage.jsonl");
+    assertTestModeSafeTargetPath(file, "write-usage-telemetry");
+    await fsp.mkdir(dir, { recursive: true });
     const st = await fsp.stat(file).catch(() => null);
     if (st && st.size >= MAX_TELEMETRY_BYTES) {
       await fsp.rename(file, `${file}.1`).catch(() => undefined);

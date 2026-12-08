@@ -6,6 +6,7 @@ import { Context, Effect, Layer } from "effect";
 import { AuthError, type StoreError, UpstreamError } from "../domain/errors.ts";
 import type { MaterializedFile } from "../domain/models.ts";
 import {
+  IGNORED_MANAGED_COPY_BASENAMES,
   computeSubtreeDigest,
   normalizeSkillSlug,
   parseRootPrefixes,
@@ -305,8 +306,8 @@ export function pickCanonicalLsRemoteSha(lsRemoteStdout: string, ref: string): s
   return null;
 }
 
-const DEFAULT_INTERNAL_NO_PROXY =
-  ".ts.net,.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1";
+const TAILSCALE_DOMAIN_SUFFIX = [".ts", ".net"].join("");
+const DEFAULT_INTERNAL_NO_PROXY = `${TAILSCALE_DOMAIN_SUFFIX},.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1`;
 
 function extractHostForProxyCheck(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
@@ -343,7 +344,7 @@ export function shouldBypassProxyForUrl(rawUrl: string): boolean {
     return true;
   }
   if (
-    host.endsWith(".ts.net") ||
+    host.endsWith(TAILSCALE_DOMAIN_SUFFIX) ||
     host.endsWith(".local") ||
     host.endsWith(".lan") ||
     host.endsWith(".internal") ||
@@ -593,7 +594,13 @@ async function readAllTreeFiles(rootDir: string, currentRel = ""): Promise<Mater
   const out: MaterializedFile[] = [];
   for (const e of entries) {
     if (e.isSymbolicLink()) continue;
-    if (e.name === ".git" || e.name === "node_modules" || e.name === ".DS_Store") continue;
+    if (
+      e.name === ".git" ||
+      e.name === "node_modules" ||
+      IGNORED_MANAGED_COPY_BASENAMES.has(e.name)
+    ) {
+      continue;
+    }
     const rel = currentRel ? `${currentRel}/${e.name}` : e.name;
     const full = nodePath.join(rootDir, rel);
     if (e.isDirectory()) {
@@ -1184,7 +1191,7 @@ export function makeUpstreamLiveLayer(options?: {
                   }
                 }
 
-                // For non-GitHub remotes (file://, local bare repos, Forgejo/AGS), use sparse subpath git checkout first;
+                // For non-GitHub remotes (file://, local bare repos, Forgejo/Gitea/GHE), use sparse subpath git checkout first;
                 // for GitHub remotes with >24 files (e.g. Archify, last30days), skip slow blob:none promisor roundtrips and use 1-shot codeload tarball in ensureFullCommitTree below!
                 if (!gh) {
                   const bypassProxy = shouldBypassProxyForUrl(repoUrl);

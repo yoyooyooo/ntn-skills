@@ -23,6 +23,7 @@ import {
   type FileRecord,
   type LibraryBinding,
   type LibrarySnapshotState,
+  type ManagedCopyMarker,
   type MaterializedFile,
   type SkillBundles,
   type SkillManifestDocument,
@@ -32,6 +33,7 @@ import {
   getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
+  IGNORED_MANAGED_COPY_BASENAMES,
   type LocalPatchIssue,
   applyAuthoritativeFrontmatter,
   applyAuthoritativeFrontmatterWithDiagnostics,
@@ -48,6 +50,7 @@ import {
   normalizeSkillSlug,
   normalizeSourceSlug,
   normalizeUuid,
+  parseExportDirSpec,
   parseSkillFrontmatter,
   resolveEntrySourceInfo,
   resolveExportSelection,
@@ -62,10 +65,15 @@ import { inspectCredentialsStatus } from "../store/credentials.ts";
 import {
   StorePort,
   type StoreService,
+  assertTestModeSafeTargetPath,
+  assertTestModeSafeTargetPathEffect,
+  atomicReplaceDirectorySymlink,
   atomicWriteJson,
   moveToSystemTrash,
   removeInternalCachePath,
   resolveHomePath,
+  sealDirectoryTreeReadOnly,
+  unsealDirectoryTreeWritable,
 } from "../store/store.ts";
 import {
   type SkillUsageBucket,
@@ -73,6 +81,21 @@ import {
   summarizeSkillUsage,
 } from "../store/telemetry.ts";
 import { UpstreamPort } from "../upstream/upstream.ts";
+import {
+  type ExportBrokenLinkItem,
+  type ExportCollidingItem,
+  type ExportRootsAuditSummary,
+  type ExportUnmanagedNewDirItem,
+  type LocalUpstreamHealthItem,
+  type OpenWorkdirsAuditSummary,
+  type ScheduledSyncLastReport,
+  type ScheduledUpstreamSummaryReport,
+  auditExportRootsOffline,
+  auditLocalUpstreamsOffline,
+  auditOpenWorkdirsOffline,
+  collectLibraryCatalogWarnings,
+  readBackgroundJobReportsOffline,
+} from "./workbench-audit.ts";
 
 export interface ReadYourWritesHint {
   readonly sourceIds?: ReadonlyArray<string>;
@@ -101,12 +124,33 @@ export interface SyncPulledSummary {
 export interface SyncLocalPendingSummary {
   readonly openWorkdirs: ReadonlyArray<{ readonly skillName: string; readonly workdir: string }>;
   readonly unmanagedLocalSkills: ReadonlyArray<{ readonly name: string; readonly path: string }>;
+  readonly unmanagedNewSkills: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly hasSkillMd?: boolean;
+  }>;
+  readonly collidingExportDirs: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly qualifiedName: string;
+    readonly kind: "plain_dir" | "dirty_managed_copy" | "external_symlink" | "plain_file";
+    readonly dirtyDetails?: ReadonlyArray<string>;
+    readonly linkTarget?: string;
+    readonly rescueCommand: string;
+  }>;
+  readonly danglingLinks: ReadonlyArray<{
+    readonly name: string;
+    readonly path: string;
+    readonly linkTarget: string;
+    readonly managedStoreLink: boolean;
+  }>;
   readonly uninitializedSources: ReadonlyArray<string>;
 }
 
 export interface PlannedExportTargetReport {
   readonly dest: string;
   readonly mode: ExportMode;
+  readonly writable?: boolean;
   readonly wouldWrite: ReadonlyArray<string>;
   readonly wouldRemove: ReadonlyArray<string>;
   readonly wouldSkipConflicts: ReadonlyArray<ExportSkippedConflict>;
@@ -138,22 +182,281 @@ export interface SyncReport {
   readonly warnings: ReadonlyArray<string>;
 }
 
+export { parseExportDirSpec };
+
+export interface ManagedCopyInspection {
+  readonly isManaged: boolean;
+  readonly marker: ManagedCopyMarker | null;
+  readonly version: 1 | 2 | null;
+  readonly dirty: boolean;
+  readonly modifiedFiles: ReadonlyArray<string>;
+  readonly addedFiles: ReadonlyArray<string>;
+  readonly deletedFiles: ReadonlyArray<string>;
+  readonly dirtyDetails: ReadonlyArray<string>;
+}
+
+async function collectCopyDirectoryFileDigests(dirPath: string): Promise<{
+  readonly files: Map<string, string>;
+  readonly irregularPaths: string[];
+}> {
+  const files = new Map<string, string>();
+  const irregularPaths: string[] = [];
+
+  const walk = async (curAbs: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(curAbs);
+    entries.sort((a, b) => a.localeCompare(b));
+    for (const name of entries) {
+      if (IGNORED_MANAGED_COPY_BASENAMES.has(name)) continue;
+      const full = nodePath.join(curAbs, name);
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      const lst = await fsp.lstat(full);
+      if (lst.isSymbolicLink()) {
+        irregularPaths.push(rel);
+      } else if (lst.isDirectory()) {
+        await walk(full, rel);
+      } else if (lst.isFile()) {
+        const bytes = await fsp.readFile(full);
+        files.set(rel, sha256Hex(bytes));
+      } else {
+        irregularPaths.push(rel);
+      }
+    }
+  };
+
+  await walk(dirPath, "");
+  return { files, irregularPaths };
+}
+
+export async function inspectManagedCopyDir(dirPath: string): Promise<ManagedCopyInspection> {
+  const markerPath = nodePath.join(dirPath, ".ntn-managed-copy.json");
+  const markerLst = await fsp.lstat(markerPath).catch(() => null);
+  if (!markerLst || !markerLst.isFile()) {
+    return {
+      isManaged: false,
+      marker: null,
+      version: null,
+      dirty: false,
+      modifiedFiles: [],
+      addedFiles: [],
+      deletedFiles: [],
+      dirtyDetails: [],
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(await fsp.readFile(markerPath, "utf8"));
+  } catch {
+    return {
+      isManaged: true,
+      marker: null,
+      version: null,
+      dirty: true,
+      modifiedFiles: [".ntn-managed-copy.json"],
+      addedFiles: [],
+      deletedFiles: [],
+      dirtyDetails: ["corrupted: .ntn-managed-copy.json"],
+    };
+  }
+
+  if (
+    !parsed ||
+    typeof parsed !== "object" ||
+    Array.isArray(parsed) ||
+    typeof (parsed as { skillId?: unknown }).skillId !== "string" ||
+    typeof (parsed as { effectiveRev?: unknown }).effectiveRev !== "string"
+  ) {
+    return {
+      isManaged: true,
+      marker: null,
+      version: null,
+      dirty: true,
+      modifiedFiles: [".ntn-managed-copy.json"],
+      addedFiles: [],
+      deletedFiles: [],
+      dirtyDetails: ["corrupted: .ntn-managed-copy.json"],
+    };
+  }
+
+  const rawObj = parsed as Record<string, unknown>;
+  const marker: ManagedCopyMarker = {
+    ...(rawObj.version === 2 || rawObj.version === 1 ? { version: rawObj.version } : {}),
+    skillId: String(rawObj.skillId),
+    ...(typeof rawObj.qualifiedName === "string" && rawObj.qualifiedName.trim()
+      ? { qualifiedName: rawObj.qualifiedName.trim() }
+      : {}),
+    effectiveRev: String(rawObj.effectiveRev),
+    ...(typeof rawObj.bundled === "boolean" ? { bundled: rawObj.bundled } : {}),
+    ...(typeof rawObj.writable === "boolean" ? { writable: rawObj.writable } : {}),
+    ...(rawObj.files && typeof rawObj.files === "object" && !Array.isArray(rawObj.files)
+      ? { files: rawObj.files as Record<string, string> }
+      : {}),
+  };
+
+  if (rawObj.version === 2 || "files" in rawObj) {
+    if (!marker.files) {
+      return {
+        isManaged: true,
+        marker,
+        version: 2,
+        dirty: true,
+        modifiedFiles: [".ntn-managed-copy.json"],
+        addedFiles: [],
+        deletedFiles: [],
+        dirtyDetails: ["corrupted: .ntn-managed-copy.json (missing files manifest)"],
+      };
+    }
+    const { files: diskFiles, irregularPaths } = await collectCopyDirectoryFileDigests(dirPath);
+    const modifiedFiles: string[] = [];
+    const addedFiles: string[] = [];
+    const deletedFiles: string[] = [];
+
+    const irregularSet = new Set(irregularPaths);
+    for (const [rel, expectedRaw] of Object.entries(marker.files)) {
+      const expected = String(expectedRaw).trim().toLowerCase();
+      if (irregularSet.has(rel)) {
+        modifiedFiles.push(rel);
+      } else if (!diskFiles.has(rel)) {
+        deletedFiles.push(rel);
+      } else if (diskFiles.get(rel) !== expected) {
+        modifiedFiles.push(rel);
+      }
+    }
+    for (const [rel] of diskFiles) {
+      if (!Object.prototype.hasOwnProperty.call(marker.files, rel)) {
+        addedFiles.push(rel);
+      }
+    }
+    for (const rel of irregularPaths) {
+      if (!Object.prototype.hasOwnProperty.call(marker.files, rel)) {
+        addedFiles.push(rel);
+      }
+    }
+    modifiedFiles.sort((a, b) => a.localeCompare(b));
+    addedFiles.sort((a, b) => a.localeCompare(b));
+    deletedFiles.sort((a, b) => a.localeCompare(b));
+    const dirtyDetails = [
+      ...modifiedFiles.map((p) => `modified: ${p}`),
+      ...addedFiles.map((p) => `added: ${p}`),
+      ...deletedFiles.map((p) => `deleted: ${p}`),
+    ];
+    return {
+      isManaged: true,
+      marker,
+      version: 2,
+      dirty: dirtyDetails.length > 0,
+      modifiedFiles,
+      addedFiles,
+      deletedFiles,
+      dirtyDetails,
+    };
+  }
+
+  // Backward-compatible v1 marker ({ skillId, effectiveRev })
+  return {
+    isManaged: true,
+    marker,
+    version: 1,
+    dirty: false,
+    modifiedFiles: [],
+    addedFiles: [],
+    deletedFiles: [],
+    dirtyDetails: [],
+  };
+}
+
+export function formatCatalogEntryQualifiedName(
+  entry: Pick<
+    CatalogEntry,
+    | "skillId"
+    | "name"
+    | "originSourceId"
+    | "originSourceName"
+    | "originSourceSlug"
+    | "originRepoUrl"
+  >,
+  hasDuplicateSlug = false,
+): string {
+  if (entry.skillId.startsWith("_router-")) {
+    return entry.name;
+  }
+  const srcSlug = resolveEntrySourceInfo(entry).sourceSlug;
+  if (srcSlug) {
+    return `${srcSlug}/${entry.name}`;
+  }
+  if (hasDuplicateSlug) {
+    return `native/${entry.name}`;
+  }
+  return entry.name;
+}
+
+function formatDirtyManagedCopyRescueHint(
+  copyDir: string,
+  qualifiedName: string,
+  options?: { readonly skillId?: string | null; readonly bundled?: boolean },
+): string {
+  const exportRootDir = nodePath.dirname(nodePath.resolve(copyDir));
+  if (options?.bundled === true) {
+    return `ntn-skills skill --install --dest "${exportRootDir}:copy" --force`;
+  }
+  if (options?.skillId?.startsWith("_router-")) {
+    return `ntn-skills export --to "${exportRootDir}:copy" --force`;
+  }
+  return `ntn-skills push "${copyDir}" --to "${qualifiedName}" --overwrite --adopt`;
+}
+
+function formatDirtyManagedCopyWarning(args: {
+  readonly skillName: string;
+  readonly copyDir: string;
+  readonly qualifiedName: string;
+  readonly dirtyDetails: ReadonlyArray<string>;
+  readonly action: "update" | "switch_to_symlink" | "retire";
+  readonly skillId?: string | null;
+  readonly bundled?: boolean;
+}): string {
+  const verb =
+    args.action === "retire"
+      ? "retiring"
+      : args.action === "switch_to_symlink"
+        ? "switching :copy -> :symlink at"
+        : "overwriting";
+  const summary =
+    args.dirtyDetails.length <= 4
+      ? args.dirtyDetails.join(", ")
+      : `${args.dirtyDetails.slice(0, 4).join(", ")}, ... (+${args.dirtyDetails.length - 4} more)`;
+  const rescue = formatDirtyManagedCopyRescueHint(args.copyDir, args.qualifiedName, {
+    ...(args.skillId !== undefined ? { skillId: args.skillId } : {}),
+    ...(args.bundled !== undefined ? { bundled: args.bundled } : {}),
+  });
+  if (args.bundled === true || args.skillId?.startsWith("_router-")) {
+    return `[dirty_managed_copy] Skipped ${verb} '${args.skillName}' at '${args.copyDir}': local modifications detected (${summary}). Directory preserved untouched; refresh clean copy (moving tampered copy to Trash) via '${rescue}'.`;
+  }
+  return `[dirty_managed_copy] Skipped ${verb} '${args.skillName}' at '${args.copyDir}': local modifications detected (${summary}). Directory preserved untouched; rescue edits to Notion via '${rescue}' (or pass --force to 'ntn-skills export' to move tampered copy to Trash).`;
+}
+
 function isHomeOrEnvPrefixed(raw: string): boolean {
   return (
     raw === "~" ||
     raw.startsWith("~/") ||
+    raw.startsWith("~\\") ||
     raw === "$HOME" ||
     raw.startsWith("$HOME/") ||
+    raw.startsWith("$HOME\\") ||
     raw === "${HOME}" ||
     raw.startsWith("${HOME}/") ||
+    raw.startsWith("${HOME}\\") ||
     raw === "$XDG_CONFIG_HOME" ||
     raw.startsWith("$XDG_CONFIG_HOME/") ||
+    raw.startsWith("$XDG_CONFIG_HOME\\") ||
     raw === "${XDG_CONFIG_HOME}" ||
     raw.startsWith("${XDG_CONFIG_HOME}/") ||
+    raw.startsWith("${XDG_CONFIG_HOME}\\") ||
     raw === "$XDG_DATA_HOME" ||
     raw.startsWith("$XDG_DATA_HOME/") ||
+    raw.startsWith("$XDG_DATA_HOME\\") ||
     raw === "${XDG_DATA_HOME}" ||
-    raw.startsWith("${XDG_DATA_HOME}/")
+    raw.startsWith("${XDG_DATA_HOME}/") ||
+    raw.startsWith("${XDG_DATA_HOME}\\")
   );
 }
 
@@ -175,8 +478,13 @@ function normalizeSpecTarget(
   specFilePath: string,
   defaultMode?: ExportMode,
 ): ExportTarget {
+  const parsedSpec = parseExportDirSpec(
+    raw.dir,
+    raw.mode ?? defaultMode ?? "symlink",
+    raw.writable,
+  );
   return {
-    dir: resolveSpecRelativePath(raw.dir, specFilePath),
+    dir: resolveSpecRelativePath(parsedSpec.dir, specFilePath),
     ...(raw.profiles !== undefined ? { profiles: [...raw.profiles] } : {}),
     ...(raw.scenes !== undefined ? { scenes: [...raw.scenes] } : {}),
     ...(raw.default_only !== undefined ? { default_only: raw.default_only } : {}),
@@ -189,7 +497,8 @@ function normalizeSpecTarget(
     ...(raw.exclude !== undefined ? { exclude: [...raw.exclude] } : {}),
     ...(raw.include_requires !== undefined ? { include_requires: raw.include_requires } : {}),
     ...(raw.router !== undefined ? { router: raw.router } : {}),
-    mode: raw.mode ?? defaultMode ?? "symlink",
+    mode: parsedSpec.mode,
+    ...(parsedSpec.writable !== undefined ? { writable: parsedSpec.writable } : {}),
   };
 }
 
@@ -266,10 +575,17 @@ export function resolveConfiguredExports(
     const seenDirs = new Map<string, string>();
 
     const registerTarget = (
-      target: ExportTarget,
+      rawTarget: ExportTarget,
       bundles: SkillBundles,
       sourceFile: string | null,
     ): void => {
+      const parsedSpec = parseExportDirSpec(rawTarget.dir, rawTarget.mode, rawTarget.writable);
+      const target: ExportTarget = {
+        ...rawTarget,
+        dir: parsedSpec.dir,
+        mode: parsedSpec.mode,
+        ...(parsedSpec.writable !== undefined ? { writable: parsedSpec.writable } : {}),
+      };
       const resolvedDir = resolveHomePath(target.dir);
       const prevOwner = seenDirs.get(resolvedDir);
       if (prevOwner !== undefined) {
@@ -311,6 +627,17 @@ export function resolveConfiguredExports(
   });
 }
 
+function makeEmptyLocalPendingSummary(): SyncLocalPendingSummary {
+  return {
+    openWorkdirs: [],
+    unmanagedLocalSkills: [],
+    unmanagedNewSkills: [],
+    collidingExportDirs: [],
+    danglingLinks: [],
+    uninitializedSources: [],
+  };
+}
+
 async function inspectLocalPendingState(args: {
   readonly libraryId: string;
   readonly workRoot: string;
@@ -318,6 +645,7 @@ async function inspectLocalPendingState(args: {
   readonly exports: ReadonlyArray<ExportTarget>;
   readonly sources: Readonly<Record<string, SourceRecord>>;
   readonly skills: Readonly<Record<string, SkillRecord>>;
+  readonly hostProfiles?: ReadonlyArray<string>;
 }): Promise<SyncLocalPendingSummary> {
   // 1. Open unpushed edit workdirs belonging to this library
   const openWorkdirs: Array<{ skillName: string; workdir: string }> = [];
@@ -338,49 +666,42 @@ async function inspectLocalPendingState(args: {
     }
   }
 
-  // 2. Unmanaged local skill directories/files inside configured export roots
-  const realStoreRoot = await fsp
-    .realpath(args.storeRoot)
-    .catch(() => nodePath.resolve(args.storeRoot));
-  const storePrefixes = Array.from(
-    new Set([
-      `${nodePath.resolve(args.storeRoot)}${nodePath.sep}`,
-      `${realStoreRoot}${nodePath.sep}`,
-    ]),
-  );
-  const seenPaths = new Set<string>();
-  const unmanagedLocalSkills: Array<{ name: string; path: string }> = [];
-
-  for (const exp of args.exports) {
-    const expRoot = resolveHomePath(exp.dir);
-    const entries = await fsp.readdir(expRoot).catch(() => [] as string[]);
-    for (const name of entries.sort()) {
-      if (name.startsWith(".")) continue;
-      const full = nodePath.join(expRoot, name);
-      if (seenPaths.has(full)) continue;
-      const lst = await fsp.lstat(full).catch(() => null);
-      if (!lst) continue;
-      if (lst.isSymbolicLink()) {
-        const raw = await fsp.readlink(full).catch(() => "");
-        const resolved = nodePath.resolve(expRoot, raw);
-        const realResolved = await fsp.realpath(resolved).catch(() => resolved);
-        if (
-          storePrefixes.some((pref) => resolved.startsWith(pref) || realResolved.startsWith(pref))
-        ) {
-          continue;
-        }
-      } else if (lst.isDirectory()) {
-        const managedMarker = await fsp
-          .stat(nodePath.join(full, ".ntn-managed-copy.json"))
-          .catch(() => null);
-        if (managedMarker?.isFile()) {
-          continue;
-        }
-      }
-      seenPaths.add(full);
-      unmanagedLocalSkills.push({ name, path: full });
-    }
-  }
+  // 2. Three-way export root audit: brand-new unmanaged skills vs colliding/dirty dirs vs broken symlinks
+  const exportAudit = await auditExportRootsOffline({
+    exports: args.exports,
+    storeRoot: args.storeRoot,
+    sources: args.sources,
+    skills: args.skills,
+    inspectManagedCopy: inspectManagedCopyDir,
+    ...(args.hostProfiles ? { hostProfiles: args.hostProfiles } : {}),
+  });
+  const unmanagedNewSkills = exportAudit.unmanagedNewDirs.map((u) => ({
+    name: u.name,
+    path: u.path,
+    hasSkillMd: u.hasSkillMd,
+  }));
+  const unmanagedLocalSkills = unmanagedNewSkills.map((u) => ({
+    name: u.name,
+    path: u.path,
+  }));
+  const collidingExportDirs = exportAudit.collidingDirs.map((c) => ({
+    name: c.name,
+    path: c.path,
+    qualifiedName: c.qualifiedName,
+    kind: c.kind,
+    ...(c.dirtyDetails ? { dirtyDetails: c.dirtyDetails } : {}),
+    ...(c.linkTarget ? { linkTarget: c.linkTarget } : {}),
+    rescueCommand: c.rescueCommand,
+  }));
+  const danglingLinks = [
+    ...exportAudit.brokenManagedLinks,
+    ...exportAudit.externalDanglingLinks,
+  ].map((l) => ({
+    name: l.name,
+    path: l.path,
+    linkTarget: l.linkTarget,
+    managedStoreLink: l.managedStoreLink,
+  }));
 
   // 3. Hand-created Notion Sources that have not yet been scanned into Skills
   const sourceIdsWithSkills = new Set<string>();
@@ -403,6 +724,9 @@ async function inspectLocalPendingState(args: {
   return {
     openWorkdirs,
     unmanagedLocalSkills,
+    unmanagedNewSkills,
+    collidingExportDirs,
+    danglingLinks,
     uninitializedSources,
   };
 }
@@ -532,32 +856,31 @@ export function initLibraryCommand(
       resolvedProfiles && resolvedProfiles.length > 0 ? [...resolvedProfiles] : ["default"];
 
     const defaultMode: ExportMode = args.exportMode ?? "symlink";
-    const parseExportSpec = (spec: string): { dir: string; mode: ExportMode } => {
-      const trimmed = spec.trim();
-      if (trimmed.endsWith(":copy")) {
-        return { dir: trimmed.slice(0, -5), mode: "copy" };
-      }
-      if (trimmed.endsWith(":symlink")) {
-        return { dir: trimmed.slice(0, -8), mode: "symlink" };
-      }
-      return { dir: trimmed, mode: defaultMode };
-    };
 
     const resolvedExports: ExportTarget[] =
       args.exportDirs && args.exportDirs.length > 0
         ? args.exportDirs.map((rawSpec) => {
-            const parsed = parseExportSpec(rawSpec);
+            const parsed = parseExportDirSpec(rawSpec, defaultMode);
             return {
               dir: parsed.dir,
               profiles: targetProfiles,
               default_only: true,
               mode: parsed.mode,
+              ...(parsed.writable !== undefined ? { writable: parsed.writable } : {}),
             };
           })
         : existing &&
             (existing.exports.length > 0 ||
               (existing.include_exports !== undefined && existing.include_exports.length > 0))
-          ? [...existing.exports]
+          ? existing.exports.map((exp) => {
+              const parsed = parseExportDirSpec(exp.dir, exp.mode, exp.writable);
+              return {
+                ...exp,
+                dir: parsed.dir,
+                mode: parsed.mode,
+                ...(parsed.writable !== undefined ? { writable: parsed.writable } : {}),
+              };
+            })
           : args.addDefaultExports !== false
             ? [
                 {
@@ -571,6 +894,7 @@ export function initLibraryCommand(
 
     for (const exp of resolvedExports) {
       const absExp = resolveHomePath(exp.dir);
+      yield* assertTestModeSafeTargetPathEffect(absExp, "init-export-dir");
       yield* Effect.tryPromise(() => fsp.mkdir(absExp, { recursive: true })).pipe(
         Effect.catch(() => Effect.void),
       );
@@ -726,64 +1050,9 @@ export function doctorCommand(args: {
         hint: "Check or fix invalid file paths declared in config.json include_exports.",
       });
     }
-    const enabledLocalUpstreams = getConfiguredLocalUpstreams(cfg).filter(
-      (u) => u.enabled !== false,
-    );
-    if (enabledLocalUpstreams.length > 0) {
-      const luProblems = yield* Effect.tryPromise(async () => {
-        const probs: string[] = [];
-        for (const lu of enabledLocalUpstreams) {
-          const abs = resolveHomePath(lu.dir);
-          if (lu.source?.trim()) {
-            const hasGit = await fsp
-              .stat(nodePath.join(abs, ".git"))
-              .then(() => true)
-              .catch(() => false);
-            if (!hasGit) {
-              probs.push(`'${lu.dir}' (source '${lu.source.trim()}') missing .git checkout`);
-            }
-            continue;
-          }
-          const mdPath = nodePath.join(abs, "SKILL.md");
-          const raw = await fsp.readFile(mdPath, "utf8").catch(() => null);
-          if (raw === null) {
-            const hasGit =
-              !lu.to?.trim() &&
-              (await fsp
-                .stat(nodePath.join(abs, ".git"))
-                .then(() => true)
-                .catch(() => false));
-            if (!hasGit) {
-              probs.push(`'${lu.dir}' missing SKILL.md`);
-            }
-            continue;
-          }
-          const parsed = parseSkillFrontmatter(raw);
-          const target = (lu.to?.trim() || parsed.name?.trim() || "").trim();
-          if (!target) {
-            probs.push(`'${lu.dir}' missing frontmatter name and 'to' field`);
-          }
-        }
-        return probs;
-      }).pipe(Effect.catch(() => Effect.succeed([] as string[])));
-
-      if (luProblems.length > 0) {
-        checks.push({
-          name: "local_upstreams",
-          status: "warn",
-          detail: `${luProblems.length} local_upstreams issue(s): ${luProblems.join("; ")}.`,
-          hint: "Verify local directory paths and SKILL.md files in config.json local_upstreams.",
-        });
-      } else {
-        checks.push({
-          name: "local_upstreams",
-          status: "pass",
-          detail: `${enabledLocalUpstreams.length} local_upstreams directory source(s) verified.`,
-        });
-      }
-    }
 
     // 3. Notion connectivity & 3-table binding check
+    let notionConnected = false;
     if (hasNotionToken && libraryId) {
       const liveBinding = yield* notion.discoverLibrary(libraryId).pipe(Effect.result);
       if (liveBinding._tag === "Failure") {
@@ -797,6 +1066,7 @@ export function doctorCommand(args: {
           hint: "Ensure the Notion Integration is connected to the root page (Share -> Connections) and run 'ntn-skills init --root <url>'.",
         });
       } else {
+        notionConnected = true;
         const matched =
           binding &&
           liveBinding.success.skills_ds === binding.skills_ds &&
@@ -892,78 +1162,275 @@ export function doctorCommand(args: {
               : "0 active skills use Local Patch.",
         });
       }
-    }
 
-    // 5. Export targets & foreign conflict inspection
-    const realStoreRoot = yield* Effect.tryPromise(() => fsp.realpath(store.paths.storeRoot)).pipe(
-      Effect.catch(() => Effect.succeed(store.paths.storeRoot)),
-    );
-    const storePrefixes = Array.from(
-      new Set([`${store.paths.storeRoot}${nodePath.sep}`, `${realStoreRoot}${nodePath.sep}`]),
-    );
-    for (const { target } of resolvedExports.targets) {
-      const targetDir = resolveHomePath(target.dir);
-      const inspectTarget = yield* Effect.tryPromise(async () => {
-        let entries: string[];
-        try {
-          entries = (await fsp.readdir(targetDir)).sort();
-        } catch {
-          return { exists: false, managed: 0, foreign: [] as string[] };
-        }
-        let managed = 0;
-        const foreign: string[] = [];
-        for (const name of entries) {
-          if (name.startsWith(".")) continue;
-          const full = nodePath.join(targetDir, name);
-          const lst = await fsp.lstat(full);
-          if (lst.isSymbolicLink()) {
-            const raw = await fsp.readlink(full);
-            const resolved = nodePath.resolve(targetDir, raw);
-            const realResolved = await fsp.realpath(resolved).catch(() => resolved);
-            if (
-              storePrefixes.some(
-                (pref) => resolved.startsWith(pref) || realResolved.startsWith(pref),
-              )
-            ) {
-              managed++;
-              continue;
-            }
-          } else if (lst.isDirectory()) {
-            const copyMarker = await fsp
-              .stat(nodePath.join(full, ".ntn-managed-copy.json"))
-              .catch(() => null);
-            if (copyMarker?.isFile()) {
-              managed++;
-              continue;
-            }
-          }
-          foreign.push(name);
-        }
-        return { exists: true, managed, foreign };
-      }).pipe(
-        Effect.catch(() => Effect.succeed({ exists: false, managed: 0, foreign: [] as string[] })),
-      );
-
-      if (!inspectTarget.exists) {
+      // 4b. Full catalog.json warnings check (Requires missing/disabled, preview drift, duplicate slugs, upstream fallbacks)
+      const libEntries = (catalog?.entries ?? []).filter((e) => e.libraryId === libraryId);
+      const catalogWarnings = collectLibraryCatalogWarnings({
+        entries: libEntries,
+        libState,
+        ...(cfg.profiles ? { activeProfiles: cfg.profiles } : {}),
+      });
+      if (catalogWarnings.length > 0) {
+        const sample = catalogWarnings.slice(0, 3).join(" | ");
+        const more = catalogWarnings.length > 3 ? ` (+${catalogWarnings.length - 3} more)` : "";
         checks.push({
-          name: `export:${target.dir}`,
+          name: "catalog_warnings",
           status: "warn",
-          detail: `Export directory ${targetDir} does not exist yet.`,
-          hint: "Run: ntn-skills sync --full",
-        });
-      } else if (inspectTarget.foreign.length > 0) {
-        const sample = inspectTarget.foreign.slice(0, 5).join(", ");
-        checks.push({
-          name: `export:${target.dir}`,
-          status: "warn",
-          detail: `${targetDir} has ${inspectTarget.managed} managed link(s) and ${inspectTarget.foreign.length} non-managed entry(s): ${sample}${inspectTarget.foreign.length > 5 ? "..." : ""}.`,
-          hint: "Non-managed entries are never overwritten; use a dedicated --export dir or migrate them into Notion.",
+          detail: `${catalogWarnings.length} catalog warning(s): ${sample}${more}`,
+          hint: "Run 'ntn-skills status' to review full warnings or 'ntn-skills sync --full' after resolving.",
         });
       } else {
         checks.push({
-          name: `export:${target.dir}`,
+          name: "catalog_warnings",
           status: "pass",
-          detail: `${targetDir} clean with ${inspectTarget.managed} managed skill link(s).`,
+          detail: "0 active catalog or duplicate-slug warnings.",
+        });
+      }
+    }
+
+    // 4c. local_upstreams local Git repo & directory offline health
+    const enabledLocalUpstreams = getConfiguredLocalUpstreams(cfg).filter(
+      (u) => u.enabled !== false,
+    );
+    if (enabledLocalUpstreams.length > 0) {
+      const luAudit = yield* Effect.tryPromise(() =>
+        auditLocalUpstreamsOffline({ config: cfg, libState }),
+      ).pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<LocalUpstreamHealthItem>)));
+      const unhealthy = luAudit.filter((item) => !item.healthy);
+      if (unhealthy.length > 0) {
+        const details = unhealthy
+          .map(
+            (u) =>
+              `${u.dir}${u.matchedSourceName ? ` (${u.matchedSourceName})` : ""}: ${u.issues.join(", ")}`,
+          )
+          .join("; ");
+        const hasHeadDrift = unhealthy.some((u) => u.headDriftedFromPinned);
+        const hasUnpushedOrDirty = unhealthy.some(
+          (u) => u.dirtyWorktree || (u.unpushedCommits !== null && u.unpushedCommits > 0),
+        );
+        checks.push({
+          name: "local_upstreams",
+          status: "warn",
+          detail: `${unhealthy.length}/${luAudit.length} local_upstreams entry(s) need attention: ${details}.`,
+          hint: hasUnpushedOrDirty
+            ? "Commit/push local Git changes in local_upstreams repos, then run 'ntn-skills sync --upstream --all'."
+            : hasHeadDrift
+              ? "Run 'ntn-skills sync --upstream --all' to reconcile Notion Source pinnedCommit with local Git HEAD."
+              : "Verify local directory paths, .git checkouts, and SKILL.md files in config.json local_upstreams.",
+        });
+      } else {
+        checks.push({
+          name: "local_upstreams",
+          status: "pass",
+          detail: `${luAudit.length} local_upstreams source(s) clean and aligned.`,
+        });
+      }
+    }
+
+    // 4d. Open edit workspaces inventory (clean / dirty / drifted)
+    if (libraryId) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      const workAudit = yield* Effect.tryPromise(() =>
+        auditOpenWorkdirsOffline({
+          workRoot: store.paths.workRoot,
+          libraryId: libraryId!,
+          libState,
+          nowMs,
+        }),
+      ).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            total: 0,
+            clean: 0,
+            dirty: 0,
+            drifted: 0,
+            items: [],
+          } as OpenWorkdirsAuditSummary),
+        ),
+      );
+
+      let liveExtraDrifted = 0;
+      const liveDriftNotes: string[] = [];
+      if (notionConnected && workAudit.items.length > 0) {
+        for (const w of workAudit.items) {
+          if (w.isDrifted) continue;
+          const liveSk = yield* notion
+            .getSkillRecord(w.skillId)
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+          const catSk = libState?.skills[w.skillId];
+          if (liveSk && catSk && liveSk.revision !== catSk.revision) {
+            liveExtraDrifted++;
+            liveDriftNotes.push(`${w.qualifiedName} (remote revision -> ${liveSk.revision})`);
+          }
+        }
+      }
+
+      const totalDrifted = workAudit.drifted + liveExtraDrifted;
+      if (workAudit.total > 0) {
+        const sample = workAudit.items
+          .slice(0, 4)
+          .map((w) => `${w.qualifiedName}[${w.status}] (${w.workdir})`)
+          .join(", ");
+        const liveNote =
+          liveDriftNotes.length > 0 ? `; live remote drift: ${liveDriftNotes.join(", ")}` : "";
+        const hasDirtyOrDrift = workAudit.dirty > 0 || totalDrifted > 0;
+        checks.push({
+          name: "open_workdirs",
+          status: hasDirtyOrDrift ? "warn" : "pass",
+          detail: `${workAudit.total} open edit workspace(s) [clean=${Math.max(0, workAudit.clean - liveExtraDrifted)}, dirty=${workAudit.dirty}, drifted=${totalDrifted}]: ${sample}${workAudit.total > 4 ? ` (+${workAudit.total - 4} more)` : ""}${liveNote}.`,
+          hint: hasDirtyOrDrift
+            ? "Inspect with 'ntn-skills diff <skill> --remote', push with 'ntn-skills push --pending', or discard clean ones with 'ntn-skills abort --unchanged'."
+            : "Discard unused clean workspaces with 'ntn-skills abort --unchanged'.",
+        });
+      } else {
+        checks.push({
+          name: "open_workdirs",
+          status: "pass",
+          detail: "0 open edit workspaces in work/.",
+        });
+      }
+    }
+
+    // 5. Four-category export target inspection (broken managed links via stat, external dangling links, colliding dirs, unmanaged new dirs, dirty :copy)
+    const exportAudit = yield* Effect.tryPromise(() =>
+      auditExportRootsOffline({
+        exports: resolvedExports.targets.map((r) => r.target),
+        storeRoot: store.paths.storeRoot,
+        sources: libState?.sources ?? {},
+        skills: libState?.skills ?? {},
+        inspectManagedCopy: inspectManagedCopyDir,
+      }),
+    ).pipe(
+      Effect.catch(() =>
+        Effect.succeed({
+          targets: [],
+          brokenManagedLinks: [],
+          externalDanglingLinks: [],
+          collidingDirs: [],
+          unmanagedNewDirs: [],
+          dirtyManagedCopies: [],
+        } as ExportRootsAuditSummary),
+      ),
+    );
+
+    for (const targetRep of exportAudit.targets) {
+      if (!targetRep.exists) {
+        checks.push({
+          name: `export:${targetRep.dir}`,
+          status: "warn",
+          detail: `Export directory ${targetRep.resolvedDir} does not exist yet.`,
+          hint: "Run: ntn-skills sync --full",
+        });
+        continue;
+      }
+
+      const problemParts: string[] = [];
+      const hints: string[] = [];
+      if (targetRep.brokenManagedLinks.length > 0) {
+        problemParts.push(
+          `${targetRep.brokenManagedLinks.length} broken managed store symlink(s) (${targetRep.brokenManagedLinks
+            .slice(0, 4)
+            .map((b) => b.name)
+            .join(", ")})`,
+        );
+        hints.push("repair broken managed links via 'ntn-skills sync --full'");
+      }
+      if (targetRep.externalDanglingLinks.length > 0) {
+        problemParts.push(
+          `${targetRep.externalDanglingLinks.length} external dangling symlink(s) (${targetRep.externalDanglingLinks
+            .slice(0, 4)
+            .map((b) => b.name)
+            .join(", ")})`,
+        );
+        hints.push("remove or repoint broken external symlinks");
+      }
+      const nonCopyCollisions = targetRep.collidingDirs.filter(
+        (c) => c.kind !== "dirty_managed_copy",
+      );
+      if (nonCopyCollisions.length > 0) {
+        problemParts.push(
+          `${nonCopyCollisions.length} colliding entry(s) matching known Notion skills (${nonCopyCollisions
+            .slice(0, 4)
+            .map((c) => `${c.name}->${c.qualifiedName}`)
+            .join(", ")})`,
+        );
+        hints.push(`reconcile & adopt via '${nonCopyCollisions[0]!.rescueCommand}'`);
+      }
+      if (targetRep.dirtyManagedCopies.length > 0) {
+        problemParts.push(
+          `${targetRep.dirtyManagedCopies.length} locally modified :copy dir(s) (${targetRep.dirtyManagedCopies
+            .slice(0, 4)
+            .map((d) => d.name)
+            .join(", ")})`,
+        );
+        hints.push(`rescue modified copy via '${targetRep.dirtyManagedCopies[0]!.rescueCommand}'`);
+      }
+      if (targetRep.unmanagedNewDirs.length > 0) {
+        problemParts.push(
+          `${targetRep.unmanagedNewDirs.length} unmanaged new local dir(s) (${targetRep.unmanagedNewDirs
+            .slice(0, 4)
+            .map((u) => u.name)
+            .join(", ")})`,
+        );
+        hints.push(
+          "import new skills via 'ntn-skills new --pending --discoverable' (preview with '--dry-run')",
+        );
+      }
+      if (targetRep.externalAliveLinks.length > 0 || targetRep.foreignFiles.length > 0) {
+        const extNames = [
+          ...targetRep.externalAliveLinks.map((e) => e.name),
+          ...targetRep.foreignFiles.map((f) => f.name),
+        ];
+        problemParts.push(
+          `${extNames.length} external non-managed entry(s) (${extNames.slice(0, 4).join(", ")})`,
+        );
+      }
+
+      if (problemParts.length > 0) {
+        checks.push({
+          name: `export:${targetRep.dir}`,
+          status: targetRep.brokenManagedLinks.length > 0 ? "fail" : "warn",
+          detail: `${targetRep.resolvedDir} has ${targetRep.healthyManagedCount} healthy managed skill(s) and ${problemParts.join("; ")}.`,
+          ...(hints.length > 0 ? { hint: hints.join("; ") } : {}),
+        });
+      } else {
+        checks.push({
+          name: `export:${targetRep.dir}`,
+          status: "pass",
+          detail: `${targetRep.resolvedDir} clean with ${targetRep.healthyManagedCount} managed skill(s).`,
+        });
+      }
+    }
+
+    // 6. Background scheduled sync & upstream last reports check
+    const bgReports = yield* Effect.tryPromise(() =>
+      readBackgroundJobReportsOffline(store.paths.homeDir),
+    ).pipe(Effect.catch(() => Effect.succeed({ lastSync: null, lastUpstream: null })));
+    if (bgReports.lastSync) {
+      const ls = bgReports.lastSync;
+      if (!ls.ok || ls.warningsCount > 0 || (ls.skippedDirtyWorkdirs ?? 0) > 0) {
+        checks.push({
+          name: "last_sync_report",
+          status: "warn",
+          detail: `Last scheduled ${ls.job} at ${ls.finishedAt}: ok=${ls.ok}, exit=${ls.exitCode}, warnings=${ls.warningsCount}${ls.skippedDirtyWorkdirs ? `, skippedDirtyWorkdirs=${ls.skippedDirtyWorkdirs}` : ""}${ls.error ? ` (${ls.error})` : ""}.`,
+          hint: "Inspect details with 'ntn-skills status' or run 'ntn-skills sync --full'.",
+        });
+      } else {
+        checks.push({
+          name: "last_sync_report",
+          status: "pass",
+          detail: `Last scheduled ${ls.job} succeeded at ${ls.finishedAt} (${ls.summary}).`,
+        });
+      }
+    }
+    if (bgReports.lastUpstream) {
+      const lu = bgReports.lastUpstream;
+      if (lu.failed > 0 || lu.recommendedExitCode !== 0) {
+        checks.push({
+          name: "last_upstream_report",
+          status: "warn",
+          detail: `Last scheduled upstream run at ${lu.finishedAt}: checked=${lu.checked}, applied=${lu.applied}, failed=${lu.failed}, exit=${lu.recommendedExitCode}${lu.error ? ` (${lu.error})` : ""}.`,
+          hint: "Re-run 'ntn-skills sync --upstream --all' to inspect or retry failed sources.",
         });
       }
     }
@@ -1149,8 +1616,15 @@ export type ExportConflictPolicy = "error" | "skip";
 export interface ExportSkippedConflict {
   readonly name: string;
   readonly path: string;
-  readonly kind: "foreign_symlink" | "foreign_directory" | "foreign_file" | "duplicate_name";
+  readonly kind:
+    | "foreign_symlink"
+    | "foreign_directory"
+    | "foreign_file"
+    | "duplicate_name"
+    | "dirty_managed_copy";
   readonly linkTarget?: string;
+  readonly qualifiedName?: string;
+  readonly dirtyFiles?: ReadonlyArray<string>;
   readonly reason: string;
 }
 
@@ -1164,41 +1638,62 @@ export function planExportTarget(args: {
   readonly storeRoot: string;
   readonly onConflict?: ExportConflictPolicy;
   readonly routerSkill?: string | null;
+  readonly force?: boolean;
 }): Effect.Effect<PlannedExportTargetReport, ConflictError | StoreError> {
   return Effect.gen(function* () {
     const onConflict: ExportConflictPolicy = args.onConflict ?? "error";
-    const destRoot = resolveHomePath(args.target.dir);
+    const parsedTargetSpec = parseExportDirSpec(
+      args.target.dir,
+      args.target.mode,
+      args.target.writable,
+    );
+    const targetMode = parsedTargetSpec.mode;
+    const targetWritable = Boolean(parsedTargetSpec.writable);
+    const destRoot = resolveHomePath(parsedTargetSpec.dir);
     const wouldSkipConflicts: ExportSkippedConflict[] = [];
     const warnings: string[] = [];
 
     const seenNames = new Map<string, CatalogEntry>();
-    const duplicateNames = new Map<string, Set<string>>();
+    const duplicateEntries = new Map<string, Map<string, CatalogEntry>>();
     for (const entry of args.selectedEntries) {
       const exportName = normalizeSkillSlug(entry.name) || entry.name.trim();
       const prev = seenNames.get(exportName);
       if (prev && prev.skillId !== entry.skillId) {
+        const candidates = [
+          formatCatalogEntryQualifiedName(prev, true),
+          formatCatalogEntryQualifiedName(entry, true),
+        ].sort();
         if (onConflict === "error") {
           return yield* Effect.fail(
             new ConflictError({
               kind: "duplicate_name",
-              message: `Duplicate active skill name '${exportName}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
-              details: [prev.skillId, entry.skillId],
+              message: `Duplicate active skill name '${exportName}' across sources (${candidates.join(", ")}); refusing bare-name export. Retire or disable unneeded duplicates via 'ntn-skills rm "${candidates[0]}"' or 'ntn-skills set "${candidates[0]}" --disable'.`,
+              details: candidates,
+              hints: [
+                `ntn-skills rm "${candidates[0]}"`,
+                `ntn-skills set "${candidates[0]}" --disable`,
+              ],
             }),
           );
         }
-        const ids = duplicateNames.get(exportName) ?? new Set<string>([prev.skillId]);
-        ids.add(entry.skillId);
-        duplicateNames.set(exportName, ids);
+        const bucket =
+          duplicateEntries.get(exportName) ?? new Map<string, CatalogEntry>([[prev.skillId, prev]]);
+        bucket.set(entry.skillId, entry);
+        duplicateEntries.set(exportName, bucket);
         continue;
       }
       seenNames.set(exportName, entry);
     }
 
-    for (const [dupName, ids] of duplicateNames) {
+    for (const [dupName, bucket] of duplicateEntries) {
       seenNames.delete(dupName);
-      const idList = [...ids].sort().join(", ");
+      const candidates = [...bucket.values()]
+        .map((e) => formatCatalogEntryQualifiedName(e, true))
+        .sort();
+      const candidateList = candidates.join(", ");
+      const sampleTarget = candidates[0] ?? `<source>/${dupName}`;
       const entryPath = nodePath.join(destRoot, dupName);
-      const reason = `Duplicate active skill name '${dupName}' in Notion (${idList}); refusing export.`;
+      const reason = `Duplicate active skill name '${dupName}' across sources (${candidateList}); refusing bare-name export.`;
       wouldSkipConflicts.push({
         name: dupName,
         path: entryPath,
@@ -1206,7 +1701,7 @@ export function planExportTarget(args: {
         reason,
       });
       warnings.push(
-        `Skipped exporting '${dupName}' to '${entryPath}': duplicate active skill name in Notion (${idList}); resolve duplicate names in Notion and re-sync.`,
+        `Skipped exporting '${dupName}' to '${entryPath}': duplicate active skill name across sources (${candidateList}); retire or disable unneeded duplicates via 'ntn-skills rm "${sampleTarget}"' or 'ntn-skills set "${sampleTarget}" --disable' (available via by-source/<source>/${dupName}).`,
       );
     }
 
@@ -1221,7 +1716,7 @@ export function planExportTarget(args: {
           .stat(destRoot)
           .then((s) => s.isDirectory())
           .catch(() => false);
-        const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateNames.keys()]);
+        const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateEntries.keys()]);
         const wouldWrite: string[] = [];
         const wouldRemove: string[] = [];
         let publishableCount = 0;
@@ -1243,6 +1738,10 @@ export function planExportTarget(args: {
             .catch(() => false);
 
         for (const [skillName, entry] of seenNames) {
+          const qualifiedName = formatCatalogEntryQualifiedName(
+            entry,
+            duplicateEntries.has(skillName),
+          );
           const storePath = entry.materializedPath;
           if (!storePath) {
             throw new Error(
@@ -1290,7 +1789,7 @@ export function planExportTarget(args: {
               continue;
             }
             publishableCount++;
-            if (args.target.mode === "symlink") {
+            if (targetMode === "symlink") {
               if (resolvedLink !== storePathResolved && realResolvedLink !== storePathReal) {
                 wouldWrite.push(skillName);
               }
@@ -1299,31 +1798,78 @@ export function planExportTarget(args: {
             }
           } else if (lst.isDirectory()) {
             if (!(await isManagedCopyDir(entryPath))) {
+              const rescue = formatDirtyManagedCopyRescueHint(entryPath, qualifiedName, {
+                skillId: entry.skillId,
+              });
               const reason = `Refusing to overwrite non-managed foreign directory '${entryPath}'.`;
               if (onConflict === "error") {
-                throw new ConflictError({ kind: "foreign_target", message: reason });
+                throw new ConflictError({
+                  kind: "foreign_target",
+                  message: `${reason} Reconcile & adopt via '${rescue}'.`,
+                  hints: [rescue],
+                });
               }
               wouldSkipConflicts.push({
                 name: skillName,
                 path: entryPath,
                 kind: "foreign_directory",
+                qualifiedName,
                 reason,
               });
               warnings.push(
-                `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory exists without .ntn-managed-copy.json (left untouched; migrate via 'ntn-skills new' or remove it, and run 'ntn-skills doctor' to inspect).`,
+                `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory collides with active Notion skill '${qualifiedName}' (left untouched; reconcile & adopt via '${rescue}', or run 'ntn-skills doctor' to inspect).`,
+              );
+              continue;
+            }
+            const copyInspection = await inspectManagedCopyDir(entryPath);
+            if (copyInspection.dirty && !args.force) {
+              const effectiveQName = copyInspection.marker?.qualifiedName ?? qualifiedName;
+              const effectiveSkillId = copyInspection.marker?.skillId ?? entry.skillId;
+              const isBundledMarker = copyInspection.marker?.bundled === true;
+              const rescue = formatDirtyManagedCopyRescueHint(entryPath, effectiveQName, {
+                skillId: effectiveSkillId,
+                bundled: isBundledMarker,
+              });
+              const reason = `Refusing to overwrite modified managed copy '${entryPath}' (${copyInspection.dirtyDetails.join(", ")}). Rescue via '${rescue}' or pass --force.`;
+              if (onConflict === "error") {
+                throw new ConflictError({
+                  kind: "dirty_managed_copy",
+                  message: reason,
+                  details: copyInspection.dirtyDetails,
+                });
+              }
+              wouldSkipConflicts.push({
+                name: skillName,
+                path: entryPath,
+                kind: "dirty_managed_copy",
+                qualifiedName: effectiveQName,
+                dirtyFiles: copyInspection.dirtyDetails,
+                reason,
+              });
+              warnings.push(
+                formatDirtyManagedCopyWarning({
+                  skillName,
+                  copyDir: entryPath,
+                  qualifiedName: effectiveQName,
+                  dirtyDetails: copyInspection.dirtyDetails,
+                  action: targetMode === "symlink" ? "switch_to_symlink" : "update",
+                  skillId: effectiveSkillId,
+                  bundled: isBundledMarker,
+                }),
               );
               continue;
             }
             publishableCount++;
-            if (args.target.mode === "symlink") {
+            if (targetMode === "symlink") {
               wouldWrite.push(skillName);
             } else {
-              const markerFile = nodePath.join(entryPath, ".ntn-managed-copy.json");
-              const existingMarker = await fsp
-                .readFile(markerFile, "utf8")
-                .then((r) => JSON.parse(r) as { effectiveRev?: string })
-                .catch(() => null);
-              if (existingMarker?.effectiveRev !== entry.effectiveRev) {
+              const existingMarker = copyInspection.marker;
+              if (
+                args.force ||
+                existingMarker?.effectiveRev !== entry.effectiveRev ||
+                copyInspection.version !== 2 ||
+                Boolean(existingMarker?.writable) !== targetWritable
+              ) {
                 wouldWrite.push(skillName);
               }
             }
@@ -1362,11 +1908,51 @@ export function planExportTarget(args: {
                 wouldRemove.push(name);
               }
             } else if (lst.isDirectory() && (await isManagedCopyDir(full))) {
-              const marker = await fsp
-                .readFile(nodePath.join(full, ".ntn-managed-copy.json"), "utf8")
-                .then((raw) => JSON.parse(raw))
-                .catch(() => null);
-              if (marker?.bundled === true) continue;
+              const copyInspection = await inspectManagedCopyDir(full);
+              if (copyInspection.marker?.bundled === true) continue;
+              if (copyInspection.dirty && !args.force) {
+                const effectiveQName = copyInspection.marker?.qualifiedName ?? name;
+                const rescue = formatDirtyManagedCopyRescueHint(full, effectiveQName, {
+                  ...(copyInspection.marker?.skillId !== undefined
+                    ? { skillId: copyInspection.marker.skillId }
+                    : {}),
+                  ...(copyInspection.marker?.bundled !== undefined
+                    ? { bundled: copyInspection.marker.bundled }
+                    : {}),
+                });
+                const reason = `Refusing to retire modified managed copy '${full}' (${copyInspection.dirtyDetails.join(", ")}). Rescue via '${rescue}' or pass --force.`;
+                if (onConflict === "error") {
+                  throw new ConflictError({
+                    kind: "dirty_managed_copy",
+                    message: reason,
+                    details: copyInspection.dirtyDetails,
+                  });
+                }
+                wouldSkipConflicts.push({
+                  name,
+                  path: full,
+                  kind: "dirty_managed_copy",
+                  qualifiedName: effectiveQName,
+                  dirtyFiles: copyInspection.dirtyDetails,
+                  reason,
+                });
+                warnings.push(
+                  formatDirtyManagedCopyWarning({
+                    skillName: name,
+                    copyDir: full,
+                    qualifiedName: effectiveQName,
+                    dirtyDetails: copyInspection.dirtyDetails,
+                    action: "retire",
+                    ...(copyInspection.marker?.skillId !== undefined
+                      ? { skillId: copyInspection.marker.skillId }
+                      : {}),
+                    ...(copyInspection.marker?.bundled !== undefined
+                      ? { bundled: copyInspection.marker.bundled }
+                      : {}),
+                  }),
+                );
+                continue;
+              }
               wouldRemove.push(name);
             }
           }
@@ -1378,7 +1964,8 @@ export function planExportTarget(args: {
         );
         return {
           dest: destRoot,
-          mode: args.target.mode,
+          mode: targetMode,
+          ...(targetWritable ? { writable: true } : {}),
           wouldWrite: wouldWrite.sort(),
           wouldRemove: wouldRemove.sort(),
           wouldSkipConflicts,
@@ -1406,6 +1993,7 @@ export function publishExportTarget(args: {
   readonly selectedEntries: ReadonlyArray<CatalogEntry>;
   readonly storeRoot: string;
   readonly onConflict?: ExportConflictPolicy;
+  readonly force?: boolean;
 }): Effect.Effect<
   {
     readonly exportedDirs: ReadonlyArray<string>;
@@ -1417,39 +2005,60 @@ export function publishExportTarget(args: {
 > {
   return Effect.gen(function* () {
     const onConflict: ExportConflictPolicy = args.onConflict ?? "error";
-    const destRoot = resolveHomePath(args.target.dir);
+    const parsedTargetSpec = parseExportDirSpec(
+      args.target.dir,
+      args.target.mode,
+      args.target.writable,
+    );
+    const targetMode = parsedTargetSpec.mode;
+    const targetWritable = Boolean(parsedTargetSpec.writable);
+    const destRoot = resolveHomePath(parsedTargetSpec.dir);
+    yield* assertTestModeSafeTargetPathEffect(destRoot, "publish-export-target");
     const skippedConflicts: ExportSkippedConflict[] = [];
     const warnings: string[] = [];
 
     // 1. Check duplicate skill names before touching filesystem
     const seenNames = new Map<string, CatalogEntry>();
-    const duplicateNames = new Map<string, Set<string>>();
+    const duplicateEntries = new Map<string, Map<string, CatalogEntry>>();
     for (const entry of args.selectedEntries) {
       const exportName = normalizeSkillSlug(entry.name) || entry.name.trim();
       const prev = seenNames.get(exportName);
       if (prev && prev.skillId !== entry.skillId) {
+        const candidates = [
+          formatCatalogEntryQualifiedName(prev, true),
+          formatCatalogEntryQualifiedName(entry, true),
+        ].sort();
         if (onConflict === "error") {
           return yield* Effect.fail(
             new ConflictError({
               kind: "duplicate_name",
-              message: `Duplicate active skill name '${exportName}' in Notion (${prev.skillId} vs ${entry.skillId}); refusing export.`,
-              details: [prev.skillId, entry.skillId],
+              message: `Duplicate active skill name '${exportName}' across sources (${candidates.join(", ")}); refusing bare-name export. Retire or disable unneeded duplicates via 'ntn-skills rm "${candidates[0]}"' or 'ntn-skills set "${candidates[0]}" --disable'.`,
+              details: candidates,
+              hints: [
+                `ntn-skills rm "${candidates[0]}"`,
+                `ntn-skills set "${candidates[0]}" --disable`,
+              ],
             }),
           );
         }
-        const ids = duplicateNames.get(exportName) ?? new Set<string>([prev.skillId]);
-        ids.add(entry.skillId);
-        duplicateNames.set(exportName, ids);
+        const bucket =
+          duplicateEntries.get(exportName) ?? new Map<string, CatalogEntry>([[prev.skillId, prev]]);
+        bucket.set(entry.skillId, entry);
+        duplicateEntries.set(exportName, bucket);
         continue;
       }
       seenNames.set(exportName, entry);
     }
 
-    for (const [dupName, ids] of duplicateNames) {
+    for (const [dupName, bucket] of duplicateEntries) {
       seenNames.delete(dupName);
-      const idList = [...ids].sort().join(", ");
+      const candidates = [...bucket.values()]
+        .map((e) => formatCatalogEntryQualifiedName(e, true))
+        .sort();
+      const candidateList = candidates.join(", ");
+      const sampleTarget = candidates[0] ?? `<source>/${dupName}`;
       const entryPath = nodePath.join(destRoot, dupName);
-      const reason = `Duplicate active skill name '${dupName}' in Notion (${idList}); refusing export.`;
+      const reason = `Duplicate active skill name '${dupName}' across sources (${candidateList}); refusing bare-name export.`;
       skippedConflicts.push({
         name: dupName,
         path: entryPath,
@@ -1457,7 +2066,7 @@ export function publishExportTarget(args: {
         reason,
       });
       warnings.push(
-        `Skipped exporting '${dupName}' to '${entryPath}': duplicate active skill name in Notion (${idList}); resolve duplicate names in Notion and re-sync.`,
+        `Skipped exporting '${dupName}' to '${entryPath}': duplicate active skill name across sources (${candidateList}); retire or disable unneeded duplicates via 'ntn-skills rm "${sampleTarget}"' or 'ntn-skills set "${sampleTarget}" --disable' (available via by-source/<source>/${dupName}).`,
       );
     }
 
@@ -1471,7 +2080,7 @@ export function publishExportTarget(args: {
         await fsp.mkdir(destRoot, { recursive: true });
         const exportedDirs: string[] = [];
         const activeStoreTargets = new Set<string>();
-        const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateNames.keys()]);
+        const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateEntries.keys()]);
 
         const isManagedStoreLink = (linkTargetAbs: string, linkTargetReal?: string): boolean => {
           const prefixes = [
@@ -1491,6 +2100,7 @@ export function publishExportTarget(args: {
 
         // 2. Verify foreign directory/symlink/file conflicts before writing (never overwrite foreign entries!)
         const publishableEntries = new Map<string, CatalogEntry>();
+        const verifiedManagedCopies = new Map<string, ManagedCopyInspection>();
         for (const [skillName, entry] of seenNames) {
           if (!entry.materializedPath) {
             throw new Error(
@@ -1498,6 +2108,10 @@ export function publishExportTarget(args: {
             );
           }
           activeStoreTargets.add(entry.materializedPath);
+          const qualifiedName = formatCatalogEntryQualifiedName(
+            entry,
+            duplicateEntries.has(skillName),
+          );
           const entryPath = nodePath.join(destRoot, skillName);
           const lst = await fsp.lstat(entryPath).catch(() => null);
           if (lst) {
@@ -1527,24 +2141,68 @@ export function publishExportTarget(args: {
               }
             } else if (lst.isDirectory()) {
               if (!(await isManagedCopyDir(entryPath))) {
+                const rescue = formatDirtyManagedCopyRescueHint(entryPath, qualifiedName, {
+                  skillId: entry.skillId,
+                });
                 const reason = `Refusing to overwrite non-managed foreign directory '${entryPath}'.`;
                 if (onConflict === "error") {
                   throw new ConflictError({
                     kind: "foreign_target",
-                    message: reason,
+                    message: `${reason} Reconcile & adopt via '${rescue}'.`,
+                    hints: [rescue],
                   });
                 }
                 skippedConflicts.push({
                   name: skillName,
                   path: entryPath,
                   kind: "foreign_directory",
+                  qualifiedName,
                   reason,
                 });
                 warnings.push(
-                  `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory exists without .ntn-managed-copy.json (left untouched; migrate via 'ntn-skills new' or remove it, and run 'ntn-skills doctor' to inspect).`,
+                  `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory collides with active Notion skill '${qualifiedName}' (left untouched; reconcile & adopt via '${rescue}', or run 'ntn-skills doctor' to inspect).`,
                 );
                 continue;
               }
+              const copyInspection = await inspectManagedCopyDir(entryPath);
+              if (copyInspection.dirty && !args.force) {
+                const effectiveQName = copyInspection.marker?.qualifiedName ?? qualifiedName;
+                const effectiveSkillId = copyInspection.marker?.skillId ?? entry.skillId;
+                const isBundledMarker = copyInspection.marker?.bundled === true;
+                const rescue = formatDirtyManagedCopyRescueHint(entryPath, effectiveQName, {
+                  skillId: effectiveSkillId,
+                  bundled: isBundledMarker,
+                });
+                const reason = `Refusing to overwrite modified managed copy '${entryPath}' (${copyInspection.dirtyDetails.join(", ")}). Rescue via '${rescue}' or pass --force.`;
+                if (onConflict === "error") {
+                  throw new ConflictError({
+                    kind: "dirty_managed_copy",
+                    message: reason,
+                    details: copyInspection.dirtyDetails,
+                  });
+                }
+                skippedConflicts.push({
+                  name: skillName,
+                  path: entryPath,
+                  kind: "dirty_managed_copy",
+                  qualifiedName: effectiveQName,
+                  dirtyFiles: copyInspection.dirtyDetails,
+                  reason,
+                });
+                warnings.push(
+                  formatDirtyManagedCopyWarning({
+                    skillName,
+                    copyDir: entryPath,
+                    qualifiedName: effectiveQName,
+                    dirtyDetails: copyInspection.dirtyDetails,
+                    action: targetMode === "symlink" ? "switch_to_symlink" : "update",
+                    skillId: effectiveSkillId,
+                    bundled: isBundledMarker,
+                  }),
+                );
+                continue;
+              }
+              verifiedManagedCopies.set(skillName, copyInspection);
             } else {
               const reason = `Refusing to overwrite non-managed file '${entryPath}'.`;
               if (onConflict === "error") {
@@ -1576,6 +2234,10 @@ export function publishExportTarget(args: {
         for (const [skillName, entry] of publishableEntries) {
           const storePath = entry.materializedPath!;
           const destPath = nodePath.join(destRoot, skillName);
+          const qualifiedName = formatCatalogEntryQualifiedName(
+            entry,
+            duplicateEntries.has(skillName),
+          );
           const prevCased = existingCaseMap.get(skillName.toLowerCase());
           if (prevCased && prevCased !== skillName) {
             const prevFull = nodePath.join(destRoot, prevCased);
@@ -1585,7 +2247,7 @@ export function publishExportTarget(args: {
             }
           }
 
-          if (args.target.mode === "symlink") {
+          if (targetMode === "symlink") {
             const lst = await fsp.lstat(destPath).catch(() => null);
             if (lst?.isSymbolicLink()) {
               const curTarget = nodePath.resolve(
@@ -1597,24 +2259,24 @@ export function publishExportTarget(args: {
                 continue;
               }
             } else if (lst?.isDirectory()) {
-              // Managed copy switching to symlink mode: move old copy to system trash first
+              // Clean (or --force) managed copy switching to symlink mode: unseal writable then move old copy to system trash first
+              await unsealDirectoryTreeWritable(destPath);
               await moveToSystemTrash(destPath);
             }
-            const tmpLink = nodePath.join(
-              destRoot,
-              `.ntn-link-${skillName}-${process.pid}-${randomUUID().slice(0, 8)}`,
-            );
-            await fsp.symlink(storePath, tmpLink);
-            await fsp.rename(tmpLink, destPath);
+            await atomicReplaceDirectorySymlink(storePath, destPath);
             exportedDirs.push(destPath);
           } else {
-            // `copy` mode (for Grok Box `/home/box/agent-data/workflows` & static team mirrors)
-            const markerFile = nodePath.join(destPath, ".ntn-managed-copy.json");
-            const existingMarker = await fsp
-              .readFile(markerFile, "utf8")
-              .then((r) => JSON.parse(r) as { effectiveRev?: string })
-              .catch(() => null);
-            if (existingMarker?.effectiveRev === entry.effectiveRev) {
+            // `copy` mode (for standalone host workflow directories & static team mirrors)
+            const existingInspection = verifiedManagedCopies.get(skillName);
+            const existingMarker = existingInspection?.marker ?? null;
+            if (
+              !args.force &&
+              existingInspection &&
+              !existingInspection.dirty &&
+              existingInspection.version === 2 &&
+              existingMarker?.effectiveRev === entry.effectiveRev &&
+              Boolean(existingMarker.writable) === targetWritable
+            ) {
               exportedDirs.push(destPath);
               continue;
             }
@@ -1623,20 +2285,42 @@ export function publishExportTarget(args: {
               destRoot,
               `.ntn-copy-${skillName}-${process.pid}-${randomUUID().slice(0, 8)}`,
             );
-            await copyDirectoryContentsWritable(storePath, stageCopy);
-            await fsp.writeFile(
-              nodePath.join(stageCopy, ".ntn-managed-copy.json"),
-              `${JSON.stringify({ skillId: entry.skillId, effectiveRev: entry.effectiveRev }, null, 2)}\n`,
-              "utf8",
-            );
-            const lst = await fsp.lstat(destPath).catch(() => null);
-            if (lst) {
-              const retiring = `${destPath}.retiring-${process.pid}-${randomUUID().slice(0, 6)}`;
-              await fsp.rename(destPath, retiring);
-              await fsp.rename(stageCopy, destPath);
-              await moveToSystemTrash(retiring);
-            } else {
-              await fsp.rename(stageCopy, destPath);
+            try {
+              const copiedFiles = await copyDirectoryContentsAndHash(storePath, stageCopy);
+              const markerPayload: ManagedCopyMarker = {
+                version: 2,
+                skillId: entry.skillId,
+                qualifiedName,
+                effectiveRev: entry.effectiveRev,
+                ...(targetWritable ? { writable: true } : {}),
+                files: copiedFiles,
+              };
+              const markerPath = nodePath.join(stageCopy, ".ntn-managed-copy.json");
+              await fsp.writeFile(markerPath, `${JSON.stringify(markerPayload, null, 2)}\n`, {
+                encoding: "utf8",
+                mode: targetWritable ? 0o644 : 0o444,
+              });
+              const lst = await fsp.lstat(destPath).catch(() => null);
+              if (lst) {
+                if (lst.isDirectory()) {
+                  await unsealDirectoryTreeWritable(destPath);
+                }
+                const retiring = `${destPath}.retiring-${process.pid}-${randomUUID().slice(0, 6)}`;
+                await fsp.rename(destPath, retiring);
+                await fsp.rename(stageCopy, destPath);
+                if (!targetWritable) {
+                  await sealDirectoryTreeReadOnly(destPath);
+                }
+                await moveToSystemTrash(retiring);
+              } else {
+                await fsp.rename(stageCopy, destPath);
+                if (!targetWritable) {
+                  await sealDirectoryTreeReadOnly(destPath);
+                }
+              }
+            } catch (copyErr) {
+              await removeInternalCachePath(stageCopy).catch(() => undefined);
+              throw copyErr;
             }
             exportedDirs.push(destPath);
           }
@@ -1661,13 +2345,54 @@ export function publishExportTarget(args: {
               await moveToSystemTrash(full);
             }
           } else if (lst.isDirectory() && (await isManagedCopyDir(full))) {
-            const marker = await fsp
-              .readFile(nodePath.join(full, ".ntn-managed-copy.json"), "utf8")
-              .then((raw) => JSON.parse(raw))
-              .catch(() => null);
-            if (marker?.bundled === true) {
+            const copyInspection = await inspectManagedCopyDir(full);
+            if (copyInspection.marker?.bundled === true) {
               continue;
             }
+            if (copyInspection.dirty && !args.force) {
+              const effectiveQName = copyInspection.marker?.qualifiedName ?? name;
+              const rescue = formatDirtyManagedCopyRescueHint(full, effectiveQName, {
+                ...(copyInspection.marker?.skillId !== undefined
+                  ? { skillId: copyInspection.marker.skillId }
+                  : {}),
+                ...(copyInspection.marker?.bundled !== undefined
+                  ? { bundled: copyInspection.marker.bundled }
+                  : {}),
+              });
+              const reason = `Refusing to retire modified managed copy '${full}' (${copyInspection.dirtyDetails.join(", ")}). Rescue via '${rescue}' or pass --force.`;
+              if (onConflict === "error") {
+                throw new ConflictError({
+                  kind: "dirty_managed_copy",
+                  message: reason,
+                  details: copyInspection.dirtyDetails,
+                });
+              }
+              skippedConflicts.push({
+                name,
+                path: full,
+                kind: "dirty_managed_copy",
+                qualifiedName: effectiveQName,
+                dirtyFiles: copyInspection.dirtyDetails,
+                reason,
+              });
+              warnings.push(
+                formatDirtyManagedCopyWarning({
+                  skillName: name,
+                  copyDir: full,
+                  qualifiedName: effectiveQName,
+                  dirtyDetails: copyInspection.dirtyDetails,
+                  action: "retire",
+                  ...(copyInspection.marker?.skillId !== undefined
+                    ? { skillId: copyInspection.marker.skillId }
+                    : {}),
+                  ...(copyInspection.marker?.bundled !== undefined
+                    ? { bundled: copyInspection.marker.bundled }
+                    : {}),
+                }),
+              );
+              continue;
+            }
+            await unsealDirectoryTreeWritable(full);
             await moveToSystemTrash(full);
           }
         }
@@ -1682,22 +2407,31 @@ export function publishExportTarget(args: {
   });
 }
 
-async function copyDirectoryContentsWritable(srcDir: string, dstDir: string): Promise<void> {
+async function copyDirectoryContentsAndHash(
+  srcDir: string,
+  dstDir: string,
+  relPrefix = "",
+  acc: Record<string, string> = {},
+): Promise<Record<string, string>> {
   await fsp.mkdir(dstDir, { recursive: true });
   const entries = await fsp.readdir(srcDir, { withFileTypes: true });
+  entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const e of entries) {
-    if (e.name === ".ntn-manifest.json") continue;
+    if (IGNORED_MANAGED_COPY_BASENAMES.has(e.name)) continue;
     const s = nodePath.join(srcDir, e.name);
     const d = nodePath.join(dstDir, e.name);
+    const rel = relPrefix ? `${relPrefix}/${e.name}` : e.name;
     if (e.isDirectory()) {
-      await copyDirectoryContentsWritable(s, d);
+      await copyDirectoryContentsAndHash(s, d, rel, acc);
     } else if (e.isFile()) {
       const [bytes, st] = await Promise.all([fsp.readFile(s), fsp.stat(s)]);
       await fsp.writeFile(d, bytes);
       const exec = (st.mode & 0o111) !== 0;
       await fsp.chmod(d, exec ? 0o755 : 0o644);
+      acc[rel] = sha256Hex(bytes);
     }
   }
+  return acc;
 }
 
 async function upsertByNameSymlink(
@@ -1705,6 +2439,7 @@ async function upsertByNameSymlink(
   skillName: string,
   targetDir: string,
 ): Promise<void> {
+  assertTestModeSafeTargetPath(byNameRoot, "upsert-by-name-symlink");
   const trimmed = normalizeSkillSlug(skillName) || skillName.trim();
   if (
     !trimmed ||
@@ -1731,26 +2466,89 @@ async function upsertByNameSymlink(
   } else if (lst) {
     await removeInternalCachePath(linkPath);
   }
+  await atomicReplaceDirectorySymlink(resolvedTarget, linkPath);
+}
 
-  const tmpLink = nodePath.join(
-    byNameRoot,
-    `.ntn-byname-${trimmed}-${process.pid}-${randomUUID().slice(0, 8)}`,
-  );
-  try {
-    await fsp.symlink(resolvedTarget, tmpLink);
-    await fsp.rename(tmpLink, linkPath);
-  } catch (err) {
-    await fsp.unlink(tmpLink).catch(() => undefined);
-    throw err;
+function computeConflictingActiveSlugs(args: {
+  readonly entries?: ReadonlyArray<CatalogEntry>;
+  readonly libraries?: Readonly<Record<string, LibrarySnapshotState>>;
+  readonly activeProfiles?: ReadonlyArray<string>;
+}): Set<string> {
+  const conflicting = new Set<string>();
+
+  if (args.entries && args.entries.length > 0) {
+    const byLibAndSlug = new Map<string, Set<string>>();
+    for (const e of args.entries) {
+      if (!e.enabled || e.skillId.startsWith("_router-")) continue;
+      const slug = normalizeSkillSlug(e.name) || e.name.trim();
+      if (!slug) continue;
+      const key = `${e.libraryId}::${slug}`;
+      const ids = byLibAndSlug.get(key) ?? new Set<string>();
+      ids.add(e.skillId);
+      byLibAndSlug.set(key, ids);
+      if (ids.size > 1) conflicting.add(slug);
+    }
+    return conflicting;
+  }
+
+  if (args.libraries && !args.entries) {
+    for (const libState of Object.values(args.libraries)) {
+      const allEffective = filterEffectiveSkills(
+        Object.values(libState.skills),
+        new Map(Object.entries(libState.sources)),
+      );
+      const effective =
+        args.activeProfiles && args.activeProfiles.length > 0
+          ? filterCatalogSkills(allEffective, args.activeProfiles)
+          : allEffective;
+      const bySlug = new Map<string, Set<string>>();
+      for (const sk of effective) {
+        const slug = normalizeSkillSlug(sk.name) || sk.name.trim();
+        if (!slug) continue;
+        const ids = bySlug.get(slug) ?? new Set<string>();
+        ids.add(sk.id);
+        bySlug.set(slug, ids);
+      }
+      for (const [slug, ids] of bySlug) {
+        if (ids.size > 1) conflicting.add(slug);
+      }
+    }
+  }
+
+  return conflicting;
+}
+
+async function unlinkByNameIfPresent(byNameRoot: string, skillName: string): Promise<void> {
+  assertTestModeSafeTargetPath(byNameRoot, "unlink-by-name-symlink");
+  const trimmed = normalizeSkillSlug(skillName) || skillName.trim();
+  if (
+    !trimmed ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    trimmed.startsWith(".") ||
+    nodePath.basename(trimmed) !== trimmed
+  ) {
+    return;
+  }
+  const linkPath = nodePath.join(byNameRoot, trimmed);
+  const lst = await fsp.lstat(linkPath).catch(() => null);
+  if (lst?.isSymbolicLink()) {
+    await fsp.unlink(linkPath).catch(() => undefined);
   }
 }
 
 async function reconcileByNameDirectory(args: {
   readonly byNameRoot: string;
   readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly libraries?: Readonly<Record<string, LibrarySnapshotState>>;
   readonly defaultLibraryId: string;
 }): Promise<void> {
+  assertTestModeSafeTargetPath(args.byNameRoot, "reconcile-by-name");
   await fsp.mkdir(args.byNameRoot, { recursive: true });
+  const conflictingSlugs = computeConflictingActiveSlugs({
+    entries: args.entries,
+    ...(args.libraries ? { libraries: args.libraries } : {}),
+  });
   const ordered = [...args.entries].sort((a, b) => {
     const aDef = a.libraryId === args.defaultLibraryId ? 0 : 1;
     const bDef = b.libraryId === args.defaultLibraryId ? 0 : 1;
@@ -1770,6 +2568,7 @@ async function reconcileByNameDirectory(args: {
       trimmed === ".." ||
       trimmed.startsWith(".") ||
       nodePath.basename(trimmed) !== trimmed ||
+      conflictingSlugs.has(trimmed) ||
       desired.has(trimmed)
     ) {
       continue;
@@ -1834,6 +2633,7 @@ async function reconcileBySourceDirectory(args: {
   readonly libraries: Readonly<Record<string, LibrarySnapshotState>>;
   readonly defaultLibraryId: string;
 }): Promise<void> {
+  assertTestModeSafeTargetPath(args.bySourceRoot, "reconcile-by-source");
   await fsp.mkdir(args.bySourceRoot, { recursive: true });
   const ordered = [...args.entries].sort((a, b) => {
     const aDef = a.libraryId === args.defaultLibraryId ? 0 : 1;
@@ -1846,9 +2646,9 @@ async function reconcileBySourceDirectory(args: {
 
   const desiredBySource = new Map<string, Map<string, string>>();
   for (const e of ordered) {
-    if (!e.enabled || !e.materializedPath) continue;
+    if (!e.enabled || !e.materializedPath || e.skillId.startsWith("_router-")) continue;
     const libSources = args.libraries[e.libraryId]?.sources;
-    const srcSlug = resolveEntrySourceInfo(e, libSources).sourceSlug;
+    const srcSlug = resolveEntrySourceInfo(e, libSources).sourceSlug ?? "native";
     const cleanSource = srcSlug ? normalizeSkillSlug(srcSlug) : "";
     const cleanSkill = normalizeSkillSlug(e.name) || e.name.trim();
     if (
@@ -1965,16 +2765,9 @@ export function syncCommand(
               exports: allExportTargets,
               sources: prevLib.sources,
               skills: prevLib.skills,
+              ...(config.profiles ? { hostProfiles: config.profiles } : {}),
             }),
-          ).pipe(
-            Effect.catch(() =>
-              Effect.succeed({
-                openWorkdirs: [],
-                unmanagedLocalSkills: [],
-                uninitializedSources: [],
-              } as SyncLocalPendingSummary),
-            ),
-          );
+          ).pipe(Effect.catch(() => Effect.succeed(makeEmptyLocalPendingSummary())));
           return {
             libraryId,
             coalesced: true,
@@ -2122,6 +2915,7 @@ export function syncCommand(
           catalogSkills,
           target: resolved.target,
           bundles: resolved.bundles,
+          sourcesById,
         }),
       }));
 
@@ -2747,6 +3541,7 @@ export function syncCommand(
       const manifestExports: Array<{
         dir: string;
         mode: ExportMode;
+        writable?: boolean;
         routerSkill: string | null;
       }> = [];
       const preparedExports: Array<{
@@ -2758,6 +3553,16 @@ export function syncCommand(
       const cliCommand = yield* Effect.promise(() =>
         resolveLocalCliCommandHint(store.paths.homeDir),
       );
+      const otherLibEntries = currentCatalog.entries.filter((e) => e.libraryId !== libraryId);
+      const plannedCatalogEntries = [...otherLibEntries, ...nextLibEntries];
+      const hostConflictingSlugs = computeConflictingActiveSlugs({
+        entries: plannedCatalogEntries,
+      });
+      const byNameEligibleIds = new Set(
+        plannedCatalogEntries
+          .filter((e) => e.enabled && !e.skillId.startsWith("_router-"))
+          .map((e) => e.skillId),
+      );
       for (const { resolved, selection } of exportSelections) {
         const exp = resolved.target;
         const selectedEntries = selection.selected
@@ -2765,11 +3570,10 @@ export function syncCommand(
           .filter((e): e is CatalogEntry => Boolean(e?.materializedPath));
 
         const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
+        const directSkillIdSet = new Set(selectedEntries.map((e) => e.skillId));
         const discoverableEntries = selection.discoverable
           .map((s) => exportEntryMapById.get(s.id))
-          .filter(
-            (e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()),
-          );
+          .filter((e): e is CatalogEntry => Boolean(e) && !directSkillIdSet.has(e!.skillId));
 
         let routerEntry: CatalogEntry | null = null;
         const routerName = (exp.router?.name ?? "skill-catalog").trim() || "skill-catalog";
@@ -2782,6 +3586,8 @@ export function syncCommand(
             routerName,
             discoverableEntries,
             allEntriesById: exportEntryMapById,
+            conflictingSlugs: hostConflictingSlugs,
+            byNameEligibleIds,
             byNameRoot: store.paths.byNameRoot,
             bySourceRoot: store.paths.bySourceRoot,
             cliCommand,
@@ -2835,6 +3641,7 @@ export function syncCommand(
         manifestExports.push({
           dir: exp.dir,
           mode: exp.mode,
+          ...(exp.writable ? { writable: true } : {}),
           routerSkill: routerEntry ? routerName : null,
         });
       }
@@ -2872,7 +3679,6 @@ export function syncCommand(
         })),
       };
 
-      const otherLibEntries = currentCatalog.entries.filter((e) => e.libraryId !== libraryId);
       for (const e of otherLibEntries) {
         if (e.materializedPath) protectedDirs.add(e.materializedPath);
       }
@@ -2883,7 +3689,7 @@ export function syncCommand(
           ...currentCatalog.libraries,
           [libraryId]: workingLibState,
         },
-        entries: [...otherLibEntries, ...nextLibEntries],
+        entries: plannedCatalogEntries,
       };
 
       if (!isDryRun) {
@@ -2900,6 +3706,7 @@ export function syncCommand(
             reconcileByNameDirectory({
               byNameRoot: store.paths.byNameRoot,
               entries: nextCatalog.entries,
+              libraries: nextCatalog.libraries,
               defaultLibraryId: normalizeUuid(config.default_library),
             }),
           catch: (err) =>
@@ -2963,6 +3770,12 @@ export function syncCommand(
         }).pipe(Effect.result);
 
         if (pubResult._tag === "Failure") {
+          if (
+            pubResult.failure._tag === "ConflictError" &&
+            pubResult.failure.kind === "production_guard"
+          ) {
+            return yield* Effect.fail(pubResult.failure);
+          }
           allExportsScanned = false;
           const err = pubResult.failure;
           const errMsg =
@@ -3046,16 +3859,9 @@ export function syncCommand(
           exports: allExportTargets,
           sources: workingLibState.sources,
           skills: workingLibState.skills,
+          ...(config.profiles ? { hostProfiles: config.profiles } : {}),
         }),
-      ).pipe(
-        Effect.catch(() =>
-          Effect.succeed({
-            openWorkdirs: [],
-            unmanagedLocalSkills: [],
-            uninitializedSources: [],
-          } as SyncLocalPendingSummary),
-        ),
-      );
+      ).pipe(Effect.catch(() => Effect.succeed(makeEmptyLocalPendingSummary())));
 
       return {
         libraryId,
@@ -3474,6 +4280,78 @@ export function findSkillsCommand(args: {
   });
 }
 
+export function resolveUniqueCatalogEntryOrFail(args: {
+  readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly target: string;
+  readonly skillId?: string;
+  readonly libraryId?: string;
+  readonly sourcesRecord?: Readonly<Record<string, SourceRecord>>;
+}): Effect.Effect<CatalogEntry | null, ConfigError | ConflictError> {
+  return Effect.gen(function* () {
+    const libHydrated = args.entries
+      .filter((e) => !args.libraryId || e.libraryId === args.libraryId)
+      .map((e) => hydrateCatalogEntrySource(e, args.sourcesRecord));
+
+    if (args.skillId?.trim()) {
+      const targetId = normalizeUuid(args.skillId.trim());
+      return libHydrated.find((e) => normalizeUuid(e.skillId) === targetId) ?? null;
+    }
+
+    const parsedTarget = splitScopedSkillTarget(args.target);
+    if (parsedTarget.invalid) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Invalid skill target '${args.target}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
+        }),
+      );
+    }
+    const { scopedSource, skillName: targetName } = parsedTarget;
+    if (!targetName) return null;
+
+    const dedupedById = new Map<string, CatalogEntry>();
+    for (const e of libHydrated) {
+      if (scopedSource && !matchesSourceFilter(e, scopedSource, args.sourcesRecord)) {
+        continue;
+      }
+      if (!dedupedById.has(e.skillId)) {
+        dedupedById.set(e.skillId, e);
+      }
+    }
+    const pool = [...dedupedById.values()];
+    const targetLower = targetName.toLowerCase();
+
+    const exact = pool.filter((e) => e.name.toLowerCase() === targetLower);
+    if (exact.length > 1) {
+      const candidates = exact.map((e) => formatCatalogEntryQualifiedName(e, true)).sort();
+      return yield* Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple active skills match '${args.target}' (${candidates.join(", ")}); specify '<source>/<skill>' explicitly.`,
+          details: candidates,
+          hints: candidates.map((c) => `ntn-skills info "${c}"`),
+        }),
+      );
+    }
+    if (exact.length === 1) return exact[0]!;
+
+    const targetSlug = normalizeSkillSlug(targetName);
+    if (!targetSlug) return null;
+    const bySlug = pool.filter((e) => normalizeSkillSlug(e.name) === targetSlug);
+    if (bySlug.length > 1) {
+      const candidates = bySlug.map((e) => formatCatalogEntryQualifiedName(e, true)).sort();
+      return yield* Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple active skills match '${args.target}' (${candidates.join(", ")}); specify '<source>/<skill>' explicitly.`,
+          details: candidates,
+          hints: candidates.map((c) => `ntn-skills info "${c}"`),
+        }),
+      );
+    }
+    return bySlug[0] ?? null;
+  });
+}
+
 export function loadSkillCommand(args: {
   readonly name: string;
   readonly skillId?: string;
@@ -3510,33 +4388,14 @@ export function loadSkillCommand(args: {
       }
     }
 
-    const findEntryByNameOrSlug = (
-      entries: ReadonlyArray<CatalogEntry>,
-      sourcesRecord?: Readonly<Record<string, SourceRecord>>,
-    ): CatalogEntry | undefined => {
-      const libHydrated = entries
-        .filter((e) => e.libraryId === libraryId)
-        .map((e) => hydrateCatalogEntrySource(e, sourcesRecord));
-      if (args.skillId?.trim()) {
-        const targetId = normalizeUuid(args.skillId.trim());
-        return libHydrated.find((e) => normalizeUuid(e.skillId) === targetId);
-      }
-      const { scopedSource, skillName: targetName } = splitScopedSkillTarget(args.name);
-      if (!targetName) return undefined;
-      const targetLower = targetName.toLowerCase();
-      const libEntries = libHydrated.filter(
-        (e) => !scopedSource || matchesSourceFilter(e, scopedSource, sourcesRecord),
-      );
-
-      const exact = libEntries.find((e) => e.name.toLowerCase() === targetLower);
-      if (exact) return exact;
-      const targetSlug = normalizeSkillSlug(targetName);
-      if (!targetSlug) return undefined;
-      return libEntries.find((e) => normalizeSkillSlug(e.name) === targetSlug);
-    };
-
     let catalog = yield* store.readCatalog();
-    let entry = findEntryByNameOrSlug(catalog.entries, catalog.libraries[libraryId]?.sources);
+    let entry = yield* resolveUniqueCatalogEntryOrFail({
+      entries: catalog.entries,
+      target: args.name,
+      ...(args.skillId ? { skillId: args.skillId } : {}),
+      libraryId,
+      sourcesRecord: catalog.libraries[libraryId]?.sources,
+    });
     let libEffectivePool: ReadonlyArray<CatalogEntry> | null = null;
     if (!entry && catalog.libraries[libraryId]) {
       libEffectivePool = yield* buildOfflineLibraryEffectiveEntries({
@@ -3545,14 +4404,26 @@ export function loadSkillCommand(args: {
         existingEntries: catalog.entries,
         store,
       });
-      entry = findEntryByNameOrSlug(libEffectivePool, catalog.libraries[libraryId]?.sources);
+      entry = yield* resolveUniqueCatalogEntryOrFail({
+        entries: libEffectivePool,
+        target: args.name,
+        ...(args.skillId ? { skillId: args.skillId } : {}),
+        libraryId,
+        sourcesRecord: catalog.libraries[libraryId]?.sources,
+      });
     }
 
     // Newly created skill fallback: run incremental sync once if missing from local catalog
     if (!entry && !args.refresh) {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
       catalog = yield* store.readCatalog();
-      entry = findEntryByNameOrSlug(catalog.entries, catalog.libraries[libraryId]?.sources);
+      entry = yield* resolveUniqueCatalogEntryOrFail({
+        entries: catalog.entries,
+        target: args.name,
+        ...(args.skillId ? { skillId: args.skillId } : {}),
+        libraryId,
+        sourcesRecord: catalog.libraries[libraryId]?.sources,
+      });
       libEffectivePool = null;
       if (!entry && catalog.libraries[libraryId]) {
         libEffectivePool = yield* buildOfflineLibraryEffectiveEntries({
@@ -3561,7 +4432,13 @@ export function loadSkillCommand(args: {
           existingEntries: catalog.entries,
           store,
         });
-        entry = findEntryByNameOrSlug(libEffectivePool, catalog.libraries[libraryId]?.sources);
+        entry = yield* resolveUniqueCatalogEntryOrFail({
+          entries: libEffectivePool,
+          target: args.name,
+          ...(args.skillId ? { skillId: args.skillId } : {}),
+          libraryId,
+          sourcesRecord: catalog.libraries[libraryId]?.sources,
+        });
       }
     }
 
@@ -3663,12 +4540,27 @@ export function loadSkillCommand(args: {
         realDirByCid.set(cid, realReqDir);
         reqPaths[ce.name] = realReqDir;
       }
+      const hotConflictingSlugs = computeConflictingActiveSlugs({
+        entries: catalog.entries,
+      });
       yield* Effect.tryPromise(async () => {
         if (entry!.enabled && inHostProfileSkillIds.has(entry!.skillId)) {
-          await upsertByNameSymlink(store.paths.byNameRoot, entry!.name, storeDir);
+          const slug = normalizeSkillSlug(entry!.name) || entry!.name.trim();
+          if (hotConflictingSlugs.has(slug)) {
+            await unlinkByNameIfPresent(store.paths.byNameRoot, entry!.name);
+          } else {
+            await upsertByNameSymlink(store.paths.byNameRoot, entry!.name, storeDir);
+          }
           await upsertBySourceSymlink(
             store.paths.bySourceRoot,
-            resolveEntrySourceInfo(entry!, sourcesById).sourceSlug,
+            resolveEntrySourceInfo(entry!, sourcesById).sourceSlug ?? "native",
+            entry!.name,
+            storeDir,
+          );
+        } else if (entry!.enabled) {
+          await upsertBySourceSymlink(
+            store.paths.bySourceRoot,
+            resolveEntrySourceInfo(entry!, sourcesById).sourceSlug ?? "native",
             entry!.name,
             storeDir,
           );
@@ -3677,11 +4569,18 @@ export function loadSkillCommand(args: {
           if (cid === entry!.skillId) continue;
           const reqCe = entryById.get(cid);
           const reqDir = realDirByCid.get(cid);
-          if (reqCe && reqDir && inHostProfileSkillIds.has(cid)) {
-            await upsertByNameSymlink(store.paths.byNameRoot, reqCe.name, reqDir);
+          if (reqCe && reqDir) {
+            if (inHostProfileSkillIds.has(cid)) {
+              const reqSlug = normalizeSkillSlug(reqCe.name) || reqCe.name.trim();
+              if (hotConflictingSlugs.has(reqSlug)) {
+                await unlinkByNameIfPresent(store.paths.byNameRoot, reqCe.name);
+              } else {
+                await upsertByNameSymlink(store.paths.byNameRoot, reqCe.name, reqDir);
+              }
+            }
             await upsertBySourceSymlink(
               store.paths.bySourceRoot,
-              resolveEntrySourceInfo(reqCe, sourcesById).sourceSlug,
+              resolveEntrySourceInfo(reqCe, sourcesById).sourceSlug ?? "native",
               reqCe.name,
               reqDir,
             );
@@ -3850,12 +4749,22 @@ export function loadSkillCommand(args: {
         const freshInHostProfileIds = new Set(
           updatedEntries.filter((e) => e.libraryId === libraryId).map((e) => e.skillId),
         );
+        const coldConflictingSlugs = computeConflictingActiveSlugs({
+          entries: updatedEntries,
+        });
         yield* Effect.tryPromise(async () => {
           for (const cid of closureIds) {
             const sk = effectiveById.get(cid);
             const matDir = matDirs.get(cid);
-            if (sk?.enabled && matDir && freshInHostProfileIds.has(cid)) {
-              await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
+            if (sk?.enabled && matDir) {
+              if (freshInHostProfileIds.has(cid)) {
+                const slug = normalizeSkillSlug(sk.name) || sk.name.trim();
+                if (coldConflictingSlugs.has(slug)) {
+                  await unlinkByNameIfPresent(store.paths.byNameRoot, sk.name);
+                } else {
+                  await upsertByNameSymlink(store.paths.byNameRoot, sk.name, matDir);
+                }
+              }
               const src = sk.originSourceId
                 ? (workingLib.sources[sk.originSourceId] ?? null)
                 : null;
@@ -3870,7 +4779,12 @@ export function loadSkillCommand(args: {
                     workingLib.sources,
                   ).sourceSlug
                 : null;
-              await upsertBySourceSymlink(store.paths.bySourceRoot, srcSlug, sk.name, matDir);
+              await upsertBySourceSymlink(
+                store.paths.bySourceRoot,
+                srcSlug ?? "native",
+                sk.name,
+                matDir,
+              );
             }
           }
         }).pipe(
@@ -3935,6 +4849,8 @@ export interface ExportCommandOptions {
   readonly includeRequires?: boolean;
   readonly noRouter?: boolean;
   readonly mode?: ExportMode;
+  readonly writable?: boolean;
+  readonly force?: boolean;
   readonly includeNonDefault?: boolean;
   readonly onConflict?: ExportConflictPolicy;
   readonly dryRun?: boolean;
@@ -3944,6 +4860,7 @@ export interface ExportCommandOptions {
 export interface ExportCommandTargetResult {
   readonly dir: string;
   readonly mode: ExportMode;
+  readonly writable?: boolean;
   readonly exportedDirs: ReadonlyArray<string>;
   readonly exportedCount?: number;
   readonly routerSkill: string | null;
@@ -4071,11 +4988,24 @@ function materializeSkillOutsideCatalog(args: {
           : null;
 
         if (sk.enabled) {
+          const inHostCatalog = freshCat.entries.some(
+            (e) => e.libraryId === args.libraryId && e.skillId === sk.id,
+          );
+          const outsideConflicting = computeConflictingActiveSlugs({
+            entries: freshCat.entries,
+          });
           yield* Effect.tryPromise(async () => {
-            await upsertByNameSymlink(store.paths.byNameRoot, sk.name, mat.storeDir);
+            if (inHostCatalog) {
+              const slug = normalizeSkillSlug(sk.name) || sk.name.trim();
+              if (outsideConflicting.has(slug)) {
+                await unlinkByNameIfPresent(store.paths.byNameRoot, sk.name);
+              } else {
+                await upsertByNameSymlink(store.paths.byNameRoot, sk.name, mat.storeDir);
+              }
+            }
             await upsertBySourceSymlink(
               store.paths.bySourceRoot,
-              outsideSrcSlug,
+              outsideSrcSlug ?? "native",
               sk.name,
               mat.storeDir,
             );
@@ -4262,6 +5192,7 @@ export function exportCommand(
           ...(mergedExclude !== undefined ? { exclude: mergedExclude } : {}),
           ...(args.includeRequires !== undefined ? { include_requires: args.includeRequires } : {}),
           ...(args.noRouter ? { router: { enabled: false } } : {}),
+          ...(args.writable !== undefined ? { writable: args.writable } : {}),
         };
         return {
           target,
@@ -4270,8 +5201,9 @@ export function exportCommand(
         };
       });
     } else {
+      const parsedToSpec = parseExportDirSpec(args.toDir!, args.mode ?? "symlink", args.writable);
       const adhocTarget: ExportTarget = {
-        dir: args.toDir!,
+        dir: parsedToSpec.dir,
         ...(args.profile ? { profiles: [args.profile] } : {}),
         ...(args.scene ? { scenes: [args.scene] } : {}),
         ...(args.skills && args.skills.length > 0 ? { skills: [...args.skills] } : {}),
@@ -4281,7 +5213,8 @@ export function exportCommand(
         ...(args.noRouter ? { router: { enabled: false } } : {}),
         default_only: !args.includeNonDefault && !args.scene,
         ...(args.includeNonDefault ? { include_non_default: true } : {}),
-        mode: args.mode ?? "symlink",
+        mode: parsedToSpec.mode,
+        ...(parsedToSpec.writable !== undefined ? { writable: parsedToSpec.writable } : {}),
       };
       planItems = [
         {
@@ -4340,6 +5273,9 @@ export function exportCommand(
 
     const entryCacheById = new Map<string, CatalogEntry>(
       freshCat.entries.filter((e) => e.libraryId === libraryId).map((e) => [e.skillId, e]),
+    );
+    const inHostProfileIdsForExport = new Set(
+      freshCat.entries.filter((e) => e.libraryId === libraryId).map((e) => e.skillId),
     );
 
     const buildDryRunPlannedEntry = (sk: SkillRecord): CatalogEntry => {
@@ -4437,15 +5373,25 @@ export function exportCommand(
             cached.effectiveRev,
           );
           if (verified) {
+            const exportConflicting = computeConflictingActiveSlugs({
+              entries: freshCat.entries,
+            });
             yield* Effect.tryPromise(async () => {
-              await upsertByNameSymlink(
-                store.paths.byNameRoot,
-                cached.name,
-                cached.materializedPath!,
-              );
+              if (inHostProfileIdsForExport.has(cached.skillId)) {
+                const slug = normalizeSkillSlug(cached.name) || cached.name.trim();
+                if (exportConflicting.has(slug)) {
+                  await unlinkByNameIfPresent(store.paths.byNameRoot, cached.name);
+                } else {
+                  await upsertByNameSymlink(
+                    store.paths.byNameRoot,
+                    cached.name,
+                    cached.materializedPath!,
+                  );
+                }
+              }
               await upsertBySourceSymlink(
                 store.paths.bySourceRoot,
-                resolveEntrySourceInfo(cached, sourcesById).sourceSlug,
+                resolveEntrySourceInfo(cached, sourcesById).sourceSlug ?? "native",
                 cached.name,
                 cached.materializedPath!,
               );
@@ -4485,6 +5431,7 @@ export function exportCommand(
         catalogSkills,
         target,
         bundles: planItem.bundles,
+        sourcesById,
       });
 
       const targetWarnings: string[] = [];
@@ -4511,6 +5458,7 @@ export function exportCommand(
       }
 
       const directNameSet = new Set(selectedEntries.map((e) => e.name.toLowerCase()));
+      const directSkillIdSet = new Set(selectedEntries.map((e) => e.skillId));
       const hydratedAllEntriesById = new Map<string, CatalogEntry>();
       for (const [id, ce] of entryCacheById) {
         hydratedAllEntriesById.set(id, hydrateCatalogEntrySource(ce, sourcesById));
@@ -4523,7 +5471,7 @@ export function exportCommand(
               ? hydrateCatalogEntrySource(buildDryRunPlannedEntry(s), sourcesById)
               : undefined),
         )
-        .filter((e): e is CatalogEntry => Boolean(e) && !directNameSet.has(e!.name.toLowerCase()));
+        .filter((e): e is CatalogEntry => Boolean(e) && !directSkillIdSet.has(e!.skillId));
 
       let routerEntry: CatalogEntry | null = null;
       const routerName = (target.router?.name ?? "skill-catalog").trim() || "skill-catalog";
@@ -4535,10 +5483,15 @@ export function exportCommand(
         const cliCommand = yield* Effect.promise(() =>
           resolveLocalCliCommandHint(store.paths.homeDir),
         );
+        const exportRouterConflictingSlugs = computeConflictingActiveSlugs({
+          entries: freshCat.entries,
+        });
         const synth = synthesizeSkillCatalogPackage({
           routerName,
           discoverableEntries,
           allEntriesById: hydratedAllEntriesById,
+          conflictingSlugs: exportRouterConflictingSlugs,
+          byNameEligibleIds: inHostProfileIdsForExport,
           byNameRoot: store.paths.byNameRoot,
           bySourceRoot: store.paths.bySourceRoot,
           cliCommand,
@@ -4585,6 +5538,7 @@ export function exportCommand(
           selectedEntries: finalExportEntries,
           storeRoot: store.paths.storeRoot,
           ...(args.onConflict ? { onConflict: args.onConflict } : {}),
+          ...(args.force ? { force: true } : {}),
           routerSkill: routerEntry ? routerName : null,
         });
         if (plan.warnings.length > 0) {
@@ -4594,6 +5548,7 @@ export function exportCommand(
         targetResults.push({
           dir: plan.dest,
           mode: plan.mode,
+          ...(plan.writable ? { writable: true } : {}),
           exportedDirs: [],
           exportedCount: plan.totalSkills,
           routerSkill: plan.routerSkill,
@@ -4611,6 +5566,7 @@ export function exportCommand(
         selectedEntries: finalExportEntries,
         storeRoot: store.paths.storeRoot,
         ...(args.onConflict ? { onConflict: args.onConflict } : {}),
+        ...(args.force ? { force: true } : {}),
       });
 
       if (pub.warnings.length > 0) {
@@ -4621,6 +5577,7 @@ export function exportCommand(
       targetResults.push({
         dir: resolveHomePath(target.dir),
         mode: target.mode,
+        ...(target.writable ? { writable: true } : {}),
         exportedDirs: pub.exportedDirs,
         exportedCount: pub.exportedDirs.length,
         routerSkill: routerEntry ? routerName : null,
@@ -4641,6 +5598,10 @@ export function exportCommand(
 export interface StatusReport {
   readonly libraryId: string;
   readonly manifestPath: string;
+  readonly profileScope: {
+    readonly mode: "active" | "profile" | "all-profiles";
+    readonly profiles: ReadonlyArray<string>;
+  };
   readonly counts: {
     readonly sources: number;
     readonly totalEnabled: number;
@@ -4666,6 +5627,14 @@ export interface StatusReport {
     readonly deletes: number;
     readonly warnings: ReadonlyArray<string>;
   }>;
+  readonly openWorkdirs: OpenWorkdirsAuditSummary;
+  readonly exportAudit: ExportRootsAuditSummary;
+  readonly localUpstreams: ReadonlyArray<LocalUpstreamHealthItem>;
+  readonly catalogWarnings: ReadonlyArray<string>;
+  readonly backgroundReports: {
+    readonly lastSync: ScheduledSyncLastReport | null;
+    readonly lastUpstream: ScheduledUpstreamSummaryReport | null;
+  };
   readonly topOnDemandLoads: ReadonlyArray<
     SkillUsageBucket & { readonly visibility: SkillVisibility | "unknown" }
   >;
@@ -4674,8 +5643,19 @@ export interface StatusReport {
 export function statusCommand(args?: {
   readonly libraryId?: string;
   readonly days?: number;
+  readonly profile?: string;
+  readonly allProfiles?: boolean;
 }): Effect.Effect<StatusReport, ConfigError | StoreError, StorePort> {
   return Effect.gen(function* () {
+    const explicitProfile = args?.profile?.trim();
+    if (explicitProfile && args?.allProfiles) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --profile with --all-profiles.",
+        }),
+      );
+    }
+
     const store = yield* StorePort;
     const config = yield* store.readConfig();
     const libraryId = normalizeUuid(
@@ -4683,7 +5663,20 @@ export function statusCommand(args?: {
     );
     const catalog = yield* store.readCatalog();
     const libState = catalog.libraries[libraryId];
-    const entries = catalog.entries.filter((e) => e.libraryId === libraryId);
+    const baseEntries: ReadonlyArray<CatalogEntry> =
+      explicitProfile || args?.allProfiles
+        ? yield* buildOfflineLibraryEffectiveEntries({
+            libraryId,
+            libState,
+            existingEntries: catalog.entries,
+            store,
+          })
+        : catalog.entries
+            .filter((e) => e.libraryId === libraryId)
+            .map((e) => hydrateCatalogEntrySource(e, libState?.sources));
+    const entries = explicitProfile
+      ? baseEntries.filter((e) => matchesProfiles(e.profiles, [explicitProfile]))
+      : baseEntries;
     const entryByName = new Map(entries.map((e) => [e.name.toLowerCase(), e]));
 
     const activeSources = libState
@@ -4713,9 +5706,75 @@ export function statusCommand(args?: {
         warnings: e.warnings,
       }));
 
-    const usage = yield* Effect.tryPromise(() =>
-      summarizeSkillUsage(args?.days ?? 30, store.paths.homeDir),
-    ).pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<SkillUsageBucket>)));
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const nowMs = yield* Clock.currentTimeMillis;
+    const [openWorkdirs, exportAudit, localUpstreams, backgroundReports, usage] = yield* Effect.all(
+      [
+        Effect.tryPromise(() =>
+          auditOpenWorkdirsOffline({
+            workRoot: store.paths.workRoot,
+            libraryId,
+            libState,
+            nowMs,
+          }),
+        ).pipe(
+          Effect.catch(() =>
+            Effect.succeed({
+              total: 0,
+              clean: 0,
+              dirty: 0,
+              drifted: 0,
+              items: [],
+            } as OpenWorkdirsAuditSummary),
+          ),
+        ),
+        Effect.tryPromise(() =>
+          auditExportRootsOffline({
+            exports: resolvedExports.targets.map((r) => r.target),
+            storeRoot: store.paths.storeRoot,
+            sources: libState?.sources ?? {},
+            skills: libState?.skills ?? {},
+            inspectManagedCopy: inspectManagedCopyDir,
+            ...(config.profiles ? { hostProfiles: config.profiles } : {}),
+          }),
+        ).pipe(
+          Effect.catch(() =>
+            Effect.succeed({
+              targets: [],
+              brokenManagedLinks: [],
+              externalDanglingLinks: [],
+              collidingDirs: [],
+              unmanagedNewDirs: [],
+              dirtyManagedCopies: [],
+            } as ExportRootsAuditSummary),
+          ),
+        ),
+        Effect.tryPromise(() => auditLocalUpstreamsOffline({ config, libState })).pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<LocalUpstreamHealthItem>)),
+        ),
+        Effect.tryPromise(() => readBackgroundJobReportsOffline(store.paths.homeDir)).pipe(
+          Effect.catch(() => Effect.succeed({ lastSync: null, lastUpstream: null })),
+        ),
+        Effect.tryPromise(() => summarizeSkillUsage(args?.days ?? 30, store.paths.homeDir)).pipe(
+          Effect.catch(() => Effect.succeed([] as ReadonlyArray<SkillUsageBucket>)),
+        ),
+      ],
+    );
+
+    const catalogWarnings = [
+      ...resolvedExports.warnings,
+      ...collectLibraryCatalogWarnings({
+        entries,
+        libState,
+        ...(args?.allProfiles
+          ? { includeAllProfiles: true }
+          : explicitProfile
+            ? { activeProfiles: [explicitProfile] }
+            : config.profiles
+              ? { activeProfiles: config.profiles }
+              : {}),
+      }),
+    ];
 
     const topOnDemandLoads = usage
       .filter((u) => u.loads > 0)
@@ -4728,6 +5787,15 @@ export function statusCommand(args?: {
     return {
       libraryId,
       manifestPath: store.paths.manifestPath,
+      profileScope: explicitProfile
+        ? { mode: "profile", profiles: [explicitProfile] }
+        : args?.allProfiles
+          ? { mode: "all-profiles", profiles: [] }
+          : {
+              mode: "active",
+              profiles:
+                config.profiles && config.profiles.length > 0 ? [...config.profiles] : ["default"],
+            },
       counts: {
         sources: activeSources,
         totalEnabled: entries.length,
@@ -4745,7 +5813,23 @@ export function statusCommand(args?: {
         })),
       },
       activeOverlays,
+      openWorkdirs,
+      exportAudit,
+      localUpstreams,
+      catalogWarnings,
+      backgroundReports,
       topOnDemandLoads,
     };
   });
 }
+
+export type {
+  ExportBrokenLinkItem,
+  ExportCollidingItem,
+  ExportRootsAuditSummary,
+  ExportUnmanagedNewDirItem,
+  LocalUpstreamHealthItem,
+  OpenWorkdirsAuditSummary,
+  ScheduledSyncLastReport,
+  ScheduledUpstreamSummaryReport,
+};
