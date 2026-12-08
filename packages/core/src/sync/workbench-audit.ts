@@ -422,6 +422,7 @@ export interface ExportRootsAuditSummary {
   readonly unmanagedNewDirs: ReadonlyArray<ExportUnmanagedNewDirItem>;
   readonly dirtyManagedCopies: ReadonlyArray<ExportDirtyManagedCopyItem>;
   readonly counts: ExportRootsAuditCounts;
+  readonly radarCounts: ExportRootsAuditCounts;
 }
 
 export interface LocalUpstreamHealthItem {
@@ -679,6 +680,33 @@ export async function auditOpenWorkdirsOffline(args: {
   };
 }
 
+export async function discoverInstalledBundledSlugs(
+  storeRoot: string,
+): Promise<ReadonlySet<string>> {
+  const bundledRoot = nodePath.join(nodePath.resolve(storeRoot), "_bundled");
+  const names = await fsp.readdir(bundledRoot).catch(() => [] as string[]);
+  const installed = new Set<string>();
+  for (const name of names) {
+    if (name.startsWith(".")) continue;
+    const skillRoot = nodePath.join(bundledRoot, name);
+    const revs = await fsp.readdir(skillRoot).catch(() => [] as string[]);
+    let hasValidRev = false;
+    for (const rev of revs) {
+      if (rev.startsWith(".")) continue;
+      const mdSt = await fsp.stat(nodePath.join(skillRoot, rev, "SKILL.md")).catch(() => null);
+      if (mdSt?.isFile()) {
+        hasValidRev = true;
+        break;
+      }
+    }
+    if (hasValidRev) {
+      const slug = normalizeSkillSlug(name) || name.toLowerCase();
+      if (slug) installed.add(slug);
+    }
+  }
+  return installed;
+}
+
 export async function auditExportRootsOffline(args: {
   readonly exports: ReadonlyArray<ExportTarget>;
   readonly storeRoot: string;
@@ -702,6 +730,7 @@ export async function auditExportRootsOffline(args: {
       `${realStoreRoot}${nodePath.sep}`,
     ]),
   );
+  const installedBundledSlugs = await discoverInstalledBundledSlugs(args.storeRoot);
 
   const sourcesById = new Map(Object.entries(args.sources));
   const effectiveSkills = filterEffectiveSkills(Object.values(args.skills), sourcesById);
@@ -758,7 +787,18 @@ export async function auditExportRootsOffline(args: {
     const slugHits = slugKey ? activeCatalogBySlug.get(slugKey) : null;
     const hits =
       exact && exact.length > 0 ? exact : slugHits && slugHits.length > 0 ? slugHits : null;
-    if (!hits || hits.length === 0) return null;
+    if (!hits || hits.length === 0) {
+      if (slugKey && installedBundledSlugs.has(slugKey)) {
+        const bLabel = `bundled/${slugKey}`;
+        return {
+          matched: [] as ReadonlyArray<SkillRecord>,
+          candidates: [bLabel],
+          ambiguous: false,
+          qualifiedName: bLabel,
+        };
+      }
+      return null;
+    }
     return formatCandidatesForSkills(hits, alwaysScoped);
   };
 
@@ -788,7 +828,31 @@ export async function auditExportRootsOffline(args: {
         readonly kind: "router";
         readonly slotSlug: string;
         readonly routerName: string;
+      }
+    | {
+        readonly kind: "bundled";
+        readonly slotSlug: string;
+        readonly bundledName: string;
       };
+
+  const formatDesiredSlotCandidates = (slot: DesiredSlotEntry) => {
+    if (slot.kind === "skill") return formatCandidatesForSkills(slot.skills);
+    if (slot.kind === "router") {
+      return {
+        matched: [] as ReadonlyArray<SkillRecord>,
+        candidates: [slot.routerName],
+        ambiguous: false,
+        qualifiedName: slot.routerName,
+      };
+    }
+    const bLabel = `bundled/${slot.bundledName}`;
+    return {
+      matched: [] as ReadonlyArray<SkillRecord>,
+      candidates: [bLabel],
+      ambiguous: false,
+      qualifiedName: bLabel,
+    };
+  };
 
   const buildDesiredSlotsForExport = (
     exp: ExportTarget,
@@ -829,6 +893,23 @@ export async function auditExportRootsOffline(args: {
     ) {
       desired.set(routerSlug, { kind: "router", slotSlug: routerSlug, routerName });
     }
+    const targetExcludeSet = new Set<string>();
+    for (const rawEx of exp.exclude ?? []) {
+      const trimmed = rawEx.trim();
+      if (!trimmed) continue;
+      targetExcludeSet.add(trimmed.toLowerCase());
+      const exSlug = normalizeSkillSlug(trimmed);
+      if (exSlug) targetExcludeSet.add(exSlug);
+    }
+    for (const bundledSlug of installedBundledSlugs) {
+      if (!desired.has(bundledSlug) && !targetExcludeSet.has(bundledSlug)) {
+        desired.set(bundledSlug, {
+          kind: "bundled",
+          slotSlug: bundledSlug,
+          bundledName: bundledSlug,
+        });
+      }
+    }
     return desired;
   };
 
@@ -850,11 +931,18 @@ export async function auditExportRootsOffline(args: {
     const dirSlug = normalizeSkillSlug(params.entryName);
     const effSlug =
       normalizeSkillSlug(params.effectiveSkillName) || params.effectiveSkillName.toLowerCase();
-    const dirSlugTaken = Boolean(dirSlug && activeCatalogBySlug.has(dirSlug));
+    const dirSlugTaken = Boolean(
+      dirSlug && (activeCatalogBySlug.has(dirSlug) || installedBundledSlugs.has(dirSlug)),
+    );
     const suggestedSlug = dirSlug && !dirSlugTaken ? dirSlug : `custom-${effSlug || "skill"}`;
     const shownFm = params.fmName ?? params.effectiveSkillName;
     const candidateList = params.shadowed.candidates.join(", ");
-    const remediation = `disable external app skill injection, add "${params.entryName}" to config.json 'export_ignore', or import under a distinct slug via 'ntn-skills new "${params.fullPath}" --name "${suggestedSlug}"'`;
+    const remediation =
+      params.kind === "external_symlink"
+        ? `disable external app auto-injection, remove shadowing symlink '${params.fullPath}'${params.linkTarget ? ` (-> '${params.linkTarget}')` : ""}, or add "${params.entryName}" to config.json 'export_ignore'`
+        : params.isExtraAuditRoot
+          ? `disable external app auto-injection, remove '${params.fullPath}' in bypass host directory, or add "${params.entryName}" to config.json 'export_ignore'`
+          : `disable external app skill injection, add "${params.entryName}" to config.json 'export_ignore', or import under a distinct slug via 'ntn-skills new "${params.fullPath}" --name "${suggestedSlug}"'`;
     const warningMessage = `[name_shadowing] '${params.fullPath}' declares frontmatter.name "${shownFm}" shadowing managed skill(s) ${candidateList}; ${remediation}.`;
     return {
       exportDir: params.resolvedDir,
@@ -998,15 +1086,7 @@ export async function auditExportRootsOffline(args: {
         // Non-managed alive external symlink
         const extFp = await detectExternalManagedFingerprint(full);
         if (desiredSlot) {
-          const slotKnown =
-            desiredSlot.kind === "skill"
-              ? formatCandidatesForSkills(desiredSlot.skills)
-              : {
-                  matched: [],
-                  candidates: [desiredSlot.routerName],
-                  ambiguous: false,
-                  qualifiedName: desiredSlot.routerName,
-                };
+          const slotKnown = formatDesiredSlotCandidates(desiredSlot);
           const remediation = extFp.detected
             ? `disable external auto-injection (${extFp.manager ?? extFp.kind}), relocate symlink '${full}' (-> '${rawLink}'), or add "${slotKey}" to export target 'exclude'`
             : `remove or relocate external symlink '${full}' (-> '${rawLink}'), or add "${slotKey}" to export target 'exclude'`;
@@ -1138,6 +1218,29 @@ export async function auditExportRootsOffline(args: {
 
         // Tier 2: Physical Slot Collision (ONLY when entry basename slug hits desiredSlots!)
         if (desiredSlot) {
+          if (desiredSlot.kind === "bundled") {
+            const modeSuffix = params.mode === "copy" ? ":copy" : "";
+            const bQual = `bundled/${desiredSlot.bundledName}`;
+            const remediation = extFp.detected
+              ? `disable external auto-injection (${extFp.manager ?? extFp.kind}), relocate '${full}', or reinstall bundled skill via 'ntn-skills skill --install --dest "${resolvedDir}${modeSuffix}" --force'`
+              : `relocate non-managed directory '${full}' occupying bundled skill '${desiredSlot.bundledName}', or reinstall via 'ntn-skills skill --install --dest "${resolvedDir}${modeSuffix}" --force'`;
+            const col: ExportCollidingItem = {
+              exportDir: resolvedDir,
+              name,
+              path: full,
+              qualifiedName: bQual,
+              candidates: [bQual],
+              collisionClass: "foreign_occupant",
+              kind: "plain_dir",
+              frontmatterName: fmName,
+              ...(extFp.detected ? { externalFingerprint: extFp } : {}),
+              rescueCommand: null,
+              remediation,
+            };
+            collidingDirs.push(col);
+            if (isFirstSeen) allCollidingDirs.push(col);
+            continue;
+          }
           if (desiredSlot.kind === "router") {
             const remediation = extFp.detected
               ? `disable external auto-injection (${extFp.manager ?? extFp.kind}), relocate '${full}', or set router.enabled=false / exclude "${desiredSlot.routerName}"`
@@ -1271,15 +1374,7 @@ export async function auditExportRootsOffline(args: {
 
       // Plain non-directory file inside export root
       if (desiredSlot) {
-        const slotKnown =
-          desiredSlot.kind === "skill"
-            ? formatCandidatesForSkills(desiredSlot.skills)
-            : {
-                matched: [],
-                candidates: [desiredSlot.routerName],
-                ambiguous: false,
-                qualifiedName: desiredSlot.routerName,
-              };
+        const slotKnown = formatDesiredSlotCandidates(desiredSlot);
         const col: ExportCollidingItem = {
           exportDir: resolvedDir,
           name,
@@ -1375,6 +1470,20 @@ export async function auditExportRootsOffline(args: {
     (c) => c.collisionClass === "same_origin_unpacked",
   ).length;
   const foreignOccupants = allCollidingDirs.length - sameOriginUnpacked;
+  const targetBrokenManaged = allBrokenManagedLinks.filter((b) => !b.isExtraAuditRoot);
+  const targetExternalDangling = allExternalDanglingLinks.filter((b) => !b.isExtraAuditRoot);
+  const targetDirtyCopies = allDirtyManagedCopies.filter((d) => !d.isExtraAuditRoot);
+  const targetShadowing = allShadowingDirs.filter((s) => !s.isExtraAuditRoot);
+  const targetExternalManaged = allExternalManagedDirs.filter((e) => !e.isExtraAuditRoot);
+  const targetIgnored = allIgnoredEntries.filter((i) => !i.isExtraAuditRoot);
+
+  const radarHealthyManaged = extraTargetReports.reduce((sum, r) => sum + r.healthyManagedCount, 0);
+  const radarBrokenManaged = allBrokenManagedLinks.filter((b) => Boolean(b.isExtraAuditRoot));
+  const radarExternalDangling = allExternalDanglingLinks.filter((b) => Boolean(b.isExtraAuditRoot));
+  const radarDirtyCopies = allDirtyManagedCopies.filter((d) => Boolean(d.isExtraAuditRoot));
+  const radarShadowing = allShadowingDirs.filter((s) => Boolean(s.isExtraAuditRoot));
+  const radarExternalManaged = allExternalManagedDirs.filter((e) => Boolean(e.isExtraAuditRoot));
+  const radarIgnored = allIgnoredEntries.filter((i) => Boolean(i.isExtraAuditRoot));
 
   return {
     targets: targetReports,
@@ -1390,17 +1499,31 @@ export async function auditExportRootsOffline(args: {
     dirtyManagedCopies: allDirtyManagedCopies,
     counts: {
       healthyManaged: totalHealthyManaged,
-      brokenManagedLinks: allBrokenManagedLinks.length,
-      externalDanglingLinks: allExternalDanglingLinks.length,
-      dirtyManagedCopies: allDirtyManagedCopies.length,
+      brokenManagedLinks: targetBrokenManaged.length,
+      externalDanglingLinks: targetExternalDangling.length,
+      dirtyManagedCopies: targetDirtyCopies.length,
       slotCollisions: allCollidingDirs.length,
       sameOriginUnpacked,
       foreignOccupants,
-      shadowingDirs: allShadowingDirs.length,
-      externalManagedDirs: allExternalManagedDirs.length,
-      ignoredEntries: allIgnoredEntries.length,
+      shadowingDirs: targetShadowing.length,
+      externalManagedDirs: targetExternalManaged.length,
+      ignoredEntries: targetIgnored.length,
       unmanagedNewDirs: allUnmanagedNewDirs.length,
-      totalCollisionsAndModified: allCollidingDirs.length + allDirtyManagedCopies.length,
+      totalCollisionsAndModified: allCollidingDirs.length + targetDirtyCopies.length,
+    },
+    radarCounts: {
+      healthyManaged: radarHealthyManaged,
+      brokenManagedLinks: radarBrokenManaged.length,
+      externalDanglingLinks: radarExternalDangling.length,
+      dirtyManagedCopies: radarDirtyCopies.length,
+      slotCollisions: 0,
+      sameOriginUnpacked: 0,
+      foreignOccupants: 0,
+      shadowingDirs: radarShadowing.length,
+      externalManagedDirs: radarExternalManaged.length,
+      ignoredEntries: radarIgnored.length,
+      unmanagedNewDirs: 0,
+      totalCollisionsAndModified: radarDirtyCopies.length,
     },
   };
 }

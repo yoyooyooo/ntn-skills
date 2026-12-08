@@ -485,7 +485,10 @@ export async function inspectAdoptTargetSafety(
   if (!isSymlink) {
     for (const c of candidates) {
       const norm = c.replace(/\\/g, "/");
-      if (/(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(norm)) {
+      if (
+        /(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(norm) ||
+        /(?:^|\/)[^/]+\.app\/Contents(?:\/|$)/i.test(norm)
+      ) {
         return {
           safe: false,
           isSymlink,

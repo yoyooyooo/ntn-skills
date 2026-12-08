@@ -8,6 +8,7 @@ export const IGNORED_SKILL_DIR_NAMES = new Set([
   ".ntn-skill.json",
   ".ntn-managed-copy.json",
   ".ntn-manifest.json",
+  ".ntn-vendor-tamed.json",
   ".DS_Store",
   ".git",
   "node_modules",

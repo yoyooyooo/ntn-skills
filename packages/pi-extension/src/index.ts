@@ -543,7 +543,7 @@ function formatLocalPendingStatusLines(pending: {
       const remediation =
         foreignOcc[0]?.remediation ?? "relocate foreign occupant or configure exclude";
       lines.push(
-        `localPending.foreignSlotOccupants (${foreignOcc.length}): ${names} -> ${remediation}`,
+        `localPending.collidingExportDirs (foreign_occupant, ${foreignOcc.length}): ${names} -> ${remediation}`,
       );
     }
   }
@@ -1336,7 +1336,7 @@ export function registerNtnSkillsExtension(
         const dupWarns = [
           ...new Set([
             ...collectDuplicateSlugWarnings(afterSnap.catalogEntries),
-            ...rep.warnings.filter((w) => /duplicate|collision|name_shadowing/i.test(w)),
+            ...rep.warnings.filter((w) => /duplicate|collision/i.test(w)),
           ]),
         ];
         const extraLines = [...dupWarns, ...pendingLines];
@@ -1368,9 +1368,7 @@ export function registerNtnSkillsExtension(
       const dupWarns = [
         ...new Set([
           ...collectDuplicateSlugWarnings(st.catalogEntries),
-          ...(statusRep?.catalogWarnings.filter((w) =>
-            /duplicate|collision|name_shadowing/i.test(w),
-          ) ?? []),
+          ...(statusRep?.catalogWarnings.filter((w) => /duplicate|collision/i.test(w)) ?? []),
         ]),
       ];
       const extraLines = [...dupWarns, ...pendingLines];

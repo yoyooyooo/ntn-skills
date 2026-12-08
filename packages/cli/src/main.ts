@@ -998,23 +998,23 @@ const statusCmd = Command.make(
       const ea = rep.exportAudit;
       const healthyExports = ea.targets.reduce((sum, t) => sum + t.healthyManagedCount, 0);
       const exportIssues: string[] = [];
-      if (ea.brokenManagedLinks.length > 0) {
-        exportIssues.push(`brokenManaged=${ea.brokenManagedLinks.length}`);
+      if (ea.counts.brokenManagedLinks > 0) {
+        exportIssues.push(`brokenManaged=${ea.counts.brokenManagedLinks}`);
       }
-      if (ea.externalDanglingLinks.length > 0) {
-        exportIssues.push(`danglingExternal=${ea.externalDanglingLinks.length}`);
+      if (ea.counts.externalDanglingLinks > 0) {
+        exportIssues.push(`danglingExternal=${ea.counts.externalDanglingLinks}`);
       }
-      if (ea.collidingDirs.length > 0) {
-        exportIssues.push(`colliding=${ea.collidingDirs.length}`);
+      if (ea.counts.slotCollisions > 0) {
+        exportIssues.push(`colliding=${ea.counts.slotCollisions}`);
       }
-      if (ea.shadowingDirs.length > 0) {
-        exportIssues.push(`shadowing=${ea.shadowingDirs.length}`);
+      if (ea.counts.shadowingDirs > 0) {
+        exportIssues.push(`shadowing=${ea.counts.shadowingDirs}`);
       }
-      if (ea.dirtyManagedCopies.length > 0) {
-        exportIssues.push(`dirtyCopy=${ea.dirtyManagedCopies.length}`);
+      if (ea.counts.dirtyManagedCopies > 0) {
+        exportIssues.push(`dirtyCopy=${ea.counts.dirtyManagedCopies}`);
       }
-      if (ea.unmanagedNewDirs.length > 0) {
-        exportIssues.push(`unmanagedNew=${ea.unmanagedNewDirs.length}`);
+      if (ea.counts.unmanagedNewDirs > 0) {
+        exportIssues.push(`unmanagedNew=${ea.counts.unmanagedNewDirs}`);
       }
       const targetExtCount = ea.targets.reduce((sum, t) => sum + t.externalManagedDirs.length, 0);
       const targetIgnCount = ea.targets.reduce((sum, t) => sum + t.ignoredEntries.length, 0);

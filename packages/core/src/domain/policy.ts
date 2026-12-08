@@ -9,9 +9,12 @@ import type {
   SourceRecord,
 } from "./models.ts";
 
+export const VENDOR_TAMED_SENTINEL_FILE = ".ntn-vendor-tamed.json";
+
 export const IGNORED_MANAGED_COPY_BASENAMES: ReadonlySet<string> = new Set([
   ".ntn-manifest.json",
   ".ntn-managed-copy.json",
+  VENDOR_TAMED_SENTINEL_FILE,
   ".DS_Store",
   "Thumbs.db",
   "desktop.ini",

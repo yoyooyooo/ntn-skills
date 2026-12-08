@@ -134,6 +134,7 @@ export {
   type ResolvedBypassHostAuditDir,
   auditExportRootsOffline,
   detectExternalManagedFingerprint,
+  discoverInstalledBundledSlugs,
   resolveBypassHostAuditDirs,
 } from "./sync/workbench-audit.ts";
 export {

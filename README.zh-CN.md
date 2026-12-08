@@ -368,7 +368,7 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 
 安装时追加 `--with-pi`（或将 `packages/pi-extension` 软链至 `~/.pi/agent/extensions/ntn-skills`），即可在 Pi 中获得：
 - **`$skill`、`$source/skill` 与 `$native/skill` 内联自动物化**：多源同名自动消歧提示，支持离线回退读取未激活 Profile 在 `catalog.json` / `store/` 中的只读快照，对同名冲突或已知源下缺失子技能输出可操作诊断，同时在非 TUI（RPC/无头）模式下安静忽略普通 `$var` 变量不触发阻塞同步。
-- **`skill_find`、`skill_load` 与 `/skills` 巡检**：零网络跨 Profile 检索并记录 `Hot Loads` 热度；运行 `/skills` 即时展示 `localPending`（`unmanagedNewSkills`、`collidingExportDirs`、`danglingLinks`）与同名冲突告警。
+- **`skill_find`、`skill_load` 与 `/skills` 巡检**：零网络跨 Profile 检索并记录 `Hot Loads` 热度；运行 `/skills` 即时展示 `localPending`（`unmanagedNewSkills`、`collidingExportDirs`、`dirtyManagedCopies`、`shadowingExportDirs`、`danglingLinks`）与同名冲突告警。
 
 ---
 
@@ -450,8 +450,27 @@ bash verification/run-tlc.sh           # 运行 6 套 TLA+ 形式化模型与 21
   3. **名字影子遮蔽（`shadowingDirs` / `[name_shadowing]`）**：目录名未占槽（如 `acme-swarm`），但 `SKILL.md` 生效 `name` 命中活跃受管技能（含 `always`、`discoverable`、`manual`）。严禁提示覆写收编，在 `sync`、`status`、`doctor` 与 Pi `/skills` 输出专项告警。
   4. **合法外部共存邻居（`externalManagedDirs` / `ignoredEntries`）**：`.` 隐藏目录、命中 `ignore` / `export_ignore` 通配符（如 `"acme-*"`）或带外部指纹（`<!-- <tool>-managed-skill -->`、`.*-skills.marker`、`.sync-manifest.json`、`/Applications/*.app/...` 软链）且无遮蔽的目录，静默共存零告警。
   5. **未纳管新草稿（`unmanagedNewDirs`）**：纯用户草稿，引导 `ntn-skills new --pending`（自动跳过外部指纹与忽略项）。
-- **全宿主旁路只读雷达（`extra_audit_dirs` / `auto_audit_host_dirs`）**：默认只读巡检本机存在但未纳入 `exports` 的标准宿主目录（`~/.codex/skills`、`~/.pi/agent/skills`、`~/.omp/agent/skills`、`~/.agents/skills`、`~/.claude/skills`），捕获跨目录名字影子劫持。
+- **全宿主旁路只读雷达（`extra_audit_dirs` / `auto_audit_host_dirs`）**：默认（`auto_audit_host_dirs: true`）只读巡检本机存在但未纳入 `exports` 的标准宿主目录（`~/.codex/skills`、`~/.pi/agent/skills`、`~/.omp/agent/skills`、`~/.agents/skills`、`~/.claude/skills`），捕获跨目录名字影子劫持（独立展示在 `Host Radar:`，不与 `Exports:` 重复计数）。
 - **无仓本地 App 技能治理原语**：
-  - `local_upstreams[].readonly: true`：只读单向同步本地 `.app` 包内技能至 Notion（保留 Notion 权威命名、描述锁、可见性与 `Local Patch`），并在 `rm --rm-from-repo`、`migrate --to-repo` 等反向写仓路径上硬拦截。
-  - `file://` 本地源在异机路径不存在时归入 `skipped_unreachable_local_source`（退出码 `0`，`doctor` 不判 `fail`）。
-  - `foreign_tame`：支持 `mode: "trash" | "vendor"`（默认 `require_external_fingerprint: true` 双重保险 + `assertSafeAdoptTarget` 护栏），先增量拷入非扫描区 `vendor_dir` 再将原注入目录移入回收站。
+  - `local_upstreams[].readonly: true`：只读单向同步本地 `.app` 包内技能至 Notion（保留 Notion 权威命名、描述锁、可见性与 `Local Patch`），并在 `rm --rm-from-repo`、`migrate --to-repo` / `--from-repo`、`attach --rm-from-repo` 与 `detach --rm-from-repo` 全反向写仓路径（含同远端跨本地克隆识别）上硬拦截。
+  - `file://` 本地源在异机路径不存在时在 `sync`、`export --to/--spec`、`sync --upstream` 与 `status` 中自动软跳过（`skipped_unreachable_local_source`，退出码 `0`，`doctor` 不判 `fail`）。
+  - `foreign_tame`：支持 `mode: "trash" | "vendor"`（默认 `require_external_fingerprint: true`；`vendor_dir` 统一作为父级容器目录落盘至 `<vendor_dir>/<slug>` 并写入 `.ntn-vendor-tamed.json` 哨兵，前置执行 `scanLocalSkillDirectory` 敏感扫描，拒绝覆盖无哨兵的非空既有目录，且淘汰旧文件 100% 移入系统废纸篓）：
+
+```json
+{
+  "export_ignore": ["acme-internal-*"],
+  "auto_audit_host_dirs": true,
+  "extra_audit_dirs": ["~/.custom-host/skills"],
+  "local_upstreams": [
+    { "dir": "/Applications/Acme.app/Contents/Resources/skills/acme-helper", "to": "acme-helper", "readonly": true }
+  ],
+  "foreign_tame": [
+    {
+      "match": "acme-*",
+      "mode": "vendor",
+      "require_external_fingerprint": true,
+      "vendor_dir": "~/.local/share/ntn-skills/vendor"
+    }
+  ]
+}
+```

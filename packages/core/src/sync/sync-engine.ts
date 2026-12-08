@@ -36,6 +36,7 @@ import {
 import {
   IGNORED_MANAGED_COPY_BASENAMES,
   type LocalPatchIssue,
+  VENDOR_TAMED_SENTINEL_FILE,
   applyAuthoritativeFrontmatter,
   applyAuthoritativeFrontmatterWithDiagnostics,
   computeEffectiveRev,
@@ -64,8 +65,10 @@ import {
 import {
   type AdoptTargetSafetyContext,
   assertSafeAdoptTarget,
+  inspectAdoptTargetSafety,
   inspectLocalFileSourceUrl,
 } from "../edit/edit-engine.ts";
+import { scanLocalSkillDirectory } from "../edit/skill-dir-scan.ts";
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
@@ -76,9 +79,11 @@ import {
   assertTestModeSafeTargetPathEffect,
   atomicReplaceDirectorySymlink,
   atomicWriteJson,
+  currentHomeDir,
   moveToSystemTrash,
   removeInternalCachePath,
   resolveHomePath,
+  resolveRealHostHomeDir,
   sealDirectoryTreeReadOnly,
   unsealDirectoryTreeWritable,
 } from "../store/store.ts";
@@ -442,6 +447,20 @@ function formatDirtyManagedCopyRescueHint(
 }
 
 function makeEmptyExportRootsAuditSummary(): ExportRootsAuditSummary {
+  const zeroCounts: ExportRootsAuditCounts = {
+    healthyManaged: 0,
+    brokenManagedLinks: 0,
+    externalDanglingLinks: 0,
+    dirtyManagedCopies: 0,
+    slotCollisions: 0,
+    sameOriginUnpacked: 0,
+    foreignOccupants: 0,
+    shadowingDirs: 0,
+    externalManagedDirs: 0,
+    ignoredEntries: 0,
+    unmanagedNewDirs: 0,
+    totalCollisionsAndModified: 0,
+  };
   return {
     targets: [],
     extraTargets: [],
@@ -454,20 +473,8 @@ function makeEmptyExportRootsAuditSummary(): ExportRootsAuditSummary {
     ignoredEntries: [],
     unmanagedNewDirs: [],
     dirtyManagedCopies: [],
-    counts: {
-      healthyManaged: 0,
-      brokenManagedLinks: 0,
-      externalDanglingLinks: 0,
-      dirtyManagedCopies: 0,
-      slotCollisions: 0,
-      sameOriginUnpacked: 0,
-      foreignOccupants: 0,
-      shadowingDirs: 0,
-      externalManagedDirs: 0,
-      ignoredEntries: 0,
-      unmanagedNewDirs: 0,
-      totalCollisionsAndModified: 0,
-    },
+    counts: { ...zeroCounts },
+    radarCounts: { ...zeroCounts },
   };
 }
 
@@ -827,7 +834,7 @@ async function inspectLocalPendingState(args: {
     remediation: c.remediation,
   }));
   const danglingLinks = [
-    ...exportAudit.brokenManagedLinks,
+    ...exportAudit.brokenManagedLinks.filter((l) => !l.isExtraAuditRoot),
     ...exportAudit.externalDanglingLinks,
   ].map((l) => ({
     name: l.name,
@@ -843,16 +850,20 @@ async function inspectLocalPendingState(args: {
       sourceIdsWithSkills.add(sk.originSourceId);
     }
   }
-  const uninitializedSources = Object.values(args.sources)
-    .filter(
-      (src) =>
-        src.enabled &&
-        Boolean(src.repoUrl.trim()) &&
-        !src.pinnedCommit &&
-        !sourceIdsWithSkills.has(src.id),
-    )
-    .map((src) => src.name)
-    .sort();
+  const candidateUninitSources = Object.values(args.sources).filter(
+    (src) =>
+      src.enabled &&
+      Boolean(src.repoUrl.trim()) &&
+      !src.pinnedCommit &&
+      !sourceIdsWithSkills.has(src.id),
+  );
+  const uninitializedSources: string[] = [];
+  for (const src of candidateUninitSources) {
+    const fileProbe = await inspectLocalFileSourceUrl(src.repoUrl);
+    if (fileProbe.isFileUrl && !fileProbe.exists) continue;
+    uninitializedSources.push(src.name);
+  }
+  uninitializedSources.sort();
 
   return {
     openWorkdirs,
@@ -2997,38 +3008,191 @@ const VENDOR_SKIP_ENTRY_NAMES: ReadonlySet<string> = new Set([
   "Thumbs.db",
   "desktop.ini",
   ".git",
+  VENDOR_TAMED_SENTINEL_FILE,
 ]);
 
-async function incrementalSyncDirectoryToVendor(
-  srcDir: string,
-  vendorDir: string,
-): Promise<{ readonly copiedFiles: number; readonly deletedFiles: number }> {
-  const srcFiles = new Map<string, { readonly bytes: Buffer; readonly executable: boolean }>();
-  const walkSrc = async (curAbs: string, relPrefix: string): Promise<void> => {
-    const entries = await fsp.readdir(curAbs, { withFileTypes: true });
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const ent of entries) {
-      if (VENDOR_SKIP_ENTRY_NAMES.has(ent.name)) continue;
-      const full = nodePath.join(curAbs, ent.name);
-      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
-      const lst = await fsp.lstat(full).catch(() => null);
-      if (!lst || lst.isSymbolicLink()) continue;
-      if (lst.isDirectory()) {
-        await walkSrc(full, rel);
-      } else if (lst.isFile()) {
-        const bytes = await fsp.readFile(full);
-        const executable = (lst.mode & 0o111) !== 0 || rel.toLowerCase().endsWith(".sh");
-        srcFiles.set(rel, { bytes, executable });
+const SENSITIVE_HOME_REL_PREFIXES: ReadonlyArray<string> = [
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".docker",
+  ".gcloud",
+  ".azure",
+  ".1password",
+  ".password-store",
+  ".pki",
+  ".config/gh",
+  ".config/gcloud",
+  ".config/1password",
+  ".config/op",
+  "library/keychains",
+  "library/cookies",
+  "library/mail",
+  "library/messages",
+];
+
+async function resolveCanonicalWithMissingTail(rawPath: string): Promise<ReadonlyArray<string>> {
+  const lex = nodePath.resolve(rawPath);
+  const tailSegments: string[] = [];
+  let cur = lex;
+  while (true) {
+    const real = await fsp.realpath(cur).catch(() => null);
+    if (real) {
+      const joined =
+        tailSegments.length > 0 ? nodePath.join(real, ...tailSegments.reverse()) : real;
+      return joined === lex ? [lex] : [lex, joined];
+    }
+    const parent = nodePath.dirname(cur);
+    if (parent === cur) {
+      return [lex];
+    }
+    tailSegments.push(nodePath.basename(cur));
+    cur = parent;
+  }
+}
+
+function pathsOverlapEitherWay(a: string, b: string): boolean {
+  if (a === b) return true;
+  const aPref = a === nodePath.sep ? nodePath.sep : `${a}${nodePath.sep}`;
+  const bPref = b === nodePath.sep ? nodePath.sep : `${b}${nodePath.sep}`;
+  return a.startsWith(bPref) || b.startsWith(aPref);
+}
+
+function isAppBundlePathString(p: string): boolean {
+  const norm = p.replace(/\\/g, "/");
+  return (
+    /(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(norm) ||
+    /(?:^|\/)[^/]+\.app\/Contents(?:\/|$)/i.test(norm)
+  );
+}
+
+async function hasGitRepositoryAtOrAbove(dirPath: string): Promise<string | null> {
+  let cur = nodePath.resolve(dirPath);
+  while (true) {
+    const gitLst = await fsp.lstat(nodePath.join(cur, ".git")).catch(() => null);
+    if (gitLst !== null) return cur;
+    const parent = nodePath.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+async function inspectVendorSymlinkSourceSafety(args: {
+  readonly realSourceDir: string;
+  readonly storePaths: StoreService["paths"];
+  readonly scanRoots: ReadonlyArray<string>;
+}): Promise<{ readonly safe: boolean; readonly reason?: string }> {
+  const srcVariants = await resolveCanonicalWithMissingTail(args.realSourceDir);
+  const homeRoots = new Set<string>();
+  for (const h of [currentHomeDir(), resolveRealHostHomeDir(), os.homedir()]) {
+    if (!h) continue;
+    for (const v of await resolveCanonicalWithMissingTail(h)) homeRoots.add(v);
+  }
+  const exactForbiddenRoots = new Set<string>([nodePath.parse(args.realSourceDir).root]);
+  for (const v of await resolveCanonicalWithMissingTail(process.cwd())) exactForbiddenRoots.add(v);
+  for (const h of homeRoots) exactForbiddenRoots.add(h);
+
+  const systemProtectedPrefixes: string[] = [];
+  for (const sysRoot of ["/etc", "/private/etc", "/var/root", "/root"]) {
+    for (const v of await resolveCanonicalWithMissingTail(sysRoot)) {
+      systemProtectedPrefixes.push(v);
+    }
+  }
+
+  const internalProtected: string[] = [];
+  for (const ip of [
+    args.storePaths.homeDir,
+    args.storePaths.storeRoot,
+    args.storePaths.workRoot,
+    args.storePaths.reposRoot,
+    args.storePaths.assetsRoot,
+    args.storePaths.locksRoot,
+    nodePath.dirname(args.storePaths.configPath),
+  ]) {
+    for (const v of await resolveCanonicalWithMissingTail(ip)) internalProtected.push(v);
+  }
+
+  const scanRootVariants: string[] = [];
+  for (const sr of args.scanRoots) {
+    for (const v of await resolveCanonicalWithMissingTail(sr)) scanRootVariants.push(v);
+  }
+
+  for (const sv of srcVariants) {
+    if (exactForbiddenRoots.has(sv)) {
+      return { safe: false, reason: `symlink target resolves to protected root '${sv}'` };
+    }
+    for (const sysPref of systemProtectedPrefixes) {
+      if (sv === sysPref || sv.startsWith(`${sysPref}${nodePath.sep}`)) {
+        return { safe: false, reason: `symlink target resolves inside system area '${sysPref}'` };
       }
     }
-  };
-  await walkSrc(srcDir, "");
+    for (const ip of internalProtected) {
+      if (pathsOverlapEitherWay(sv, ip)) {
+        return {
+          safe: false,
+          reason: `symlink target overlaps ntn-skills internal directory '${ip}'`,
+        };
+      }
+    }
+    for (const sr of scanRootVariants) {
+      const svPref = sv === nodePath.sep ? nodePath.sep : `${sv}${nodePath.sep}`;
+      if (sv === sr || sr.startsWith(svPref)) {
+        return { safe: false, reason: `symlink target overlaps export/scan root '${sr}'` };
+      }
+    }
+    for (const h of homeRoots) {
+      const rel = nodePath.relative(h, sv);
+      if (rel && !rel.startsWith("..") && !nodePath.isAbsolute(rel)) {
+        const relPosixLower = rel.split(nodePath.sep).join("/").toLowerCase();
+        for (const sens of SENSITIVE_HOME_REL_PREFIXES) {
+          if (relPosixLower === sens || relPosixLower.startsWith(`${sens}/`)) {
+            return {
+              safe: false,
+              reason: `symlink target resolves inside sensitive home directory '~/${sens}'`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  if (!srcVariants.some(isAppBundlePathString)) {
+    const gitRoot = await hasGitRepositoryAtOrAbove(args.realSourceDir);
+    if (gitRoot) {
+      return {
+        safe: false,
+        reason: `symlink target resolves inside Git repository '${gitRoot}'`,
+      };
+    }
+  }
+
+  return { safe: true };
+}
+
+async function incrementalSyncDirectoryToVendor(
+  scannedFiles: ReadonlyMap<string, MaterializedFile>,
+  srcDir: string,
+  vendorDir: string,
+  slug: string,
+): Promise<{ readonly copiedFiles: number; readonly deletedFiles: number }> {
+  const srcFiles = new Map<string, { readonly bytes: Buffer; readonly mode: number }>();
+  for (const [rel, mf] of scannedFiles) {
+    const srcFull = nodePath.join(srcDir, ...rel.split("/"));
+    const srcSt = await fsp.stat(srcFull).catch(() => null);
+    const rawPerms = srcSt ? srcSt.mode & 0o777 : 0;
+    const isOwnerOnlyRestricted = srcSt !== null && (rawPerms & 0o077) === 0;
+    const targetMode = isOwnerOnlyRestricted
+      ? rawPerms || (mf.executable ? 0o700 : 0o600)
+      : mf.executable
+        ? 0o755
+        : 0o644;
+    srcFiles.set(rel, { bytes: Buffer.from(mf.bytes), mode: targetMode });
+  }
 
   await fsp.mkdir(vendorDir, { recursive: true, mode: 0o755 });
-  const existingDestFiles = new Map<
-    string,
-    { readonly sha256: string; readonly executable: boolean }
-  >();
+  const existingDestFiles = new Map<string, { readonly sha256: string; readonly mode: number }>();
+  let trashedSymlinks = 0;
   const walkDst = async (curAbs: string, relPrefix: string): Promise<void> => {
     const entries = await fsp.readdir(curAbs, { withFileTypes: true }).catch(() => []);
     for (const ent of entries) {
@@ -3038,14 +3202,15 @@ async function incrementalSyncDirectoryToVendor(
       const lst = await fsp.lstat(full).catch(() => null);
       if (!lst) continue;
       if (lst.isSymbolicLink()) {
-        await fsp.unlink(full).catch(() => undefined);
+        await moveToSystemTrash(full);
+        trashedSymlinks++;
       } else if (lst.isDirectory()) {
         await walkDst(full, rel);
       } else if (lst.isFile()) {
         const bytes = await fsp.readFile(full);
         existingDestFiles.set(rel, {
           sha256: sha256Hex(bytes),
-          executable: (lst.mode & 0o111) !== 0,
+          mode: lst.mode & 0o777,
         });
       }
     }
@@ -3057,27 +3222,34 @@ async function incrementalSyncDirectoryToVendor(
     const dstFull = nodePath.join(vendorDir, ...rel.split("/"));
     const prev = existingDestFiles.get(rel);
     const nextSha = sha256Hex(srcFile.bytes);
-    if (prev && prev.sha256 === nextSha && prev.executable === srcFile.executable) {
+    if (prev && prev.sha256 === nextSha && prev.mode === srcFile.mode) {
       continue;
     }
     await fsp.mkdir(nodePath.dirname(dstFull), { recursive: true, mode: 0o755 });
     const prevLst = await fsp.lstat(dstFull).catch(() => null);
     if (prevLst) {
-      await fsp.chmod(dstFull, 0o644).catch(() => undefined);
+      await fsp.chmod(dstFull, 0o600).catch(() => undefined);
     }
     await fsp.writeFile(dstFull, srcFile.bytes);
-    await fsp.chmod(dstFull, srcFile.executable ? 0o755 : 0o644);
+    await fsp.chmod(dstFull, srcFile.mode);
     copiedFiles++;
   }
 
-  let deletedFiles = 0;
+  let deletedFiles = trashedSymlinks;
   for (const [rel] of existingDestFiles) {
     if (srcFiles.has(rel)) continue;
     const dstFull = nodePath.join(vendorDir, ...rel.split("/"));
-    await fsp.chmod(dstFull, 0o644).catch(() => undefined);
-    await fsp.unlink(dstFull).catch(() => undefined);
+    await fsp.chmod(dstFull, 0o600).catch(() => undefined);
+    await moveToSystemTrash(dstFull);
     deletedFiles++;
   }
+
+  await atomicWriteJson(nodePath.join(vendorDir, VENDOR_TAMED_SENTINEL_FILE), {
+    version: 1,
+    managedBy: "ntn-skills",
+    slug,
+    updatedAt: new Date().toISOString(),
+  });
 
   return { copiedFiles, deletedFiles };
 }
@@ -3206,41 +3378,179 @@ export async function applyForeignTameRules(args: {
         );
         continue;
       }
-      const slug = normalizeSkillSlug(entryName) || entryName;
-      const vendorDir = matchedRule.vendor_dir?.trim()
-        ? matchedRule.match.includes("*")
-          ? nodePath.join(resolveHomePath(matchedRule.vendor_dir.trim()), slug)
-          : resolveHomePath(matchedRule.vendor_dir.trim())
-        : nodePath.join(args.storePaths.homeDir, "vendor", slug);
-      assertTestModeSafeTargetPath(vendorDir, "foreign-tame-vendor");
-
-      const vendorRealParent = await fsp
-        .realpath(nodePath.dirname(vendorDir))
-        .catch(() => nodePath.dirname(vendorDir));
-      const realSourceDir = await fsp.realpath(entryPath).catch(() => entryPath);
-      const vendorNorm = vendorDir.replace(/\\/g, "/");
-      const overlapsScanRoot =
-        seenScanCanon.has(vendorDir) ||
-        seenScanCanon.has(nodePath.dirname(vendorDir)) ||
-        seenScanCanon.has(vendorRealParent);
-      const overlapsProtected =
-        vendorDir === entryPath ||
-        vendorDir === realSourceDir ||
-        vendorDir.startsWith(`${storeRootResolved}${nodePath.sep}`) ||
-        vendorDir.startsWith(`${nodePath.resolve(args.storePaths.workRoot)}${nodePath.sep}`) ||
-        /(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(vendorNorm) ||
-        /(?:^|\/)[^/]+\.app\/Contents(?:\/|$)/i.test(vendorNorm);
-      if (overlapsScanRoot || overlapsProtected) {
+      const realSourceDir = await fsp.realpath(entryPath).catch(() => null);
+      if (!realSourceDir) {
         warnings.push(
-          `[foreign_tame] Refusing unsafe vendor_dir '${vendorDir}' for '${entryPath}' (must lie outside scan roots, store/, work/, and .app bundles).`,
+          `[foreign_tame] Skipped vendoring '${entryPath}': unable to resolve canonical source path.`,
         );
         continue;
       }
 
+      if (lst.isSymbolicLink()) {
+        const symCheck = await inspectVendorSymlinkSourceSafety({
+          realSourceDir,
+          storePaths: args.storePaths,
+          scanRoots,
+        });
+        if (!symCheck.safe) {
+          warnings.push(
+            `[foreign_tame] Refusing to vendor unsafe symlink '${entryPath}' -> '${realSourceDir}': ${symCheck.reason}.`,
+          );
+          continue;
+        }
+      }
+
+      const slug = normalizeSkillSlug(entryName) || entryName;
+      if (
+        !slug ||
+        slug === "." ||
+        slug === ".." ||
+        slug.startsWith(".") ||
+        nodePath.basename(slug) !== slug
+      ) {
+        warnings.push(
+          `[foreign_tame] Skipped vendoring '${entryPath}': invalid normalized skill slug '${slug}'.`,
+        );
+        continue;
+      }
+
+      const defaultVendorBase = nodePath.resolve(nodePath.join(args.storePaths.homeDir, "vendor"));
+      const resolvedVendorBase = matchedRule.vendor_dir?.trim()
+        ? nodePath.resolve(resolveHomePath(matchedRule.vendor_dir.trim()))
+        : defaultVendorBase;
+      const vendorDir = nodePath.join(resolvedVendorBase, slug);
+
+      const baseLst = await fsp.lstat(resolvedVendorBase).catch(() => null);
+      const targetLst = await fsp.lstat(vendorDir).catch(() => null);
+      if (
+        baseLst?.isSymbolicLink() ||
+        targetLst?.isSymbolicLink() ||
+        (baseLst !== null && !baseLst.isDirectory()) ||
+        (targetLst !== null && !targetLst.isDirectory())
+      ) {
+        warnings.push(
+          `[foreign_tame] Refusing unsafe vendor_dir '${vendorDir}' for '${entryPath}': target or parent container is a symlink or non-directory.`,
+        );
+        continue;
+      }
+
+      const defaultBaseVariants = new Set(await resolveCanonicalWithMissingTail(defaultVendorBase));
+      const baseVariants = await resolveCanonicalWithMissingTail(resolvedVendorBase);
+      const targetVariants = await resolveCanonicalWithMissingTail(vendorDir);
+      const isDefaultVendorContainer = baseVariants.every((bv) => defaultBaseVariants.has(bv));
+
+      let unsafeVendorReason: string | null = null;
+      if (!isDefaultVendorContainer) {
+        const baseAdoptCheck = await inspectAdoptTargetSafety(resolvedVendorBase, adoptCtx);
+        if (!baseAdoptCheck.safe) {
+          unsafeVendorReason = baseAdoptCheck.reason ?? "unsafe parent vendor_dir";
+        } else {
+          const targetAdoptCheck = await inspectAdoptTargetSafety(vendorDir, adoptCtx);
+          if (!targetAdoptCheck.safe) {
+            unsafeVendorReason = targetAdoptCheck.reason ?? "unsafe target vendor_dir";
+          }
+        }
+        if (!unsafeVendorReason) {
+          for (const hv of await resolveCanonicalWithMissingTail(args.storePaths.homeDir)) {
+            if (
+              baseVariants.some((bv) => pathsOverlapEitherWay(bv, hv)) ||
+              targetVariants.some((tv) => pathsOverlapEitherWay(tv, hv))
+            ) {
+              unsafeVendorReason = `overlaps ntn-skills home directory '${hv}'`;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!unsafeVendorReason) {
+        const bidirectionalForbidden: string[] = [
+          ...scanRoots,
+          ...args.readonlyDirs,
+          args.storePaths.storeRoot,
+          args.storePaths.workRoot,
+          args.storePaths.reposRoot,
+          args.storePaths.assetsRoot,
+          args.storePaths.locksRoot,
+          nodePath.dirname(args.storePaths.configPath),
+          entryPath,
+          realSourceDir,
+        ];
+        for (const fb of bidirectionalForbidden) {
+          for (const fv of await resolveCanonicalWithMissingTail(fb)) {
+            if (
+              baseVariants.some((bv) => pathsOverlapEitherWay(bv, fv)) ||
+              targetVariants.some((tv) => pathsOverlapEitherWay(tv, fv))
+            ) {
+              unsafeVendorReason = `overlaps protected path '${fv}'`;
+              break;
+            }
+          }
+          if (unsafeVendorReason) break;
+        }
+      }
+
+      if (!unsafeVendorReason) {
+        if ([...baseVariants, ...targetVariants].some(isAppBundlePathString)) {
+          unsafeVendorReason = "lies inside an application (.app) bundle";
+        } else {
+          for (const gitCheckDir of [...baseVariants, ...targetVariants]) {
+            const dotGit = await fsp.lstat(nodePath.join(gitCheckDir, ".git")).catch(() => null);
+            if (dotGit !== null) {
+              unsafeVendorReason = `points to Git repository root '${gitCheckDir}'`;
+              break;
+            }
+          }
+        }
+      }
+
+      if (unsafeVendorReason) {
+        warnings.push(
+          `[foreign_tame] Refusing unsafe vendor_dir '${vendorDir}' for '${entryPath}': ${unsafeVendorReason}.`,
+        );
+        continue;
+      }
+
+      if (targetLst?.isDirectory()) {
+        const existingEntries = await fsp.readdir(vendorDir).catch(() => [] as string[]);
+        const sentinelLst = await fsp
+          .lstat(nodePath.join(vendorDir, VENDOR_TAMED_SENTINEL_FILE))
+          .catch(() => null);
+        const hasValidSentinel = Boolean(sentinelLst?.isFile() && !sentinelLst.isSymbolicLink());
+        if (existingEntries.length > 0 && !hasValidSentinel) {
+          warnings.push(
+            `[foreign_tame] Refusing to overwrite or clean non-empty pre-existing directory '${vendorDir}' without '${VENDOR_TAMED_SENTINEL_FILE}' sentinel.`,
+          );
+          continue;
+        }
+      }
+
+      const scanned = await scanLocalSkillDirectory(realSourceDir).catch(() => null);
+      if (!scanned || !scanned.files.has("SKILL.md")) {
+        warnings.push(`[foreign_tame] Skipped vendoring '${entryPath}': missing valid SKILL.md.`);
+        continue;
+      }
+      if (scanned.blockedFiles.length > 0) {
+        warnings.push(
+          `[foreign_tame] Skipped vendoring '${entryPath}': blocked sensitive or unsafe file(s) detected (${scanned.blockedFiles
+            .map((b) => `${b.path}: ${b.reason}`)
+            .join(", ")}).`,
+        );
+        continue;
+      }
+
+      assertTestModeSafeTargetPath(resolvedVendorBase, "foreign-tame-vendor-base");
+      assertTestModeSafeTargetPath(vendorDir, "foreign-tame-vendor");
+
       let copiedFiles = 0;
       let deletedFiles = 0;
       if (!args.dryRun) {
-        const syncStats = await incrementalSyncDirectoryToVendor(realSourceDir, vendorDir);
+        const syncStats = await incrementalSyncDirectoryToVendor(
+          scanned.files,
+          realSourceDir,
+          vendorDir,
+          slug,
+        );
         copiedFiles = syncStats.copiedFiles;
         deletedFiles = syncStats.deletedFiles;
         if (!safety.isSymlink) {
@@ -3793,10 +4103,24 @@ export function syncCommand(
 
       const resolvedCommits = new Map<string, string>();
       const failedSourceHeadErrors = new Map<string, string>();
+      const unreachableFileSourceIds = new Set<string>();
+      for (const src of sourcesById.values()) {
+        const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
+        if (probe.isFileUrl && !probe.exists) {
+          unreachableFileSourceIds.add(src.id);
+        }
+      }
       for (const sk of effectiveSkills) {
         if (!sk.originSourceId) continue;
         const src = sourcesById.get(sk.originSourceId);
         if (!src) continue;
+        if (unreachableFileSourceIds.has(src.id)) {
+          resolvedCommits.set(
+            src.id,
+            src.pinnedCommit || cachedSourceCommits.get(src.id) || `ref:${src.ref}`,
+          );
+          continue;
+        }
         if (src.pinnedCommit) {
           resolvedCommits.set(src.id, src.pinnedCommit);
         } else if (cachedSourceCommits.has(src.id)) {
@@ -3893,6 +4217,34 @@ export function syncCommand(
           Effect.gen(function* () {
             const sk = effectiveById.get(sid)!;
             const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+
+            if (src && unreachableFileSourceIds.has(src.id)) {
+              const revCandidate = getEffectiveRevFor(sid);
+              const alreadyInStore = yield* store.hasVerifiedStorePackage(
+                libraryId,
+                sid,
+                revCandidate,
+              );
+              if (alreadyInStore) {
+                const expectedDir = store.getStoreSkillDir(libraryId, sid, revCandidate);
+                const real = yield* Effect.tryPromise(() =>
+                  fsp.realpath(expectedDir).catch(() => expectedDir),
+                ).pipe(Effect.catch(() => Effect.succeed(expectedDir)));
+                materializedPaths.set(sid, real);
+                return;
+              }
+              const fallbackPath = prevEntryById.get(sid)?.materializedPath;
+              if (fallbackPath) {
+                const exists = yield* Effect.tryPromise(() =>
+                  fsp
+                    .stat(fallbackPath)
+                    .then((s) => s.isDirectory())
+                    .catch(() => false),
+                ).pipe(Effect.catch(() => Effect.succeed(false)));
+                if (exists) materializedPaths.set(sid, fallbackPath);
+              }
+              return;
+            }
 
             if (src && failedSourceHeadErrors.has(src.id)) {
               const errText = failedSourceHeadErrors.get(src.id)!;
@@ -6053,6 +6405,13 @@ export function exportCommand(
     const targetResults: ExportCommandTargetResult[] = [];
     const allWarnings: string[] = [];
     const nowIso = new Date().toISOString();
+    const unreachableExportFileSourceIds = new Set<string>();
+    for (const src of sourcesById.values()) {
+      const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
+      if (probe.isFileUrl && !probe.exists) {
+        unreachableExportFileSourceIds.add(src.id);
+      }
+    }
 
     for (const planItem of planItems) {
       const target = planItem.target;
@@ -6084,6 +6443,22 @@ export function exportCommand(
 
       const selectedEntries: CatalogEntry[] = [];
       for (const sk of selection.selected) {
+        if (sk.originSourceId && unreachableExportFileSourceIds.has(sk.originSourceId)) {
+          if (!isDryRun) {
+            const cached = entryCacheById.get(sk.id);
+            if (cached?.materializedPath) {
+              const verified = yield* store.hasVerifiedStorePackage(
+                libraryId,
+                sk.id,
+                cached.effectiveRev,
+              );
+              if (verified) {
+                selectedEntries.push(cached);
+              }
+            }
+          }
+          continue;
+        }
         selectedEntries.push(yield* ensureMaterializedEntry(sk));
       }
 

@@ -50,7 +50,10 @@ import {
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
-import { detectExternalManagedFingerprint } from "../sync/workbench-audit.ts";
+import {
+  detectExternalManagedFingerprint,
+  discoverInstalledBundledSlugs,
+} from "../sync/workbench-audit.ts";
 import { UpstreamPort } from "../upstream/upstream.ts";
 import {
   type AdoptTargetSafetyContext,
@@ -158,6 +161,7 @@ export interface NewSkillBatchSkippedItem {
   readonly reason:
     | "external_symlink"
     | "external_managed"
+    | "bundled_collision"
     | "ignored"
     | "missing_skill_md"
     | "excluded"
@@ -341,6 +345,9 @@ export function createNewSkillsBatchCommand(
     }
 
     // 2. Discover unmanaged entries from configured export roots when --pending is set
+    const installedBundledSlugs = yield* Effect.promise(() =>
+      discoverInstalledBundledSlugs(store.paths.storeRoot),
+    );
     if (isPending) {
       const seenEntryPaths = new Set<string>();
       for (const expEntry of exportRootEntries) {
@@ -467,6 +474,19 @@ export function createNewSkillsBatchCommand(
           }
 
           const fmName = yield* Effect.promise(() => readFrontmatterNameBestEffort(full));
+          const entrySlug = normalizeSkillSlug(entryName);
+          const fmSlugForBundled = fmName ? normalizeSkillSlug(fmName) : "";
+          if (
+            (entrySlug && installedBundledSlugs.has(entrySlug)) ||
+            (fmSlugForBundled && installedBundledSlugs.has(fmSlugForBundled))
+          ) {
+            skipped.push({
+              dir: full,
+              name: fmName ?? entryName,
+              reason: "bundled_collision",
+            });
+            continue;
+          }
           if (matchesExclude(excludeSet, [entryName, fmName])) {
             skipped.push({
               dir: full,
@@ -1351,16 +1371,28 @@ export function pushOverwriteDirectoryCommand(
           candidateLabels.length > 0
             ? candidateLabels
             : [`<source>/${fmSlug || dirSlug || "skill"}`];
-        const hints = sampleTargets.map(
+        const distinctSlug =
+          dirSlug && dirSlug !== fmSlug ? dirSlug : `custom-${fmSlug || dirSlug || "skill"}`;
+        const safeDisambigHints = extFp.detected
+          ? [
+              `Disable external skill injection (${extFp.manager ?? extFp.kind}) or add "${nodePath.basename(absDir)}" to config.json 'export_ignore'`,
+              `ntn-skills new "${absDir}" --name "${distinctSlug}" --no-adopt`,
+            ]
+          : [
+              `ntn-skills new "${absDir}" --name "${distinctSlug}"`,
+              `Add "${nodePath.basename(absDir)}" to config.json 'export_ignore' if managed externally`,
+            ];
+        const overwriteConfirmHints = sampleTargets.map(
           (cand) => `ntn-skills push "${absDir}" --to "${cand}" --overwrite`,
         );
+        const hints = [...safeDisambigHints, ...overwriteConfirmHints];
         const reasonText = extFp.detected
           ? `directory '${absDir}' carries an external managed fingerprint (${extFp.manager ?? extFp.kind})`
           : `directory basename '${nodePath.basename(absDir)}' (slug '${dirSlug}') does not match SKILL.md frontmatter.name '${fmNameRaw}' (slug '${fmSlug}')`;
         return yield* Effect.fail(
           new ConflictError({
             kind: "ambiguous_overwrite_target",
-            message: `Refusing implicit 'push --overwrite' without --to: ${reasonText}. Pass explicit --to "<source>/<skill>" (e.g. '${hints[0]!}') to confirm the overwrite target.`,
+            message: `Refusing implicit 'push --overwrite' without --to: ${reasonText}. Prefer safe disambiguation (${safeDisambigHints[0]!}), or pass explicit --to "<source>/<skill>" (e.g. '${overwriteConfirmHints[0]!}') if you intentionally want to overwrite.`,
             details: candidateLabels,
             hints,
           }),
