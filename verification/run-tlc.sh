@@ -27,6 +27,7 @@ fi
 
 META_ROOT="$(mktemp -d /tmp/ntn-skills-tlc-XXXXXX)"
 mkdir -p "$META_ROOT/tmp"
+export TMPDIR="$META_ROOT/tmp"
 cleanup() {
   rm -rf "$META_ROOT" "$SCRIPT_DIR"/*_TTrace_* >/dev/null 2>&1 || true
 }

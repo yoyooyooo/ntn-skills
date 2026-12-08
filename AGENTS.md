@@ -12,7 +12,7 @@ Notion 3-table (`Sources` / `Skills` / `Files`) skill control-plane synchronizer
 
 ## Quality Gate
 
-Close stdin (`</dev/null`) on non-interactive CLI calls:
+Close stdin (`</dev/null`) on CLI calls (playbooks: `.agents/skills/verify-ntn-skills*`):
 
 ```bash
 bun run check
