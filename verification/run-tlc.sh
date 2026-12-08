@@ -26,6 +26,7 @@ if ! "$JAVA_BIN" -version >/dev/null 2>&1; then
 fi
 
 META_ROOT="$(mktemp -d /tmp/ntn-skills-tlc-XXXXXX)"
+mkdir -p "$META_ROOT/tmp"
 cleanup() {
   rm -rf "$META_ROOT" "$SCRIPT_DIR"/*_TTrace_* >/dev/null 2>&1 || true
 }
@@ -72,6 +73,7 @@ ACTIVE=0
 for idx in "${!CHECKS[@]}"; do
   IFS='|' read -r _kind spec cfg _inv <<< "${CHECKS[$idx]}"
   "$JAVA_BIN" -XX:+TieredCompilation -XX:TieredStopAtLevel=1 -XX:+UseSerialGC -Xms32m -Xmx256m \
+    -Djava.io.tmpdir="$META_ROOT/tmp" \
     -cp "$JAR" tlc2.TLC -workers 1 -deadlock \
     -metadir "$META_ROOT/m-$idx" -config "$cfg" "${spec}.tla" \
     </dev/null > "$META_ROOT/run-$idx.log" 2>&1 &

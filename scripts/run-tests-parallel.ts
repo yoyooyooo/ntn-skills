@@ -21,11 +21,13 @@ const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArr
   {
     name: "provenance-and-clock",
     files: [
+      "packages/core/test/architecture-invariants.test.ts",
       "packages/core/test/core-provenance-migrate.test.ts",
       "packages/core/test/test-clock-semantics.test.ts",
       "packages/cli/test/mcp-server.test.ts",
       "packages/cli/test/bundled-skill.test.ts",
       "packages/cli/test/release-semver-state.test.ts",
+      "packages/cli/test/cli-e2e-feature-journeys.test.ts",
     ],
   },
   {
@@ -59,15 +61,19 @@ const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArr
   },
 ];
 
-// Ensure no test file in packages/*/test/*.test.ts was omitted from SHARDS
-const assigned = new Set(SHARDS.flatMap((s) => s.files));
+// Auto-assign any newly added packages/*/test/*.test.ts file deterministically across shards
+const mutableShards = SHARDS.map((s) => ({ name: s.name, files: [...s.files] }));
+const assigned = new Set(mutableShards.flatMap((s) => s.files));
+let rr = 0;
 for (const pkg of ["core", "cli", "pi-extension"]) {
   const dir = path.join(repoRoot, "packages", pkg, "test");
-  for (const f of fs.readdirSync(dir)) {
+  for (const f of fs.readdirSync(dir).sort()) {
     if (!f.endsWith(".test.ts")) continue;
     const rel = `packages/${pkg}/test/${f}`;
     if (!assigned.has(rel)) {
-      throw new Error(`Unassigned test file '${rel}' — add it to scripts/run-tests-parallel.ts`);
+      mutableShards[rr % mutableShards.length]!.files.push(rel);
+      assigned.add(rel);
+      rr++;
     }
   }
 }
@@ -100,7 +106,7 @@ let results: Array<{
 
 try {
   results = await Promise.all(
-    SHARDS.map(
+    mutableShards.map(
       (shard) =>
         new Promise<{
           name: string;
@@ -160,5 +166,5 @@ for (const r of results) {
     for (const sl of summaryLines) console.log(`  ${sl.trim()}`);
   }
 }
-console.log(`[test-parallel] Completed ${SHARDS.length} shards in ${wallMs}ms wall-clock.`);
+console.log(`[test-parallel] Completed ${mutableShards.length} shards in ${wallMs}ms wall-clock.`);
 if (failed) process.exit(1);

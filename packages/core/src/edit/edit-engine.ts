@@ -34,9 +34,12 @@ import {
   buildDisambiguatedSourceSlugMap,
   computeSubtreeDigest,
   extractSubtreeDigestFromRevision,
+  findSkillOrFail,
+  formatQualifiedSkillCandidate,
   hasInvalidRootPrefixTraversal,
   hydrateCatalogEntrySource,
   isPathWithinRootPrefixes,
+  isSkillAndSourceEnabled,
   isValidSkillSlug,
   libShortHash,
   matchesSourceFilter,
@@ -817,132 +820,7 @@ export function loadTableMetadataLibrary(explicitLibraryId?: string) {
   });
 }
 
-export function formatQualifiedSkillCandidate(
-  sk: SkillRecord,
-  sourcesById: Readonly<Record<string, SourceRecord>>,
-): string {
-  if (!sk.originSourceId) return `native/${sk.name}`;
-  const src = sourcesById[sk.originSourceId];
-  const slug =
-    resolveEntrySourceInfo(
-      {
-        originSourceId: sk.originSourceId,
-        originSourceName: src?.name ?? null,
-        originSourceSlug: null,
-        originRepoUrl: src?.repoUrl ?? null,
-      },
-      sourcesById,
-    ).sourceSlug ?? sk.originSourceId;
-  return `${slug}/${sk.name}`;
-}
-
-export function isSkillAndSourceEnabled(
-  sk: SkillRecord,
-  sourcesById: Readonly<Record<string, SourceRecord>>,
-): boolean {
-  if (!sk.enabled) return false;
-  if (sk.originSourceId) {
-    const src = sourcesById[sk.originSourceId];
-    if (!src || !src.enabled) return false;
-  }
-  return true;
-}
-
-export function findSkillOrFail(
-  libState: LibrarySnapshotState,
-  name: string,
-  opts?: { readonly includeDisabled?: boolean },
-): Effect.Effect<SkillRecord, ConfigError | NotFoundError | ConflictError> {
-  const { scopedSource, skillName, invalid } = splitScopedSkillTarget(name);
-  if (invalid) {
-    return Effect.fail(
-      new ConfigError({
-        message: `Invalid skill target '${name}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
-      }),
-    );
-  }
-  if (!skillName) {
-    return Effect.fail(
-      new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
-    );
-  }
-  const needle = skillName.toLowerCase();
-  const needleSlug = normalizeSkillSlug(skillName);
-  const matchesScope = (s: SkillRecord): boolean =>
-    !scopedSource ||
-    matchesSourceFilter(
-      {
-        originSourceId: s.originSourceId,
-        originRepoUrl: s.originSourceId
-          ? (libState.sources[s.originSourceId]?.repoUrl ?? null)
-          : null,
-      },
-      scopedSource,
-      libState.sources,
-    );
-
-  const allMatchingScope = Object.values(libState.skills).filter(matchesScope);
-  const activePool = allMatchingScope.filter((s) => isSkillAndSourceEnabled(s, libState.sources));
-
-  const resolveFromPool = (
-    pool: ReadonlyArray<SkillRecord>,
-    checkAmbiguity: boolean,
-  ): Effect.Effect<SkillRecord | null, ConflictError> => {
-    const exact = pool.filter((s) => s.name.toLowerCase() === needle);
-    if (exact.length > 1 && checkAmbiguity) {
-      const labels = exact.map((s) => formatQualifiedSkillCandidate(s, libState.sources)).sort();
-      return Effect.fail(
-        new ConflictError({
-          kind: "duplicate_name",
-          message: `Multiple active skills match '${name}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
-          details: labels,
-          hints: labels.map((c) => `ntn-skills info "${c}"`),
-        }),
-      );
-    }
-    if (exact.length >= 1) {
-      const sorted = [...exact].sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
-      return Effect.succeed(sorted[0]!);
-    }
-    if (!needleSlug) return Effect.succeed(null);
-    const bySlug = pool.filter((s) => normalizeSkillSlug(s.name) === needleSlug);
-    if (bySlug.length > 1 && checkAmbiguity) {
-      const labels = bySlug.map((s) => formatQualifiedSkillCandidate(s, libState.sources)).sort();
-      return Effect.fail(
-        new ConflictError({
-          kind: "duplicate_name",
-          message: `Multiple active skills match '${name}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
-          details: labels,
-          hints: labels.map((c) => `ntn-skills info "${c}"`),
-        }),
-      );
-    }
-    if (bySlug.length >= 1) {
-      const sorted = [...bySlug].sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
-      return Effect.succeed(sorted[0]!);
-    }
-    return Effect.succeed(null);
-  };
-
-  return Effect.gen(function* () {
-    const activeFound = yield* resolveFromPool(activePool, !scopedSource);
-    if (activeFound) return activeFound;
-    if (opts?.includeDisabled) {
-      const disabledPool = allMatchingScope
-        .filter((s) => !isSkillAndSourceEnabled(s, libState.sources))
-        .sort(
-          (a, b) =>
-            Number(b.enabled) - Number(a.enabled) ||
-            b.lastEditedTime.localeCompare(a.lastEditedTime),
-        );
-      const disabledFound = yield* resolveFromPool(disabledPool, false);
-      if (disabledFound) return disabledFound;
-    }
-    return yield* Effect.fail(
-      new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
-    );
-  });
-}
+export { findSkillOrFail, formatQualifiedSkillCandidate, isSkillAndSourceEnabled };
 
 export function withRetryableReadback<A, R>(
   writeOp: Effect.Effect<A, NotionApiError | AuthError | ConflictError, R>,

@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERIFY_ROOT="${1:?Usage: doctor-sandbox.sh <verify-root>}"
+ARG_VERIFY_ROOT="${1:?Usage: doctor-sandbox.sh <verify-root>}"
+VERIFY_ROOT="$ARG_VERIFY_ROOT"
 # shellcheck source=/dev/null
 source "$VERIFY_ROOT/env.sh"
+VERIFY_ROOT="$ARG_VERIFY_ROOT"
+export VERIFY_ROOT
+export NTN_BIN_JS="${NTN_BIN_JS:-$REPO_ROOT/packages/cli/dist/bin.js}"
 
 PROBE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ntn-doc-probe.XXXXXX")"
 trap 'rm -rf "$PROBE_DIR"' EXIT
@@ -11,7 +15,7 @@ trap 'rm -rf "$PROBE_DIR"' EXIT
 # Run version check, production write-guard check, test-library doctor & Git remote probes concurrently
 EXPECTED_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/packages/cli/package.json" | head -n 1)"
 
-($NTN_BIN --version </dev/null | awk '{print $NF}' | sed 's/^v//' > "$PROBE_DIR/ver.txt") &
+(node "$NTN_BIN_JS" --version </dev/null | awk '{print $NF}' | sed 's/^v//' > "$PROBE_DIR/ver.txt") &
 P_VER=$!
 
 PRIMARY_PROTECTED_ID="${NTN_SKILLS_PROTECTED_LIBRARY_IDS:-00000000-0000-4000-8000-000000000001}"
@@ -19,14 +23,14 @@ PRIMARY_PROTECTED_ID="${PRIMARY_PROTECTED_ID%%,*}"
 
 (
   set +e
-  $NTN_BIN init --root "$PRIMARY_PROTECTED_ID" </dev/null > "$PROBE_DIR/guard.out" 2>&1
+  node "$NTN_BIN_JS" init --root "$PRIMARY_PROTECTED_ID" </dev/null > "$PROBE_DIR/guard.out" 2>&1
   printf '%s' "$?" > "$PROBE_DIR/guard.rc"
 ) &
 P_GUARD=$!
 
 P_DOC=""
 if [[ -s "$VERIFY_ROOT/config/credentials.env" ]]; then
-  ($NTN_BIN doctor --json </dev/null > "$EVIDENCE_DIR/00-doctor-preflight.json") &
+  (node "$NTN_BIN_JS" doctor --json </dev/null > "$EVIDENCE_DIR/00-doctor-preflight.json") &
   P_DOC=$!
 fi
 

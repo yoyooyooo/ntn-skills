@@ -18,7 +18,10 @@ function runStep(name: string, cmd: string, args: ReadonlyArray<string>): Promis
     const child = spawn(cmd, [...args], {
       cwd: repoRoot,
       stdio: ["ignore", "pipe", "pipe"],
-      env: process.env,
+      env: {
+        ...process.env,
+        NTN_SKILLS_TEST_ONLY: "1",
+      },
     });
     let output = "";
     child.stdout?.on("data", (d) => {

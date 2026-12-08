@@ -170,6 +170,8 @@ jobs:
             fi
           fi
       - name: Check
+        env:
+          NTN_SKILLS_RELEASE_COMMIT: "1"
         run: bun run check
       - name: CLI smoke
         run: node packages/cli/dist/bin.js --version

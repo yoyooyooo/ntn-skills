@@ -4,6 +4,12 @@ import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  type RepoSourceFile,
+  auditCliCommandExecutableParity,
+  auditPublicRepoHygiene,
+  auditSourceArchitectureInvariants,
+} from "./governance-rules.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const updateFormalSync = process.argv.includes("--update-formal-sync");
@@ -60,6 +66,25 @@ function collectShellScripts(relDir: string): string[] {
   return out;
 }
 
+function collectFilesByExtension(relDir: string, ext: string): RepoSourceFile[] {
+  const abs = path.join(repoRoot, relDir);
+  if (!fs.existsSync(abs)) return [];
+  const out: RepoSourceFile[] = [];
+  for (const e of fs.readdirSync(abs, { withFileTypes: true })) {
+    if (e.name === "node_modules" || e.name === "dist" || e.name === ".git") continue;
+    const nextRel = `${relDir}/${e.name}`;
+    if (e.isDirectory()) {
+      out.push(...collectFilesByExtension(nextRel, ext));
+    } else if (e.isFile() && e.name.endsWith(ext)) {
+      out.push({
+        relPath: nextRel,
+        content: fs.readFileSync(path.join(repoRoot, nextRel), "utf8"),
+      });
+    }
+  }
+  return out;
+}
+
 const REQUIRED_SKILL_MD_MARKERS: ReadonlyArray<{
   readonly label: string;
   readonly pattern: RegExp;
@@ -110,10 +135,13 @@ const PUBLIC_REPO_FORBIDDEN_RULES: ReadonlyArray<{
 
 export function verifySkillMdGovernance(
   rootSkillBytes: Uint8Array,
-  bundledAssetBytes: Uint8Array,
+  bundledAssetBytes?: Uint8Array,
 ): string[] {
   const issues: string[] = [];
-  if (Buffer.compare(Buffer.from(rootSkillBytes), Buffer.from(bundledAssetBytes)) !== 0) {
+  if (
+    bundledAssetBytes !== undefined &&
+    Buffer.compare(Buffer.from(rootSkillBytes), Buffer.from(bundledAssetBytes)) !== 0
+  ) {
     issues.push(
       "SSoT byte drift: skills/ntn-skills/SKILL.md !== packages/cli/assets/ntn-skills/SKILL.md",
     );
@@ -174,6 +202,10 @@ export async function runVerifyGovernance(opts?: {
         m.coveredFileDigests = nextDigests;
       }
       fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+      spawnSync("bunx", ["biome", "format", "--write", manifestPath], {
+        cwd: repoRoot,
+        stdio: "ignore",
+      });
       console.log(
         `[verify-governance] Updated verification/manifest.json digests for ${manifest.models.length} TLA+ models.`,
       );
@@ -246,105 +278,87 @@ export async function runVerifyGovernance(opts?: {
     }
   }
 
-  // 2. 3-Way Parity: CLI Subcommands (packages/cli/src/main.ts) <-> skills/ntn-skills/SKILL.md <-> verify-ntn-skills/features/*.md
+  // 2. 2-Way Executable CLI Parity (main.ts <-> skills/ntn-skills/SKILL.md & packages/cli/test/*.test.ts) & SKILL.md Red-Line Guardrails
   const mainTs = fs.readFileSync(path.join(repoRoot, "packages/cli/src/main.ts"), "utf8");
-  const cliCommands = new Set<string>(["migrate", "graduate"]);
-  for (const m of mainTs.matchAll(/Command\.make\(\s*"([a-z][a-z0-9-]*)"/g)) {
-    const cmd = m[1]!;
-    if (cmd !== "ntn-skills") cliCommands.add(cmd);
+  const rootSkillBytes = fs.readFileSync(path.join(repoRoot, "skills/ntn-skills/SKILL.md"));
+  errors.push(...verifySkillMdGovernance(rootSkillBytes));
+  const rootSkillMd = Buffer.from(rootSkillBytes).toString("utf8");
+  const cliTestFiles = collectFilesByExtension("packages/cli/test", ".test.ts");
+  const parity = auditCliCommandExecutableParity({ mainTs, rootSkillMd, cliTestFiles });
+  errors.push(...parity.errors);
+
+  // 3. Native TypeScript AST Architecture, Safety, Test-Isolation & Mainline Version Invariants
+  const allSrcFiles = [
+    ...collectFilesByExtension("packages/core/src", ".ts"),
+    ...collectFilesByExtension("packages/cli/src", ".ts"),
+    ...collectFilesByExtension("packages/pi-extension/src", ".ts"),
+  ];
+  const corePkgRaw = fs.readFileSync(path.join(repoRoot, "packages/core/package.json"), "utf8");
+  errors.push(...auditSourceArchitectureInvariants(allSrcFiles, corePkgRaw));
+
+  const bunfigRaw = fs.readFileSync(path.join(repoRoot, "bunfig.toml"), "utf8");
+  if (!bunfigRaw.includes("./packages/core/test/preload.ts")) {
+    errors.push("bunfig.toml must preload './packages/core/test/preload.ts' for test isolation");
+  }
+  for (const runnerRel of [
+    "packages/core/test/preload.ts",
+    "scripts/exec-tmp.ts",
+    "scripts/run-check.ts",
+  ]) {
+    const runnerText = fs.readFileSync(path.join(repoRoot, runnerRel), "utf8");
+    if (!runnerText.includes("NTN_SKILLS_TEST_ONLY")) {
+      errors.push(`${runnerRel} must enforce NTN_SKILLS_TEST_ONLY=1`);
+    }
+  }
+  for (const harnessRel of ["scripts/run-tests-parallel.ts", "scripts/verify-coverage.ts"]) {
+    const harnessText = fs.readFileSync(path.join(repoRoot, harnessRel), "utf8");
+    if (
+      !harnessText.includes("NTN_SKILLS_TEST_ONLY") &&
+      !harnessText.includes("buildIsolatedTestProcessEnv")
+    ) {
+      errors.push(
+        `${harnessRel} must enforce NTN_SKILLS_TEST_ONLY=1 or buildIsolatedTestProcessEnv`,
+      );
+    }
   }
 
-  const rootSkillBytes = fs.readFileSync(path.join(repoRoot, "skills/ntn-skills/SKILL.md"));
-  const bundledAssetBytes = fs.readFileSync(
-    path.join(repoRoot, "packages/cli/assets/ntn-skills/SKILL.md"),
-  );
-  errors.push(...verifySkillMdGovernance(rootSkillBytes, bundledAssetBytes));
-  const rootSkillMd = Buffer.from(rootSkillBytes).toString("utf8");
-
-  const featuresDir = path.join(repoRoot, ".pi/skills/verify-ntn-skills/features");
-  const allFeaturesMd = fs
-    .readdirSync(featuresDir)
-    .filter((f) => f.endsWith(".md"))
-    .map((f) => fs.readFileSync(path.join(featuresDir, f), "utf8"))
-    .join("\n");
-
-  // Subcommands nested under `work`, `source`, `upstream`, `schedule`
-  const REQUIRED_COMMAND_PHRASES: Record<string, ReadonlyArray<string>> = {
-    list: ["work list", "source list"],
-    info: ["info", "source info"],
-    clean: ["work clean"],
-    add: ["source add"],
-    set: ["set", "source set"],
-    sync: ["sync", "source sync"],
-    check: ["upstream check"],
-    apply: ["upstream apply"],
-    install: ["schedule install"],
-    status: ["status", "schedule status"],
-    run: ["schedule run"],
-    uninstall: ["schedule uninstall"],
-    export: ["export", "schedule export"],
-  };
-
-  for (const cmd of [...cliCommands].sort()) {
-    const phrases = REQUIRED_COMMAND_PHRASES[cmd] ?? [cmd];
-    for (const needle of phrases) {
-      const escaped = needle.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&").replace(/\s+/g, "[\\s|/]+");
-      const re = new RegExp(`\\b${escaped}\\b`);
-      if (!re.test(rootSkillMd)) {
-        errors.push(`CLI command '${needle}' is missing from skills/ntn-skills/SKILL.md`);
-      }
-      if (!re.test(allFeaturesMd)) {
+  if (process.env.NTN_SKILLS_RELEASE_COMMIT !== "1") {
+    const relCfg = JSON.parse(
+      fs.readFileSync(path.join(repoRoot, ".github/release.config.json"), "utf8"),
+    ) as { readonly versionFiles: ReadonlyArray<string> };
+    for (const vf of relCfg.versionFiles) {
+      const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, vf), "utf8")) as {
+        readonly version?: string;
+      };
+      if (pkg.version !== "0.3.0") {
         errors.push(
-          `CLI command '${needle}' is unmapped in .pi/skills/verify-ntn-skills/features/*.md — run /maintain-verification-skill`,
+          `Mainline workspace version in '${vf}' must remain '0.3.0' (found '${pkg.version}'; release tags bump isolated commits via scripts/release.ts)`,
         );
       }
     }
   }
 
-  // 3. Cross-Host Verification Skill Discovery (.pi/skills/* <-> .cursor/skills/*) & Frontmatter Registration
-  const EXPECTED_VERIFY_SKILLS = [
-    "verify-ntn-skills",
-    "verify-ntn-skills-formal",
-    "verify-ntn-skills-release-ops",
-  ] as const;
-  for (const skName of EXPECTED_VERIFY_SKILLS) {
-    const piSkillFile = path.join(repoRoot, ".pi/skills", skName, "SKILL.md");
-    const cursorLink = path.join(repoRoot, ".cursor/skills", skName);
-    if (!fs.existsSync(piSkillFile)) {
-      errors.push(`Missing project verification skill: .pi/skills/${skName}/SKILL.md`);
-      continue;
-    }
-    const raw = fs.readFileSync(piSkillFile, "utf8");
-    if (!/^---\r?\n[\s\S]*?^name:\s*\S+[\s\S]*?^description:\s*\S+[\s\S]*?^---/m.test(raw)) {
-      errors.push(
-        `.pi/skills/${skName}/SKILL.md is missing valid YAML frontmatter (name & description)`,
-      );
-    }
-    const cursorLst = fs.lstatSync(cursorLink, { throwIfNoEntry: false });
-    if (!cursorLst?.isSymbolicLink() || !fs.existsSync(path.join(cursorLink, "SKILL.md"))) {
-      errors.push(
-        `Missing .cursor/skills/${skName} cross-host discovery symlink to .pi/skills/${skName}`,
-      );
-    }
-  }
-
-  // 4. AGENTS.md `/correct` Rule Enforcement Ledger Check
+  // 4. Compact Root AGENTS.md Contract & Retired Local Verification Skill Residual Guard
   const agentsMd = fs.readFileSync(path.join(repoRoot, "AGENTS.md"), "utf8");
-  if (!agentsMd.includes("## Rule Enforcement Ledger")) {
-    errors.push("AGENTS.md is missing '## Rule Enforcement Ledger' (pstack /correct contract)");
-  } else {
-    const ledgerSection = agentsMd.split("## Rule Enforcement Ledger")[1] ?? "";
-    const referencedPaths = [
-      ...ledgerSection.matchAll(
-        /`((?:packages|verification|scripts|\.pi|\.github|ops)\/[A-Za-z0-9_./-]+)`/g,
-      ),
-    ].map((m) => m[1]!);
-    if (referencedPaths.length < 6) {
-      errors.push("AGENTS.md Rule Enforcement Ledger must reference concrete enforcing files");
-    }
-    for (const rp of referencedPaths) {
-      if (!fs.existsSync(path.join(repoRoot, rp))) {
-        errors.push(`AGENTS.md Rule Enforcement Ledger references missing file '${rp}'`);
+  const agentsBytes = Buffer.byteLength(agentsMd, "utf8");
+  if (agentsBytes < 800 || agentsBytes > 2048) {
+    errors.push(
+      `AGENTS.md (${agentsBytes} bytes) must stay within the 800–2048 B context budget — mechanize rules in scripts/governance-rules.ts instead of expanding prose`,
+    );
+  }
+  if (!agentsMd.includes("bun run check") || !agentsMd.includes("verification/manifest.json")) {
+    errors.push(
+      "AGENTS.md must reference root 'bun run check' quality gate and 'verification/manifest.json' formal sync rule",
+    );
+  }
+  for (const retiredRel of [".pi/skills", ".cursor/skills"]) {
+    const retiredAbs = path.join(repoRoot, retiredRel);
+    if (fs.existsSync(retiredAbs)) {
+      const entries = fs.readdirSync(retiredAbs).filter((name) => name !== ".DS_Store");
+      if (entries.length > 0) {
+        errors.push(
+          `Unexpected project-local skill directory '${retiredRel}' (${entries.join(", ")}) — keep skills/ntn-skills/SKILL.md as the sole repository skill SSoT`,
+        );
       }
     }
   }
@@ -353,7 +367,7 @@ export async function runVerifyGovernance(opts?: {
   const shellScripts = [
     ...collectShellScripts("scripts"),
     ...collectShellScripts("verification"),
-    ...collectShellScripts(".pi/skills"),
+    ...collectShellScripts("skills"),
   ];
   const shResults = await Promise.all(shellScripts.map(runBashSyntaxCheck));
   for (const r of shResults) {
@@ -362,20 +376,33 @@ export async function runVerifyGovernance(opts?: {
     }
   }
 
-  // 6. Public-Repository Sanitization Blacklist across tracked files & main..HEAD commit messages
-  const lsRes = spawnSync("git", ["ls-files", "-z"], { cwd: repoRoot });
+  // 6. Public-Repository Sanitization & Untracked Build-Artifact Guard across tracked + untracked non-ignored files & main..HEAD commit history
+  const lsRes = spawnSync("git", ["ls-files", "--cached", "--others", "--exclude-standard", "-z"], {
+    cwd: repoRoot,
+  });
   if (lsRes.status === 0 && lsRes.stdout) {
     const relFiles = lsRes.stdout
       .toString("utf8")
       .split("\0")
       .filter((f) => f.length > 0);
+    const trackedTextFiles: RepoSourceFile[] = [];
     for (const rel of relFiles) {
+      if (rel.startsWith("packages/cli/assets/") || /^packages\/[^/]+\/dist\//.test(rel)) {
+        errors.push(
+          `Generated build artifact '${rel}' must remain gitignored and untracked (remove from git index)`,
+        );
+        continue;
+      }
       const abs = path.join(repoRoot, rel);
-      if (!fs.existsSync(abs) || !fs.statSync(abs).isFile()) continue;
+      const lst = fs.lstatSync(abs, { throwIfNoEntry: false });
+      if (!lst?.isFile()) continue;
       const buf = fs.readFileSync(abs);
       if (buf.includes(0)) continue;
-      errors.push(...scanTextForPublicRepoViolations(rel, buf.toString("utf8")));
+      const text = buf.toString("utf8");
+      errors.push(...scanTextForPublicRepoViolations(rel, text));
+      trackedTextFiles.push({ relPath: rel, content: text });
     }
+    errors.push(...auditPublicRepoHygiene(trackedTextFiles));
   }
   const githubBaseRef = process.env.GITHUB_BASE_REF?.trim();
   const baseRefCandidates = githubBaseRef
@@ -459,7 +486,7 @@ export async function runVerifyGovernance(opts?: {
       );
     } else {
       console.log(
-        `[verify-governance] OK (${elapsedMs}ms): 6 TLA+ code-sync manifests, ${cliCommands.size} CLI commands 3-way aligned, SKILL.md byte-parity & red-lines, public sanitization, 3 verify skills linked, ${shellScripts.length} shell scripts & AGENTS.md ledger verified.`,
+        `[verify-governance] OK (${elapsedMs}ms): 6 TLA+ code-sync manifests, ${parity.commands.length} CLI commands verified against executable CLI tests & SKILL.md, AST architecture/desensitization gates, AGENTS.md budget & ${shellScripts.length} shell scripts verified.`,
       );
     }
   }

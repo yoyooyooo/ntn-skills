@@ -10,4 +10,5 @@ packages/cli/LICENSE
 packages/cli/CHANGELOG.md
 packages/cli/CONTRIBUTING.md
 packages/cli/SECURITY.md
+packages/cli/assets/
 verification/*_TTrace_*

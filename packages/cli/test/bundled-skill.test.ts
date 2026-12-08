@@ -36,6 +36,55 @@ describe("bundled ntn-skills guide & CLI skill subcommand contracts", () => {
     expect(payload.markdown).toContain("ntn-skills skill");
   });
 
+  test("1b. readBundledSkill prioritizes repo root SSoT outside node_modules and isolates packaged asset inside node_modules", async () => {
+    const tmpDir = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-bundled-priority-"));
+    try {
+      const repoSim = nodePath.join(tmpDir, "repo-checkout");
+      await fsp.mkdir(nodePath.join(repoSim, "skills/ntn-skills"), { recursive: true });
+      await fsp.mkdir(nodePath.join(repoSim, "packages/cli/assets/ntn-skills"), {
+        recursive: true,
+      });
+      await fsp.mkdir(nodePath.join(repoSim, "packages/cli/src"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(repoSim, "skills/ntn-skills/SKILL.md"),
+        "# Fresh Root SSoT\n",
+        "utf8",
+      );
+      await fsp.writeFile(
+        nodePath.join(repoSim, "packages/cli/assets/ntn-skills/SKILL.md"),
+        "# Stale Asset Copy\n",
+        "utf8",
+      );
+      const fromRepo = await readBundledSkill({
+        selfFilePath: nodePath.join(repoSim, "packages/cli/src/bundled-skill.ts"),
+      });
+      expect(fromRepo.markdown).toBe("# Fresh Root SSoT\n");
+
+      const hostApp = nodePath.join(tmpDir, "host-app");
+      await fsp.mkdir(nodePath.join(hostApp, "skills/ntn-skills"), { recursive: true });
+      await fsp.mkdir(nodePath.join(hostApp, "node_modules/ntn-skills/assets/ntn-skills"), {
+        recursive: true,
+      });
+      await fsp.mkdir(nodePath.join(hostApp, "node_modules/ntn-skills/dist"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(hostApp, "skills/ntn-skills/SKILL.md"),
+        "# Unrelated Host Skill\n",
+        "utf8",
+      );
+      await fsp.writeFile(
+        nodePath.join(hostApp, "node_modules/ntn-skills/assets/ntn-skills/SKILL.md"),
+        "# Packaged Tarball Skill\n",
+        "utf8",
+      );
+      const fromNodeModules = await readBundledSkill({
+        selfFilePath: nodePath.join(hostApp, "node_modules/ntn-skills/dist/bin.js"),
+      });
+      expect(fromNodeModules.markdown).toBe("# Packaged Tarball Skill\n");
+    } finally {
+      await removeInternalCachePath(tmpDir).catch(() => undefined);
+    }
+  });
+
   test("2. --install links immutable _bundled skill, survives blank-library sync, passes doctor, and yields cleanly when library manages ntn-skills", async () => {
     const tmpHome = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-bundled-skill-"));
     try {

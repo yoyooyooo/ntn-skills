@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { spawnSync } from "node:child_process";
-import { chmod, copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import { chmod, copyFile, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -10,7 +11,35 @@ const cliDir = path.join(repoRoot, "packages/cli");
 const distDir = path.join(cliDir, "dist");
 const outBin = path.join(distDir, "bin.js");
 
+async function atomicWriteText(destPath: string, content: string, mode?: number): Promise<void> {
+  await mkdir(path.dirname(destPath), { recursive: true });
+  const tmpPath = `${destPath}.${process.pid}.${randomUUID().slice(0, 8)}.bun-build`;
+  try {
+    await writeFile(tmpPath, content, "utf8");
+    if (mode !== undefined) {
+      await chmod(tmpPath, mode);
+    }
+    await rename(tmpPath, destPath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+async function atomicCopy(srcPath: string, destPath: string): Promise<void> {
+  await mkdir(path.dirname(destPath), { recursive: true });
+  const tmpPath = `${destPath}.${process.pid}.${randomUUID().slice(0, 8)}.bun-build`;
+  try {
+    await copyFile(srcPath, tmpPath);
+    await rename(tmpPath, destPath);
+  } catch (err) {
+    await rm(tmpPath, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
 await mkdir(distDir, { recursive: true });
+const tmpBuildBin = path.join(distDir, `.bin.${process.pid}.${randomUUID().slice(0, 8)}.js`);
 
 const build = spawnSync(
   process.execPath,
@@ -18,7 +47,7 @@ const build = spawnSync(
     "build",
     path.join(cliDir, "src/bin.ts"),
     "--outfile",
-    outBin,
+    tmpBuildBin,
     "--target",
     "node",
     "--format",
@@ -31,13 +60,14 @@ const build = spawnSync(
   { cwd: repoRoot, stdio: "inherit" },
 );
 if (build.status !== 0) {
+  await rm(tmpBuildBin, { force: true }).catch(() => undefined);
   process.exit(build.status ?? 1);
 }
 
-let builtCode = await readFile(outBin, "utf8");
+let builtCode = await readFile(tmpBuildBin, "utf8");
+await rm(tmpBuildBin, { force: true }).catch(() => undefined);
 builtCode = builtCode.replace(/^(#!.*\r?\n)+/, "");
-await writeFile(outBin, `#!/usr/bin/env node\n${builtCode}`, "utf8");
-await chmod(outBin, 0o755);
+await atomicWriteText(outBin, `#!/usr/bin/env node\n${builtCode}`, 0o755);
 
 for (const doc of ["README.md", "README.zh-CN.md"]) {
   const raw = await readFile(path.join(repoRoot, doc), "utf8");
@@ -51,14 +81,13 @@ for (const doc of ["README.md", "README.zh-CN.md"]) {
       "./docs/assets/",
       "https://raw.githubusercontent.com/yoyooyooo/ntn-skills/main/docs/assets/",
     );
-  await writeFile(path.join(cliDir, doc), rewritten, "utf8");
+  await atomicWriteText(path.join(cliDir, doc), rewritten);
 }
 
 for (const doc of ["INSTALL.md", "LICENSE", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md"]) {
-  await copyFile(path.join(repoRoot, doc), path.join(cliDir, doc));
+  await atomicCopy(path.join(repoRoot, doc), path.join(cliDir, doc));
 }
-await mkdir(path.join(cliDir, "assets/ntn-skills"), { recursive: true });
-await copyFile(
+await atomicCopy(
   path.join(repoRoot, "skills/ntn-skills/SKILL.md"),
   path.join(cliDir, "assets/ntn-skills/SKILL.md"),
 );

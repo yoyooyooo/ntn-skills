@@ -2432,7 +2432,10 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           import * as fs from "node:fs";
           import { scanTextForPublicRepoViolations, verifySkillMdGovernance } from "./scripts/verify-governance.ts";
           const rootB = fs.readFileSync("skills/ntn-skills/SKILL.md");
-          const assetB = fs.readFileSync("packages/cli/assets/ntn-skills/SKILL.md");
+          const assetB = fs.existsSync("packages/cli/assets/ntn-skills/SKILL.md")
+            ? fs.readFileSync("packages/cli/assets/ntn-skills/SKILL.md")
+            : rootB;
+          if (verifySkillMdGovernance(rootB).length !== 0) process.exit(10);
           if (verifySkillMdGovernance(rootB, assetB).length !== 0) process.exit(11);
           if (!verifySkillMdGovernance(rootB, Buffer.from("# drift"))[0]?.includes("SSoT byte drift")) process.exit(12);
           if (verifySkillMdGovernance(Buffer.from("# x"), Buffer.from("# x")).length < 5) process.exit(13);

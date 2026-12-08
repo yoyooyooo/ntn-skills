@@ -91,7 +91,7 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
   );
 
   test.concurrent(
-    "2. syncReleaseSnapshotIdempotent (Bug 2): syncs packages/cli/assets, skips unchanged bun.lock, trashes duplicate typebox & protects git-backed scripts/",
+    "2. syncReleaseSnapshotIdempotent: retires stale packages/cli/assets while syncing skills/ntn-skills/SKILL.md, skips unchanged bun.lock, trashes duplicate typebox & protects git-backed scripts/",
     async () => {
       const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-rel-snap-"));
       try {
@@ -151,6 +151,14 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
         await fsp.mkdir(nodePath.join(relGit, ".git"), { recursive: true });
         await fsp.mkdir(nodePath.join(relGit, "node_modules/typebox"), { recursive: true });
         await fsp.mkdir(nodePath.join(relGit, "packages/cli/dist"), { recursive: true });
+        await fsp.mkdir(nodePath.join(relGit, "packages/cli/assets/ntn-skills"), {
+          recursive: true,
+        });
+        await fsp.writeFile(
+          nodePath.join(relGit, "packages/cli/assets/ntn-skills/SKILL.md"),
+          "# Stale Build Artifact\n",
+          "utf8",
+        );
         await fsp.mkdir(nodePath.join(relGit, "packages/core/src"), { recursive: true });
         await fsp.mkdir(nodePath.join(relGit, "scripts"), { recursive: true });
         await fsp.writeFile(nodePath.join(relGit, "scripts/install.sh"), "#!/bin/sh\n", "utf8");
@@ -165,11 +173,14 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
         await syncReleaseSnapshotIdempotent(srcRepo, relGit, "/usr/bin/false");
 
         expect(
-          await fsp.readFile(
-            nodePath.join(relGit, "packages/cli/assets/ntn-skills/SKILL.md"),
-            "utf8",
-          ),
-        ).toBe("# Bundled CLI Asset\n");
+          await fsp.readFile(nodePath.join(relGit, "skills/ntn-skills/SKILL.md"), "utf8"),
+        ).toBe("# Root Skill\n");
+        expect(
+          await fsp
+            .stat(nodePath.join(relGit, "packages/cli/assets"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
         expect(
           await fsp
             .stat(nodePath.join(relGit, "packages/core/src/obsolete.ts"))

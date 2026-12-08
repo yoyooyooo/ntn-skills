@@ -620,23 +620,16 @@ export async function syncReleaseSnapshotIdempotent(
     }
   }
 
-  // Sync CLI bundled assets (`packages/cli/assets/**`) so `ntn-skills skill` works from snapshot releaseRoot
-  const srcCliAssetsDir = nodePath.join(sourceRepoRoot, "packages", "cli", "assets");
-  const dstCliAssetsDir = nodePath.join(releaseRoot, "packages", "cli", "assets");
-  const wantedAssetRels = new Set(await listRelativeFilesRecursive(srcCliAssetsDir));
-  for (const rel of wantedAssetRels) {
-    const srcFile = nodePath.join(srcCliAssetsDir, rel);
-    const [bytes, st] = await Promise.all([fsp.readFile(srcFile), fsp.stat(srcFile)]);
-    await writeFileIfChanged(
-      nodePath.join(dstCliAssetsDir, rel),
-      bytes,
-      (st.mode & 0o111) !== 0 ? 0o755 : 0o644,
-    );
-  }
-  for (const rel of await listRelativeFilesRecursive(dstCliAssetsDir)) {
-    if (!wantedAssetRels.has(rel)) {
-      await moveToSystemTrash(nodePath.join(dstCliAssetsDir, rel)).catch(() => undefined);
-    }
+  // Retire untracked CLI build-artifact assets (`packages/cli/assets`) if present in releaseRoot;
+  // `releaseRoot/skills/ntn-skills/SKILL.md` is synced directly above and read as SSoT by `readBundledSkill()`.
+  const staleCliAssets = nodePath.join(releaseRoot, "packages", "cli", "assets");
+  if (
+    await fsp
+      .lstat(staleCliAssets)
+      .then(() => true)
+      .catch(() => false)
+  ) {
+    await moveToSystemTrash(staleCliAssets).catch(() => undefined);
   }
 
   // Only prune legacy non-git snapshot `scripts/` (never dirty a git-backed releaseRoot created by install.sh)

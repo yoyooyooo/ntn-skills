@@ -72,6 +72,37 @@ async function runOrThrow(
   return r.stdout;
 }
 
+function runBytesOrThrow(
+  cmd: string,
+  args: ReadonlyArray<string>,
+  cwd = repoRoot,
+): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(cmd, [...args], {
+      cwd,
+      env: process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks: Buffer[] = [];
+    let stderr = "";
+    child.stdout?.on("data", (chunk: Buffer) => {
+      outChunks.push(Buffer.from(chunk));
+    });
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      if (code !== 0) {
+        reject(new Error(`${cmd} ${args.join(" ")} failed (${code}):\n${stderr.trim()}`));
+        return;
+      }
+      resolve(Buffer.concat(outChunks));
+    });
+  });
+}
+
 const t0 = performance.now();
 try {
   // 1. Validate .github/release.config.json & version parity across all configured versionFiles offline
@@ -121,14 +152,20 @@ try {
           throw new Error(`Expected exactly 1 .tgz tarball, found ${tarballs.length}`);
         }
         const tarballPath = path.join(packDir, tarballs[0]!);
-        const [packedPkgRaw, packedReadmeRaw, packedReadmeZhRaw, tarEntriesRaw] = await Promise.all(
-          [
+        const [packedPkgRaw, packedReadmeRaw, packedReadmeZhRaw, packedSkillBytes, tarEntriesRaw] =
+          await Promise.all([
             runOrThrow("tar", ["-xOf", tarballPath, "package/package.json"]),
             runOrThrow("tar", ["-xOf", tarballPath, "package/README.md"]),
             runOrThrow("tar", ["-xOf", tarballPath, "package/README.zh-CN.md"]),
+            runBytesOrThrow("tar", ["-xOf", tarballPath, "package/assets/ntn-skills/SKILL.md"]),
             runOrThrow("tar", ["-tf", tarballPath]),
-          ],
-        );
+          ]);
+        const rootSkillBytes = fs.readFileSync(path.join(repoRoot, "skills/ntn-skills/SKILL.md"));
+        if (Buffer.compare(packedSkillBytes, rootSkillBytes) !== 0) {
+          throw new Error(
+            "SSoT drift in packed tarball: package/assets/ntn-skills/SKILL.md !== skills/ntn-skills/SKILL.md",
+          );
+        }
         const packedPkg = JSON.parse(packedPkgRaw);
         const depsJson = JSON.stringify(packedPkg.dependencies ?? {});
         const allDepsJson = JSON.stringify({
@@ -163,6 +200,48 @@ try {
         ) {
           throw new Error("Packed README leaked unrewritten ./docs/assets/ relative URL");
         }
+        const unpackedHost = path.join(packDir, "unpacked-host");
+        const unpackedPkgDir = path.join(unpackedHost, "node_modules/ntn-skills");
+        fs.mkdirSync(path.join(unpackedHost, "skills/ntn-skills"), { recursive: true });
+        fs.writeFileSync(
+          path.join(unpackedHost, "skills/ntn-skills/SKILL.md"),
+          "# Unrelated Host Skill\n",
+          "utf8",
+        );
+        fs.mkdirSync(unpackedPkgDir, { recursive: true });
+        fs.mkdirSync(path.join(unpackedHost, "node_modules/@effect"), { recursive: true });
+        fs.symlinkSync(
+          fs.realpathSync(path.join(cliDir, "node_modules/effect")),
+          path.join(unpackedHost, "node_modules/effect"),
+        );
+        fs.symlinkSync(
+          fs.realpathSync(path.join(cliDir, "node_modules/@effect/platform-node")),
+          path.join(unpackedHost, "node_modules/@effect/platform-node"),
+        );
+        await runOrThrow("tar", [
+          "-xzf",
+          tarballPath,
+          "--strip-components=1",
+          "-C",
+          unpackedPkgDir,
+        ]);
+        const unpackedSkillRes = await runAsync(
+          "node",
+          [path.join(unpackedPkgDir, "dist/bin.js"), "skill", "--path"],
+          { env: smokeEnv },
+        );
+        const expectedPackagedAsset = fs.realpathSync(
+          path.join(unpackedPkgDir, "assets/ntn-skills/SKILL.md"),
+        );
+        const actualPackagedAsset =
+          unpackedSkillRes.code === 0 && fs.existsSync(unpackedSkillRes.stdout)
+            ? fs.realpathSync(unpackedSkillRes.stdout)
+            : "";
+        if (unpackedSkillRes.code !== 0 || actualPackagedAsset !== expectedPackagedAsset) {
+          throw new Error(
+            `Unpacked tarball node_modules binary failed 'skill --path': ${unpackedSkillRes.stderr || unpackedSkillRes.stdout}`,
+          );
+        }
         return tarballs[0]!;
       })(),
       runAsync("node", [binPath, "--version"], { env: smokeEnv }),
@@ -189,6 +268,7 @@ try {
         const fakeBinDir = path.join(fakeUserHome, ".local/bin");
         fs.mkdirSync(path.join(fakeOriginWork, "packages/cli/src"), { recursive: true });
         fs.mkdirSync(path.join(fakeOriginWork, "packages/pi-extension"), { recursive: true });
+        fs.mkdirSync(path.join(fakeOriginWork, "skills/ntn-skills"), { recursive: true });
         fs.mkdirSync(fakeOriginBare, { recursive: true });
         fs.mkdirSync(fakeUserHome, { recursive: true });
 
@@ -196,9 +276,24 @@ try {
         const crypto = await import("node:crypto");
         const lockSha = crypto.createHash("sha256").update(lockContent).digest("hex");
         fs.writeFileSync(path.join(fakeOriginWork, "bun.lock"), lockContent, "utf8");
+        fs.copyFileSync(
+          path.join(repoRoot, "skills/ntn-skills/SKILL.md"),
+          path.join(fakeOriginWork, "skills/ntn-skills/SKILL.md"),
+        );
         fs.writeFileSync(
           path.join(fakeOriginWork, "packages/cli/src/bin.ts"),
-          'if (process.argv.includes("--version")) { console.log("ntn-skills 2.7.0"); process.exit(0); }\nprocess.exit(0);\n',
+          [
+            'import * as fs from "node:fs";',
+            'import { fileURLToPath } from "node:url";',
+            'if (process.argv.includes("--version")) { console.log("ntn-skills 2.7.0"); process.exit(0); }',
+            'if (process.argv[2] === "skill") {',
+            '  const p = fileURLToPath(new URL("../../../skills/ntn-skills/SKILL.md", import.meta.url));',
+            '  console.log(process.argv.includes("--path") ? p : fs.readFileSync(p, "utf8"));',
+            "  process.exit(0);",
+            "}",
+            "process.exit(0);",
+            "",
+          ].join("\n"),
           "utf8",
         );
         fs.writeFileSync(
@@ -301,6 +396,26 @@ try {
         ) {
           throw new Error("install.sh --with-pi did not create Pi extension symlink");
         }
+        if (fs.existsSync(path.join(fakeNtnHome, "release/packages/cli/assets"))) {
+          throw new Error("install.sh source checkout unexpectedly created packages/cli/assets");
+        }
+        const skillProbe = await runAsync(
+          path.join(fakeBinDir, "ntn-skills"),
+          ["skill", "--path"],
+          { env: baseInstEnv },
+        );
+        const expectedReleaseSkill = fs.realpathSync(
+          path.join(fakeNtnHome, "release/skills/ntn-skills/SKILL.md"),
+        );
+        const actualReleaseSkill =
+          skillProbe.code === 0 && fs.existsSync(skillProbe.stdout)
+            ? fs.realpathSync(skillProbe.stdout)
+            : "";
+        if (skillProbe.code !== 0 || actualReleaseSkill !== expectedReleaseSkill) {
+          throw new Error(
+            `Installed wrapper failed to resolve skills/ntn-skills/SKILL.md without assets/: ${skillProbe.stderr || skillProbe.stdout}`,
+          );
+        }
 
         // 2c) Second idempotent upgrade run MUST skip bun install when bun.lock SHA256 is unchanged
         const secondInst = await runAsync(
@@ -329,11 +444,13 @@ try {
       (async () => {
         const sandboxTmp = path.join(tmpPackDir, "sandbox-tmp");
         const sandboxEvidence = path.join(tmpPackDir, "sandbox-evidence");
+        const sandboxCleanupEvidence = path.join(tmpPackDir, "sandbox-cleanup-evidence");
         const sandboxTrash = path.join(tmpPackDir, "sandbox-trash");
         fs.mkdirSync(sandboxTmp, { recursive: true });
         fs.mkdirSync(sandboxEvidence, { recursive: true });
+        fs.mkdirSync(sandboxCleanupEvidence, { recursive: true });
         fs.mkdirSync(sandboxTrash, { recursive: true });
-        const sandboxScriptsDir = path.join(repoRoot, ".pi/skills/verify-ntn-skills/scripts");
+        const sandboxScriptsDir = path.join(repoRoot, "scripts/sandbox");
         const isolatedSandbox = buildIsolatedTestProcessEnv(
           process.env,
           path.join(tmpPackDir, "sandbox-host"),
@@ -370,13 +487,22 @@ try {
         } finally {
           cleanRes = await runAsync(
             "bash",
-            [path.join(sandboxScriptsDir, "cleanup-sandbox.sh"), verifyRoot, sandboxEvidence],
+            [
+              path.join(sandboxScriptsDir, "cleanup-sandbox.sh"),
+              verifyRoot,
+              sandboxCleanupEvidence,
+            ],
             { env: sandboxEnv },
           );
         }
         if (cleanRes && cleanRes.code !== 0) {
           throw new Error(
             `cleanup-sandbox.sh --twin failed (${cleanRes.code}): ${cleanRes.stderr || cleanRes.stdout}`,
+          );
+        }
+        if (!fs.existsSync(path.join(sandboxCleanupEvidence, "cleanup-summary.json"))) {
+          throw new Error(
+            "cleanup-sandbox.sh did not honor explicit $2 <evidence-dir> over env.sh EVIDENCE_DIR",
           );
         }
         return "verify-sandbox(--twin+prodGuard)";

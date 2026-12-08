@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   type ReleasePolicyConfig,
   assertAlignedVersion,
@@ -12,6 +15,8 @@ import {
   parseVersion,
   releaseUsage,
 } from "../src/release-policy.ts";
+
+const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../..");
 
 const baseConfig: ReleasePolicyConfig = {
   defaultBranch: "main",
@@ -150,5 +155,29 @@ describe("scripts/release.ts semver & immutable-tag state machine", () => {
         { ...baseConfig, allowPrerelease: false },
       ),
     ).toThrow(/Prerelease versions are disabled/);
+  });
+
+  test("3. Release & test-runner pipeline invariants: NTN_SKILLS_RELEASE_COMMIT propagation and mutableShards execution", () => {
+    const releaseScript = fs.readFileSync(path.join(repoRoot, "scripts/release.ts"), "utf8");
+    const publishWorkflow = fs.readFileSync(
+      path.join(repoRoot, ".github/workflows/publish.yml"),
+      "utf8",
+    );
+    const verifyGovScript = fs.readFileSync(
+      path.join(repoRoot, "scripts/verify-governance.ts"),
+      "utf8",
+    );
+    const parallelRunnerScript = fs.readFileSync(
+      path.join(repoRoot, "scripts/run-tests-parallel.ts"),
+      "utf8",
+    );
+
+    expect(releaseScript).toContain('NTN_SKILLS_RELEASE_COMMIT: "1"');
+    expect(publishWorkflow).toMatch(
+      /- name:\s*Check\s*\n\s*env:\s*\n\s*NTN_SKILLS_RELEASE_COMMIT:\s*"1"\s*\n\s*run:\s*bun run check/,
+    );
+    expect(verifyGovScript).toContain('process.env.NTN_SKILLS_RELEASE_COMMIT !== "1"');
+    expect(parallelRunnerScript).toContain("Promise.all(\n    mutableShards.map(");
+    expect(parallelRunnerScript).not.toContain("Promise.all(\n    SHARDS.map(");
   });
 });

@@ -50,11 +50,21 @@ function expandHome(inputPath: string): string {
   return resolveHomePath(inputPath);
 }
 
-export async function readBundledSkill(): Promise<BundledSkillPayload> {
-  const candidates = [
-    fileURLToPath(new URL("../assets/ntn-skills/SKILL.md", import.meta.url)),
-    fileURLToPath(new URL("../../../skills/ntn-skills/SKILL.md", import.meta.url)),
-  ];
+function hasNodeModulesSegment(p: string): boolean {
+  return p.split(/[\\/]+/).includes("node_modules");
+}
+
+export async function readBundledSkill(options?: {
+  readonly selfFilePath?: string;
+}): Promise<BundledSkillPayload> {
+  const selfPath = options?.selfFilePath ?? fileURLToPath(import.meta.url);
+  const selfDir = nodePath.dirname(selfPath);
+  const repoRootSkillPath = nodePath.resolve(selfDir, "../../../skills/ntn-skills/SKILL.md");
+  const packagedAssetPath = nodePath.resolve(selfDir, "../assets/ntn-skills/SKILL.md");
+  const candidates =
+    !hasNodeModulesSegment(selfPath) && !hasNodeModulesSegment(repoRootSkillPath)
+      ? [repoRootSkillPath, packagedAssetPath]
+      : [packagedAssetPath];
   for (const p of candidates) {
     try {
       const markdown = await fsp.readFile(p, "utf8");
@@ -71,7 +81,7 @@ export async function readBundledSkill(): Promise<BundledSkillPayload> {
     }
   }
   throw new StoreError({
-    path: candidates[0]!,
+    path: packagedAssetPath,
     message: "Bundled SKILL.md asset not found in CLI package.",
   });
 }

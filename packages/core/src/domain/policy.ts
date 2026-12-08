@@ -1,9 +1,12 @@
 import { createHash } from "node:crypto";
+import { Effect } from "effect";
+import { ConfigError, ConflictError, NotFoundError } from "./errors.ts";
 import type {
   CatalogEntry,
   ExportMode,
   ExportTarget,
   FileRecord,
+  LibrarySnapshotState,
   MaterializedFile,
   SkillRecord,
   SourceRecord,
@@ -393,7 +396,7 @@ export function splitScopedSkillTarget(rawTarget: string): {
     }
     trimmed = afterDollar.trim();
   }
-  if (trimmed.startsWith("/") || trimmed.endsWith("/")) {
+  if (trimmed.startsWith("/") || trimmed.endsWith("/") || trimmed.includes("$")) {
     return { scopedSource: "", skillName: "", invalid: true };
   }
   const parts = trimmed.split("/");
@@ -409,6 +412,258 @@ export function splitScopedSkillTarget(rawTarget: string): {
     return { scopedSource, skillName };
   }
   return { scopedSource: "", skillName: "", invalid: true };
+}
+
+export function formatInvalidSkillTargetMessage(rawTarget: string): string {
+  return `Invalid skill target '${rawTarget}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`;
+}
+
+export interface QualifiedSkillCandidateLike {
+  readonly name: string;
+  readonly originSourceId: string | null;
+  readonly originSourceName?: string | null;
+  readonly originSourceSlug?: string | null;
+  readonly originRepoUrl?: string | null;
+}
+
+export function formatQualifiedSkillCandidate(
+  item: QualifiedSkillCandidateLike,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): string {
+  if (!item.originSourceId && !item.originRepoUrl) {
+    return `native/${item.name}`;
+  }
+  let lookedUp: SourceRecord | undefined;
+  if (item.originSourceId && sourcesById) {
+    lookedUp = isSourceRecordMap(sourcesById)
+      ? sourcesById.get(item.originSourceId)
+      : sourcesById[item.originSourceId];
+  }
+  const slug =
+    resolveEntrySourceInfo(
+      {
+        originSourceId: item.originSourceId,
+        originSourceName: item.originSourceName ?? lookedUp?.name ?? null,
+        originSourceSlug: item.originSourceSlug ?? null,
+        originRepoUrl: item.originRepoUrl ?? lookedUp?.repoUrl ?? null,
+      },
+      sourcesById,
+    ).sourceSlug ??
+    item.originSourceId ??
+    "native";
+  return `${slug}/${item.name}`;
+}
+
+export function formatCatalogEntryQualifiedName(
+  entry: Pick<
+    CatalogEntry,
+    | "skillId"
+    | "name"
+    | "originSourceId"
+    | "originSourceName"
+    | "originSourceSlug"
+    | "originRepoUrl"
+  >,
+  hasDuplicateSlug = false,
+  sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): string {
+  if (entry.skillId.startsWith("_router-")) {
+    return entry.name;
+  }
+  const srcSlug = resolveEntrySourceInfo(entry, sourcesById).sourceSlug;
+  if (srcSlug) {
+    return `${srcSlug}/${entry.name}`;
+  }
+  if (hasDuplicateSlug) {
+    return `native/${entry.name}`;
+  }
+  return entry.name;
+}
+
+export function isSkillAndSourceEnabled(
+  sk: Pick<SkillRecord, "enabled" | "originSourceId">,
+  sourcesById: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>,
+): boolean {
+  if (!sk.enabled) return false;
+  if (sk.originSourceId) {
+    const src = isSourceRecordMap(sourcesById)
+      ? sourcesById.get(sk.originSourceId)
+      : sourcesById[sk.originSourceId];
+    if (!src || !src.enabled) return false;
+  }
+  return true;
+}
+
+export function resolveScopedSkillFromPool<T extends QualifiedSkillCandidateLike>(args: {
+  readonly pool: ReadonlyArray<T>;
+  readonly rawTarget: string;
+  readonly skillName: string;
+  readonly scopedSource: string;
+  readonly sourcesById?: Readonly<Record<string, SourceRecord>> | ReadonlyMap<string, SourceRecord>;
+  readonly checkAmbiguity: boolean;
+  readonly getId: (item: T) => string;
+  readonly formatCandidate?: (item: T) => string;
+  readonly pickTieWinner?: (matches: ReadonlyArray<T>) => T;
+}): Effect.Effect<T | null, ConflictError> {
+  const needle = args.skillName.toLowerCase();
+  const needleSlug = normalizeSkillSlug(args.skillName);
+  const dedupedById = new Map<string, T>();
+  for (const item of args.pool) {
+    if (args.scopedSource) {
+      let repoUrl = item.originRepoUrl ?? null;
+      if (!repoUrl && item.originSourceId && args.sourcesById) {
+        const src = isSourceRecordMap(args.sourcesById)
+          ? args.sourcesById.get(item.originSourceId)
+          : args.sourcesById[item.originSourceId];
+        repoUrl = src?.repoUrl ?? null;
+      }
+      if (
+        !matchesSourceFilter(
+          {
+            originSourceId: item.originSourceId,
+            originSourceName: item.originSourceName ?? null,
+            originSourceSlug: item.originSourceSlug ?? null,
+            originRepoUrl: repoUrl,
+          },
+          args.scopedSource,
+          args.sourcesById,
+        )
+      ) {
+        continue;
+      }
+    }
+    const key = normalizeUuid(args.getId(item));
+    if (!dedupedById.has(key)) {
+      dedupedById.set(key, item);
+    }
+  }
+  const scopedPool = [...dedupedById.values()];
+  const formatItem =
+    args.formatCandidate ?? ((item: T) => formatQualifiedSkillCandidate(item, args.sourcesById));
+  const pickWinner = args.pickTieWinner ?? ((matches: ReadonlyArray<T>) => matches[0]!);
+
+  const failAmbiguous = (matches: ReadonlyArray<T>): Effect.Effect<never, ConflictError> => {
+    const labels = [...new Set(matches.map(formatItem))].sort((a, b) => a.localeCompare(b));
+    return Effect.fail(
+      new ConflictError({
+        kind: "duplicate_name",
+        message: `Multiple active skills match '${args.rawTarget}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
+        details: labels,
+        hints: labels.map((c) => `ntn-skills info "${c}"`),
+      }),
+    );
+  };
+
+  const exact = scopedPool.filter((s) => s.name.toLowerCase() === needle);
+  if (exact.length > 1 && args.checkAmbiguity) {
+    return failAmbiguous(exact);
+  }
+  if (exact.length >= 1) {
+    return Effect.succeed(pickWinner(exact));
+  }
+  if (!needleSlug) return Effect.succeed(null);
+  const bySlug = scopedPool.filter((s) => normalizeSkillSlug(s.name) === needleSlug);
+  if (bySlug.length > 1 && args.checkAmbiguity) {
+    return failAmbiguous(bySlug);
+  }
+  if (bySlug.length >= 1) {
+    return Effect.succeed(pickWinner(bySlug));
+  }
+  return Effect.succeed(null);
+}
+
+export function findSkillOrFail(
+  libState: LibrarySnapshotState,
+  name: string,
+  opts?: { readonly includeDisabled?: boolean },
+): Effect.Effect<SkillRecord, ConfigError | NotFoundError | ConflictError> {
+  const { scopedSource, skillName, invalid } = splitScopedSkillTarget(name);
+  if (invalid) {
+    return Effect.fail(new ConfigError({ message: formatInvalidSkillTargetMessage(name) }));
+  }
+  if (!skillName) {
+    return Effect.fail(
+      new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
+    );
+  }
+
+  const allSkills = Object.values(libState.skills);
+  const activePool = allSkills.filter((s) => isSkillAndSourceEnabled(s, libState.sources));
+  const pickNewest = (matches: ReadonlyArray<SkillRecord>): SkillRecord =>
+    [...matches].sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime))[0]!;
+
+  return Effect.gen(function* () {
+    const activeFound = yield* resolveScopedSkillFromPool({
+      pool: activePool,
+      rawTarget: name,
+      skillName,
+      scopedSource,
+      sourcesById: libState.sources,
+      checkAmbiguity: !scopedSource,
+      getId: (s) => s.id,
+      pickTieWinner: pickNewest,
+    });
+    if (activeFound) return activeFound;
+    if (opts?.includeDisabled) {
+      const disabledPool = allSkills
+        .filter((s) => !isSkillAndSourceEnabled(s, libState.sources))
+        .sort(
+          (a, b) =>
+            Number(b.enabled) - Number(a.enabled) ||
+            b.lastEditedTime.localeCompare(a.lastEditedTime),
+        );
+      const disabledFound = yield* resolveScopedSkillFromPool({
+        pool: disabledPool,
+        rawTarget: name,
+        skillName,
+        scopedSource,
+        sourcesById: libState.sources,
+        checkAmbiguity: false,
+        getId: (s) => s.id,
+      });
+      if (disabledFound) return disabledFound;
+    }
+    return yield* Effect.fail(
+      new NotFoundError({ entity: "skill", target: name, message: `Skill '${name}' not found.` }),
+    );
+  });
+}
+
+export function resolveUniqueCatalogEntryOrFail(args: {
+  readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly target: string;
+  readonly skillId?: string;
+  readonly libraryId?: string;
+  readonly sourcesRecord?: Readonly<Record<string, SourceRecord>>;
+}): Effect.Effect<CatalogEntry | null, ConfigError | ConflictError> {
+  const normLib = args.libraryId ? normalizeUuid(args.libraryId) : null;
+  const libHydrated = args.entries
+    .filter((e) => !normLib || normalizeUuid(e.libraryId) === normLib)
+    .map((e) => hydrateCatalogEntrySource(e, args.sourcesRecord));
+
+  if (args.skillId?.trim()) {
+    const targetId = normalizeUuid(args.skillId.trim());
+    return Effect.succeed(libHydrated.find((e) => normalizeUuid(e.skillId) === targetId) ?? null);
+  }
+
+  const { scopedSource, skillName, invalid } = splitScopedSkillTarget(args.target);
+  if (invalid) {
+    return Effect.fail(new ConfigError({ message: formatInvalidSkillTargetMessage(args.target) }));
+  }
+  if (!skillName) {
+    return Effect.succeed(null);
+  }
+
+  return resolveScopedSkillFromPool({
+    pool: libHydrated,
+    rawTarget: args.target,
+    skillName,
+    scopedSource,
+    ...(args.sourcesRecord ? { sourcesById: args.sourcesRecord } : {}),
+    checkAmbiguity: true,
+    getId: (e) => e.skillId,
+    formatCandidate: (e) => formatCatalogEntryQualifiedName(e, true, args.sourcesRecord),
+  });
 }
 
 export function resolveEntrySourceInfo(
@@ -1003,11 +1258,7 @@ export function filterEffectiveSkills(
 ): SkillRecord[] {
   const result: SkillRecord[] = [];
   for (const sk of skills) {
-    if (!sk.enabled) continue;
-    if (sk.originSourceId) {
-      const src = sourcesById.get(sk.originSourceId);
-      if (!src || !src.enabled) continue;
-    }
+    if (!isSkillAndSourceEnabled(sk, sourcesById)) continue;
     result.push(sk);
   }
   return result;

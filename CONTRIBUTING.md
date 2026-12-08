@@ -19,7 +19,7 @@ bun install
 bun run check   # Runs lint + typecheck + test
 ```
 
-If you modify `skills/ntn-skills/SKILL.md`, copy the updated file to `packages/cli/assets/ntn-skills/SKILL.md` (`packages/cli/test/bundled-skill.test.ts` enforces byte-for-byte equality).
+`skills/ntn-skills/SKILL.md` is the sole repository SSoT for the bundled CLI guide; `bun run build` populates the gitignored `packages/cli/assets/ntn-skills/SKILL.md` artifact atomically before packaging (`scripts/verify-pack.ts` verifies byte-for-byte tarball parity).
 
 If you change user-facing behavior, flags, or workflows, update both `README.md` and `README.zh-CN.md` (plus `INSTALL.md` if setup steps change) so English and Simplified Chinese documentation stay aligned.
 

@@ -44,8 +44,12 @@ import {
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
+  formatCatalogEntryQualifiedName,
+  formatInvalidSkillTargetMessage,
   hydrateCatalogEntrySource,
+  isSkillAndSourceEnabled,
   isValidSkillSlug,
+  libShortHash,
   matchesProfiles,
   matchesSimpleGlob,
   matchesSourceFilter,
@@ -57,6 +61,7 @@ import {
   parseSkillFrontmatter,
   resolveEntrySourceInfo,
   resolveExportSelection,
+  resolveUniqueCatalogEntryOrFail,
   sha256Hex,
   splitScopedSkillTarget,
   synthesizeSkillCatalogPackage,
@@ -404,31 +409,6 @@ export async function inspectManagedCopyDir(dirPath: string): Promise<ManagedCop
     deletedFiles: [],
     dirtyDetails: [],
   };
-}
-
-export function formatCatalogEntryQualifiedName(
-  entry: Pick<
-    CatalogEntry,
-    | "skillId"
-    | "name"
-    | "originSourceId"
-    | "originSourceName"
-    | "originSourceSlug"
-    | "originRepoUrl"
-  >,
-  hasDuplicateSlug = false,
-): string {
-  if (entry.skillId.startsWith("_router-")) {
-    return entry.name;
-  }
-  const srcSlug = resolveEntrySourceInfo(entry).sourceSlug;
-  if (srcSlug) {
-    return `${srcSlug}/${entry.name}`;
-  }
-  if (hasDuplicateSlug) {
-    return `native/${entry.name}`;
-  }
-  return entry.name;
 }
 
 function formatDirtyManagedCopyRescueHint(
@@ -2917,10 +2897,11 @@ async function upsertBySourceSymlink(
 
 async function reconcileBySourceDirectory(args: {
   readonly bySourceRoot: string;
+  readonly storeRoot: string;
   readonly entries: ReadonlyArray<CatalogEntry>;
   readonly libraries: Readonly<Record<string, LibrarySnapshotState>>;
   readonly defaultLibraryId: string;
-}): Promise<void> {
+}): Promise<ReadonlySet<string>> {
   assertTestModeSafeTargetPath(args.bySourceRoot, "reconcile-by-source");
   await fsp.mkdir(args.bySourceRoot, { recursive: true });
   const ordered = [...args.entries].sort((a, b) => {
@@ -2958,6 +2939,70 @@ async function reconcileBySourceDirectory(args: {
     const st = await fsp.stat(e.materializedPath).catch(() => null);
     if (!st?.isDirectory()) continue;
     bucket.set(cleanSkill, nodePath.resolve(e.materializedPath));
+  }
+
+  // Preserve existing on-demand materialized cross-profile symlinks while still reaping disabled/retired skills
+  const retainedCrossProfileDirs = new Set<string>();
+  const orderedLibs = Object.entries(args.libraries).sort(([a], [b]) => {
+    const aDef = normalizeUuid(a) === args.defaultLibraryId ? 0 : 1;
+    const bDef = normalizeUuid(b) === args.defaultLibraryId ? 0 : 1;
+    if (aDef !== bDef) return aDef - bDef;
+    return a.localeCompare(b);
+  });
+  const resolvedStoreRoot = nodePath.resolve(args.storeRoot);
+  const realStoreRoot = await fsp.realpath(resolvedStoreRoot).catch(() => resolvedStoreRoot);
+  const storePrefixes = Array.from(
+    new Set([`${resolvedStoreRoot}${nodePath.sep}`, `${realStoreRoot}${nodePath.sep}`]),
+  );
+  for (const [libId, libSnap] of orderedLibs) {
+    const lib8 = libShortHash(libId);
+    const sortedSkills = Object.values(libSnap.skills).sort((a, b) => a.name.localeCompare(b.name));
+    for (const sk of sortedSkills) {
+      if (!isSkillAndSourceEnabled(sk, libSnap.sources)) continue;
+      const srcSlug =
+        resolveEntrySourceInfo(
+          {
+            originSourceId: sk.originSourceId,
+            originSourceName: null,
+            originSourceSlug: null,
+            originRepoUrl: null,
+          },
+          libSnap.sources,
+        ).sourceSlug ?? "native";
+      const cleanSource = srcSlug ? normalizeSkillSlug(srcSlug) : "";
+      const cleanSkill = normalizeSkillSlug(sk.name) || sk.name.trim();
+      if (
+        !cleanSource ||
+        cleanSource.startsWith(".") ||
+        nodePath.basename(cleanSource) !== cleanSource ||
+        !cleanSkill ||
+        cleanSkill.startsWith(".") ||
+        nodePath.basename(cleanSkill) !== cleanSkill
+      ) {
+        continue;
+      }
+      if (desiredBySource.get(cleanSource)?.has(cleanSkill)) continue;
+      const existingLink = nodePath.join(args.bySourceRoot, cleanSource, cleanSkill);
+      const lst = await fsp.lstat(existingLink).catch(() => null);
+      if (!lst?.isSymbolicLink()) continue;
+      const realTarget = await fsp.realpath(existingLink).catch(() => null);
+      if (!realTarget || !storePrefixes.some((pref) => realTarget.startsWith(pref))) continue;
+      const ownerSkillId = normalizeUuid(nodePath.basename(nodePath.dirname(realTarget)));
+      const ownerLib8 = nodePath.basename(nodePath.dirname(nodePath.dirname(realTarget)));
+      if (ownerLib8 !== lib8 || ownerSkillId !== normalizeUuid(sk.id)) continue;
+      const hasManifest = await fsp
+        .stat(nodePath.join(realTarget, ".ntn-manifest.json"))
+        .then((s) => s.isFile())
+        .catch(() => false);
+      if (!hasManifest) continue;
+      let bucket = desiredBySource.get(cleanSource);
+      if (!bucket) {
+        bucket = new Map<string, string>();
+        desiredBySource.set(cleanSource, bucket);
+      }
+      bucket.set(cleanSkill, nodePath.resolve(realTarget));
+      retainedCrossProfileDirs.add(realTarget);
+    }
   }
 
   for (const [sourceSlug, bucket] of desiredBySource) {
@@ -3001,6 +3046,7 @@ async function reconcileBySourceDirectory(args: {
       else await removeInternalCachePath(fullSourceDir);
     }
   }
+  return retainedCrossProfileDirs;
 }
 
 const VENDOR_SKIP_ENTRY_NAMES: ReadonlySet<string> = new Set([
@@ -4660,10 +4706,11 @@ export function syncCommand(
               message: `Failed reconciling by-name links: ${String(err)}`,
             }),
         });
-        yield* Effect.tryPromise({
+        const retainedBySourceDirs = yield* Effect.tryPromise({
           try: () =>
             reconcileBySourceDirectory({
               bySourceRoot: store.paths.bySourceRoot,
+              storeRoot: store.paths.storeRoot,
               entries: nextCatalog.entries,
               libraries: nextCatalog.libraries,
               defaultLibraryId: normalizeUuid(config.default_library),
@@ -4674,6 +4721,7 @@ export function syncCommand(
               message: `Failed reconciling by-source links: ${String(err)}`,
             }),
         });
+        for (const p of retainedBySourceDirs) protectedDirs.add(p);
         yield* store.writeCatalog(nextCatalog);
       }
 
@@ -5262,77 +5310,7 @@ export function findSkillsCommand(args: {
   });
 }
 
-export function resolveUniqueCatalogEntryOrFail(args: {
-  readonly entries: ReadonlyArray<CatalogEntry>;
-  readonly target: string;
-  readonly skillId?: string;
-  readonly libraryId?: string;
-  readonly sourcesRecord?: Readonly<Record<string, SourceRecord>>;
-}): Effect.Effect<CatalogEntry | null, ConfigError | ConflictError> {
-  return Effect.gen(function* () {
-    const libHydrated = args.entries
-      .filter((e) => !args.libraryId || e.libraryId === args.libraryId)
-      .map((e) => hydrateCatalogEntrySource(e, args.sourcesRecord));
-
-    if (args.skillId?.trim()) {
-      const targetId = normalizeUuid(args.skillId.trim());
-      return libHydrated.find((e) => normalizeUuid(e.skillId) === targetId) ?? null;
-    }
-
-    const parsedTarget = splitScopedSkillTarget(args.target);
-    if (parsedTarget.invalid) {
-      return yield* Effect.fail(
-        new ConfigError({
-          message: `Invalid skill target '${args.target}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
-        }),
-      );
-    }
-    const { scopedSource, skillName: targetName } = parsedTarget;
-    if (!targetName) return null;
-
-    const dedupedById = new Map<string, CatalogEntry>();
-    for (const e of libHydrated) {
-      if (scopedSource && !matchesSourceFilter(e, scopedSource, args.sourcesRecord)) {
-        continue;
-      }
-      if (!dedupedById.has(e.skillId)) {
-        dedupedById.set(e.skillId, e);
-      }
-    }
-    const pool = [...dedupedById.values()];
-    const targetLower = targetName.toLowerCase();
-
-    const exact = pool.filter((e) => e.name.toLowerCase() === targetLower);
-    if (exact.length > 1) {
-      const candidates = exact.map((e) => formatCatalogEntryQualifiedName(e, true)).sort();
-      return yield* Effect.fail(
-        new ConflictError({
-          kind: "duplicate_name",
-          message: `Multiple active skills match '${args.target}' (${candidates.join(", ")}); specify '<source>/<skill>' explicitly.`,
-          details: candidates,
-          hints: candidates.map((c) => `ntn-skills info "${c}"`),
-        }),
-      );
-    }
-    if (exact.length === 1) return exact[0]!;
-
-    const targetSlug = normalizeSkillSlug(targetName);
-    if (!targetSlug) return null;
-    const bySlug = pool.filter((e) => normalizeSkillSlug(e.name) === targetSlug);
-    if (bySlug.length > 1) {
-      const candidates = bySlug.map((e) => formatCatalogEntryQualifiedName(e, true)).sort();
-      return yield* Effect.fail(
-        new ConflictError({
-          kind: "duplicate_name",
-          message: `Multiple active skills match '${args.target}' (${candidates.join(", ")}); specify '<source>/<skill>' explicitly.`,
-          details: candidates,
-          hints: candidates.map((c) => `ntn-skills info "${c}"`),
-        }),
-      );
-    }
-    return bySlug[0] ?? null;
-  });
-}
+export { formatCatalogEntryQualifiedName, resolveUniqueCatalogEntryOrFail };
 
 export function loadSkillCommand(args: {
   readonly name: string;
@@ -5364,7 +5342,7 @@ export function loadSkillCommand(args: {
       if (parsedTarget.invalid) {
         return yield* Effect.fail(
           new ConfigError({
-            message: `Invalid skill target '${args.name}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
+            message: formatInvalidSkillTargetMessage(args.name),
           }),
         );
       }
