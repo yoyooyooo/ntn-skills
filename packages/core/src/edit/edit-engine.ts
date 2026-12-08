@@ -3100,13 +3100,21 @@ export function attachSkillCommand(args: {
     }
 
     const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
+    const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
     let resolvedPath = args.sourcePath ? normalizeSourcePathKey(args.sourcePath) : "";
     if (!resolvedPath) {
       const discovered = yield* upstream.scanRepoSkills({
         repoUrl: src.repoUrl,
         commitSha,
+        ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
       });
-      const match = discovered.find((d) => d.name.toLowerCase() === sk.name.toLowerCase());
+      const skLower = sk.name.toLowerCase();
+      const skSlug = normalizeSkillSlug(sk.name);
+      const match = discovered.find((d) => {
+        if (d.name.toLowerCase() === skLower) return true;
+        const dSlug = normalizeSkillSlug(d.name);
+        return Boolean(skSlug && dSlug === skSlug);
+      });
       if (!match) {
         return yield* Effect.fail(
           new NotFoundError({

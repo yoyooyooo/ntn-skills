@@ -11,6 +11,8 @@ import {
   loadSkillCommand,
   matchesSourceFilter,
   removeInternalCachePath,
+  setSkillMetaCommand,
+  syncCommand,
 } from "@ntn-skills/core";
 import { Clock, Effect, Layer } from "effect";
 import { TestClock } from "effect/testing";
@@ -1903,6 +1905,87 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
           expect(injected).not.toContain("# Global Shared Local");
           expect(injected).toContain("# From Cwd Dot Pi");
           expect(injected).not.toContain("# From Cwd Dot Agents");
+
+          // Boundary 1: When ctx.cwd aliases $HOME, <cwd>/.agents/skills MUST NOT invert ~/.pi/agent/skills priority
+          // nor hijack exported ~/.agents/skills catalog skills (preserving Requires: & catalog identity)
+          const depSeedDir = nodePath.join(tmpRoot, "seed-dep");
+          const mainSeedDir = nodePath.join(tmpRoot, "seed-main");
+          await fsp.mkdir(depSeedDir, { recursive: true });
+          await fsp.mkdir(mainSeedDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(depSeedDir, "SKILL.md"),
+            '---\nname: "home-req-dep"\ndescription: "Dependency"\n---\n# Home Req Dep\n',
+            "utf8",
+          );
+          await fsp.writeFile(
+            nodePath.join(mainSeedDir, "SKILL.md"),
+            '---\nname: "home-exported-cat"\ndescription: "Exported catalog skill"\n---\n# Home Exported Catalog\n',
+            "utf8",
+          );
+          await Effect.runPromise(
+            createNewSkillCommand({
+              dir: depSeedDir,
+              visibility: "discoverable",
+              adopt: false,
+            }).pipe(Effect.provide(layer)),
+          );
+          await Effect.runPromise(
+            createNewSkillCommand({
+              dir: mainSeedDir,
+              visibility: "always",
+              adopt: false,
+            }).pipe(Effect.provide(layer)),
+          );
+          await Effect.runPromise(
+            setSkillMetaCommand({
+              name: "home-exported-cat",
+              requireNames: ["home-req-dep"],
+            }).pipe(Effect.provide(layer)),
+          );
+          await Effect.runPromise(syncCommand({ full: true }).pipe(Effect.provide(layer)));
+          expect(
+            (await fsp.lstat(nodePath.join(exportDir, "home-exported-cat"))).isSymbolicLink(),
+          ).toBe(true);
+
+          await fsp.mkdir(nodePath.join(homeRoot, ".pi", "agent", "skills", "shared-local"), {
+            recursive: true,
+          });
+          await fsp.writeFile(
+            nodePath.join(homeRoot, ".pi", "agent", "skills", "shared-local", "SKILL.md"),
+            '---\nname: "shared-local"\ndescription: "User pi agent override"\n---\n# Home Pi Agent Override\n',
+            "utf8",
+          );
+
+          const homeCtx: any = {
+            ...ctx,
+            cwd: homeRoot,
+            sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+          };
+          const homePrompt = "Run $shared-local and $home-exported-cat from HOME";
+          await inputFn({ type: "input", text: homePrompt, source: "rpc" }, homeCtx);
+          const homeOut = await beforeStartFn({ prompt: homePrompt }, homeCtx);
+          const homeInjected = String(homeOut?.message?.content ?? "");
+          expect(homeInjected).toContain("# Home Pi Agent Override");
+          expect(homeInjected).not.toContain("# Global Shared Local");
+          expect(homeInjected).toContain("# Home Exported Catalog");
+          expect(homeInjected).toContain("Requires: home-req-dep=");
+
+          // Boundary 2: Managed export projection inside <cwd>/.agents/skills yields to catalog resolution
+          const expTarget = await fsp.realpath(nodePath.join(exportDir, "home-exported-cat"));
+          await fsp.symlink(
+            expTarget,
+            nodePath.join(repoCwd, ".agents", "skills", "home-exported-cat"),
+          );
+          const repoManagedCtx: any = {
+            ...ctx,
+            cwd: repoCwd,
+            sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+          };
+          const repoManagedPrompt = "Check $home-exported-cat in repo with managed symlink";
+          await inputFn({ type: "input", text: repoManagedPrompt, source: "rpc" }, repoManagedCtx);
+          const repoManagedOut = await beforeStartFn({ prompt: repoManagedPrompt }, repoManagedCtx);
+          const repoManagedInjected = String(repoManagedOut?.message?.content ?? "");
+          expect(repoManagedInjected).toContain("Requires: home-req-dep=");
         } finally {
           if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
           else process.env.HOME = prevHome;
