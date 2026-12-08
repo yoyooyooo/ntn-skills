@@ -9,6 +9,7 @@ import {
   type ExportTarget,
   type LibrarySnapshotState,
   type ManagedCopyMarker,
+  type SkillBundles,
   type SkillRecord,
   type SourceRecord,
   type WorkMeta,
@@ -16,21 +17,219 @@ import {
   getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
+  EXTERNAL_SKILLS_MARKER_FILE_RE,
   applyAuthoritativeFrontmatter,
+  extractExternalManagedSkillComment,
   filterCatalogSkills,
   filterEffectiveSkills,
+  matchesAnySimpleGlob,
   normalizeSkillSlug,
   normalizeUuid,
   parseExportDirSpec,
   parseSkillFrontmatter,
+  resolveCanonicalSkillName,
   resolveEntrySourceInfo,
+  resolveExportSelection,
   sha256Hex,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
 import { scanLocalSkillDirectory } from "../edit/skill-dir-scan.ts";
 import { prepareSkillMarkdownForNotionBody } from "../notion/markdown-blocks.ts";
-import { resolveHomePath } from "../store/store.ts";
+import { currentHomeDir, resolveHomePath } from "../store/store.ts";
 import { parseGitHubRepo } from "../upstream/upstream.ts";
+
+export const STANDARD_HOST_SKILL_DIRS: ReadonlyArray<string> = [
+  "~/.codex/skills",
+  "~/.pi/agent/skills",
+  "~/.omp/agent/skills",
+  "~/.agents/skills",
+  "~/.claude/skills",
+];
+
+const OS_JUNK_ENTRY_NAMES: ReadonlySet<string> = new Set([".DS_Store", "Thumbs.db", "desktop.ini"]);
+
+export interface ExternalManagedFingerprint {
+  readonly detected: boolean;
+  readonly kind: "managed_comment" | "marker_file" | "app_bundle_symlink" | null;
+  readonly manager?: string;
+  readonly detail?: string;
+}
+
+async function readFirstBytesUtf8(filePath: string, maxBytes = 2048): Promise<string | null> {
+  let fh: fsp.FileHandle | null = null;
+  try {
+    fh = await fsp.open(filePath, "r");
+    const st = await fh.stat();
+    if (!st.isFile()) return null;
+    const cap = Math.min(maxBytes, Math.max(0, st.size));
+    if (cap === 0) return "";
+    const buf = Buffer.alloc(cap);
+    const { bytesRead } = await fh.read(buf, 0, cap, 0);
+    return buf.subarray(0, bytesRead).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
+function extractAppBundleManagerFromPath(
+  targetPath: string,
+  homeVariants: ReadonlyArray<string>,
+): string | null {
+  const normalized = targetPath.replace(/\\/g, "/");
+  if (!normalized) return null;
+  const prefixes = [
+    "/Applications/",
+    "/System/Applications/",
+    ...homeVariants.map((h) => `${h.replace(/\\/g, "/").replace(/\/+$/, "")}/Applications/`),
+  ];
+  for (const pref of prefixes) {
+    if (!normalized.startsWith(pref)) continue;
+    const rest = normalized.slice(pref.length);
+    const firstSeg = rest.split("/")[0] ?? "";
+    if (/\.app$/i.test(firstSeg)) {
+      const base = firstSeg.slice(0, -4);
+      return normalizeSkillSlug(base) || base.toLowerCase() || "app-bundle";
+    }
+  }
+  const bundleMatch = normalized.match(/(?:^|\/)([^/]+)\.app\/Contents(?:\/|$)/i);
+  if (bundleMatch?.[1]) {
+    return normalizeSkillSlug(bundleMatch[1]) || bundleMatch[1].toLowerCase() || "app-bundle";
+  }
+  return null;
+}
+
+/**
+ * Read-only universal external skill manager detector:
+ * 1) SKILL.md first 2KB containing `<!-- <tool>-managed-skill ... -->`
+ * 2) Directory containing `.*-skills.marker` or `.sync-manifest.json`
+ * 3) Symlink whose target / realpath resolves inside `/Applications/*.app/...` or `~/Applications/*.app/...`
+ */
+export async function detectExternalManagedFingerprint(
+  entryPath: string,
+  opts?: { readonly homeDir?: string },
+): Promise<ExternalManagedFingerprint> {
+  const lst = await fsp.lstat(entryPath).catch(() => null);
+  if (!lst) return { detected: false, kind: null };
+
+  if (lst.isSymbolicLink()) {
+    const baseHome = nodePath.resolve(opts?.homeDir ?? currentHomeDir());
+    const realHome = await fsp.realpath(baseHome).catch(() => baseHome);
+    const homeVariants = Array.from(new Set([baseHome, realHome]));
+    const rawLink = await fsp.readlink(entryPath).catch(() => "");
+    const resolvedLink = rawLink ? nodePath.resolve(nodePath.dirname(entryPath), rawLink) : "";
+    const realTarget = await fsp.realpath(entryPath).catch(() => "");
+    const appManager =
+      (realTarget ? extractAppBundleManagerFromPath(realTarget, homeVariants) : null) ??
+      (resolvedLink ? extractAppBundleManagerFromPath(resolvedLink, homeVariants) : null);
+    if (appManager) {
+      return {
+        detected: true,
+        kind: "app_bundle_symlink",
+        manager: appManager,
+        detail: realTarget || resolvedLink || rawLink,
+      };
+    }
+  }
+
+  const targetStat = lst.isSymbolicLink() ? await fsp.stat(entryPath).catch(() => null) : lst;
+  if (!targetStat?.isDirectory()) {
+    return { detected: false, kind: null };
+  }
+
+  const head2k = await readFirstBytesUtf8(nodePath.join(entryPath, "SKILL.md"), 2048);
+  if (head2k !== null) {
+    const commentHit = extractExternalManagedSkillComment(head2k);
+    if (commentHit) {
+      return {
+        detected: true,
+        kind: "managed_comment",
+        manager: commentHit.manager,
+        detail: commentHit.matchedComment,
+      };
+    }
+  }
+
+  const dirNames = await fsp.readdir(entryPath).catch(() => null);
+  if (dirNames) {
+    if (dirNames.includes(".sync-manifest.json")) {
+      return {
+        detected: true,
+        kind: "marker_file",
+        manager: "sync-manifest",
+        detail: ".sync-manifest.json",
+      };
+    }
+    const markerName = [...dirNames].sort().find((n) => EXTERNAL_SKILLS_MARKER_FILE_RE.test(n));
+    if (markerName) {
+      const m = markerName.match(EXTERNAL_SKILLS_MARKER_FILE_RE);
+      return {
+        detected: true,
+        kind: "marker_file",
+        manager: m?.[1]?.trim().toLowerCase() || "external",
+        detail: markerName,
+      };
+    }
+  }
+
+  return { detected: false, kind: null };
+}
+
+export interface ResolvedBypassHostAuditDir {
+  readonly dir: string;
+  readonly resolvedDir: string;
+  readonly autoDiscovered: boolean;
+  readonly exists: boolean;
+}
+
+export async function resolveBypassHostAuditDirs(args: {
+  readonly configuredExportDirs: ReadonlyArray<string>;
+  readonly extraAuditDirs?: ReadonlyArray<string>;
+  readonly autoAuditHostDirs?: boolean;
+}): Promise<ReadonlyArray<ResolvedBypassHostAuditDir>> {
+  const seenCanon = new Set<string>();
+  for (const rawExp of args.configuredExportDirs) {
+    const parsed = parseExportDirSpec(rawExp);
+    const abs = resolveHomePath(parsed.dir);
+    const real = await fsp.realpath(abs).catch(() => abs);
+    seenCanon.add(abs);
+    seenCanon.add(real);
+  }
+
+  const out: ResolvedBypassHostAuditDir[] = [];
+  for (const rawExtra of args.extraAuditDirs ?? []) {
+    const trimmed = rawExtra.trim();
+    if (!trimmed) continue;
+    const parsed = parseExportDirSpec(trimmed);
+    const abs = resolveHomePath(parsed.dir);
+    const real = await fsp.realpath(abs).catch(() => abs);
+    if (seenCanon.has(abs) || seenCanon.has(real)) continue;
+    seenCanon.add(abs);
+    seenCanon.add(real);
+    const exists = await fsp
+      .stat(abs)
+      .then((s) => s.isDirectory())
+      .catch(() => false);
+    out.push({ dir: trimmed, resolvedDir: abs, autoDiscovered: false, exists });
+  }
+
+  if (args.autoAuditHostDirs !== false) {
+    for (const stdDir of STANDARD_HOST_SKILL_DIRS) {
+      const abs = resolveHomePath(stdDir);
+      if (seenCanon.has(abs)) continue;
+      const st = await fsp.stat(abs).catch(() => null);
+      if (!st?.isDirectory()) continue;
+      const real = await fsp.realpath(abs).catch(() => abs);
+      if (seenCanon.has(real)) continue;
+      seenCanon.add(abs);
+      seenCanon.add(real);
+      out.push({ dir: stdDir, resolvedDir: abs, autoDiscovered: true, exists: true });
+    }
+  }
+
+  return out;
+}
 
 export interface ScheduledSyncLastReport {
   readonly job: "sync" | "sync-full";
@@ -95,21 +294,61 @@ export interface OpenWorkdirsAuditSummary {
 
 export interface ExportBrokenLinkItem {
   readonly exportDir: string;
+  readonly isExtraAuditRoot?: boolean;
   readonly name: string;
   readonly path: string;
   readonly linkTarget: string;
   readonly managedStoreLink: boolean;
 }
 
+export type ExportCollisionClass = "same_origin_unpacked" | "foreign_occupant";
+
 export interface ExportCollidingItem {
   readonly exportDir: string;
   readonly name: string;
   readonly path: string;
   readonly qualifiedName: string;
-  readonly kind: "plain_dir" | "dirty_managed_copy" | "external_symlink" | "plain_file";
-  readonly dirtyDetails?: ReadonlyArray<string>;
+  readonly candidates?: ReadonlyArray<string>;
+  readonly collisionClass: ExportCollisionClass;
+  readonly kind: "plain_dir" | "external_symlink" | "plain_file";
+  readonly frontmatterName?: string | null;
+  readonly externalFingerprint?: ExternalManagedFingerprint;
   readonly linkTarget?: string;
-  readonly rescueCommand: string;
+  readonly rescueCommand: string | null;
+  readonly remediation: string;
+}
+
+export interface ExportShadowingItem {
+  readonly exportDir: string;
+  readonly isExtraAuditRoot?: boolean;
+  readonly name: string;
+  readonly path: string;
+  readonly frontmatterName: string;
+  readonly effectiveSkillName: string;
+  readonly shadowedCandidates: ReadonlyArray<string>;
+  readonly qualifiedName: string;
+  readonly kind: "plain_dir" | "external_symlink";
+  readonly linkTarget?: string;
+  readonly externalFingerprint?: ExternalManagedFingerprint;
+  readonly remediation: string;
+  readonly warningMessage: string;
+}
+
+export interface ExportExternalManagedItem {
+  readonly exportDir: string;
+  readonly isExtraAuditRoot?: boolean;
+  readonly name: string;
+  readonly path: string;
+  readonly kind: "plain_dir" | "external_symlink";
+  readonly fingerprint: ExternalManagedFingerprint;
+}
+
+export interface ExportIgnoredEntryItem {
+  readonly exportDir: string;
+  readonly isExtraAuditRoot?: boolean;
+  readonly name: string;
+  readonly path: string;
+  readonly reason: "dot_hidden" | "configured_ignore";
 }
 
 export interface ExportUnmanagedNewDirItem {
@@ -121,6 +360,7 @@ export interface ExportUnmanagedNewDirItem {
 
 export interface ExportDirtyManagedCopyItem {
   readonly exportDir: string;
+  readonly isExtraAuditRoot?: boolean;
   readonly name: string;
   readonly path: string;
   readonly qualifiedName: string;
@@ -133,6 +373,8 @@ export interface ExportRootAuditTargetReport {
   readonly resolvedDir: string;
   readonly mode: ExportMode;
   readonly writable?: boolean;
+  readonly isExtraAuditRoot?: boolean;
+  readonly autoDiscovered?: boolean;
   readonly exists: boolean;
   readonly healthyManagedCount: number;
   readonly brokenManagedLinks: ReadonlyArray<ExportBrokenLinkItem>;
@@ -143,24 +385,50 @@ export interface ExportRootAuditTargetReport {
     readonly linkTarget: string;
   }>;
   readonly collidingDirs: ReadonlyArray<ExportCollidingItem>;
+  readonly slotCollisions: ReadonlyArray<ExportCollidingItem>;
+  readonly shadowingDirs: ReadonlyArray<ExportShadowingItem>;
+  readonly externalManagedDirs: ReadonlyArray<ExportExternalManagedItem>;
+  readonly ignoredEntries: ReadonlyArray<ExportIgnoredEntryItem>;
   readonly unmanagedNewDirs: ReadonlyArray<ExportUnmanagedNewDirItem>;
   readonly dirtyManagedCopies: ReadonlyArray<ExportDirtyManagedCopyItem>;
   readonly foreignFiles: ReadonlyArray<{ readonly name: string; readonly path: string }>;
 }
 
+export interface ExportRootsAuditCounts {
+  readonly healthyManaged: number;
+  readonly brokenManagedLinks: number;
+  readonly externalDanglingLinks: number;
+  readonly dirtyManagedCopies: number;
+  readonly slotCollisions: number;
+  readonly sameOriginUnpacked: number;
+  readonly foreignOccupants: number;
+  readonly shadowingDirs: number;
+  readonly externalManagedDirs: number;
+  readonly ignoredEntries: number;
+  readonly unmanagedNewDirs: number;
+  readonly totalCollisionsAndModified: number;
+}
+
 export interface ExportRootsAuditSummary {
   readonly targets: ReadonlyArray<ExportRootAuditTargetReport>;
+  readonly extraTargets: ReadonlyArray<ExportRootAuditTargetReport>;
   readonly brokenManagedLinks: ReadonlyArray<ExportBrokenLinkItem>;
   readonly externalDanglingLinks: ReadonlyArray<ExportBrokenLinkItem>;
   readonly collidingDirs: ReadonlyArray<ExportCollidingItem>;
+  readonly slotCollisions: ReadonlyArray<ExportCollidingItem>;
+  readonly shadowingDirs: ReadonlyArray<ExportShadowingItem>;
+  readonly externalManagedDirs: ReadonlyArray<ExportExternalManagedItem>;
+  readonly ignoredEntries: ReadonlyArray<ExportIgnoredEntryItem>;
   readonly unmanagedNewDirs: ReadonlyArray<ExportUnmanagedNewDirItem>;
   readonly dirtyManagedCopies: ReadonlyArray<ExportDirtyManagedCopyItem>;
+  readonly counts: ExportRootsAuditCounts;
 }
 
 export interface LocalUpstreamHealthItem {
   readonly dir: string;
   readonly resolvedDir: string;
   readonly kind: "git_repo" | "skill_dir";
+  readonly readonly?: boolean;
   readonly configuredSource?: string;
   readonly configuredTo?: string;
   readonly matchedSourceId: string | null;
@@ -418,6 +686,12 @@ export async function auditExportRootsOffline(args: {
   readonly skills: Readonly<Record<string, SkillRecord>>;
   readonly inspectManagedCopy: (dirPath: string) => Promise<ManagedCopyQuickInspection>;
   readonly hostProfiles?: ReadonlyArray<string>;
+  readonly includeAllProfiles?: boolean;
+  readonly bundles?: SkillBundles;
+  readonly targetBundlesByDir?: ReadonlyMap<string, SkillBundles>;
+  readonly exportIgnore?: ReadonlyArray<string>;
+  readonly extraAuditDirs?: ReadonlyArray<string>;
+  readonly autoAuditHostDirs?: boolean;
 }): Promise<ExportRootsAuditSummary> {
   const realStoreRoot = await fsp
     .realpath(args.storeRoot)
@@ -431,53 +705,61 @@ export async function auditExportRootsOffline(args: {
 
   const sourcesById = new Map(Object.entries(args.sources));
   const effectiveSkills = filterEffectiveSkills(Object.values(args.skills), sourcesById);
+  const hostCatalogSkills = args.includeAllProfiles
+    ? effectiveSkills
+    : args.hostProfiles && args.hostProfiles.length > 0
+      ? filterCatalogSkills(effectiveSkills, args.hostProfiles)
+      : effectiveSkills;
 
-  const buildSkillLookupForPool = (pool: ReadonlyArray<SkillRecord>) => {
-    const byLowerName = new Map<string, SkillRecord[]>();
-    const bySlug = new Map<string, SkillRecord[]>();
-    for (const sk of pool) {
-      const low = sk.name.toLowerCase();
-      byLowerName.set(low, [...(byLowerName.get(low) ?? []), sk]);
-      const slug = normalizeSkillSlug(sk.name);
-      if (slug) {
-        bySlug.set(slug, [...(bySlug.get(slug) ?? []), sk]);
-      }
+  const activeCatalogByLower = new Map<string, SkillRecord[]>();
+  const activeCatalogBySlug = new Map<string, SkillRecord[]>();
+  for (const sk of hostCatalogSkills) {
+    const low = sk.name.toLowerCase();
+    activeCatalogByLower.set(low, [...(activeCatalogByLower.get(low) ?? []), sk]);
+    const slug = normalizeSkillSlug(sk.name);
+    if (slug) {
+      activeCatalogBySlug.set(slug, [...(activeCatalogBySlug.get(slug) ?? []), sk]);
     }
-    return (
-      entryName: string,
-      frontmatterName?: string | null,
-    ): {
-      readonly matched: ReadonlyArray<SkillRecord>;
-      readonly candidates: ReadonlyArray<string>;
-      readonly ambiguous: boolean;
-      readonly qualifiedName: string;
-    } | null => {
-      for (const cand of [frontmatterName, entryName]) {
-        if (!cand?.trim()) continue;
-        const trimmed = cand.trim();
-        const exact = byLowerName.get(trimmed.toLowerCase());
-        const slugKey = normalizeSkillSlug(trimmed);
-        const slugHits = slugKey ? bySlug.get(slugKey) : null;
-        const hits =
-          exact && exact.length > 0 ? exact : slugHits && slugHits.length > 0 ? slugHits : null;
-        if (hits && hits.length > 0) {
-          const hasDup = hits.length > 1;
-          const sorted = [...hits].sort((a, b) =>
-            formatSkillRecordQualified(a, args.sources, hasDup).localeCompare(
-              formatSkillRecordQualified(b, args.sources, hasDup),
-            ),
-          );
-          const candidates = sorted.map((s) => formatSkillRecordQualified(s, args.sources, hasDup));
-          return {
-            matched: sorted,
-            candidates,
-            ambiguous: candidates.length > 1,
-            qualifiedName: candidates.length === 1 ? candidates[0]! : candidates.join(" | "),
-          };
-        }
-      }
-      return null;
+  }
+
+  const formatCandidatesForSkills = (
+    hits: ReadonlyArray<SkillRecord>,
+    alwaysScoped = false,
+  ): {
+    readonly matched: ReadonlyArray<SkillRecord>;
+    readonly candidates: ReadonlyArray<string>;
+    readonly ambiguous: boolean;
+    readonly qualifiedName: string;
+  } => {
+    const anySlugDup = hits.some((h) => {
+      const sl = normalizeSkillSlug(h.name);
+      return sl ? (activeCatalogBySlug.get(sl)?.length ?? 0) > 1 : false;
+    });
+    const forceScoped = alwaysScoped || hits.length > 1 || anySlugDup;
+    const sorted = [...hits].sort((a, b) =>
+      formatSkillRecordQualified(a, args.sources, forceScoped).localeCompare(
+        formatSkillRecordQualified(b, args.sources, forceScoped),
+      ),
+    );
+    const candidates = sorted.map((s) => formatSkillRecordQualified(s, args.sources, forceScoped));
+    return {
+      matched: sorted,
+      candidates,
+      ambiguous: candidates.length > 1,
+      qualifiedName: candidates.length === 1 ? candidates[0]! : candidates.join(" | "),
     };
+  };
+
+  const matchActiveCatalogSkill = (rawSkillName: string, alwaysScoped = false) => {
+    const trimmed = rawSkillName.trim();
+    if (!trimmed) return null;
+    const exact = activeCatalogByLower.get(trimmed.toLowerCase());
+    const slugKey = normalizeSkillSlug(trimmed);
+    const slugHits = slugKey ? activeCatalogBySlug.get(slugKey) : null;
+    const hits =
+      exact && exact.length > 0 ? exact : slugHits && slugHits.length > 0 ? slugHits : null;
+    if (!hits || hits.length === 0) return null;
+    return formatCandidatesForSkills(hits, alwaysScoped);
   };
 
   const formatPushAdoptRescueCommand = (
@@ -496,48 +778,150 @@ export async function auditExportRootsOffline(args: {
     return `ntn-skills push "${targetPath}" --to "<source>/${slug}" --overwrite --adopt  # disambiguate <source>/<slug>: ${known.candidates.join(", ")}`;
   };
 
+  type DesiredSlotEntry =
+    | {
+        readonly kind: "skill";
+        readonly slotSlug: string;
+        readonly skills: ReadonlyArray<SkillRecord>;
+      }
+    | {
+        readonly kind: "router";
+        readonly slotSlug: string;
+        readonly routerName: string;
+      };
+
+  const buildDesiredSlotsForExport = (
+    exp: ExportTarget,
+    resolvedDir: string,
+  ): Map<string, DesiredSlotEntry> => {
+    const desired = new Map<string, DesiredSlotEntry>();
+    const targetBundles = args.targetBundlesByDir?.get(resolvedDir) ?? args.bundles;
+    const selection = resolveExportSelection({
+      allEffectiveSkills: effectiveSkills,
+      catalogSkills: hostCatalogSkills,
+      target: exp,
+      ...(targetBundles ? { bundles: targetBundles } : {}),
+      sourcesById,
+    });
+    const bySlot = new Map<string, SkillRecord[]>();
+    for (const sk of selection.selected) {
+      const slotSlug = normalizeSkillSlug(sk.name) || sk.name.trim().toLowerCase();
+      if (!slotSlug) continue;
+      bySlot.set(slotSlug, [...(bySlot.get(slotSlug) ?? []), sk]);
+    }
+    for (const [slotSlug, list] of bySlot) {
+      const mergedById = new Map<string, SkillRecord>();
+      for (const sk of [...list, ...(activeCatalogBySlug.get(slotSlug) ?? [])]) {
+        mergedById.set(sk.id, sk);
+      }
+      desired.set(slotSlug, { kind: "skill", slotSlug, skills: [...mergedById.values()] });
+    }
+    const routerName = (exp.router?.name ?? "skill-catalog").trim() || "skill-catalog";
+    const routerSlug = normalizeSkillSlug(routerName) || routerName.toLowerCase();
+    const selectedIdSet = new Set(selection.selected.map((s) => s.id));
+    const directNameSet = new Set(selection.selected.map((s) => s.name.toLowerCase()));
+    const discoverableNotSelected = selection.discoverable.filter((s) => !selectedIdSet.has(s.id));
+    if (
+      selection.resolvedRouterEnabled &&
+      discoverableNotSelected.length > 0 &&
+      !directNameSet.has(routerName.toLowerCase()) &&
+      !desired.has(routerSlug)
+    ) {
+      desired.set(routerSlug, { kind: "router", slotSlug: routerSlug, routerName });
+    }
+    return desired;
+  };
+
+  const buildShadowingItem = (params: {
+    readonly resolvedDir: string;
+    readonly isExtraAuditRoot: boolean;
+    readonly entryName: string;
+    readonly fullPath: string;
+    readonly fmName: string | null;
+    readonly effectiveSkillName: string;
+    readonly shadowed: {
+      readonly candidates: ReadonlyArray<string>;
+      readonly qualifiedName: string;
+    };
+    readonly kind: "plain_dir" | "external_symlink";
+    readonly linkTarget?: string;
+    readonly extFp: ExternalManagedFingerprint;
+  }): ExportShadowingItem => {
+    const dirSlug = normalizeSkillSlug(params.entryName);
+    const effSlug =
+      normalizeSkillSlug(params.effectiveSkillName) || params.effectiveSkillName.toLowerCase();
+    const dirSlugTaken = Boolean(dirSlug && activeCatalogBySlug.has(dirSlug));
+    const suggestedSlug = dirSlug && !dirSlugTaken ? dirSlug : `custom-${effSlug || "skill"}`;
+    const shownFm = params.fmName ?? params.effectiveSkillName;
+    const candidateList = params.shadowed.candidates.join(", ");
+    const remediation = `disable external app skill injection, add "${params.entryName}" to config.json 'export_ignore', or import under a distinct slug via 'ntn-skills new "${params.fullPath}" --name "${suggestedSlug}"'`;
+    const warningMessage = `[name_shadowing] '${params.fullPath}' declares frontmatter.name "${shownFm}" shadowing managed skill(s) ${candidateList}; ${remediation}.`;
+    return {
+      exportDir: params.resolvedDir,
+      ...(params.isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+      name: params.entryName,
+      path: params.fullPath,
+      frontmatterName: shownFm,
+      effectiveSkillName: params.effectiveSkillName,
+      shadowedCandidates: params.shadowed.candidates,
+      qualifiedName: params.shadowed.qualifiedName,
+      kind: params.kind,
+      ...(params.linkTarget !== undefined ? { linkTarget: params.linkTarget } : {}),
+      ...(params.extFp.detected ? { externalFingerprint: params.extFp } : {}),
+      remediation,
+      warningMessage,
+    };
+  };
+
   const targetReports: ExportRootAuditTargetReport[] = [];
+  const extraTargetReports: ExportRootAuditTargetReport[] = [];
   const allBrokenManagedLinks: ExportBrokenLinkItem[] = [];
   const allExternalDanglingLinks: ExportBrokenLinkItem[] = [];
   const allCollidingDirs: ExportCollidingItem[] = [];
+  const allShadowingDirs: ExportShadowingItem[] = [];
+  const allExternalManagedDirs: ExportExternalManagedItem[] = [];
+  const allIgnoredEntries: ExportIgnoredEntryItem[] = [];
   const allUnmanagedNewDirs: ExportUnmanagedNewDirItem[] = [];
   const allDirtyManagedCopies: ExportDirtyManagedCopyItem[] = [];
+  let totalHealthyManaged = 0;
 
   const seenGlobalPaths = new Set<string>();
 
-  for (const exp of args.exports) {
-    const parsedExp = parseExportDirSpec(exp.dir, exp.mode, exp.writable);
-    const resolvedDir = resolveHomePath(parsedExp.dir);
-    const targetProfiles =
-      exp.include_all || exp.include_non_default
-        ? undefined
-        : exp.profiles && exp.profiles.length > 0
-          ? exp.profiles
-          : args.hostProfiles;
-    const targetSkillPool =
-      targetProfiles && targetProfiles.length > 0
-        ? filterCatalogSkills(effectiveSkills, targetProfiles)
-        : effectiveSkills;
-    const matchKnownActiveSkill = buildSkillLookupForPool(targetSkillPool);
-
+  const auditOneDirectory = async (params: {
+    readonly rawDir: string;
+    readonly resolvedDir: string;
+    readonly mode: ExportMode;
+    readonly writable?: boolean;
+    readonly desiredSlots: ReadonlyMap<string, DesiredSlotEntry>;
+    readonly ignorePatterns: ReadonlyArray<string>;
+    readonly isExtraAuditRoot: boolean;
+    readonly autoDiscovered?: boolean;
+    readonly preCheckedExists?: boolean;
+  }): Promise<ExportRootAuditTargetReport> => {
+    const { resolvedDir, isExtraAuditRoot } = params;
     const dirStat = await fsp.stat(resolvedDir).catch(() => null);
-    if (!dirStat?.isDirectory()) {
-      targetReports.push({
-        dir: exp.dir,
+    if (params.preCheckedExists === false || !dirStat?.isDirectory()) {
+      return {
+        dir: params.rawDir,
         resolvedDir,
-        mode: parsedExp.mode,
-        ...(parsedExp.writable ? { writable: true } : {}),
+        mode: params.mode,
+        ...(params.writable ? { writable: true } : {}),
+        ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+        ...(params.autoDiscovered !== undefined ? { autoDiscovered: params.autoDiscovered } : {}),
         exists: false,
         healthyManagedCount: 0,
         brokenManagedLinks: [],
         externalDanglingLinks: [],
         externalAliveLinks: [],
         collidingDirs: [],
+        slotCollisions: [],
+        shadowingDirs: [],
+        externalManagedDirs: [],
+        ignoredEntries: [],
         unmanagedNewDirs: [],
         dirtyManagedCopies: [],
         foreignFiles: [],
-      });
-      continue;
+      };
     }
 
     const entries = (await fsp.readdir(resolvedDir).catch(() => [] as string[])).sort();
@@ -546,19 +930,39 @@ export async function auditExportRootsOffline(args: {
     const externalDanglingLinks: ExportBrokenLinkItem[] = [];
     const externalAliveLinks: Array<{ name: string; path: string; linkTarget: string }> = [];
     const collidingDirs: ExportCollidingItem[] = [];
+    const shadowingDirs: ExportShadowingItem[] = [];
+    const externalManagedDirs: ExportExternalManagedItem[] = [];
+    const ignoredEntries: ExportIgnoredEntryItem[] = [];
     const unmanagedNewDirs: ExportUnmanagedNewDirItem[] = [];
     const dirtyManagedCopies: ExportDirtyManagedCopyItem[] = [];
     const foreignFiles: Array<{ name: string; path: string }> = [];
 
     for (const name of entries) {
-      if (name.startsWith(".")) continue;
+      if (OS_JUNK_ENTRY_NAMES.has(name) || name.startsWith(".ntn-")) continue;
       const full = nodePath.join(resolvedDir, name);
       const isFirstSeen = !seenGlobalPaths.has(full);
       seenGlobalPaths.add(full);
 
+      if (name.startsWith(".")) {
+        const ign: ExportIgnoredEntryItem = {
+          exportDir: resolvedDir,
+          ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+          name,
+          path: full,
+          reason: "dot_hidden",
+        };
+        ignoredEntries.push(ign);
+        if (isFirstSeen) allIgnoredEntries.push(ign);
+        continue;
+      }
+
       const lst = await fsp.lstat(full).catch(() => null);
       if (!lst) continue;
 
+      const slotKey = normalizeSkillSlug(name) || name.trim().toLowerCase();
+      const desiredSlot = !isExtraAuditRoot ? params.desiredSlots.get(slotKey) : undefined;
+
+      // Tier 1: Managed symlinks & managed :copy directories
       if (lst.isSymbolicLink()) {
         const rawLink = await fsp.readlink(full).catch(() => "");
         const resolvedLink = nodePath.resolve(resolvedDir, rawLink);
@@ -570,6 +974,7 @@ export async function auditExportRootsOffline(args: {
         if (!targetStat) {
           const item: ExportBrokenLinkItem = {
             exportDir: resolvedDir,
+            ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
             name,
             path: full,
             linkTarget: rawLink,
@@ -578,7 +983,7 @@ export async function auditExportRootsOffline(args: {
           if (isManagedStore) {
             brokenManagedLinks.push(item);
             if (isFirstSeen) allBrokenManagedLinks.push(item);
-          } else {
+          } else if (!isExtraAuditRoot) {
             externalDanglingLinks.push(item);
             if (isFirstSeen) allExternalDanglingLinks.push(item);
           }
@@ -586,22 +991,97 @@ export async function auditExportRootsOffline(args: {
         }
         if (isManagedStore) {
           healthyManagedCount++;
+          if (isFirstSeen && !isExtraAuditRoot) totalHealthyManaged++;
           continue;
         }
-        const known = matchKnownActiveSkill(name);
-        if (known) {
+
+        // Non-managed alive external symlink
+        const extFp = await detectExternalManagedFingerprint(full);
+        if (desiredSlot) {
+          const slotKnown =
+            desiredSlot.kind === "skill"
+              ? formatCandidatesForSkills(desiredSlot.skills)
+              : {
+                  matched: [],
+                  candidates: [desiredSlot.routerName],
+                  ambiguous: false,
+                  qualifiedName: desiredSlot.routerName,
+                };
+          const remediation = extFp.detected
+            ? `disable external auto-injection (${extFp.manager ?? extFp.kind}), relocate symlink '${full}' (-> '${rawLink}'), or add "${slotKey}" to export target 'exclude'`
+            : `remove or relocate external symlink '${full}' (-> '${rawLink}'), or add "${slotKey}" to export target 'exclude'`;
           const col: ExportCollidingItem = {
             exportDir: resolvedDir,
             name,
             path: full,
-            qualifiedName: known.qualifiedName,
+            qualifiedName: slotKnown.qualifiedName,
+            candidates: slotKnown.candidates,
+            collisionClass: "foreign_occupant",
             kind: "external_symlink",
+            ...(extFp.detected ? { externalFingerprint: extFp } : {}),
             linkTarget: rawLink,
-            rescueCommand: formatPushAdoptRescueCommand(full, name, known),
+            rescueCommand: null,
+            remediation,
           };
           collidingDirs.push(col);
           if (isFirstSeen) allCollidingDirs.push(col);
-        } else {
+          continue;
+        }
+
+        if (matchesAnySimpleGlob(name, params.ignorePatterns)) {
+          const ign: ExportIgnoredEntryItem = {
+            exportDir: resolvedDir,
+            ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+            name,
+            path: full,
+            reason: "configured_ignore",
+          };
+          ignoredEntries.push(ign);
+          if (isFirstSeen) allIgnoredEntries.push(ign);
+          continue;
+        }
+
+        if (targetStat.isDirectory()) {
+          const skillMdRaw = await fsp
+            .readFile(nodePath.join(full, "SKILL.md"), "utf8")
+            .catch(() => null);
+          if (skillMdRaw !== null) {
+            const fmName = parseSkillFrontmatter(skillMdRaw).name?.trim() || null;
+            const effectiveSkillName =
+              fmName || resolveCanonicalSkillName(undefined, name) || name.trim();
+            const shadowed = matchActiveCatalogSkill(effectiveSkillName, true);
+            if (shadowed) {
+              const shItem = buildShadowingItem({
+                resolvedDir,
+                isExtraAuditRoot,
+                entryName: name,
+                fullPath: full,
+                fmName,
+                effectiveSkillName,
+                shadowed,
+                kind: "external_symlink",
+                linkTarget: rawLink,
+                extFp,
+              });
+              shadowingDirs.push(shItem);
+              if (isFirstSeen) allShadowingDirs.push(shItem);
+              continue;
+            }
+          }
+        }
+
+        if (extFp.detected) {
+          const extItem: ExportExternalManagedItem = {
+            exportDir: resolvedDir,
+            ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+            name,
+            path: full,
+            kind: "external_symlink",
+            fingerprint: extFp,
+          };
+          externalManagedDirs.push(extItem);
+          if (isFirstSeen) allExternalManagedDirs.push(extItem);
+        } else if (!isExtraAuditRoot) {
           externalAliveLinks.push({ name, path: full, linkTarget: rawLink });
         }
         continue;
@@ -611,7 +1091,7 @@ export async function auditExportRootsOffline(args: {
         const copyInsp = await args.inspectManagedCopy(full);
         if (copyInsp.isManaged) {
           if (copyInsp.dirty) {
-            const known = matchKnownActiveSkill(name);
+            const known = matchActiveCatalogSkill(name);
             const markerQName = copyInsp.marker?.qualifiedName?.trim() || null;
             let qName: string;
             let rescueCommand: string;
@@ -633,6 +1113,7 @@ export async function auditExportRootsOffline(args: {
             }
             const dirtyItem: ExportDirtyManagedCopyItem = {
               exportDir: resolvedDir,
+              ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
               name,
               path: full,
               qualifiedName: qName,
@@ -641,42 +1122,141 @@ export async function auditExportRootsOffline(args: {
             };
             dirtyManagedCopies.push(dirtyItem);
             if (isFirstSeen) allDirtyManagedCopies.push(dirtyItem);
-
-            const col: ExportCollidingItem = {
-              exportDir: resolvedDir,
-              name,
-              path: full,
-              qualifiedName: qName,
-              kind: "dirty_managed_copy",
-              dirtyDetails: copyInsp.dirtyDetails,
-              rescueCommand,
-            };
-            collidingDirs.push(col);
-            if (isFirstSeen) allCollidingDirs.push(col);
           } else {
             healthyManagedCount++;
+            if (isFirstSeen && !isExtraAuditRoot) totalHealthyManaged++;
           }
           continue;
         }
 
+        const extFp = await detectExternalManagedFingerprint(full);
         const skillMdRaw = await fsp
           .readFile(nodePath.join(full, "SKILL.md"), "utf8")
           .catch(() => null);
         const hasSkillMd = skillMdRaw !== null;
-        const fmName = skillMdRaw ? (parseSkillFrontmatter(skillMdRaw).name?.trim() ?? null) : null;
-        const known = matchKnownActiveSkill(name, fmName);
-        if (known) {
-          const col: ExportCollidingItem = {
+        const fmName = skillMdRaw ? parseSkillFrontmatter(skillMdRaw).name?.trim() || null : null;
+
+        // Tier 2: Physical Slot Collision (ONLY when entry basename slug hits desiredSlots!)
+        if (desiredSlot) {
+          if (desiredSlot.kind === "router") {
+            const remediation = extFp.detected
+              ? `disable external auto-injection (${extFp.manager ?? extFp.kind}), relocate '${full}', or set router.enabled=false / exclude "${desiredSlot.routerName}"`
+              : `relocate non-managed directory '${full}' blocking generated router '${desiredSlot.routerName}', or set router.enabled=false`;
+            const col: ExportCollidingItem = {
+              exportDir: resolvedDir,
+              name,
+              path: full,
+              qualifiedName: desiredSlot.routerName,
+              candidates: [desiredSlot.routerName],
+              collisionClass: "foreign_occupant",
+              kind: "plain_dir",
+              frontmatterName: fmName,
+              ...(extFp.detected ? { externalFingerprint: extFp } : {}),
+              rescueCommand: null,
+              remediation,
+            };
+            collidingDirs.push(col);
+            if (isFirstSeen) allCollidingDirs.push(col);
+            continue;
+          }
+
+          const slotKnown = formatCandidatesForSkills(desiredSlot.skills);
+          const fmMatchesSlot = !fmName || normalizeSkillSlug(fmName) === desiredSlot.slotSlug;
+          const isSameOriginUnpacked = !extFp.detected && fmMatchesSlot;
+          if (isSameOriginUnpacked) {
+            const rescueCommand = formatPushAdoptRescueCommand(full, name, slotKnown);
+            const col: ExportCollidingItem = {
+              exportDir: resolvedDir,
+              name,
+              path: full,
+              qualifiedName: slotKnown.qualifiedName,
+              candidates: slotKnown.candidates,
+              collisionClass: "same_origin_unpacked",
+              kind: "plain_dir",
+              frontmatterName: fmName,
+              rescueCommand,
+              remediation: `reconcile & adopt via '${rescueCommand}'`,
+            };
+            collidingDirs.push(col);
+            if (isFirstSeen) allCollidingDirs.push(col);
+          } else {
+            const reasonClause = extFp.detected
+              ? `external managed fingerprint (${extFp.manager ?? extFp.kind})`
+              : `mismatched frontmatter.name "${fmName}" (!= slot "${desiredSlot.slotSlug}")`;
+            const remediation = `foreign occupant (${reasonClause}): disable external app auto-injection, relocate '${full}', or add "${desiredSlot.slotSlug}" to export target 'exclude'`;
+            const col: ExportCollidingItem = {
+              exportDir: resolvedDir,
+              name,
+              path: full,
+              qualifiedName: slotKnown.qualifiedName,
+              candidates: slotKnown.candidates,
+              collisionClass: "foreign_occupant",
+              kind: "plain_dir",
+              frontmatterName: fmName,
+              ...(extFp.detected ? { externalFingerprint: extFp } : {}),
+              rescueCommand: null,
+              remediation,
+            };
+            collidingDirs.push(col);
+            if (isFirstSeen) allCollidingDirs.push(col);
+          }
+          continue;
+        }
+
+        // Explicit ignore / export_ignore check before Name Shadowing & Unmanaged Drafts
+        if (matchesAnySimpleGlob(name, params.ignorePatterns)) {
+          const ign: ExportIgnoredEntryItem = {
             exportDir: resolvedDir,
+            ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
             name,
             path: full,
-            qualifiedName: known.qualifiedName,
-            kind: "plain_dir",
-            rescueCommand: formatPushAdoptRescueCommand(full, name, known),
+            reason: "configured_ignore",
           };
-          collidingDirs.push(col);
-          if (isFirstSeen) allCollidingDirs.push(col);
-        } else {
+          ignoredEntries.push(ign);
+          if (isFirstSeen) allIgnoredEntries.push(ign);
+          continue;
+        }
+
+        // Tier 3: Name Shadowing (does NOT occupy desiredSlots, has SKILL.md whose effective name hits activeCatalogBySlug)
+        if (hasSkillMd) {
+          const effectiveSkillName =
+            fmName || resolveCanonicalSkillName(undefined, name) || name.trim();
+          const shadowed = matchActiveCatalogSkill(effectiveSkillName, true);
+          if (shadowed) {
+            const shItem = buildShadowingItem({
+              resolvedDir,
+              isExtraAuditRoot,
+              entryName: name,
+              fullPath: full,
+              fmName,
+              effectiveSkillName,
+              shadowed,
+              kind: "plain_dir",
+              extFp,
+            });
+            shadowingDirs.push(shItem);
+            if (isFirstSeen) allShadowingDirs.push(shItem);
+            continue;
+          }
+        }
+
+        // Tier 4: Coexisting external-managed neighbor (silent in doctor & sync)
+        if (extFp.detected) {
+          const extItem: ExportExternalManagedItem = {
+            exportDir: resolvedDir,
+            ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+            name,
+            path: full,
+            kind: "plain_dir",
+            fingerprint: extFp,
+          };
+          externalManagedDirs.push(extItem);
+          if (isFirstSeen) allExternalManagedDirs.push(extItem);
+          continue;
+        }
+
+        // Tier 5: Unmanaged brand-new user skill draft (only in configured exports, NEVER in bypass host radar roots)
+        if (!isExtraAuditRoot) {
           const unm: ExportUnmanagedNewDirItem = {
             exportDir: resolvedDir,
             name,
@@ -690,49 +1270,138 @@ export async function auditExportRootsOffline(args: {
       }
 
       // Plain non-directory file inside export root
-      const known = matchKnownActiveSkill(name);
-      if (known) {
+      if (desiredSlot) {
+        const slotKnown =
+          desiredSlot.kind === "skill"
+            ? formatCandidatesForSkills(desiredSlot.skills)
+            : {
+                matched: [],
+                candidates: [desiredSlot.routerName],
+                ambiguous: false,
+                qualifiedName: desiredSlot.routerName,
+              };
         const col: ExportCollidingItem = {
           exportDir: resolvedDir,
           name,
           path: full,
-          qualifiedName: known.qualifiedName,
+          qualifiedName: slotKnown.qualifiedName,
+          candidates: slotKnown.candidates,
+          collisionClass: "foreign_occupant",
           kind: "plain_file",
-          rescueCommand: known.ambiguous
-            ? `ntn-skills doctor  # disambiguate <source>/<slug>: ${known.candidates.join(", ")}`
-            : "ntn-skills doctor",
+          rescueCommand: null,
+          remediation: `remove or relocate blocking file '${full}', or add "${slotKey}" to export target 'exclude'`,
         };
         collidingDirs.push(col);
         if (isFirstSeen) allCollidingDirs.push(col);
-      } else {
+      } else if (matchesAnySimpleGlob(name, params.ignorePatterns)) {
+        const ign: ExportIgnoredEntryItem = {
+          exportDir: resolvedDir,
+          ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+          name,
+          path: full,
+          reason: "configured_ignore",
+        };
+        ignoredEntries.push(ign);
+        if (isFirstSeen) allIgnoredEntries.push(ign);
+      } else if (!isExtraAuditRoot) {
         foreignFiles.push({ name, path: full });
       }
     }
 
-    targetReports.push({
-      dir: exp.dir,
+    return {
+      dir: params.rawDir,
       resolvedDir,
-      mode: parsedExp.mode,
-      ...(parsedExp.writable ? { writable: true } : {}),
+      mode: params.mode,
+      ...(params.writable ? { writable: true } : {}),
+      ...(isExtraAuditRoot ? { isExtraAuditRoot: true } : {}),
+      ...(params.autoDiscovered !== undefined ? { autoDiscovered: params.autoDiscovered } : {}),
       exists: true,
       healthyManagedCount,
       brokenManagedLinks,
       externalDanglingLinks,
       externalAliveLinks,
       collidingDirs,
+      slotCollisions: collidingDirs,
+      shadowingDirs,
+      externalManagedDirs,
+      ignoredEntries,
       unmanagedNewDirs,
       dirtyManagedCopies,
       foreignFiles,
-    });
+    };
+  };
+
+  const globalIgnore = args.exportIgnore ?? [];
+  for (const exp of args.exports) {
+    const parsedExp = parseExportDirSpec(exp.dir, exp.mode, exp.writable);
+    const resolvedDir = resolveHomePath(parsedExp.dir);
+    const desiredSlots = buildDesiredSlotsForExport(exp, resolvedDir);
+    const ignorePatterns = [...globalIgnore, ...(exp.ignore ?? [])];
+    targetReports.push(
+      await auditOneDirectory({
+        rawDir: exp.dir,
+        resolvedDir,
+        mode: parsedExp.mode,
+        ...(parsedExp.writable ? { writable: true } : {}),
+        desiredSlots,
+        ignorePatterns,
+        isExtraAuditRoot: false,
+      }),
+    );
   }
+
+  const bypassDirs = await resolveBypassHostAuditDirs({
+    configuredExportDirs: args.exports.map((e) => e.dir),
+    ...(args.extraAuditDirs ? { extraAuditDirs: args.extraAuditDirs } : {}),
+    ...(args.autoAuditHostDirs !== undefined ? { autoAuditHostDirs: args.autoAuditHostDirs } : {}),
+  });
+  const emptyDesiredSlots = new Map<string, DesiredSlotEntry>();
+  for (const bypass of bypassDirs) {
+    extraTargetReports.push(
+      await auditOneDirectory({
+        rawDir: bypass.dir,
+        resolvedDir: bypass.resolvedDir,
+        mode: "symlink",
+        desiredSlots: emptyDesiredSlots,
+        ignorePatterns: globalIgnore,
+        isExtraAuditRoot: true,
+        autoDiscovered: bypass.autoDiscovered,
+        preCheckedExists: bypass.exists,
+      }),
+    );
+  }
+
+  const sameOriginUnpacked = allCollidingDirs.filter(
+    (c) => c.collisionClass === "same_origin_unpacked",
+  ).length;
+  const foreignOccupants = allCollidingDirs.length - sameOriginUnpacked;
 
   return {
     targets: targetReports,
+    extraTargets: extraTargetReports,
     brokenManagedLinks: allBrokenManagedLinks,
     externalDanglingLinks: allExternalDanglingLinks,
     collidingDirs: allCollidingDirs,
+    slotCollisions: allCollidingDirs,
+    shadowingDirs: allShadowingDirs,
+    externalManagedDirs: allExternalManagedDirs,
+    ignoredEntries: allIgnoredEntries,
     unmanagedNewDirs: allUnmanagedNewDirs,
     dirtyManagedCopies: allDirtyManagedCopies,
+    counts: {
+      healthyManaged: totalHealthyManaged,
+      brokenManagedLinks: allBrokenManagedLinks.length,
+      externalDanglingLinks: allExternalDanglingLinks.length,
+      dirtyManagedCopies: allDirtyManagedCopies.length,
+      slotCollisions: allCollidingDirs.length,
+      sameOriginUnpacked,
+      foreignOccupants,
+      shadowingDirs: allShadowingDirs.length,
+      externalManagedDirs: allExternalManagedDirs.length,
+      ignoredEntries: allIgnoredEntries.length,
+      unmanagedNewDirs: allUnmanagedNewDirs.length,
+      totalCollisionsAndModified: allCollidingDirs.length + allDirtyManagedCopies.length,
+    },
   };
 }
 
@@ -805,6 +1474,7 @@ export async function auditLocalUpstreamsOffline(args: {
 
   for (const lu of enabled) {
     const resolvedDir = resolveHomePath(lu.dir);
+    const isReadonly = lu.readonly === true;
     const exists = await fsp
       .stat(resolvedDir)
       .then((s) => s.isDirectory())
@@ -829,6 +1499,7 @@ export async function auditLocalUpstreamsOffline(args: {
         dir: lu.dir,
         resolvedDir,
         kind: isGitSourceEntry ? "git_repo" : "skill_dir",
+        ...(isReadonly ? { readonly: true } : {}),
         ...(lu.source?.trim() ? { configuredSource: lu.source.trim() } : {}),
         ...(lu.to?.trim() ? { configuredTo: lu.to.trim() } : {}),
         matchedSourceId: null,
@@ -854,6 +1525,7 @@ export async function auditLocalUpstreamsOffline(args: {
           dir: lu.dir,
           resolvedDir,
           kind: "git_repo",
+          ...(isReadonly ? { readonly: true } : {}),
           ...(lu.source?.trim() ? { configuredSource: lu.source.trim() } : {}),
           matchedSourceId: null,
           matchedSourceName: null,
@@ -952,6 +1624,7 @@ export async function auditLocalUpstreamsOffline(args: {
         dir: lu.dir,
         resolvedDir,
         kind: "git_repo",
+        ...(isReadonly ? { readonly: true } : {}),
         ...(lu.source?.trim() ? { configuredSource: lu.source.trim() } : {}),
         matchedSourceId: matchedSource?.id ?? null,
         matchedSourceName: matchedSource?.name ?? null,
@@ -988,6 +1661,7 @@ export async function auditLocalUpstreamsOffline(args: {
       dir: lu.dir,
       resolvedDir,
       kind: "skill_dir",
+      ...(isReadonly ? { readonly: true } : {}),
       ...(lu.to?.trim() ? { configuredTo: lu.to.trim() } : {}),
       matchedSourceId: null,
       matchedSourceName: null,

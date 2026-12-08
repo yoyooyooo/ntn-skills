@@ -366,9 +366,21 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
             '---\nname: "app-bundled"\ndescription: "VENDOR V2 AGGRESSIVE DESCRIPTION"\n---\n\n# App Bundled v2\nRun `app-cli start --v2` inside VendorHost.\n',
             "utf8",
           );
+          // Implicit push --overwrite without --to is rejected when directory basename ('vendor-app-skill') != frontmatter.name ('app-bundled')
+          await expect(
+            runWithFake(
+              pushOverwriteDirectoryCommand({
+                dir: vendorDir,
+              }),
+            ),
+          ).rejects.toMatchObject({
+            _tag: "ConflictError",
+            kind: "ambiguous_overwrite_target",
+          });
           const owRes = await runWithFake(
             pushOverwriteDirectoryCommand({
               dir: vendorDir,
+              toSkillName: "app-bundled",
             }),
           );
           expect(owRes.updatedMain).toBe(true);
@@ -388,6 +400,7 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
           const owNoop = await runWithFake(
             pushOverwriteDirectoryCommand({
               dir: vendorDir,
+              toSkillName: "app-bundled",
             }),
           );
           expect(owNoop.updatedMain).toBe(false);
@@ -441,6 +454,7 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
           const owForceDesc = await runWithFake(
             pushOverwriteDirectoryCommand({
               dir: vendorDir,
+              toSkillName: "app-bundled",
               forceDescription: true,
             }),
           );

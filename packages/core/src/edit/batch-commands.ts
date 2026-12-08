@@ -11,12 +11,13 @@ import {
   type UpstreamError,
   classifyErrorExitCode,
 } from "../domain/errors.ts";
-import type {
-  FileRecord,
-  MaterializedFile,
-  SkillRecord,
-  SkillVisibility,
-  WorkBaselineFile,
+import {
+  type FileRecord,
+  type MaterializedFile,
+  type SkillRecord,
+  type SkillVisibility,
+  type WorkBaselineFile,
+  getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
@@ -24,6 +25,7 @@ import {
   filterCatalogSkills,
   filterEffectiveSkills,
   isValidSkillSlug,
+  matchesAnySimpleGlob,
   matchesSourceFilter,
   normalizeOverlayFiles,
   normalizeSkillSlug,
@@ -48,6 +50,7 @@ import {
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
+import { detectExternalManagedFingerprint } from "../sync/workbench-audit.ts";
 import { UpstreamPort } from "../upstream/upstream.ts";
 import {
   type AdoptTargetSafetyContext,
@@ -152,7 +155,14 @@ export interface NewSkillBatchCreatedItem {
 export interface NewSkillBatchSkippedItem {
   readonly dir: string;
   readonly name: string;
-  readonly reason: "external_symlink" | "missing_skill_md" | "excluded" | "not_a_directory";
+  readonly reason:
+    | "external_symlink"
+    | "external_managed"
+    | "ignored"
+    | "missing_skill_md"
+    | "excluded"
+    | "not_a_directory";
+  readonly manager?: string;
   readonly target?: string;
 }
 
@@ -168,6 +178,7 @@ export interface NewSkillBatchFailedItem {
   readonly conflictSkillId?: string;
   readonly code: string;
   readonly error: string;
+  readonly hints?: ReadonlyArray<string>;
   readonly exitCode?: 1 | 2 | 3 | 75;
   readonly retryable?: boolean;
 }
@@ -176,6 +187,7 @@ export interface CreateNewSkillsBatchReport {
   readonly dryRun: boolean;
   readonly created: ReadonlyArray<NewSkillBatchCreatedItem>;
   readonly skipped: ReadonlyArray<NewSkillBatchSkippedItem>;
+  readonly skippedExternal?: ReadonlyArray<NewSkillBatchSkippedItem>;
   readonly failed: ReadonlyArray<NewSkillBatchFailedItem>;
   readonly synced: boolean;
   readonly recommendedExitCode: 0 | 2 | 75;
@@ -263,6 +275,9 @@ export function createNewSkillsBatchCommand(
         ...config.exports.map((e) => e.dir),
         ...resolvedExports.targets.map((r) => r.target.dir),
       ],
+      readonlyDirs: getConfiguredLocalUpstreams(config)
+        .filter((u) => u.enabled !== false && u.readonly === true)
+        .map((u) => u.dir),
     };
     if (args.adopt === true && explicitDirs.length > 0) {
       for (const rawDir of explicitDirs) {
@@ -295,6 +310,7 @@ export function createNewSkillsBatchCommand(
     });
 
     const skipped: NewSkillBatchSkippedItem[] = [];
+    const skippedExternal: NewSkillBatchSkippedItem[] = [];
     const candidateDirs: string[] = [];
     const seenCanonicalPaths = new Set<string>();
 
@@ -328,6 +344,10 @@ export function createNewSkillsBatchCommand(
     if (isPending) {
       const seenEntryPaths = new Set<string>();
       for (const expEntry of exportRootEntries) {
+        const effectiveIgnore = [
+          ...(config.export_ignore ?? []),
+          ...(expEntry.resolved.target.ignore ?? []),
+        ];
         const entries = yield* Effect.promise(() =>
           fsp.readdir(expEntry.absRoot).catch(() => [] as string[]),
         );
@@ -352,6 +372,29 @@ export function createNewSkillsBatchCommand(
               )
             ) {
               continue; // Managed store symlink
+            }
+            if (matchesAnySimpleGlob(entryName, effectiveIgnore)) {
+              const item: NewSkillBatchSkippedItem = {
+                dir: full,
+                name: entryName,
+                reason: "ignored",
+              };
+              skipped.push(item);
+              skippedExternal.push(item);
+              continue;
+            }
+            const symFp = yield* Effect.promise(() => detectExternalManagedFingerprint(full));
+            if (symFp.detected) {
+              const item: NewSkillBatchSkippedItem = {
+                dir: full,
+                name: entryName,
+                reason: "external_managed",
+                ...(symFp.manager ? { manager: symFp.manager } : {}),
+                ...(symFp.detail ? { target: symFp.detail } : {}),
+              };
+              skipped.push(item);
+              skippedExternal.push(item);
+              continue;
             }
             if (!args.includeSymlinks) {
               skipped.push({
@@ -378,6 +421,29 @@ export function createNewSkillsBatchCommand(
             );
             if (managedMarker?.isFile()) {
               continue; // Managed copy directory
+            }
+            if (matchesAnySimpleGlob(entryName, effectiveIgnore)) {
+              const item: NewSkillBatchSkippedItem = {
+                dir: full,
+                name: entryName,
+                reason: "ignored",
+              };
+              skipped.push(item);
+              skippedExternal.push(item);
+              continue;
+            }
+            const dirFp = yield* Effect.promise(() => detectExternalManagedFingerprint(full));
+            if (dirFp.detected) {
+              const item: NewSkillBatchSkippedItem = {
+                dir: full,
+                name: entryName,
+                reason: "external_managed",
+                ...(dirFp.manager ? { manager: dirFp.manager } : {}),
+                ...(dirFp.detail ? { target: dirFp.detail } : {}),
+              };
+              skipped.push(item);
+              skippedExternal.push(item);
+              continue;
             }
           } else {
             // Ignore plain non-directory miscellaneous files inside export root
@@ -415,15 +481,23 @@ export function createNewSkillsBatchCommand(
     }
 
     // Track active skills by lowercase name and normalized slug to catch remote + intra-batch duplicates
-    const activeByKey = new Map<string, { readonly id: string; readonly name: string }>();
-    const registerActiveSkill = (id: string, name: string) => {
-      activeByKey.set(name.toLowerCase(), { id, name });
+    const activeByKey = new Map<
+      string,
+      Array<{ readonly id: string; readonly name: string; readonly qualifiedName: string }>
+    >();
+    const registerActiveSkill = (id: string, name: string, qualifiedName = `native/${name}`) => {
+      const entry = { id, name, qualifiedName };
+      const low = name.toLowerCase();
+      activeByKey.set(low, [...(activeByKey.get(low) ?? []), entry]);
       const slug = normalizeSkillSlug(name);
-      if (slug) activeByKey.set(`slug:${slug}`, { id, name });
+      if (slug) {
+        const skKey = `slug:${slug}`;
+        activeByKey.set(skKey, [...(activeByKey.get(skKey) ?? []), entry]);
+      }
     };
     for (const sk of Object.values(libState.skills)) {
-      if (sk.enabled) {
-        registerActiveSkill(sk.id, sk.name);
+      if (isSkillAndSourceEnabled(sk, libState.sources)) {
+        registerActiveSkill(sk.id, sk.name, formatQualifiedSkillCandidate(sk, libState.sources));
       }
     }
 
@@ -589,10 +663,49 @@ export function createNewSkillsBatchCommand(
       }
 
       // 2. Duplicate check against remote active skills & earlier items in this batch
-      const dup =
+      const dupGroup =
         activeByKey.get(skillName.toLowerCase()) ??
         activeByKey.get(`slug:${normalizeSkillSlug(skillName)}`);
+      const dup = dupGroup?.[0];
       if (dup) {
+        const qualifiedCandidates = [
+          ...new Set((dupGroup ?? [dup]).map((d) => d.qualifiedName)),
+        ].sort();
+        const dirBaseSlug = normalizeSkillSlug(fallbackName);
+        const dupSlug = normalizeSkillSlug(dup.name);
+        const isShadowRename = !explicitName && dirBaseSlug !== dupSlug;
+        const extFp = yield* Effect.promise(() => detectExternalManagedFingerprint(absDir));
+        let errorMsg: string;
+        let hints: ReadonlyArray<string>;
+        if (isShadowRename || extFp.detected) {
+          const dirSlugTaken = Boolean(
+            dirBaseSlug && (activeByKey.has(dirBaseSlug) || activeByKey.has(`slug:${dirBaseSlug}`)),
+          );
+          const distinctSlug =
+            dirBaseSlug && isValidSkillSlug(dirBaseSlug) && dirBaseSlug !== dupSlug && !dirSlugTaken
+              ? dirBaseSlug
+              : `custom-${dupSlug || skillName}`;
+          const reasonDetail = extFp.detected
+            ? `and '${absDir}' carries an external managed fingerprint (${extFp.manager ?? extFp.kind})`
+            : `while directory basename '${fallbackName}' differs from frontmatter name '${parsed.name ?? skillName}'`;
+          hints = [
+            `ntn-skills new "${absDir}" --name "${distinctSlug}"`,
+            `ntn-skills info "${qualifiedCandidates[0]!}"`,
+          ];
+          errorMsg = `Skill '${skillName}' already exists as '${qualifiedCandidates.join(", ")}' (${dup.id}) ${reasonDetail}. Refusing overwrite suggestion; import under a distinct slug via '${hints[0]!}' or remove/ignore the external injection.`;
+        } else {
+          const primaryTarget = qualifiedCandidates[0]!;
+          hints =
+            qualifiedCandidates.length === 1
+              ? [
+                  `ntn-skills push "${absDir}" --to "${primaryTarget}" --overwrite --adopt`,
+                  `ntn-skills edit "${primaryTarget}"`,
+                ]
+              : qualifiedCandidates.map(
+                  (c) => `ntn-skills push "${absDir}" --to "${c}" --overwrite --adopt`,
+                );
+          errorMsg = `Skill '${skillName}' already exists as '${qualifiedCandidates.join(", ")}' (${dup.id}). Use '${hints[0]!}' (or 'ntn-skills edit "${primaryTarget}"') instead.`;
+        }
         failed.push({
           dir: absDir,
           name: skillName,
@@ -604,7 +717,8 @@ export function createNewSkillsBatchCommand(
           conflict: true,
           conflictSkillId: dup.id,
           code: "duplicate_name",
-          error: `Skill '${skillName}' already exists (${dup.id}). Use 'ntn-skills push "${absDir}" --to "${dup.name}" --overwrite --adopt' (or 'ntn-skills edit "${dup.name}"') instead.`,
+          error: errorMsg,
+          hints,
           exitCode: 2,
           retryable: false,
         });
@@ -814,6 +928,7 @@ export function createNewSkillsBatchCommand(
       dryRun: isDryRun,
       created,
       skipped,
+      skippedExternal,
       failed,
       synced,
       recommendedExitCode,
@@ -1212,7 +1327,47 @@ export function pushOverwriteDirectoryCommand(
         ...config.exports.map((e) => e.dir),
         ...resolvedExports.targets.map((r) => r.target.dir),
       ],
+      readonlyDirs: getConfiguredLocalUpstreams(config)
+        .filter((u) => u.enabled !== false && u.readonly === true)
+        .map((u) => u.dir),
     };
+
+    if (!args.toSkillName?.trim()) {
+      const extFp = yield* Effect.promise(() => detectExternalManagedFingerprint(absDir));
+      const dirSlug = normalizeSkillSlug(nodePath.basename(absDir));
+      const fmNameRaw = parsedLocal.name?.trim() ?? "";
+      const fmSlug = fmNameRaw ? normalizeSkillSlug(fmNameRaw) : "";
+      if (extFp.detected || dirSlug !== fmSlug) {
+        const candidateLabels = Object.values(libState.skills)
+          .filter(
+            (s) =>
+              isSkillAndSourceEnabled(s, libState.sources) &&
+              (s.name.toLowerCase() === fmNameRaw.toLowerCase() ||
+                (Boolean(fmSlug) && normalizeSkillSlug(s.name) === fmSlug)),
+          )
+          .map((s) => formatQualifiedSkillCandidate(s, libState.sources))
+          .sort();
+        const sampleTargets =
+          candidateLabels.length > 0
+            ? candidateLabels
+            : [`<source>/${fmSlug || dirSlug || "skill"}`];
+        const hints = sampleTargets.map(
+          (cand) => `ntn-skills push "${absDir}" --to "${cand}" --overwrite`,
+        );
+        const reasonText = extFp.detected
+          ? `directory '${absDir}' carries an external managed fingerprint (${extFp.manager ?? extFp.kind})`
+          : `directory basename '${nodePath.basename(absDir)}' (slug '${dirSlug}') does not match SKILL.md frontmatter.name '${fmNameRaw}' (slug '${fmSlug}')`;
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "ambiguous_overwrite_target",
+            message: `Refusing implicit 'push --overwrite' without --to: ${reasonText}. Pass explicit --to "<source>/<skill>" (e.g. '${hints[0]!}') to confirm the overwrite target.`,
+            details: candidateLabels,
+            hints,
+          }),
+        );
+      }
+    }
+
     if (args.adopt === true) {
       yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
     }

@@ -441,3 +441,17 @@ bash verification/run-tlc.sh           # 运行 6 套 TLA+ 形式化模型与 21
 - [安全策略 (`SECURITY.md`)](./SECURITY.md)
 - [变更日志 (`CHANGELOG.md`)](./CHANGELOG.md)
 - [MIT 许可证 (`LICENSE`)](./LICENSE)
+
+## 多租户宿主共存、全宿主旁路雷达与无仓本地 App 治理
+
+- **五阶导出与宿主冲突状态机**：
+  1. **受管项**：健康软链/`:copy`、坏死软链（`danglingLinks`）与独立统计的脏副本（`dirtyManagedCopies`）。
+  2. **物理占槽冲突（`slotCollisions` / `collidingDirs`）**：仅当物理目录名命中该导出根真实 `desiredSlots` 时归入，细分为 `same_origin_unpacked`（唯一允许提示 `ntn-skills push "<dir>" --to "<source>/<skill>" --overwrite --adopt` 的非受管分支）与 `foreign_occupant`（含外部自管指纹、外部软链、普通文件或异名 `frontmatter.name`，严禁生成 `--overwrite --adopt`）。
+  3. **名字影子遮蔽（`shadowingDirs` / `[name_shadowing]`）**：目录名未占槽（如 `acme-swarm`），但 `SKILL.md` 生效 `name` 命中活跃受管技能（含 `always`、`discoverable`、`manual`）。严禁提示覆写收编，在 `sync`、`status`、`doctor` 与 Pi `/skills` 输出专项告警。
+  4. **合法外部共存邻居（`externalManagedDirs` / `ignoredEntries`）**：`.` 隐藏目录、命中 `ignore` / `export_ignore` 通配符（如 `"acme-*"`）或带外部指纹（`<!-- <tool>-managed-skill -->`、`.*-skills.marker`、`.sync-manifest.json`、`/Applications/*.app/...` 软链）且无遮蔽的目录，静默共存零告警。
+  5. **未纳管新草稿（`unmanagedNewDirs`）**：纯用户草稿，引导 `ntn-skills new --pending`（自动跳过外部指纹与忽略项）。
+- **全宿主旁路只读雷达（`extra_audit_dirs` / `auto_audit_host_dirs`）**：默认只读巡检本机存在但未纳入 `exports` 的标准宿主目录（`~/.codex/skills`、`~/.pi/agent/skills`、`~/.omp/agent/skills`、`~/.agents/skills`、`~/.claude/skills`），捕获跨目录名字影子劫持。
+- **无仓本地 App 技能治理原语**：
+  - `local_upstreams[].readonly: true`：只读单向同步本地 `.app` 包内技能至 Notion（保留 Notion 权威命名、描述锁、可见性与 `Local Patch`），并在 `rm --rm-from-repo`、`migrate --to-repo` 等反向写仓路径上硬拦截。
+  - `file://` 本地源在异机路径不存在时归入 `skipped_unreachable_local_source`（退出码 `0`，`doctor` 不判 `fail`）。
+  - `foreign_tame`：支持 `mode: "trash" | "vendor"`（默认 `require_external_fingerprint: true` 双重保险 + `assertSafeAdoptTarget` 护栏），先增量拷入非扫描区 `vendor_dir` 再将原注入目录移入回收站。

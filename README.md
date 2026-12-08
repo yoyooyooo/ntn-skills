@@ -440,3 +440,17 @@ bash verification/run-tlc.sh           # Runs 6 TLA+ formal models + 21 countere
 - [Security Policy (`SECURITY.md`)](./SECURITY.md)
 - [Changelog (`CHANGELOG.md`)](./CHANGELOG.md)
 - [MIT License (`LICENSE`)](./LICENSE)
+
+## Multi-Tenant Host Co-Tenancy, Bypass Radar & Local App Governance
+
+- **5-Tier Export & Host Conflict State Machine**:
+  1. **Managed**: healthy store symlinks / `:copy`, broken store links (`danglingLinks`), and locally modified `:copy` (`dirtyManagedCopies`).
+  2. **Physical Slot Collisions (`slotCollisions` / `collidingDirs`)**: only entries occupying a target's active `desiredSlots`, split into `same_origin_unpacked` (eligible for `ntn-skills push "<dir>" --to "<source>/<skill>" --overwrite --adopt`) and `foreign_occupant` (external tool fingerprint, external symlink, plain file, or mismatched `frontmatter.name` — never suggests `--overwrite --adopt`).
+  3. **Name Shadowing (`shadowingDirs` / `[name_shadowing]`)**: non-slot directories (e.g. `acme-swarm`) whose `SKILL.md` declares `name: swarm` matching an active managed skill across `always`, `discoverable`, or `manual`. Never suggests `--overwrite --adopt`; surfaces remediation in `sync`, `status`, `doctor`, and Pi `/skills`.
+  4. **Coexisting External / Ignored (`externalManagedDirs` / `ignoredEntries`)**: dot-hidden system dirs (`.system`), `ignore` / `export_ignore` globs (e.g. `"acme-*"`), and external-fingerprinted skills (`<!-- <tool>-managed-skill -->`, `.*-skills.marker`, `.sync-manifest.json`, or `/Applications/*.app/...` symlinks) without unexempted shadowing.
+  5. **Unmanaged New Drafts (`unmanagedNewDirs`)**: plain user drafts eligible for `ntn-skills new --pending`.
+- **Cross-Host Read-Only Bypass Radar (`extra_audit_dirs` & `auto_audit_host_dirs`)**: automatically audits existing standard host roots (`~/.codex/skills`, `~/.pi/agent/skills`, `~/.omp/agent/skills`, `~/.agents/skills`, `~/.claude/skills`) not in `exports` in strict read-only mode to detect cross-directory `[name_shadowing]` and stale managed remnants.
+- **Repo-less Local App Governance**:
+  - `local_upstreams[].readonly: true`: one-way SHA-256 sync from read-only local `.app` skill directories into Notion (preserving authoritative `Name`, `Custom Description`, `Visibility`, and `Local Patch`) while hard-blocking reverse repo writes (`rm --rm-from-repo`, `migrate --to-repo`).
+  - `file://` Sources missing on another machine soft-skip as `skipped_unreachable_local_source` (exit code `0`, `doctor` stays healthy).
+  - `foreign_tame`: declarative `"trash"` or incremental `"vendor"` rules (default `require_external_fingerprint: true`, guarded by `assertSafeAdoptTarget` and `production_guard`) to relocate re-injected external app skills into `<dataHome>/ntn-skills/vendor/<slug>`.

@@ -44,6 +44,7 @@ const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArr
       "packages/core/test/schedule-and-upstream.test.ts",
       "packages/core/test/scheduler-and-release-sync.test.ts",
       "packages/core/test/round1-audit-regressions.test.ts",
+      "packages/core/test/co-tenancy-radar-and-taming.test.ts",
     ],
   },
   {

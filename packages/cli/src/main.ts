@@ -139,11 +139,49 @@ function formatSyncHuman(r: SyncReport): string {
     );
   }
   if (lp.collidingExportDirs && lp.collidingExportDirs.length > 0) {
-    const cList = lp.collidingExportDirs
-      .map((c) => `${c.name}->${c.qualifiedName} [${c.kind}] (${c.path})`)
+    const sameOrigin = lp.collidingExportDirs.filter(
+      (c) => c.collisionClass === "same_origin_unpacked",
+    );
+    if (sameOrigin.length > 0) {
+      const cList = sameOrigin
+        .map((c) => `${c.name}->${c.qualifiedName} [${c.kind}] (${c.path})`)
+        .join(", ");
+      const firstAction = sameOrigin[0]!.rescueCommand
+        ? `run '${sameOrigin[0]!.rescueCommand}'`
+        : sameOrigin[0]!.remediation;
+      pendingLines.push(
+        `  - ${sameOrigin.length} colliding unpacked export dir(s) matching known Notion skill(s): ${cList} -> ${firstAction}`,
+      );
+    }
+    const foreignOcc = lp.collidingExportDirs.filter(
+      (c) => c.collisionClass === "foreign_occupant",
+    );
+    if (foreignOcc.length > 0) {
+      const fList = foreignOcc
+        .map((c) => `${c.name}->${c.qualifiedName} [${c.kind}] (${c.path})`)
+        .join(", ");
+      pendingLines.push(
+        `  - ${foreignOcc.length} foreign slot occupant(s) blocking export slot(s): ${fList} -> ${foreignOcc[0]!.remediation}`,
+      );
+    }
+  }
+  if (lp.dirtyManagedCopies && lp.dirtyManagedCopies.length > 0) {
+    const dmList = lp.dirtyManagedCopies
+      .map((d) => `${d.name}->${d.qualifiedName} [dirty_managed_copy] (${d.path})`)
       .join(", ");
     pendingLines.push(
-      `  - ${lp.collidingExportDirs.length} colliding/modified export dir(s) matching known Notion skill(s): ${cList} -> run '${lp.collidingExportDirs[0]!.rescueCommand}'`,
+      `  - ${lp.dirtyManagedCopies.length} locally modified :copy dir(s): ${dmList} -> run '${lp.dirtyManagedCopies[0]!.rescueCommand}'`,
+    );
+  }
+  if (lp.shadowingExportDirs && lp.shadowingExportDirs.length > 0) {
+    const shList = lp.shadowingExportDirs
+      .map(
+        (s) =>
+          `${s.name}[name="${s.frontmatterName}"]->${s.shadowedCandidates.join("|")} (${s.path})`,
+      )
+      .join(", ");
+    pendingLines.push(
+      `  - ${lp.shadowingExportDirs.length} name-shadowing skill dir(s) [name_shadowing]: ${shList} -> ${lp.shadowingExportDirs[0]!.remediation}`,
     );
   }
   if (lp.danglingLinks && lp.danglingLinks.length > 0) {
@@ -165,6 +203,13 @@ function formatSyncHuman(r: SyncReport): string {
     : `Synced ${r.libraryId} (${r.full ? "full" : "incremental"})`;
 
   const lines = [header, `  Pulled:        ${pulledLine}`, `  Catalog:       ${catalogLine}`];
+  if (r.tamedForeign && r.tamedForeign.length > 0) {
+    lines.push(
+      `  Foreign Tame:  ${r.tamedForeign.length} entry(s) (${r.tamedForeign
+        .map((t) => `${t.name}[${t.mode}${t.vendorDir ? `->${t.vendorDir}` : ""}]`)
+        .join(", ")})`,
+    );
+  }
   if (r.dryRun && r.plannedMaterializations && r.plannedMaterializations.length > 0) {
     lines.push(`  Materialize:   ${fmtShortList(r.plannedMaterializations, 10)}`);
   }
@@ -959,9 +1004,11 @@ const statusCmd = Command.make(
       if (ea.externalDanglingLinks.length > 0) {
         exportIssues.push(`danglingExternal=${ea.externalDanglingLinks.length}`);
       }
-      const plainCollisions = ea.collidingDirs.filter((c) => c.kind !== "dirty_managed_copy");
-      if (plainCollisions.length > 0) {
-        exportIssues.push(`colliding=${plainCollisions.length}`);
+      if (ea.collidingDirs.length > 0) {
+        exportIssues.push(`colliding=${ea.collidingDirs.length}`);
+      }
+      if (ea.shadowingDirs.length > 0) {
+        exportIssues.push(`shadowing=${ea.shadowingDirs.length}`);
       }
       if (ea.dirtyManagedCopies.length > 0) {
         exportIssues.push(`dirtyCopy=${ea.dirtyManagedCopies.length}`);
@@ -969,12 +1016,42 @@ const statusCmd = Command.make(
       if (ea.unmanagedNewDirs.length > 0) {
         exportIssues.push(`unmanagedNew=${ea.unmanagedNewDirs.length}`);
       }
+      const targetExtCount = ea.targets.reduce((sum, t) => sum + t.externalManagedDirs.length, 0);
+      const targetIgnCount = ea.targets.reduce((sum, t) => sum + t.ignoredEntries.length, 0);
+      const coexistSuffix =
+        targetExtCount + targetIgnCount > 0
+          ? ` · coexisting: external=${targetExtCount}, ignored=${targetIgnCount}`
+          : "";
       const exportSummary =
         ea.targets.length === 0
           ? "(no export targets configured)"
           : exportIssues.length === 0
-            ? `${ea.targets.length} target(s) clean (${healthyExports} managed skill(s))`
-            : `${ea.targets.length} target(s), ${healthyExports} healthy managed · issues: ${exportIssues.join(", ")}`;
+            ? `${ea.targets.length} target(s) clean (${healthyExports} managed skill(s))${coexistSuffix}`
+            : `${ea.targets.length} target(s), ${healthyExports} healthy managed · issues: ${exportIssues.join(", ")}${coexistSuffix}`;
+      const radarTargets = ea.extraTargets ?? [];
+      const radarShadow = radarTargets.flatMap((t) => t.shadowingDirs);
+      const radarBroken = radarTargets.flatMap((t) => t.brokenManagedLinks);
+      const radarDirty = radarTargets.flatMap((t) => t.dirtyManagedCopies);
+      const hostRadarLine =
+        radarTargets.length > 0
+          ? radarShadow.length === 0 && radarBroken.length === 0 && radarDirty.length === 0
+            ? `Host Radar:   ${radarTargets.length} bypass host dir(s) clean`
+            : `Host Radar:   ${radarTargets.length} bypass host dir(s) · ${[
+                radarShadow.length > 0
+                  ? `shadowing=${radarShadow.length} (${radarShadow
+                      .slice(0, 4)
+                      .map(
+                        (s) =>
+                          `${s.path}[name="${s.frontmatterName}"]->${s.shadowedCandidates.join("|")}`,
+                      )
+                      .join(", ")})`
+                  : null,
+                radarBroken.length > 0 ? `brokenManaged=${radarBroken.length}` : null,
+                radarDirty.length > 0 ? `dirtyCopy=${radarDirty.length}` : null,
+              ]
+                .filter(Boolean)
+                .join("; ")}`
+          : null;
 
       const lines = [
         `Library:      ${rep.libraryId} (scope: ${scopeText})`,
@@ -1000,6 +1077,7 @@ const statusCmd = Command.make(
         }`,
         `Workspaces:   ${workSummary}`,
         `Exports:      ${exportSummary}`,
+        ...(hostRadarLine ? [hostRadarLine] : []),
         ...(rep.localUpstreams.length > 0
           ? [
               `Local Repos:  ${
@@ -1929,6 +2007,7 @@ const newCmd = Command.make(
               },
             ],
             skipped: [],
+            skippedExternal: [],
             failed: [],
             synced: true,
           },
@@ -1951,10 +2030,11 @@ const newCmd = Command.make(
         ...(lib ? { libraryId: lib } : {}),
       });
 
+      const skippedExtCount = res.skippedExternal?.length ?? 0;
       const lines: string[] = [
         res.dryRun
-          ? `[dry-run] New skill preview: ready=${res.created.length}, skipped=${res.skipped.length}, blocked/failed=${res.failed.length} (no Notion or local changes)`
-          : `Batch new complete: created=${res.created.length}, skipped=${res.skipped.length}, failed=${res.failed.length}, synced=${res.synced}`,
+          ? `[dry-run] New skill preview: ready=${res.created.length}, skipped=${res.skipped.length}${skippedExtCount > 0 ? ` (external/ignored=${skippedExtCount})` : ""}, blocked/failed=${res.failed.length} (no Notion or local changes)`
+          : `Batch new complete: created=${res.created.length}, skipped=${res.skipped.length}${skippedExtCount > 0 ? ` (external/ignored=${skippedExtCount})` : ""}, failed=${res.failed.length}, synced=${res.synced}`,
       ];
       for (const item of res.created) {
         const adoptSummary = res.dryRun
@@ -2915,6 +2995,10 @@ const sourceCmd = Command.make("source", { json: jsonFlag }).pipe(
 
 function formatUpstreamReportHuman(rep: UpstreamBatchReport, includeLocalSync = true): string {
   const pinnedTag = rep.skippedPinned > 0 ? `, skippedPinned=${rep.skippedPinned}` : "";
+  const unreachableLocalTag =
+    (rep.skippedUnreachableLocal ?? 0) > 0
+      ? `, skippedUnreachableLocal=${rep.skippedUnreachableLocal}`
+      : "";
   const skillCounters: string[] = [];
   if (rep.addedSkillsCount > 0) skillCounters.push(`+${rep.addedSkillsCount} added`);
   if (rep.updatedSkillsCount > 0) skillCounters.push(`~${rep.updatedSkillsCount} updated`);
@@ -2924,7 +3008,7 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport, includeLocalSync = 
     skillCounters.push(`${rep.skippedExistingCount} skippedExisting`);
   if (rep.skippedRetiredCount > 0) skillCounters.push(`${rep.skippedRetiredCount} skippedRetired`);
   const skillsTag = skillCounters.length > 0 ? ` [${skillCounters.join(", ")}]` : "";
-  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}${pinnedTag}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)${skillsTag}`;
+  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}${pinnedTag}${unreachableLocalTag}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)${skillsTag}`;
   if (rep.sources.length === 0) {
     const emptyBlock = `${header}\n  (no matching tracked sources)`;
     return includeLocalSync && rep.localSync
@@ -2949,7 +3033,8 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport, includeLocalSync = 
     if (r.skippedRetired && r.skippedRetired.length > 0)
       details.push(`skippedRetired: ${r.skippedRetired.length}`);
     const summaryPart = details.length > 0 ? ` (${details.join("; ")})` : "";
-    const base = `  [${r.status}] ${r.sourceName}: ${r.currentCommit.slice(0, 12) || "none"} -> ${r.latestCommit.slice(0, 12) || "none"}${summaryPart}${r.error ? ` — ERROR: ${r.error}` : ""}`;
+    const noteOrErr = r.error ? ` — ERROR: ${r.error}` : r.note ? ` — ${r.note}` : "";
+    const base = `  [${r.status}] ${r.sourceName}: ${r.currentCommit.slice(0, 12) || "none"} -> ${r.latestCommit.slice(0, 12) || "none"}${summaryPart}${noteOrErr}`;
     const warns =
       r.previewDriftWarnings.length > 0
         ? `\n${r.previewDriftWarnings.map((w) => `    ! ${w}`).join("\n")}`

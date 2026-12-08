@@ -234,3 +234,9 @@ ntn-skills schedule uninstall </dev/null
 # 一键导出标准外部调度配置模板（Dagu YAML / GitHub Actions Workflow / POSIX Crontab）
 ntn-skills schedule export <dagu | github-actions | crontab> [--track-only] [--every 2h] [--max-sources <n>] [--timeout-sec <sec>] [--library <uuid>] </dev/null
 ```
+
+## 多租户宿主共存与本地 App 治理速查
+
+- **Slot Collision vs Name Shadowing**：物理占槽（`slotCollisions`）仅在 `same_origin_unpacked` 时允许 `push --overwrite --adopt`；外部占槽（`foreign_occupant`）与异名目录遮蔽（`shadowingDirs` / `[name_shadowing]`，如 `acme-swarm` 声明 `name: swarm`）**严禁** `push --overwrite --adopt`，应关闭外部注入、配置 `export_ignore`（或目标 `ignore`），或通过 `ntn-skills new "<dir>" --name "<distinct-slug>"` 改名导入。未带 `--to` 的 `push <dir> --overwrite` 若遇目录名与 `frontmatter.name` 不符或外部指纹，会以 `ambiguous_overwrite_target` 拦截。
+- **旁路宿主只读雷达**：`auto_audit_host_dirs`（默认 `true`）与 `extra_audit_dirs` 会只读扫描未纳入 `exports` 的宿主全局目录，在 `status` / `doctor` 暴露跨目录 `[name_shadowing]`。
+- **只读本地 App 源与边缘收容**：`local_upstreams` 支持 `"readonly": true` 单向同步并硬拦截 `rm --rm-from-repo` / `migrate --to-repo`；异机不可达 `file://` 源自动软跳过（`skipped_unreachable_local_source`）；无开关外部注入可配置 `foreign_tame`（`mode: "trash" | "vendor"`）安全收容至 `<dataHome>/ntn-skills/vendor/<slug>`。

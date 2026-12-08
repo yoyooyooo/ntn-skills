@@ -1948,14 +1948,23 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
             "utf8",
           );
           const blockedDry = await runWithFake(
-            pushOverwriteDirectoryCommand({ dir: plainNativeDir, dryRun: true }),
+            pushOverwriteDirectoryCommand({
+              dir: plainNativeDir,
+              toSkillName: "native-target",
+              dryRun: true,
+            }),
           );
           expect(blockedDry.blocked).toBe(true);
           expect(blockedDry.blockedFiles.map((b) => b.path)).toEqual([".env"]);
 
           let blockedLive: unknown = null;
           try {
-            await runWithFake(pushOverwriteDirectoryCommand({ dir: plainNativeDir }));
+            await runWithFake(
+              pushOverwriteDirectoryCommand({
+                dir: plainNativeDir,
+                toSkillName: "native-target",
+              }),
+            );
           } catch (e) {
             blockedLive = e;
           }
@@ -1964,9 +1973,20 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
           await fsp.unlink(nodePath.join(plainNativeDir, ".env"));
 
           // D) Native skill overwrite --dry-run (0 remote writes, exact per-file diff)
+          // Mismatched basename ('plain-native-src') vs frontmatter.name ('native-target') requires explicit --to
+          await expect(
+            runWithFake(pushOverwriteDirectoryCommand({ dir: plainNativeDir, dryRun: true })),
+          ).rejects.toMatchObject({
+            _tag: "ConflictError",
+            kind: "ambiguous_overwrite_target",
+          });
           const beforeNativeRev = fakeNotion.skills.get(nativeSk.id)!.revision;
           const nativeDry = await runWithFake(
-            pushOverwriteDirectoryCommand({ dir: plainNativeDir, dryRun: true }),
+            pushOverwriteDirectoryCommand({
+              dir: plainNativeDir,
+              toSkillName: "native-target",
+              dryRun: true,
+            }),
           );
           expect(nativeDry.overwrite).toBe(true);
           expect(nativeDry.dryRun).toBe(true);
@@ -2025,7 +2045,7 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
           ).toBeNull();
 
           // F) Upstream Git-backed skill direct overwrite (Custom Main=true + override + delete tombstone + source preserved)
-          const plainUpDir = nodePath.join(tmpRoot, "plain-up-src");
+          const plainUpDir = nodePath.join(tmpRoot, "up-target");
           await fsp.mkdir(nodePath.join(plainUpDir, "scripts"), { recursive: true });
           await fsp.writeFile(
             nodePath.join(plainUpDir, "SKILL.md"),
