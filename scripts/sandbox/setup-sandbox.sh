@@ -11,7 +11,7 @@ EVIDENCE_DIR="${1:?Usage: setup-sandbox.sh [--twin] <evidence-dir>}"
 mkdir -p "$EVIDENCE_DIR"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/../../../.." && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 NTN_BIN_JS="$REPO_ROOT/packages/cli/dist/bin.js"
 
 if [[ ! -f "$NTN_BIN_JS" ]]; then
@@ -119,6 +119,7 @@ export NTN_SKILLS_TRASH_DIR="$VERIFY_ROOT/trash"
 export NTN_SKILLS_TEST_ONLY="1"
 export NTN_SKILLS_PROTECTED_LIBRARY_IDS="$PROD_LIB_ID"
 export NTN_SKILLS_TEST_LIBRARY_ID="$TEST_LIB_ID"
+export NTN_BIN_JS="$NTN_BIN_JS"
 export NTN_BIN="node $NTN_BIN_JS"
 $API_BASE_EXPORT
 EOF
@@ -127,7 +128,7 @@ EOF
 source "$VERIFY_ROOT/env.sh"
 
 if [[ -s "$VERIFY_ROOT/config/credentials.env" ]]; then
-  $NTN_BIN init \
+  node "$NTN_BIN_JS" init \
     --root "$TEST_LIB_ID" \
     --export "$VERIFY_ROOT/export-agents" \
     --export "$VERIFY_ROOT/export-copy:copy" \

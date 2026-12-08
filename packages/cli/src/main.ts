@@ -30,6 +30,7 @@ import {
   exportScheduleTemplateCommand,
   findSkillsCommand,
   formatCatalogEntryQualifiedName,
+  formatInvalidSkillTargetMessage,
   formatLoadedSkillBlock,
   formatStructuredCliError,
   infoSourceCommand,
@@ -750,7 +751,7 @@ const infoCmd = Command.make(
       if (invalid) {
         return yield* Effect.fail(
           new ConfigError({
-            message: `Invalid skill target '${cfg.name}'. Expected '<skill>' or '<source>/<skill>' (if using '$source/skill' in a shell, quote with single quotes so '$source' is not expanded to empty).`,
+            message: formatInvalidSkillTargetMessage(cfg.name),
           }),
         );
       }

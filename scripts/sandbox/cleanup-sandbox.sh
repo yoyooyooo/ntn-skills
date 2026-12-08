@@ -1,13 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERIFY_ROOT="${1:?Usage: cleanup-sandbox.sh <verify-root> <evidence-dir>}"
-EVIDENCE_DIR="${2:?Usage: cleanup-sandbox.sh <verify-root> <evidence-dir>}"
+ARG_VERIFY_ROOT="${1:?Usage: cleanup-sandbox.sh <verify-root> <evidence-dir>}"
+ARG_EVIDENCE_DIR="${2:?Usage: cleanup-sandbox.sh <verify-root> <evidence-dir>}"
+VERIFY_ROOT="$ARG_VERIFY_ROOT"
 
 if [[ -f "$VERIFY_ROOT/env.sh" ]]; then
   # shellcheck source=/dev/null
   source "$VERIFY_ROOT/env.sh"
 fi
+
+VERIFY_ROOT="$ARG_VERIFY_ROOT"
+EVIDENCE_DIR="$ARG_EVIDENCE_DIR"
+mkdir -p "$EVIDENCE_DIR"
+export VERIFY_ROOT EVIDENCE_DIR
 
 DEFAULT_SYNTHETIC_TEST_LIB="00000000-0000-4000-8000-000000000002"
 if [[ -f "$VERIFY_ROOT/twin.pid" ]]; then

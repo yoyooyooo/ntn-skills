@@ -1,9 +1,10 @@
 #!/usr/bin/env -S bun
 import * as fs from "node:fs";
-import { WireNotionTransportTwin } from "../../../../packages/core/test/wire-notion-twin.ts";
+import { TEST_LIBRARY_ID } from "../../packages/core/src/domain/models.ts";
+import { WireNotionTransportTwin } from "../../packages/core/test/wire-notion-twin.ts";
 
 const urlOutPath = process.argv[2];
-const rootPageId = process.argv[3] ?? "00000000-0000-4000-8000-000000000002";
+const rootPageId = process.argv[3] ?? TEST_LIBRARY_ID;
 
 const twin = new WireNotionTransportTwin();
 twin.maxPageSize = 25;

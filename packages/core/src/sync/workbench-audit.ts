@@ -1561,12 +1561,11 @@ function runOfflineGitCmd(
       cwd,
       env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
       stdio: ["ignore", "pipe", "pipe"],
+      signal: AbortSignal.timeout(5_000),
+      killSignal: "SIGTERM",
     });
     let stdout = "";
     let stderr = "";
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM");
-    }, 5_000);
     child.stdout.setEncoding("utf8");
     child.stderr.setEncoding("utf8");
     child.stdout.on("data", (d) => {
@@ -1576,11 +1575,9 @@ function runOfflineGitCmd(
       stderr += d;
     });
     child.on("error", (err) => {
-      clearTimeout(timer);
-      resolve({ code: 1, stdout: "", stderr: String(err) });
+      resolve({ code: 1, stdout, stderr: stderr ? `${stderr}\n${String(err)}` : String(err) });
     });
     child.on("close", (code) => {
-      clearTimeout(timer);
       resolve({ code: code ?? 1, stdout, stderr });
     });
   });

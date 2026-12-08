@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `2.0.x` | Yes |
+| `2.x` | Yes |
 | `< 2.0.0` | No |
 
 ## Data, Network & Credential Boundaries

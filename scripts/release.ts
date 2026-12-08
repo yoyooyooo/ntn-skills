@@ -78,7 +78,9 @@ function main(): void {
       Array.isArray(config.localCheckCommand) &&
       config.localCheckCommand.length > 0
     ) {
-      run(config.localCheckCommand[0]!, config.localCheckCommand.slice(1));
+      run(config.localCheckCommand[0]!, config.localCheckCommand.slice(1), {
+        env: { NTN_SKILLS_RELEASE_COMMIT: "1" },
+      });
     }
 
     const addPaths = unique([...config.versionFiles, ...config.lockfiles]);
@@ -269,8 +271,12 @@ function writeJson(path: string, value: Record<string, unknown>): void {
   writeFileSync(path, `${JSON.stringify(value, null, 2)}\n`);
 }
 
-function run(command: string, args: string[], options: { quiet?: boolean } = {}): string {
-  const result = execCommand(command, args, options.quiet !== true);
+function run(
+  command: string,
+  args: string[],
+  options: { quiet?: boolean; env?: Readonly<Record<string, string>> } = {},
+): string {
+  const result = execCommand(command, args, options.quiet !== true, options.env);
   if (result.exitCode !== 0) {
     const output = [result.stderr, result.stdout].filter(Boolean).join("\n");
     fail(
@@ -284,9 +290,14 @@ function execCommand(
   command: string,
   args: string[],
   logCommand: boolean,
+  extraEnv?: Readonly<Record<string, string>>,
 ): { exitCode: number; stdout: string; stderr: string } {
   if (logCommand) console.log(`$ ${formatCommand([command, ...args])}`);
-  const result = spawnSync(command, args, { cwd: repoRoot, encoding: "utf8" });
+  const result = spawnSync(command, args, {
+    cwd: repoRoot,
+    encoding: "utf8",
+    env: extraEnv ? { ...process.env, ...extraEnv } : process.env,
+  });
   return { exitCode: result.status ?? 1, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
