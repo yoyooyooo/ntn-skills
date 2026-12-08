@@ -6,6 +6,8 @@ import { Effect, Layer } from "effect";
 import {
   AuthError,
   ConfigError,
+  DEFAULT_FILTERED_REPO_DIRS,
+  MIRROR_SKILL_PATH_SEGMENTS,
   NotionApiError,
   NotionPort,
   PRODUCTION_LIBRARY_ID,
@@ -18,11 +20,13 @@ import {
   appendBoundedTelemetry,
   appendSkillUsageEvent,
   classifyErrorExitCode,
+  compareCanonicalSkillSourcePaths,
   createNewSkillCommand,
   doctorCommand,
   editOrPullSkillCommand,
   infoSourceCommand,
   initLibraryCommand,
+  isRepoSkillMarkdownPathAllowed,
   listSourcesCommand,
   loadSkillCommand,
   makeCoreLiveLayer,
@@ -734,6 +738,8 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
               '---\nname: "impeccable"\ndescription: "explicit ok"\n---\n',
             ".agents/skills/impeccable/tests/mock/SKILL.md":
               '---\nname: "mock"\ndescription: "filtered nested test"\n---\n',
+            ".agent/skills/verify-singular/SKILL.md":
+              '---\nname: "verify-singular"\ndescription: "singular dot-agent companion filtered by default"\n---\n',
             ".automations/pr-label/SKILL.md": '---\nname: "pr-label"\ndescription: "d"\n---\n',
             "harness/pstack/claude-code/skills/no-prose/SKILL.md":
               '---\nname: "no-prose"\ndescription: "harness mirror"\n---\n',
@@ -751,11 +757,47 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
               '---\nname: "i-have-adhd"\ndescription: "mirror copy"\n---\n',
             "skills/i-have-adhd/SKILL.md":
               '---\nname: "i-have-adhd"\ndescription: "canonical top skills"\n---\n',
+            ".cursor/skills/cursor-only-companion/SKILL.md":
+              '---\nname: "cursor-only-companion"\ndescription: "cursor repo-local companion filtered by default"\n---\n',
+            ".codex/skills/codex-only-companion/SKILL.md":
+              '---\nname: "codex-only-companion"\ndescription: "codex repo-local companion filtered by default"\n---\n',
             ".claude/skills/second-brain/SKILL.md":
               '---\nname: "second-brain"\ndescription: "sole dot-claude skill"\n---\n',
             ".pi/skills/verify-ntn-skills/SKILL.md":
-              '---\nname: "verify-ntn-skills"\ndescription: "pi self-verify preserved"\n---\n',
+              '---\nname: "verify-ntn-skills"\ndescription: "pi repo-local companion filtered by default"\n---\n',
           };
+
+          for (const filteredSeg of [".agents", ".agent", ".pi", ".cursor", ".codex"]) {
+            expect(DEFAULT_FILTERED_REPO_DIRS.has(filteredSeg)).toBe(true);
+            expect(isRepoSkillMarkdownPathAllowed(`${filteredSeg}/skills/demo/SKILL.md`)).toBe(
+              false,
+            );
+            expect(
+              isRepoSkillMarkdownPathAllowed(
+                `${filteredSeg}/skills/demo/SKILL.md`,
+                `${filteredSeg}/skills`,
+              ),
+            ).toBe(true);
+          }
+          for (const mirrorSeg of [
+            ".agents",
+            "agents",
+            ".agent",
+            "agent",
+            ".pi",
+            "pi",
+            ".cursor",
+            ".claude",
+            ".codex",
+          ]) {
+            expect(MIRROR_SKILL_PATH_SEGMENTS.has(mirrorSeg)).toBe(true);
+          }
+          expect(
+            compareCanonicalSkillSourcePaths("skills/demo", "pi/skills/demo", "demo"),
+          ).toBeLessThan(0);
+          expect(
+            compareCanonicalSkillSourcePaths("skills/demo", "agent/skills/demo", "demo"),
+          ).toBeLessThan(0);
 
           const mockGhFetch = (async (input: RequestInfo | URL) => {
             const u = String(input);
@@ -797,7 +839,6 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             "i-have-adhd@skills/i-have-adhd",
             "no-prose@pstack/skills/no-prose",
             "second-brain@.claude/skills/second-brain",
-            "verify-ntn-skills@.pi/skills/verify-ntn-skills",
           ]);
 
           const scanExplicitDotAgents = await Effect.runPromise(
@@ -845,7 +886,6 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             "i-have-adhd@skills/i-have-adhd",
             "no-prose@pstack/skills/no-prose",
             "second-brain@.claude/skills/second-brain",
-            "verify-ntn-skills@.pi/skills/verify-ntn-skills",
           ]);
         },
       );

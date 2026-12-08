@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "a83170dec091e23ac90a64abf30fb697f48b83e5",
+  "baseCommit": "1411b5ebd94edef0063d1cf548787d8e2be3a316",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -55,7 +55,7 @@
       },
       "coveredFiles": ["packages/pi-extension/src/index.ts"],
       "coveredFileDigests": {
-        "packages/pi-extension/src/index.ts": "3eb77599e98b95b4c647e7db1d562b2def6b524aa0a5475345bbbbacbf65b4cc"
+        "packages/pi-extension/src/index.ts": "9d681744ab71407b41c315fada04c4c66daf85fed51a61367433e1f5b051597d"
       }
     },
     {

@@ -1804,4 +1804,117 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       else process.env.NTN_SKILLS_QUIET = prevQuiet;
     }
   });
+
+  test("17. Project-local <cwd>/.agents/skills discovery before <cwd>/.pi/skills and $skill prompt resolution", async () => {
+    const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-pi-cwd-agents-"));
+    const homeRoot = nodePath.join(tmpRoot, "user-home");
+    const ntnHome = nodePath.join(tmpRoot, "ntn-home");
+    const cfgPath = nodePath.join(tmpRoot, "config", "config.json");
+    const exportDir = nodePath.join(homeRoot, ".agents", "skills");
+    const repoCwd = nodePath.join(tmpRoot, "repo-cwd");
+
+    try {
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const fakeUpstream = new FakeUpstreamBackend();
+      const layer = twin.makeCoreWireLayer({
+        homeDir: ntnHome,
+        configPath: cfgPath,
+        notionToken: "ntn_pi_cwd_agents_token",
+        fakeUpstream,
+      });
+      await Effect.runPromise(
+        initLibraryCommand({
+          rootPageId: TEST_LIBRARY_ID,
+          exportDirs: [exportDir],
+          profiles: ["default"],
+        }).pipe(Effect.provide(layer)),
+      );
+
+      // Global ~/.agents/skills/shared-local vs repo <cwd>/.agents/skills/{verify-local-companion, shared-local, pi-override} vs <cwd>/.pi/skills/pi-override
+      await fsp.mkdir(nodePath.join(exportDir, "shared-local"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(exportDir, "shared-local", "SKILL.md"),
+        '---\nname: "shared-local"\ndescription: "Global home copy"\n---\n# Global Shared Local\n',
+        "utf8",
+      );
+      await fsp.mkdir(nodePath.join(repoCwd, ".agents", "skills", "verify-local-companion"), {
+        recursive: true,
+      });
+      await fsp.writeFile(
+        nodePath.join(repoCwd, ".agents", "skills", "verify-local-companion", "SKILL.md"),
+        '---\nname: "verify-local-companion"\ndescription: "Repo companion verification skill"\n---\n# Repo Companion Verification\n',
+        "utf8",
+      );
+      await fsp.mkdir(nodePath.join(repoCwd, ".agents", "skills", "shared-local"), {
+        recursive: true,
+      });
+      await fsp.writeFile(
+        nodePath.join(repoCwd, ".agents", "skills", "shared-local", "SKILL.md"),
+        '---\nname: "shared-local"\ndescription: "Repo cwd .agents override"\n---\n# Repo Cwd Agents Shared Local\n',
+        "utf8",
+      );
+      await fsp.mkdir(nodePath.join(repoCwd, ".agents", "skills", "pi-override"), {
+        recursive: true,
+      });
+      await fsp.writeFile(
+        nodePath.join(repoCwd, ".agents", "skills", "pi-override", "SKILL.md"),
+        '---\nname: "pi-override"\ndescription: "Agents fallback"\n---\n# From Cwd Dot Agents\n',
+        "utf8",
+      );
+      await fsp.mkdir(nodePath.join(repoCwd, ".pi", "skills", "pi-override"), {
+        recursive: true,
+      });
+      await fsp.writeFile(
+        nodePath.join(repoCwd, ".pi", "skills", "pi-override", "SKILL.md"),
+        '---\nname: "pi-override"\ndescription: "Pi specific override"\n---\n# From Cwd Dot Pi\n',
+        "utf8",
+      );
+
+      const prevHome = process.env.HOME;
+      const prevNtnHome = process.env.NTN_SKILLS_HOME;
+      const prevCfg = process.env.NTN_SKILLS_CONFIG;
+      await withProcessEnvLock(async () => {
+        process.env.HOME = homeRoot;
+        process.env.NTN_SKILLS_HOME = ntnHome;
+        process.env.NTN_SKILLS_CONFIG = cfgPath;
+        try {
+          const harness = makeMockPiHarness();
+          registerNtnSkillsExtension(harness.pi, undefined, layer);
+          const inputFn = harness.handlers.get("input")![0]!;
+          const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+          const ctx: any = {
+            mode: "rpc",
+            hasUI: false,
+            cwd: repoCwd,
+            ui: {
+              notify: () => undefined,
+              setWidget: () => undefined,
+              setStatus: () => undefined,
+            },
+            sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+          };
+          const prompt = "Execute $verify-local-companion with $shared-local and $pi-override";
+          await inputFn({ type: "input", text: prompt, source: "rpc" }, ctx);
+          const out = await beforeStartFn({ prompt }, ctx);
+          const injected = String(out?.message?.content ?? "");
+          expect(injected).toContain("# Repo Companion Verification");
+          expect(injected).toContain("# Repo Cwd Agents Shared Local");
+          expect(injected).not.toContain("# Global Shared Local");
+          expect(injected).toContain("# From Cwd Dot Pi");
+          expect(injected).not.toContain("# From Cwd Dot Agents");
+        } finally {
+          if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+          else process.env.HOME = prevHome;
+          if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          else process.env.NTN_SKILLS_HOME = prevNtnHome;
+          if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          else process.env.NTN_SKILLS_CONFIG = prevCfg;
+        }
+      });
+    } finally {
+      await removeInternalCachePath(tmpRoot);
+      await cleanupSandboxTrashBucket(tmpRoot);
+    }
+  });
 });

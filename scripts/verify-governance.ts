@@ -357,10 +357,25 @@ export async function runVerifyGovernance(opts?: {
       const entries = fs.readdirSync(retiredAbs).filter((name) => name !== ".DS_Store");
       if (entries.length > 0) {
         errors.push(
-          `Unexpected project-local skill directory '${retiredRel}' (${entries.join(", ")}) — keep skills/ntn-skills/SKILL.md as the sole repository skill SSoT`,
+          `Unexpected legacy host skill directory '${retiredRel}' (${entries.join(", ")}) — keep published guide SSoT under skills/ntn-skills/SKILL.md and companion verification playbooks solely under .agents/skills/`,
         );
       }
     }
+  }
+  for (const companionSkill of [
+    "verify-ntn-skills",
+    "verify-ntn-skills-formal",
+    "verify-ntn-skills-release-ops",
+  ]) {
+    const companionMd = `.agents/skills/${companionSkill}/SKILL.md`;
+    if (!fs.existsSync(path.join(repoRoot, companionMd))) {
+      errors.push(`Missing companion verification playbook '${companionMd}'`);
+    }
+  }
+  if (fs.existsSync(path.join(repoRoot, ".agents/skills/verify-ntn-skills/scripts"))) {
+    errors.push(
+      "Duplicate sandbox scripts under '.agents/skills/verify-ntn-skills/scripts' — keep single SSoT in 'scripts/sandbox/'",
+    );
   }
 
   // 5. Concurrent `bash -n` across all repository & skill helper shell scripts
@@ -368,6 +383,7 @@ export async function runVerifyGovernance(opts?: {
     ...collectShellScripts("scripts"),
     ...collectShellScripts("verification"),
     ...collectShellScripts("skills"),
+    ...collectShellScripts(".agents"),
   ];
   const shResults = await Promise.all(shellScripts.map(runBashSyntaxCheck));
   for (const r of shResults) {

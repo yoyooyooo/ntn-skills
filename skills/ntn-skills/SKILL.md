@@ -189,7 +189,7 @@ ntn-skills rm <name-or-source/name...> [--rm-from-repo [--from-repo <local-git-r
 
 ### 5.1 接入与更新上游 Git 源
 ```bash
-# 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 持久化单个或逗号分隔的多个子目录前缀，默认过滤 test/tests/fixtures/e2e/.agents/.automations/harness/dist/build 等目录并按正本路径择优消解同名镜像）
+# 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 持久化单个或逗号分隔的多个子目录前缀，默认过滤 test/tests/fixtures/e2e/.agents/.agent/.pi/.cursor/.codex/.automations/harness/dist/build 等目录并按正本路径择优消解同名镜像）
 # 注：支持 --profiles <p1,p2> 指定初始 Profile（如 --profiles company）；含 disable-model-invocation: true 的子技能也会自动归入 manual
 ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--profiles company] [--scenes ops,coding] </dev/null
 

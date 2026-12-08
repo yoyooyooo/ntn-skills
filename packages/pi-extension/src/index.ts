@@ -369,6 +369,7 @@ async function scanLocalSkillDirs(cwd: string): Promise<Map<string, string>> {
   const roots = [
     nodePath.join(process.env.HOME?.trim() || os.homedir(), ".agents/skills"),
     nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills"),
+    nodePath.join(cwd, ".agents/skills"),
     nodePath.join(cwd, ".pi/skills"),
   ];
   for (const root of roots) {
@@ -1004,11 +1005,14 @@ export function registerNtnSkillsExtension(
         // 3) Bare `$name`: exact local/catalog Skill wins; falls back to Source index card if no same-name Skill exists
         const hiDirs = [
           nodePath.join(ctx.cwd, ".pi/skills", name),
+          nodePath.join(ctx.cwd, ".agents/skills", name),
           nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills", name),
         ];
-        const hi =
-          (await resolveLocalDir(name, hiDirs[0]!, activeIds)) ??
-          (await resolveLocalDir(name, hiDirs[1]!, activeIds));
+        let hi: ResolvedItem | null = null;
+        for (const hd of hiDirs) {
+          hi = await resolveLocalDir(name, hd, activeIds);
+          if (hi) break;
+        }
         if (hi) {
           pushUniqueItem(hi);
           continue;
