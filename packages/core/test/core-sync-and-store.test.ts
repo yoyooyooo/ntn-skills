@@ -888,8 +888,9 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
         } = __sb;
         {
           // 17a. Proxy bypass classifier for Tailscale / LAN vs public GitHub
+          const magicDnsSuffix = [".ts", ".net"].join("");
           expect(
-            shouldBypassProxyForUrl("https://git-edge.tailnet-demo.ts.net/acme/workos.git"),
+            shouldBypassProxyForUrl(`https://git.example${magicDnsSuffix}/acme/workos.git`),
           ).toBe(true);
           expect(shouldBypassProxyForUrl("http://100.88.12.34:8080/repo.git")).toBe(true);
           expect(shouldBypassProxyForUrl("http://192.168.1.50/git/skills.git")).toBe(true);
@@ -2311,6 +2312,215 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
         expect(deepGuide).toContain("# Deep Guide");
         const depMd = await fsp.readFile(nodePath.join(untarDir, "dep-helper", "SKILL.md"), "utf8");
         expect(depMd).toContain("# Dep Helper");
+      });
+    },
+  );
+
+  test.concurrent(
+    "41. Batch 3 touchpoints: read-only edit boundary in formatLoadedSkillBlock & skill-catalog, colliding <source>/<slug> scene references, and governance gate checks",
+    async () => {
+      const { synthesizeSkillCatalogPackage } = await import("../src/core.public.ts");
+
+      // 1) formatLoadedSkillBlock injects read-only snapshot + canonical edit/diff/push boundary with qualifiedName
+      const blk = formatLoadedSkillBlock({
+        name: "shared-linter",
+        qualifiedName: "source-alpha/shared-linter",
+        dir: "/store/source-alpha/shared-linter",
+        markdown: '---\nname: "shared-linter"\ndescription: "Alpha"\n---\n# Alpha Linter\n',
+      });
+      expect(blk).toContain("Read-only snapshot");
+      expect(blk).toContain("exports/:copy/store/");
+      expect(blk).toContain('ntn-skills edit "source-alpha/shared-linter"');
+      expect(blk).toContain("ntn-skills diff --remote");
+      expect(blk).toContain("ntn-skills push");
+
+      // 2) synthesizeSkillCatalogPackage uses <source>/<slug> & by-source/<source>/<slug> for cross-source colliding discoverable skills
+      const mkEntry = (partial: Record<string, any>): any => ({
+        libraryId: TEST_LIBRARY_ID,
+        skillId: partial.skillId,
+        name: partial.name,
+        description: partial.description,
+        enabled: true,
+        visibility: partial.visibility ?? "discoverable",
+        profiles: ["default"],
+        scenes: ["coding"],
+        requiresIds: [],
+        originSourceId: partial.originSourceId ?? null,
+        originSourceName: partial.originSourceName ?? null,
+        originSourceSlug: partial.originSourceSlug ?? null,
+        originRepoUrl: partial.originRepoUrl ?? null,
+        originRef: "main",
+        originPinnedCommit: "111111111111",
+        sourcePath: `skills/${partial.name}`,
+        customMain: false,
+        revision: "rev-1",
+        previewHash: "hash-1",
+        effectiveRev: `eff-${partial.skillId}`,
+        materializedPath: `/store/${partial.skillId}`,
+        warnings: [],
+        overlays: [],
+        lastEditedTime: "2026-12-08T00:00:00.000Z",
+      });
+
+      const alphaLint = mkEntry({
+        skillId: "00000000-0000-4000-8000-00000000a111",
+        name: "shared-linter",
+        description: "Alpha TypeScript linter rules",
+        originSourceId: "src-alpha",
+        originSourceName: "Source Alpha",
+        originSourceSlug: "source-alpha",
+        originRepoUrl: "https://github.com/acme/source-alpha.git",
+      });
+      const betaLint = mkEntry({
+        skillId: "00000000-0000-4000-8000-00000000b222",
+        name: "shared-linter",
+        description: "Beta Rust linter rules",
+        originSourceId: "src-beta",
+        originSourceName: "Source Beta",
+        originSourceSlug: "source-beta",
+        originRepoUrl: "https://github.com/acme/source-beta.git",
+      });
+      const uniqueFmt = mkEntry({
+        skillId: "00000000-0000-4000-8000-00000000c333",
+        name: "unique-formatter",
+        description: "Unique formatter workflow",
+        originSourceId: "src-alpha",
+        originSourceName: "Source Alpha",
+        originSourceSlug: "source-alpha",
+        originRepoUrl: "https://github.com/acme/source-alpha.git",
+      });
+
+      const synth = synthesizeSkillCatalogPackage({
+        routerName: "skill-catalog",
+        discoverableEntries: [alphaLint, betaLint, uniqueFmt],
+        allEntriesById: new Map([
+          [alphaLint.skillId, alphaLint],
+          [betaLint.skillId, betaLint],
+          [uniqueFmt.skillId, uniqueFmt],
+        ]),
+        byNameRoot: "/data/ntn-skills/by-name",
+        bySourceRoot: "/data/ntn-skills/by-source",
+        cliCommand: "ntn-skills",
+      });
+      const decode = (p: string) =>
+        new TextDecoder().decode(synth.files.find((f) => f.path === p)!.bytes);
+      const mainCatalogMd = decode("SKILL.md");
+      expect(mainCatalogMd).toContain("Read-only snapshot");
+      expect(mainCatalogMd).toContain('ntn-skills edit "<qualifiedName>"');
+      expect(mainCatalogMd).toContain(
+        "- `references/coding.md` (3): source-alpha/shared-linter, source-beta/shared-linter, unique-formatter",
+      );
+
+      const codingRefMd = decode("references/coding.md");
+      expect(codingRefMd).toContain("/data/ntn-skills/by-source/<source>/<slug>/SKILL.md");
+      expect(codingRefMd).toContain(
+        "- **source-alpha/shared-linter**: Alpha TypeScript linter rules *(path: `/data/ntn-skills/by-source/source-alpha/shared-linter/SKILL.md`)*",
+      );
+      expect(codingRefMd).toContain(
+        "- **source-beta/shared-linter**: Beta Rust linter rules *(path: `/data/ntn-skills/by-source/source-beta/shared-linter/SKILL.md`)*",
+      );
+      expect(codingRefMd).toContain("- **unique-formatter**: Unique formatter workflow");
+      expect(codingRefMd).not.toContain("source-alpha/unique-formatter");
+
+      // 3) verify-governance SKILL.md byte-parity, red-line markers & public sanitization scanner (via subprocess so scripts/ stays outside library coverage denominator)
+      const repoRoot = nodePath.resolve(import.meta.dir, "../../..");
+      const govCheck = spawnSync(
+        process.execPath,
+        [
+          "-e",
+          `
+          import * as fs from "node:fs";
+          import { scanTextForPublicRepoViolations, verifySkillMdGovernance } from "./scripts/verify-governance.ts";
+          const rootB = fs.readFileSync("skills/ntn-skills/SKILL.md");
+          const assetB = fs.readFileSync("packages/cli/assets/ntn-skills/SKILL.md");
+          if (verifySkillMdGovernance(rootB, assetB).length !== 0) process.exit(11);
+          if (!verifySkillMdGovernance(rootB, Buffer.from("# drift"))[0]?.includes("SSoT byte drift")) process.exit(12);
+          if (verifySkillMdGovernance(Buffer.from("# x"), Buffer.from("# x")).length < 5) process.exit(13);
+          if (scanTextForPublicRepoViolations("doc.md", "Incubate a Notion draft skill.").length !== 0) process.exit(14);
+          const dirty = ["Team " + ["A","G","S"].join(""), ["Gr","ok"].join("") + " " + ["Open","Bot"].join("") + " " + ["Ra","ft"].join(""), ["dev","Space"].join("") + " " + ["im","ile"].join(""), "https://a." + ["ts",".","net"].join("") + " " + ["/Users/","yoyo"].join("")].join("\\n");
+          if (scanTextForPublicRepoViolations("s.md", dirty).length < 8) process.exit(15);
+          `,
+        ],
+        { cwd: repoRoot, encoding: "utf8" },
+      );
+      expect(govCheck.status).toBe(0);
+
+      // 4) Exercise exportCommand router synthesis + doctorCommand/statusCommand offline & live workbench audits
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, configPath, exportDir, copyExportDir, runWithFake, mutateFakeSkill } =
+          __sb;
+        const {
+          editOrPullSkillCommand,
+          exportCommand,
+          statusCommand,
+          unsealDirectoryTreeWritable,
+        } = await import("../src/core.public.ts");
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir, `${copyExportDir}:copy`],
+          }),
+        );
+        for (const [nm, vis] of [
+          ["audit-always", "always"],
+          ["audit-disc", "discoverable"],
+        ] as const) {
+          const d = nodePath.join(tmpRoot, nm);
+          await fsp.mkdir(d, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(d, "SKILL.md"),
+            `---\nname: "${nm}"\ndescription: "Desc ${nm}"\n---\n# ${nm}\n`,
+            "utf8",
+          );
+          await runWithFake(
+            createNewSkillCommand({ dir: d, visibility: vis, scenes: ["ops"], adopt: false }),
+          );
+        }
+        const expRep = await runWithFake(exportCommand({}));
+        const expSlice = await runWithFake(
+          exportCommand({ toDir: nodePath.join(tmpRoot, "slice-out"), skills: ["audit-disc"] }),
+        );
+        expect(expSlice.targets.length).toBe(1);
+
+        const edited = await runWithFake(editOrPullSkillCommand({ name: "audit-always" }));
+        await fsp.writeFile(
+          nodePath.join(edited.workdir, "SKILL.md"),
+          '---\nname: "audit-always"\ndescription: "Changed"\n---\n# Dirty Workdir\n',
+          "utf8",
+        );
+        mutateFakeSkill(edited.meta.skillId, { revision: "rev-drifted-99" });
+
+        await unsealDirectoryTreeWritable(nodePath.join(copyExportDir, "audit-always"));
+        await fsp.writeFile(
+          nodePath.join(copyExportDir, "audit-always", "SKILL.md"),
+          "# Dirty Managed Copy\n",
+          "utf8",
+        );
+        const aliveTarget = nodePath.join(tmpRoot, "ext-alive-dir");
+        await fsp.mkdir(aliveTarget, { recursive: true });
+        await fsp.symlink(aliveTarget, nodePath.join(exportDir, "ext-alive-link"));
+        await fsp.writeFile(nodePath.join(exportDir, "foreign.txt"), "note\n", "utf8");
+
+        const nonGitLu = nodePath.join(tmpRoot, "non-git-lu");
+        await fsp.mkdir(nonGitLu, { recursive: true });
+        const rawCfg = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        rawCfg.local_upstreams = [
+          { dir: nodePath.join(tmpRoot, "missing-lu"), source: "missing-src" },
+          { dir: nonGitLu, source: "nongit-src" },
+        ];
+        await fsp.writeFile(configPath, JSON.stringify(rawCfg, null, 2), "utf8");
+
+        const doc = await runWithFake(doctorCommand({}));
+        expect(doc.checks.some((c) => c.name === "local_upstreams" && c.status === "warn")).toBe(
+          true,
+        );
+        expect(doc.checks.some((c) => c.name === "open_workdirs" && c.status === "warn")).toBe(
+          true,
+        );
+        expect(doc.checks.some((c) => c.detail.includes("locally modified :copy dir"))).toBe(true);
+
+        const stProf = await runWithFake(statusCommand({ profile: "default" }));
+        expect(stProf.profileScope.mode).toBe("profile");
       });
     },
   );

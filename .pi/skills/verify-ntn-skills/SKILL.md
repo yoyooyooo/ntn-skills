@@ -7,7 +7,7 @@ description: Project-local end-to-end verification skill and feature map for ntn
 
 Drives the compiled `packages/cli/dist/bin.js` binary across all 25 CLI subcommands against an isolated filesystem sandbox, real local bare Git repositories (`repo-a.git` and `repo-b.git`), and either:
 1. **Offline Loopback Wire-Twin Mode (`--twin`, or automatic when `NOTION_TOKEN` is absent)** — runs `scripts/wire-twin-server.ts` on `http://127.0.0.1:<ephemeral-port>` so tokenless CI and offline sessions exercise 100% of the Feature Map against the real `dist/bin.js` binary in `< 2s`; or
-2. **Live Notion Sandbox Mode** — targets the dedicated Notion integration test page (`4295636c-236e-81e2-b468-ca0aecc3877e`) with kernel-enforced production write locks (`NTN_SKILLS_TEST_ONLY=1`).
+2. **Live Notion Sandbox Mode** — targets an explicitly supplied Notion integration test page (`NTN_SKILLS_TEST_LIBRARY_ID`, paired with `NTN_SKILLS_PROTECTED_LIBRARY_IDS`) under kernel-enforced production write locks (`NTN_SKILLS_TEST_ONLY=1`).
 
 For formal TLA+ state-machine proofs and `/statechart` projections, use [`verify-ntn-skills-formal`](../verify-ntn-skills-formal/SKILL.md). For installer, tarball, and release state-machine checks, use [`verify-ntn-skills-release-ops`](../verify-ntn-skills-release-ops/SKILL.md).
 
@@ -27,7 +27,7 @@ source "$VERIFY_ROOT/env.sh"
 
 `setup-sandbox.sh` performs 4 isolated setup steps without touching `~/.config/ntn-skills` or `~/.agents/skills`:
 1. Allocates `$VERIFY_ROOT/{home,config,export-agents,export-copy}` and copies only `NOTION_TOKEN` (mode `0600`) from `~/.config/ntn-skills/credentials.env` (if present).
-2. Exports `NTN_SKILLS_TEST_ONLY=1`, `NTN_SKILLS_PROTECTED_LIBRARY_IDS=40c5636c-236e-80e1-b440-c6d4b8310b72`, and `NTN_SKILLS_TEST_LIBRARY_ID=4295636c-236e-81e2-b468-ca0aecc3877e` in `$VERIFY_ROOT/env.sh`.
+2. Exports `NTN_SKILLS_TEST_ONLY=1`, `NTN_SKILLS_PROTECTED_LIBRARY_IDS` (defaults to synthetic `00000000-0000-4000-8000-000000000001`), and `NTN_SKILLS_TEST_LIBRARY_ID` (defaults to synthetic `00000000-0000-4000-8000-000000000002` in `--twin` mode) in `$VERIFY_ROOT/env.sh`.
 3. Initializes two real bare Git remotes (`$VERIFY_ROOT/remotes/repo-a.git` and `repo-b.git` with SHA-1 fetch enabled) and two working clones (`$VERIFY_ROOT/work-a` and `$VERIFY_ROOT/work-b`).
 4. Bootstraps/binds the 3 Notion tables (`Sources`, `Skills`, `Files`) on `$NTN_SKILLS_TEST_LIBRARY_ID` via `$NTN_BIN init`.
 
@@ -47,7 +47,7 @@ Run the read-only health & isolation preflight before driving any feature, and a
 
 `doctor-sandbox.sh` verifies:
 1. `packages/cli/dist/bin.js` exists and reports the current `packages/cli/package.json` version;
-2. Attempting a mutating command against protected production library `40c5636c-236e-80e1-b440-c6d4b8310b72` fails closed with `[ConflictError] Blocked write to production library` (exit code `2`);
+2. Attempting a mutating command against the protected production library ID (`$NTN_SKILLS_PROTECTED_LIBRARY_IDS`, default `00000000-0000-4000-8000-000000000001`) fails closed with `[ConflictError] Blocked write to production library` (exit code `2`);
 3. `$NTN_BIN doctor --json </dev/null` against `$NTN_SKILLS_TEST_LIBRARY_ID` returns `"ok": true` with `0` failed checks;
 4. Both local Git checkouts (`work-a`, `work-b`) push cleanly to their bare remotes.
 

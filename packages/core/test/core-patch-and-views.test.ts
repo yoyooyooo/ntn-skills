@@ -108,12 +108,12 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
               "// comment ignored",
               '@replace "Cursor" => "your coding agent"',
               "@prepend",
-              "> Local policy: route traffic via resin.",
+              "> Local policy: route traffic via corporate-proxy.",
               "@append",
               "## Local Footer\n escalate to dispatch-task-on-orchestrator.",
             ].join("\n"),
           );
-          expect(patchedSample).toContain("> Local policy: route traffic via resin.");
+          expect(patchedSample).toContain("> Local policy: route traffic via corporate-proxy.");
           expect(patchedSample).toContain(
             "In your coding agent, open your coding agent settings and run `cursor-use status`.",
           );
@@ -757,7 +757,7 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
         );
 
         // 1) `source add --profiles company` registers company skills under Profiles=["company"]
-        const teamRepoUrl = "https://git-internal.tailnet-demo.ts.net/acme/team-docs.git";
+        const teamRepoUrl = "https://git.example.internal/acme/team-docs.git";
         const commit1 = "1111111111111111111111111111111111111111";
         fakeUpstream.setRepo(teamRepoUrl, "master", commit1, [
           {

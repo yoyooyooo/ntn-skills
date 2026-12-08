@@ -1,6 +1,6 @@
 # ntn-skills — Agent Setup Protocol
 
-> **Audience**: Coding Agents (Claude Code, Cursor, Pi, Codex, Antigravity, OpenBot, etc.) executing setup on behalf of a user.
+> **Audience**: Coding Agents (Claude Code, Cursor, Pi, Codex, Antigravity, Windsurf, or any custom CLI/IDE agent) executing setup on behalf of a user.
 >
 > **Goal**: Install `ntn-skills`, bootstrap (or bind) a 3-table Notion Skills Library, configure local zero-latency exports, enable background sync, and verify everything passes `ntn-skills doctor --json`.
 
@@ -83,12 +83,12 @@ Once `credentials.env` is in place and the user provides `<NOTION_PAGE_URL>`, ru
   # ntn-skills init --root "<NOTION_PAGE_URL>" --no-create --no-sync --json </dev/null
   # ntn-skills sync --json </dev/null
   ```
-- **Custom or multi-surface export directories** (e.g., Grok Box `${HOME}/agent-data/workflows` using `copy` mode alongside `~/.agents/skills` using `symlink`, or `~/.claude/skills`):
+- **Custom or multi-surface export directories** (e.g., a custom agent runtime `${HOME}/.custom-agent/workflows` using sealed read-only `:copy` mode — or `:copy:writable` when the host writes runtime state inside skill directories — alongside `~/.agents/skills` using `symlink`, or `~/.claude/skills`):
   ```bash
-  # Single custom directory (e.g. Grok Bot workflows in copy mode):
-  ntn-skills init --root "<NOTION_PAGE_URL>" --export '${HOME}/agent-data/workflows' --mode copy --json </dev/null
-  # Dual surfaces on a Grok Box (Grok Bot workflows as copy + Raft/Pi ~/.agents/skills as symlink):
-  ntn-skills init --root "<NOTION_PAGE_URL>" --export ~/.agents/skills --export '${HOME}/agent-data/workflows:copy' --json </dev/null
+  # Single custom directory (sealed read-only copy mode):
+  ntn-skills init --root "<NOTION_PAGE_URL>" --export '${HOME}/.custom-agent/workflows' --mode copy --json </dev/null
+  # Dual surfaces (custom agent workflows as sealed copy + Claude/Cursor/Pi ~/.agents/skills as symlink):
+  ntn-skills init --root "<NOTION_PAGE_URL>" --export ~/.agents/skills --export '${HOME}/.custom-agent/workflows:copy' --json </dev/null
   ```
 - **Machine profile filtering** (optional, e.g., `--profile default,work`):
   ```bash

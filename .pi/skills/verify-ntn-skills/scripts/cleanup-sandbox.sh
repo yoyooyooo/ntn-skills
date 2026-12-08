@@ -9,7 +9,7 @@ if [[ -f "$VERIFY_ROOT/env.sh" ]]; then
   source "$VERIFY_ROOT/env.sh"
 fi
 
-EXPECTED_TEST_LIB="4295636c-236e-81e2-b468-ca0aecc3877e"
+DEFAULT_SYNTHETIC_TEST_LIB="00000000-0000-4000-8000-000000000002"
 if [[ -f "$VERIFY_ROOT/twin.pid" ]]; then
   TWIN_PID="$(tr -d '\r\n' < "$VERIFY_ROOT/twin.pid" || true)"
   if [[ -n "$TWIN_PID" ]] && kill -0 "$TWIN_PID" 2>/dev/null; then
@@ -17,13 +17,19 @@ if [[ -f "$VERIFY_ROOT/twin.pid" ]]; then
     wait "$TWIN_PID" 2>/dev/null || true
   fi
   printf '{\n  "mode": "offline-wire-twin",\n  "testLibraryId": "%s",\n  "twinPidStopped": "%s"\n}\n' \
-    "${NTN_SKILLS_TEST_LIBRARY_ID:-$EXPECTED_TEST_LIB}" "${TWIN_PID:-none}" > "$EVIDENCE_DIR/cleanup-summary.json"
-elif [[ "${NTN_SKILLS_TEST_LIBRARY_ID:-}" == "$EXPECTED_TEST_LIB" && -f "$VERIFY_ROOT/config/config.json" && -s "$VERIFY_ROOT/config/credentials.env" ]]; then
+    "${NTN_SKILLS_TEST_LIBRARY_ID:-$DEFAULT_SYNTHETIC_TEST_LIB}" "${TWIN_PID:-none}" > "$EVIDENCE_DIR/cleanup-summary.json"
+elif [[ -n "${NTN_SKILLS_TEST_LIBRARY_ID:-}" && -f "$VERIFY_ROOT/config/config.json" && -s "$VERIFY_ROOT/config/credentials.env" ]]; then
   bun -e '
     import fs from "node:fs";
     const cfg = JSON.parse(fs.readFileSync(process.env.NTN_SKILLS_CONFIG, "utf8"));
-    const testLib = process.env.NTN_SKILLS_TEST_LIBRARY_ID;
-    if (testLib !== "4295636c-236e-81e2-b468-ca0aecc3877e") {
+    const testLib = (process.env.NTN_SKILLS_TEST_LIBRARY_ID ?? "").trim().toLowerCase();
+    const protectedIds = new Set(
+      (process.env.NTN_SKILLS_PROTECTED_LIBRARY_IDS ?? "00000000-0000-4000-8000-000000000001")
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean),
+    );
+    if (!testLib || protectedIds.has(testLib) || !cfg.libraries?.[testLib]) {
       throw new Error("Refusing cleanup on unexpected library: " + testLib);
     }
     const binding = cfg.libraries[testLib];

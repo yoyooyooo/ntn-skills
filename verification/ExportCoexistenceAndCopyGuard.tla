@@ -4,87 +4,214 @@ EXTENDS Naturals
 CONSTANTS
   ProtectForeignWithoutForce,  \* TRUE => sync never overwrites foreign dir/symlink; FALSE (Broken) => overwrites
   TrackPriorRemovalOnCopyForce,\* TRUE => installBundled(copy,force) tracks prior trash; FALSE (Broken) => ENOENT double-trash
-  SymmetricCopyUninstall       \* TRUE => uninstallBundled handles copy-mode bundled & managed; FALSE (Broken) => false conflict
+  SymmetricCopyUninstall,      \* TRUE => uninstallBundled handles copy-mode bundled & managed; FALSE (Broken) => false conflict
+  SealManagedCopyByDefault,    \* TRUE => default :copy seals 0444/0555 read-only; FALSE (Broken) => leaves default :copy writable
+  ProtectDirtyCopyWithoutForce \* TRUE => .ntn-managed-copy.json v2 SHA-256 check blocks overwrite/trash of dirty copy; FALSE (Broken) => loses edits
 
 VARIABLES
   slotState,          \* "empty" | "foreign_dir" | "foreign_symlink" | "bundled_symlink" | "bundled_copy" | "managed_symlink" | "managed_copy"
   libraryManagesSelf, \* BOOLEAN: whether Notion library currently exports `ntn-skills`
+  copyWritableOptIn,  \* BOOLEAN: whether current :copy slot was explicitly exported with `:copy:writable`
+  copySealed,         \* BOOLEAN: whether current :copy slot is sealed read-only (`0444`/`0555`)
+  userUnsealed,       \* BOOLEAN: whether user explicitly ran `chmod u+w` on the :copy directory
+  copyDirty,          \* BOOLEAN: whether disk files inside :copy diverge from `.ntn-managed-copy.json` v2 SHA-256 manifest
   foreignClobbered,   \* BOOLEAN: whether a non-managed foreign entry was overwritten without `--force`
   doubleTrashCrash,   \* BOOLEAN: whether double moveToSystemTrash crashed with ENOENT
-  falseUninstallErr   \* BOOLEAN: whether uninstallBundled threw ConflictError on its own bundled copy
+  falseUninstallErr,  \* BOOLEAN: whether uninstallBundled threw false ConflictError on its own clean bundled copy
+  silentAgentWriteOk, \* BOOLEAN: whether an unprivileged silent agent write mutated a default non-opt-in :copy dir without chmod
+  dirtyCopyLost       \* BOOLEAN: whether sync/export/retire/uninstall silently overwrote or trashed a dirty :copy dir
 
-vars == <<slotState, libraryManagesSelf, foreignClobbered, doubleTrashCrash, falseUninstallErr>>
+vars == <<
+  slotState,
+  libraryManagesSelf,
+  copyWritableOptIn,
+  copySealed,
+  userUnsealed,
+  copyDirty,
+  foreignClobbered,
+  doubleTrashCrash,
+  falseUninstallErr,
+  silentAgentWriteOk,
+  dirtyCopyLost
+>>
 
 Init ==
   /\ slotState \in {"empty", "foreign_dir", "foreign_symlink"}
   /\ libraryManagesSelf = FALSE
+  /\ copyWritableOptIn = FALSE
+  /\ copySealed = FALSE
+  /\ userUnsealed = FALSE
+  /\ copyDirty = FALSE
   /\ foreignClobbered = FALSE
   /\ doubleTrashCrash = FALSE
   /\ falseUninstallErr = FALSE
+  /\ silentAgentWriteOk = FALSE
+  /\ dirtyCopyLost = FALSE
 
 IsForeign(s) == s \in {"foreign_dir", "foreign_symlink"}
 IsBundled(s) == s \in {"bundled_symlink", "bundled_copy"}
 IsManaged(s) == s \in {"managed_symlink", "managed_copy"}
+IsCopy(s) == s \in {"bundled_copy", "managed_copy"}
+
+PublishCleanSlot(nextSlot, writableOptIn) ==
+  /\ slotState' = nextSlot
+  /\ copyWritableOptIn' = IF IsCopy(nextSlot) THEN writableOptIn ELSE FALSE
+  /\ copySealed' = IF IsCopy(nextSlot) THEN (~writableOptIn /\ SealManagedCopyByDefault) ELSE FALSE
+  /\ userUnsealed' = FALSE
+  /\ copyDirty' = FALSE
 
 \* 1. Toggle whether Notion library itself manages an active `ntn-skills` skill
 ToggleLibraryManagesSelf ==
   /\ libraryManagesSelf' = ~libraryManagesSelf
-  /\ UNCHANGED <<slotState, foreignClobbered, doubleTrashCrash, falseUninstallErr>>
+  /\ UNCHANGED <<
+       slotState,
+       copyWritableOptIn,
+       copySealed,
+       userUnsealed,
+       copyDirty,
+       foreignClobbered,
+       doubleTrashCrash,
+       falseUninstallErr,
+       silentAgentWriteOk,
+       dirtyCopyLost
+     >>
 
-\* 2. Run `sync` / `export` in either `:symlink` or `:copy` mode
-SyncExport(mode) ==
+\* 2. Run `sync` / `export` in `:symlink`, default `:copy`, or `:copy:writable` mode
+SyncExport(mode, writableOptIn) ==
   /\ IF libraryManagesSelf
      THEN IF IsForeign(slotState)
           THEN IF ProtectForeignWithoutForce
-               THEN UNCHANGED <<slotState, foreignClobbered>>
-               ELSE /\ slotState' = IF mode = "symlink" THEN "managed_symlink" ELSE "managed_copy"
+               THEN UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, foreignClobbered, dirtyCopyLost>>
+               ELSE /\ PublishCleanSlot(IF mode = "symlink" THEN "managed_symlink" ELSE "managed_copy", writableOptIn)
                     /\ foreignClobbered' = TRUE
-          ELSE /\ slotState' = IF mode = "symlink" THEN "managed_symlink" ELSE "managed_copy"
-               /\ UNCHANGED foreignClobbered
-     ELSE \* Library does NOT manage `ntn-skills`: reap stale managed export, preserve foreign & bundled!
-          IF IsManaged(slotState)
-          THEN /\ slotState' = "empty"
-               /\ UNCHANGED foreignClobbered
-          ELSE UNCHANGED <<slotState, foreignClobbered>>
-  /\ UNCHANGED <<libraryManagesSelf, doubleTrashCrash, falseUninstallErr>>
+                    /\ UNCHANGED dirtyCopyLost
+          ELSE IF IsCopy(slotState) /\ copyDirty
+               THEN IF ProtectDirtyCopyWithoutForce
+                    THEN \* Preserve dirty managed copy untouched and emit `dirty_managed_copy` rescue warning!
+                         UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, foreignClobbered, dirtyCopyLost>>
+                    ELSE /\ PublishCleanSlot(IF mode = "symlink" THEN "managed_symlink" ELSE "managed_copy", writableOptIn)
+                         /\ dirtyCopyLost' = TRUE
+                         /\ UNCHANGED foreignClobbered
+               ELSE /\ PublishCleanSlot(IF mode = "symlink" THEN "managed_symlink" ELSE "managed_copy", writableOptIn)
+                    /\ UNCHANGED <<foreignClobbered, dirtyCopyLost>>
+     ELSE \* Library does NOT manage `ntn-skills`: reap stale clean managed export, preserve foreign, bundled & dirty copy!
+          IF slotState = "managed_symlink"
+          THEN /\ PublishCleanSlot("empty", FALSE)
+               /\ UNCHANGED <<foreignClobbered, dirtyCopyLost>>
+          ELSE IF slotState = "managed_copy"
+               THEN IF copyDirty
+                    THEN IF ProtectDirtyCopyWithoutForce
+                         THEN UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, foreignClobbered, dirtyCopyLost>>
+                         ELSE /\ PublishCleanSlot("empty", FALSE)
+                              /\ dirtyCopyLost' = TRUE
+                              /\ UNCHANGED foreignClobbered
+                    ELSE /\ PublishCleanSlot("empty", FALSE)
+                         /\ UNCHANGED <<foreignClobbered, dirtyCopyLost>>
+               ELSE UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, foreignClobbered, dirtyCopyLost>>
+  /\ UNCHANGED <<libraryManagesSelf, doubleTrashCrash, falseUninstallErr, silentAgentWriteOk>>
 
-\* 3. Run `ntn-skills skill --install` (without --force) in symlink or copy mode
+\* 3. Agent attempts an unprivileged in-place write without explicit `chmod`
+SilentAgentInPlaceWrite ==
+  /\ IsCopy(slotState)
+  /\ IF copySealed
+     THEN \* Read-only 0444/0555 permissions reject silent write with EACCES
+          UNCHANGED <<copyDirty, silentAgentWriteOk>>
+     ELSE /\ copyDirty' = TRUE
+          /\ silentAgentWriteOk' = IF (copyWritableOptIn \/ userUnsealed) THEN silentAgentWriteOk ELSE TRUE
+  /\ UNCHANGED <<
+       slotState,
+       libraryManagesSelf,
+       copyWritableOptIn,
+       copySealed,
+       userUnsealed,
+       foreignClobbered,
+       doubleTrashCrash,
+       falseUninstallErr,
+       dirtyCopyLost
+     >>
+
+\* 4. User or tool explicitly runs `chmod u+w` (or edits `:copy:writable`), making a managed or bundled `:copy` dirty
+ExplicitChmodAndTamperCopy ==
+  /\ IsCopy(slotState)
+  /\ copySealed' = FALSE
+  /\ userUnsealed' = TRUE
+  /\ copyDirty' = TRUE
+  /\ UNCHANGED <<
+       slotState,
+       libraryManagesSelf,
+       copyWritableOptIn,
+       foreignClobbered,
+       doubleTrashCrash,
+       falseUninstallErr,
+       silentAgentWriteOk,
+       dirtyCopyLost
+     >>
+
+\* 5. Rescue dirty managed copy (or foreign colliding dir) via `ntn-skills push "<dir>" --to "<qualifiedName>" --overwrite --adopt`:
+\*    - Configured export root (`targetOutcome \in {"symlink", "copy", "copy_writable"}`): moves source dir to Trash then `sync` re-exports clean snapshot.
+\*    - Ad-hoc / temporary export dir (`targetOutcome = "adhoc_empty"`): pushes to Notion & moves source dir to Trash, converging ad-hoc slot to `"empty"`.
+RescueDirtyCopyViaPushAdopt(targetOutcome) ==
+  /\ (slotState = "managed_copy" /\ copyDirty = TRUE) \/ slotState = "foreign_dir"
+  /\ libraryManagesSelf' = TRUE
+  /\ IF targetOutcome = "adhoc_empty"
+     THEN PublishCleanSlot("empty", FALSE)
+     ELSE IF targetOutcome = "symlink"
+          THEN PublishCleanSlot("managed_symlink", FALSE)
+          ELSE IF targetOutcome = "copy_writable"
+               THEN PublishCleanSlot("managed_copy", TRUE)
+               ELSE PublishCleanSlot("managed_copy", FALSE)
+  /\ UNCHANGED <<foreignClobbered, doubleTrashCrash, falseUninstallErr, silentAgentWriteOk, dirtyCopyLost>>
+
+\* 6. Run `ntn-skills skill --install` (without --force) in symlink or copy mode
 InstallBundledSafe(mode) ==
-  /\ IF IsForeign(slotState) \/ IsManaged(slotState)
-     THEN UNCHANGED slotState
-     ELSE slotState' = IF mode = "symlink" THEN "bundled_symlink" ELSE "bundled_copy"
-  /\ UNCHANGED <<libraryManagesSelf, foreignClobbered, doubleTrashCrash, falseUninstallErr>>
+  /\ IF IsForeign(slotState) \/ IsManaged(slotState) \/ (slotState = "bundled_copy" /\ copyDirty)
+     THEN UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty>>
+     ELSE PublishCleanSlot(IF mode = "symlink" THEN "bundled_symlink" ELSE "bundled_copy", FALSE)
+  /\ UNCHANGED <<libraryManagesSelf, foreignClobbered, doubleTrashCrash, falseUninstallErr, silentAgentWriteOk, dirtyCopyLost>>
 
-\* 4. Run `ntn-skills skill --install --force` in `:copy` mode (user explicitly authorized replacing foreign symlink!)
+\* 7. Run `ntn-skills skill --install --force` in `:copy` mode (explicit user --force authorizes replacing foreign/dirty entry -> Trash)
 InstallBundledCopyForce ==
   /\ IF slotState = "foreign_symlink" /\ ~TrackPriorRemovalOnCopyForce
      THEN /\ doubleTrashCrash' = TRUE
-          /\ UNCHANGED slotState
-     ELSE /\ slotState' = "bundled_copy"
+          /\ UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty>>
+     ELSE /\ PublishCleanSlot("bundled_copy", FALSE)
           /\ UNCHANGED doubleTrashCrash
-  /\ UNCHANGED <<libraryManagesSelf, foreignClobbered, falseUninstallErr>>
+  /\ UNCHANGED <<libraryManagesSelf, foreignClobbered, falseUninstallErr, silentAgentWriteOk, dirtyCopyLost>>
 
-\* 5. Run `ntn-skills skill --uninstall`
+\* 8. Run `ntn-skills skill --uninstall` (without --force)
 UninstallBundled ==
   /\ IF slotState = "bundled_symlink"
-     THEN /\ slotState' = "empty"
-          /\ UNCHANGED falseUninstallErr
+     THEN /\ PublishCleanSlot("empty", FALSE)
+          /\ UNCHANGED <<falseUninstallErr, dirtyCopyLost>>
      ELSE IF slotState = "bundled_copy"
-          THEN IF SymmetricCopyUninstall
-               THEN /\ slotState' = "empty"
-                    /\ UNCHANGED falseUninstallErr
-               ELSE /\ falseUninstallErr' = TRUE
-                    /\ UNCHANGED slotState
+          THEN IF ~SymmetricCopyUninstall
+               THEN /\ falseUninstallErr' = TRUE
+                    /\ UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, dirtyCopyLost>>
+               ELSE IF copyDirty
+                    THEN IF ProtectDirtyCopyWithoutForce
+                         THEN UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, falseUninstallErr, dirtyCopyLost>>
+                         ELSE /\ PublishCleanSlot("empty", FALSE)
+                              /\ dirtyCopyLost' = TRUE
+                              /\ UNCHANGED falseUninstallErr
+                    ELSE /\ PublishCleanSlot("empty", FALSE)
+                         /\ UNCHANGED <<falseUninstallErr, dirtyCopyLost>>
           ELSE IF slotState = "managed_copy" /\ ~SymmetricCopyUninstall
                THEN /\ falseUninstallErr' = TRUE
-                    /\ UNCHANGED slotState
-               ELSE UNCHANGED <<slotState, falseUninstallErr>>
-  /\ UNCHANGED <<libraryManagesSelf, foreignClobbered, doubleTrashCrash>>
+                    /\ UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, dirtyCopyLost>>
+               ELSE UNCHANGED <<slotState, copyWritableOptIn, copySealed, userUnsealed, copyDirty, falseUninstallErr, dirtyCopyLost>>
+  /\ UNCHANGED <<libraryManagesSelf, foreignClobbered, doubleTrashCrash, silentAgentWriteOk>>
 
 Next ==
   \/ ToggleLibraryManagesSelf
-  \/ SyncExport("symlink")
-  \/ SyncExport("copy")
+  \/ SyncExport("symlink", FALSE)
+  \/ SyncExport("copy", FALSE)
+  \/ SyncExport("copy", TRUE)
+  \/ SilentAgentInPlaceWrite
+  \/ ExplicitChmodAndTamperCopy
+  \/ RescueDirtyCopyViaPushAdopt("symlink")
+  \/ RescueDirtyCopyViaPushAdopt("copy")
+  \/ RescueDirtyCopyViaPushAdopt("copy_writable")
+  \/ RescueDirtyCopyViaPushAdopt("adhoc_empty")
   \/ InstallBundledSafe("symlink")
   \/ InstallBundledSafe("copy")
   \/ InstallBundledCopyForce
@@ -101,5 +228,13 @@ InvNoBundledTransitionCrash ==
 \* Invariant 3: `skill --uninstall` handles `:copy` mode bundled & library-managed directories symmetrically
 InvBundledCopyCleanUninstall ==
   ~falseUninstallErr
+
+\* Invariant 4: Default `:copy` (without `:copy:writable`) seals files/dirs read-only so silent unprivileged agent writes cannot mutate in place
+InvDefaultCopySealedAgainstSilentWrite ==
+  ~silentAgentWriteOk
+
+\* Invariant 5: Tampered/dirty `.ntn-managed-copy.json` v2 directory is NEVER silently overwritten or trashed on sync, mode switch, or retirement
+InvDirtyManagedCopyNeverSilentlyLost ==
+  ~dirtyCopyLost
 
 ====

@@ -14,7 +14,12 @@ import {
 import type { CatalogEntry } from "../domain/models.ts";
 import { normalizeSkillSlug, resolveEntrySourceInfo, sha256Hex } from "../domain/policy.ts";
 import type { NotionPort } from "../notion/notion-client.ts";
-import { type StorePaths, type StorePort, resolveHomePath } from "../store/store.ts";
+import {
+  type StorePaths,
+  type StorePort,
+  assertTestModeSafeTargetPath,
+  resolveHomePath,
+} from "../store/store.ts";
 import type { UpstreamPort } from "../upstream/upstream.ts";
 import { loadSkillCommand } from "./sync-engine.ts";
 
@@ -131,8 +136,9 @@ export async function resolveSkillLocalPaths(
     .catch(() => false);
 
   let bySourcePath: string | null = null;
-  if (srcInfo.sourceSlug) {
-    const candidateBySource = nodePath.join(storePaths.bySourceRoot, srcInfo.sourceSlug, slug);
+  const bucketSlug = entry.skillId.startsWith("_router-") ? null : (srcInfo.sourceSlug ?? "native");
+  if (bucketSlug) {
+    const candidateBySource = nodePath.join(storePaths.bySourceRoot, bucketSlug, slug);
     const bySourceMatches = await fsp
       .realpath(candidateBySource)
       .then((rp) => rp === realStore)
@@ -469,6 +475,7 @@ export function packSkillCommand(
 
     return yield* Effect.tryPromise({
       try: async () => {
+        assertTestModeSafeTargetPath(dest.archivePath, "pack-skill");
         const allArchiveEntries: ArchiveFileEntry[] = [];
         const bundledSkills: string[] = [rootSlug];
         const rootFiles = await collectSkillArchiveEntries({

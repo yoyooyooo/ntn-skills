@@ -68,10 +68,10 @@ import {
   syncCommand,
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
+  withScopedEnvOverrides,
   writeStoredCredentials,
 } from "../src/core.public.ts";
 import { makeCoreFakeLayer } from "./fakes.ts";
-import { withProcessEnvLock } from "./preload.ts";
 import { withCoreSandbox } from "./test-harness.ts";
 
 describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & XDG/env boundaries", () => {
@@ -102,6 +102,7 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
               initLibraryCommand({
                 rootPageId: blankRoot,
                 createMissingTables: false,
+                addDefaultExports: false,
               }),
             ),
           ).rejects.toThrow();
@@ -124,6 +125,7 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
           const second = await runWithFake(
             initLibraryCommand({
               rootPageId: blankRoot,
+              addDefaultExports: false,
             }),
           );
           expect(second.createdTables).toEqual([]);
@@ -153,7 +155,7 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
   );
 
   test.concurrent(
-    "14. Grok Box style ${HOME}/agent-data/workflows:copy + ~/.agents/skills:symlink dual export targets, literal ${HOME} expansion, and doctor managed-copy recognition",
+    "14. Dual export surfaces (${HOME}/agent-data/workflows:copy + ~/.agents/skills:symlink), literal ${HOME} expansion, and doctor managed-copy recognition",
     async () => {
       await withCoreSandbox(async (__sb) => {
         const {
@@ -170,10 +172,15 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
           seedFakeFile,
           seedFakeSource,
         } = __sb;
-        await withProcessEnvLock(async () => {
-          const prevHome = process.env.HOME;
-          process.env.HOME = tmpRoot;
-          try {
+        await withScopedEnvOverrides(
+          {
+            HOME: tmpRoot,
+            XDG_CONFIG_HOME: nodePath.join(tmpRoot, ".config"),
+            XDG_DATA_HOME: nodePath.join(tmpRoot, ".local", "share"),
+            NTN_SKILLS_HOME: null,
+            NTN_SKILLS_CONFIG: null,
+          },
+          async () => {
             const initRes = await runWithFake(
               initLibraryCommand({
                 rootPageId: TEST_LIBRARY_ID,
@@ -203,7 +210,7 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
             await fsp.mkdir(localWf, { recursive: true });
             await fsp.writeFile(
               nodePath.join(localWf, "SKILL.md"),
-              '---\nname: "box-daily-check"\ndescription: "Grok box daily check"\n---\n\n# Box Daily Check\n',
+              '---\nname: "box-daily-check"\ndescription: "Custom host daily check"\n---\n\n# Box Daily Check\n',
             );
             const adopted = await runWithFake(
               createNewSkillCommand({
@@ -261,11 +268,8 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
             const expChecks = doc.checks.filter((c) => c.name.startsWith("export:"));
             expect(expChecks).toHaveLength(2);
             expect(expChecks.every((c) => c.status === "pass")).toBe(true);
-          } finally {
-            if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
-            else process.env.HOME = prevHome;
-          }
-        });
+          },
+        );
       });
     },
   );
@@ -288,20 +292,17 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
           seedFakeFile,
           seedFakeSource,
         } = __sb;
-        await withProcessEnvLock(async () => {
-          const prevXdgData = process.env.XDG_DATA_HOME;
-          const prevXdgCfg = process.env.XDG_CONFIG_HOME;
-          const prevNtnHome = process.env.NTN_SKILLS_HOME;
-          const prevNtnCfg = process.env.NTN_SKILLS_CONFIG;
-
-          const customXdgData = nodePath.join(tmpRoot, "xdg-data");
-          const customXdgCfg = nodePath.join(tmpRoot, "xdg-config");
-          process.env.XDG_DATA_HOME = customXdgData;
-          process.env.XDG_CONFIG_HOME = customXdgCfg;
-          Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
-          Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
-
-          try {
+        const customXdgData = nodePath.join(tmpRoot, "xdg-data");
+        const customXdgCfg = nodePath.join(tmpRoot, "xdg-config");
+        await withScopedEnvOverrides(
+          {
+            HOME: tmpRoot,
+            XDG_DATA_HOME: customXdgData,
+            XDG_CONFIG_HOME: customXdgCfg,
+            NTN_SKILLS_HOME: null,
+            NTN_SKILLS_CONFIG: null,
+          },
+          async () => {
             const paths = resolveStorePaths();
             expect(paths.homeDir).toBe(nodePath.join(customXdgData, "ntn-skills"));
             expect(paths.configPath).toBe(nodePath.join(customXdgCfg, "ntn-skills", "config.json"));
@@ -329,17 +330,8 @@ describe("ntn-skills core: export slicing, bundles, copy/symlink coexistence & X
             expect(
               (await fsp.stat(nodePath.join(customXdgData, "custom-skills"))).isDirectory(),
             ).toBe(true);
-          } finally {
-            if (prevXdgData === undefined) Reflect.deleteProperty(process.env, "XDG_DATA_HOME");
-            else process.env.XDG_DATA_HOME = prevXdgData;
-            if (prevXdgCfg === undefined) Reflect.deleteProperty(process.env, "XDG_CONFIG_HOME");
-            else process.env.XDG_CONFIG_HOME = prevXdgCfg;
-            if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
-            else process.env.NTN_SKILLS_HOME = prevNtnHome;
-            if (prevNtnCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
-            else process.env.NTN_SKILLS_CONFIG = prevNtnCfg;
-          }
-        });
+          },
+        );
       });
     },
   );

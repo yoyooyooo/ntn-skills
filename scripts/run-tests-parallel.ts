@@ -3,9 +3,18 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "./exec-tmp.ts";
+import {
+  buildIsolatedTestProcessEnv,
+  captureRealHostHomeDir,
+  makeIsolatedExecTmpRoot,
+  removeIsolatedExecTmpRoot,
+  sweepDeadProcessTestDirs,
+} from "./exec-tmp.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const realHostHome = captureRealHostHomeDir();
+process.env.NTN_SKILLS_REAL_HOME = realHostHome;
+sweepDeadProcessTestDirs(repoRoot);
 
 // LPT-balanced concurrent worker shards with isolated TMPDIR roots (avoids APFS shared-tmp VFS contention)
 const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArray<string> }> = [
@@ -34,6 +43,7 @@ const SHARDS: ReadonlyArray<{ readonly name: string; readonly files: ReadonlyArr
       "packages/core/test/upstream-git-waterfall.test.ts",
       "packages/core/test/schedule-and-upstream.test.ts",
       "packages/core/test/scheduler-and-release-sync.test.ts",
+      "packages/core/test/round1-audit-regressions.test.ts",
     ],
   },
   {
@@ -64,6 +74,7 @@ for (const pkg of ["core", "cli", "pi-extension"]) {
 const runTmpRoot = makeIsolatedExecTmpRoot(repoRoot, "ntn-test-run-");
 const cleanupRunTmp = () => {
   removeIsolatedExecTmpRoot(repoRoot, runTmpRoot);
+  sweepDeadProcessTestDirs(repoRoot);
 };
 process.on("SIGINT", () => {
   cleanupRunTmp();
@@ -72,6 +83,10 @@ process.on("SIGINT", () => {
 process.on("SIGTERM", () => {
   cleanupRunTmp();
   process.exit(143);
+});
+process.on("SIGHUP", () => {
+  cleanupRunTmp();
+  process.exit(129);
 });
 
 const t0 = performance.now();
@@ -93,8 +108,7 @@ try {
           output: string;
         }>((resolve) => {
           const shardTmp = path.join(runTmpRoot, shard.name);
-          const shardTrash = path.join(shardTmp, "_trash");
-          fs.mkdirSync(shardTrash, { recursive: true });
+          const isolated = buildIsolatedTestProcessEnv(process.env, shardTmp, realHostHome);
           const s0 = performance.now();
           const child = spawn(
             "bun",
@@ -103,10 +117,7 @@ try {
               cwd: repoRoot,
               stdio: ["ignore", "pipe", "pipe"],
               env: {
-                ...process.env,
-                TMPDIR: shardTmp,
-                NTN_SKILLS_TEST_ONLY: "1",
-                NTN_SKILLS_TRASH_DIR: shardTrash,
+                ...isolated.env,
                 UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "8",
               },
             },

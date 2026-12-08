@@ -3,18 +3,24 @@ import * as nodePath from "node:path";
 import { Clock, Duration, Effect, Option } from "effect";
 import type {
   AuthError,
+  ConfigError,
   ConflictError,
+  NotFoundError,
   NotionApiError,
   StoreError,
   UpstreamError,
 } from "../domain/errors.ts";
-import type { LibrarySnapshotState, LocalUpstreamConfig, SkillRecord } from "../domain/models.ts";
+import type { LibrarySnapshotState, LocalUpstreamConfig } from "../domain/models.ts";
 import { normalizeSkillSlug, parseSkillFrontmatter, sha256Hex } from "../domain/policy.ts";
 import type { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, atomicWriteJson, resolveHomePath } from "../store/store.ts";
 import type { UpstreamPort } from "../upstream/upstream.ts";
 import { pushOverwriteDirectoryCommand } from "./batch-commands.ts";
-import type { UpstreamSourceCheckItem } from "./edit-engine.ts";
+import {
+  type UpstreamSourceCheckItem,
+  findSkillOrFail,
+  formatQualifiedSkillCandidate,
+} from "./edit-engine.ts";
 import { formatBlockedFilesMessage, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
 
 interface LocalUpstreamCacheEntry {
@@ -100,20 +106,6 @@ export function matchesLocalUpstreamQuery(
   );
 }
 
-function resolveTargetSkillInState(
-  libState: LibrarySnapshotState,
-  targetQuery: string,
-): SkillRecord | undefined {
-  const active = Object.values(libState.skills).filter((s) => s.enabled);
-  const lower = targetQuery.toLowerCase();
-  const exact = active.find((s) => s.name.toLowerCase() === lower);
-  if (exact) return exact;
-  const slug = normalizeSkillSlug(targetQuery);
-  if (!slug) return undefined;
-  const matches = active.filter((s) => normalizeSkillSlug(s.name) === slug);
-  return matches.length === 1 ? matches[0] : undefined;
-}
-
 export function reconcileLocalUpstreamsCommand(args: {
   readonly libraryId: string;
   readonly libState: LibrarySnapshotState;
@@ -166,7 +158,13 @@ export function reconcileLocalUpstreamsCommand(args: {
 
       const singleEffect: Effect.Effect<
         UpstreamSourceCheckItem,
-        AuthError | ConflictError | NotionApiError | UpstreamError | StoreError,
+        | AuthError
+        | ConfigError
+        | ConflictError
+        | NotFoundError
+        | NotionApiError
+        | UpstreamError
+        | StoreError,
         NotionPort | StorePort | UpstreamPort
       > = Effect.gen(function* () {
         const scanRes = yield* Effect.tryPromise(() => scanLocalSkillDirectory(absDir)).pipe(
@@ -244,8 +242,26 @@ export function reconcileLocalUpstreamsCommand(args: {
           };
         }
 
-        const targetSkill = resolveTargetSkillInState(args.libState, targetQuery);
-        if (!targetSkill) {
+        const targetSkillRes = yield* findSkillOrFail(args.libState, targetQuery).pipe(
+          Effect.result,
+        );
+        if (targetSkillRes._tag === "Failure") {
+          if (targetSkillRes.failure._tag === "NotFoundError") {
+            return {
+              sourceId: `local:${targetQuery}`,
+              sourceName: `local:${targetQuery}`,
+              repoUrl: absDir,
+              ref: "local",
+              status: "failed" as const,
+              currentCommit: "",
+              latestCommit: "",
+              hasUpdate: false,
+              updatedSkills: [],
+              previewDriftWarnings: [],
+              error: `Target active skill '${targetQuery}' not found in Notion. Run 'ntn-skills new "${absDir}" --no-adopt' first.`,
+              retryable: false,
+            };
+          }
           return {
             sourceId: `local:${targetQuery}`,
             sourceName: `local:${targetQuery}`,
@@ -257,10 +273,12 @@ export function reconcileLocalUpstreamsCommand(args: {
             hasUpdate: false,
             updatedSkills: [],
             previewDriftWarnings: [],
-            error: `Target active skill '${targetQuery}' not found in Notion. Run 'ntn-skills new "${absDir}" --no-adopt' first.`,
+            error: targetSkillRes.failure.message,
             retryable: false,
           };
         }
+        const targetSkill = targetSkillRes.success;
+        const scopedTargetName = formatQualifiedSkillCandidate(targetSkill, args.libState.sources);
 
         const sourceLabel = `local:${targetSkill.name}`;
         const dirDigest = computeLocalDirDigest(scan.files);
@@ -289,7 +307,8 @@ export function reconcileLocalUpstreamsCommand(args: {
         // Cache miss or changed local files: run read-only diff via pushOverwriteDirectoryCommand(dryRun=true)
         const dryRes = yield* pushOverwriteDirectoryCommand({
           dir: absDir,
-          toSkillName: targetSkill.name,
+          toSkillName: scopedTargetName,
+          adopt: false,
           dryRun: true,
           libraryId: args.libraryId,
         }).pipe(
@@ -373,7 +392,8 @@ export function reconcileLocalUpstreamsCommand(args: {
 
         const appliedRes = yield* pushOverwriteDirectoryCommand({
           dir: absDir,
-          toSkillName: targetSkill.name,
+          toSkillName: scopedTargetName,
+          adopt: false,
           dryRun: false,
           libraryId: args.libraryId,
         }).pipe(

@@ -3,9 +3,17 @@ import { spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "./exec-tmp.ts";
+import {
+  buildIsolatedTestProcessEnv,
+  captureRealHostHomeDir,
+  makeIsolatedExecTmpRoot,
+  removeIsolatedExecTmpRoot,
+  sweepDeadProcessTestDirs,
+} from "./exec-tmp.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const realHostHome = captureRealHostHomeDir();
+process.env.NTN_SKILLS_REAL_HOME = realHostHome;
 const cliDir = path.join(repoRoot, "packages", "cli");
 const binPath = path.join(cliDir, "dist", "bin.js");
 const tmpPackDir = makeIsolatedExecTmpRoot(repoRoot, "ntn-verify-pack-");
@@ -89,8 +97,13 @@ try {
   const expectedVer = JSON.parse(fs.readFileSync(path.join(cliDir, "package.json"), "utf8"))
     .version as string;
 
+  const isolatedSmoke = buildIsolatedTestProcessEnv(
+    process.env,
+    path.join(tmpPackDir, "smoke-sandbox"),
+    realHostHome,
+  );
   const smokeEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...isolatedSmoke.env,
     NTN_SKILLS_HOME: path.join(tmpPackDir, "smoke-home"),
     NTN_SKILLS_CONFIG: path.join(tmpPackDir, "smoke-config.json"),
     NTN_SKILLS_TRASH_DIR: path.join(tmpPackDir, "smoke-trash"),
@@ -235,9 +248,18 @@ try {
         );
 
         const instScript = path.join(repoRoot, "scripts", "install.sh");
+        const isolatedInst = buildIsolatedTestProcessEnv(
+          process.env,
+          path.join(instRoot, "env-sandbox"),
+          realHostHome,
+        );
         const baseInstEnv: NodeJS.ProcessEnv = {
-          ...process.env,
+          ...isolatedInst.env,
           HOME: fakeUserHome,
+          XDG_CONFIG_HOME: path.join(fakeUserHome, ".config"),
+          XDG_DATA_HOME: path.join(fakeUserHome, ".local/share"),
+          XDG_STATE_HOME: path.join(fakeUserHome, ".local/state"),
+          XDG_CACHE_HOME: path.join(fakeUserHome, ".cache"),
           NTN_SKILLS_HOME: fakeNtnHome,
           XDG_BIN_HOME: fakeBinDir,
           PATH: `${shimBinDir}:${process.env.PATH ?? ""}`,
@@ -312,8 +334,13 @@ try {
         fs.mkdirSync(sandboxEvidence, { recursive: true });
         fs.mkdirSync(sandboxTrash, { recursive: true });
         const sandboxScriptsDir = path.join(repoRoot, ".pi/skills/verify-ntn-skills/scripts");
+        const isolatedSandbox = buildIsolatedTestProcessEnv(
+          process.env,
+          path.join(tmpPackDir, "sandbox-host"),
+          realHostHome,
+        );
         const sandboxEnv: NodeJS.ProcessEnv = {
-          ...process.env,
+          ...isolatedSandbox.env,
           TMPDIR: sandboxTmp,
           NTN_SKILLS_VERIFY_OUTER_TRASH: sandboxTrash,
         };
@@ -389,4 +416,5 @@ try {
   );
 } finally {
   removeIsolatedExecTmpRoot(repoRoot, tmpPackDir);
+  sweepDeadProcessTestDirs(repoRoot);
 }

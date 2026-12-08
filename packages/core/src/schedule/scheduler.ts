@@ -19,7 +19,7 @@ import {
 import { sha256Hex } from "../domain/policy.ts";
 import {
   type UpstreamBatchReport,
-  cleanWorkdirsCommand,
+  cleanWorkdirsWithReportCommand,
   upstreamCheckOrApplyCommand,
 } from "../edit/edit-engine.ts";
 import type { NotionPort } from "../notion/notion-client.ts";
@@ -29,8 +29,23 @@ import {
   readStoredCredentials,
   writeStoredCredentials,
 } from "../store/credentials.ts";
-import { StorePort, moveToSystemTrash, resolveHomePath } from "../store/store.ts";
-import { loadResolvedLibrary, syncCommand } from "../sync/sync-engine.ts";
+import {
+  StorePort,
+  assertTestModeSafeTargetPath,
+  atomicWriteJson,
+  currentHomeDir,
+  currentXdgCacheHome,
+  currentXdgConfigHome,
+  currentXdgDataHome,
+  currentXdgStateHome,
+  moveToSystemTrash,
+  resolveHomePath,
+} from "../store/store.ts";
+import {
+  type ScheduledSyncLastReport,
+  loadResolvedLibrary,
+  syncCommand,
+} from "../sync/sync-engine.ts";
 import type { UpstreamPort } from "../upstream/upstream.ts";
 
 export type ScheduledJobKind = "sync" | "sync-full" | "upstream";
@@ -69,6 +84,7 @@ export interface ScheduledRunResult {
   readonly durationMs: number;
   readonly logFile: string;
   readonly summary: string;
+  readonly syncReport?: ScheduledSyncLastReport;
   readonly upstreamReport?: UpstreamBatchReport;
 }
 
@@ -120,6 +136,7 @@ export interface ScheduleStatusReport {
     readonly syncLogPath: string;
     readonly syncLogBytes: number;
     readonly syncLastLine: string | null;
+    readonly lastSyncReport: ScheduledSyncLastReport | null;
     readonly upstreamLogPath: string;
     readonly upstreamLogBytes: number;
     readonly upstreamLastLine: string | null;
@@ -196,6 +213,7 @@ export async function appendBoundedJobLog(
   line: string,
   maxBytes = DEFAULT_MAX_LOG_BYTES,
 ): Promise<void> {
+  assertTestModeSafeTargetPath(logFile, "append-job-log");
   await fsp.mkdir(nodePath.dirname(logFile), { recursive: true });
   const st = await fsp.stat(logFile).catch(() => null);
   if (st && st.size >= maxBytes) {
@@ -271,15 +289,15 @@ export function runScheduledJobCommand(args: {
     const maxBytes = args.maxLogBytes ?? DEFAULT_MAX_LOG_BYTES;
 
     const startedMs = yield* Clock.currentTimeMillis;
+    const startedIso = new Date(startedMs).toISOString();
+    const syncLastReportFile = nodePath.join(logsDir, "sync-last-report.json");
     const prevCaller = process.env.NTN_SKILLS_CALLER;
     process.env.NTN_SKILLS_CALLER = `schedule-${args.job}`;
 
     yield* Effect.promise(() =>
-      appendBoundedJobLog(
-        logFile,
-        `[${new Date(startedMs).toISOString()}] start job=${args.job}`,
-        maxBytes,
-      ).catch(() => undefined),
+      appendBoundedJobLog(logFile, `[${startedIso}] start job=${args.job}`, maxBytes).catch(
+        () => undefined,
+      ),
     );
 
     const outcome = yield* Effect.gen(function* () {
@@ -289,17 +307,42 @@ export function runScheduledJobCommand(args: {
           full: false,
           dedupeWindowMs: 5_000,
         });
+        const finishedMs = yield* Clock.currentTimeMillis;
+        const finishedAt = new Date(finishedMs).toISOString();
+        const durationMs = finishedMs - startedMs;
         const warnSuffix = res.warnings.length > 0 ? ` warnings=${res.warnings.length}` : "";
         const summary = res.coalesced
           ? `coalesced library=${res.libraryId} catalog=${res.catalogCount}`
           : `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount}${warnSuffix}`;
+        const syncReport: ScheduledSyncLastReport = {
+          job: "sync",
+          libraryId: res.libraryId,
+          startedAt: startedIso,
+          finishedAt,
+          durationMs,
+          ok: true,
+          exitCode: 0,
+          coalesced: res.coalesced,
+          full: res.full,
+          catalogCount: res.catalogCount,
+          materializedCount: res.materializedCount,
+          exportedCount: res.exportedCount,
+          prunedCount: res.prunedCount,
+          warningsCount: res.warnings.length,
+          warnings: res.warnings,
+          summary,
+        };
+        yield* Effect.promise(() =>
+          atomicWriteJson(syncLastReportFile, syncReport).catch(() => undefined),
+        );
         return {
           job: args.job,
           ok: true,
           exitCode: 0 as const,
-          durationMs: (yield* Clock.currentTimeMillis) - startedMs,
+          durationMs,
           logFile,
           summary,
+          syncReport,
         };
       }
 
@@ -309,16 +352,52 @@ export function runScheduledJobCommand(args: {
           full: true,
           dedupeWindowMs: 0,
         });
-        const cleaned = yield* cleanWorkdirsCommand(7);
-        const warnSuffix = res.warnings.length > 0 ? ` warnings=${res.warnings.length}` : "";
-        const summary = `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount} pruned=${res.prunedCount} cleanedWorkdirs=${cleaned.length}${warnSuffix}`;
+        const cleanRep = yield* cleanWorkdirsWithReportCommand({
+          olderThanDays: 7,
+          libraryId: res.libraryId,
+        });
+        const finishedMs = yield* Clock.currentTimeMillis;
+        const finishedAt = new Date(finishedMs).toISOString();
+        const durationMs = finishedMs - startedMs;
+        const combinedWarnings = [...res.warnings, ...cleanRep.warnings];
+        const dirtySuffix =
+          cleanRep.skippedDirty.length > 0
+            ? ` skippedDirtyWorkdirs=${cleanRep.skippedDirty.length}`
+            : "";
+        const warnSuffix =
+          combinedWarnings.length > 0 ? ` warnings=${combinedWarnings.length}` : "";
+        const summary = `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount} pruned=${res.prunedCount} cleanedWorkdirs=${cleanRep.cleaned.length}${dirtySuffix}${warnSuffix}`;
+        const syncReport: ScheduledSyncLastReport = {
+          job: "sync-full",
+          libraryId: res.libraryId,
+          startedAt: startedIso,
+          finishedAt,
+          durationMs,
+          ok: true,
+          exitCode: 0,
+          coalesced: res.coalesced,
+          full: res.full,
+          catalogCount: res.catalogCount,
+          materializedCount: res.materializedCount,
+          exportedCount: res.exportedCount,
+          prunedCount: res.prunedCount,
+          cleanedWorkdirs: cleanRep.cleaned.length,
+          skippedDirtyWorkdirs: cleanRep.skippedDirty.length,
+          warningsCount: combinedWarnings.length,
+          warnings: combinedWarnings,
+          summary,
+        };
+        yield* Effect.promise(() =>
+          atomicWriteJson(syncLastReportFile, syncReport).catch(() => undefined),
+        );
         return {
           job: args.job,
           ok: true,
           exitCode: 0 as const,
-          durationMs: (yield* Clock.currentTimeMillis) - startedMs,
+          durationMs,
           logFile,
           summary,
+          syncReport,
         };
       }
 
@@ -360,13 +439,35 @@ export function runScheduledJobCommand(args: {
           Effect.gen(function* () {
             const code = classifyErrorExitCode(err);
             const failedAtMs = yield* Clock.currentTimeMillis;
+            const failedAtIso = new Date(failedAtMs).toISOString();
+            const durationMs = failedAtMs - startedMs;
+            let syncReport: ScheduledSyncLastReport | undefined;
+            if (args.job === "sync" || args.job === "sync-full") {
+              syncReport = {
+                job: args.job,
+                libraryId: args.libraryId ?? null,
+                startedAt: startedIso,
+                finishedAt: failedAtIso,
+                durationMs,
+                ok: false,
+                exitCode: code,
+                warningsCount: 0,
+                warnings: [],
+                summary: err.message,
+                error: err.message,
+              };
+              yield* Effect.promise(() =>
+                atomicWriteJson(syncLastReportFile, syncReport!).catch(() => undefined),
+              );
+            }
             return {
               job: args.job,
               ok: false,
               exitCode: code,
-              durationMs: failedAtMs - startedMs,
+              durationMs,
               logFile,
               summary: err.message,
+              ...(syncReport ? { syncReport } : {}),
             } satisfies ScheduledRunResult;
           }),
       ),
@@ -692,7 +793,7 @@ export function installScheduleCommand(
   args?: InstallScheduleOptions,
 ): Effect.Effect<
   InstallScheduleResult,
-  ConfigError | NotFoundError | AuthError | StoreError,
+  ConfigError | NotFoundError | AuthError | ConflictError | StoreError,
   StorePort
 > {
   return Effect.gen(function* () {
@@ -741,7 +842,9 @@ export function installScheduleCommand(
         return (await inspectCredentialsStatus(store.paths.configPath)).path;
       },
       catch: (e) =>
-        new StoreError({ message: `Failed persisting headless credentials: ${String(e)}` }),
+        (e as { _tag?: string })?._tag === "ConflictError"
+          ? (e as ConflictError)
+          : new StoreError({ message: `Failed persisting headless credentials: ${String(e)}` }),
     });
 
     // 2) Prepare TCC-safe runtime root & wrapper script
@@ -770,14 +873,16 @@ export function installScheduleCommand(
 
     yield* Effect.tryPromise({
       try: async () => {
+        assertTestModeSafeTargetPath(wrapperPath, "install-schedule-wrapper");
+        assertTestModeSafeTargetPath(binLinkPath, "install-schedule-bin-link");
+        const effectiveXdgData = currentXdgDataHome();
+        const effectiveXdgConfig = currentXdgConfigHome();
         const xdgLines = [
-          ...(process.env.XDG_DATA_HOME?.trim()
-            ? [`export XDG_DATA_HOME="\${XDG_DATA_HOME:-${process.env.XDG_DATA_HOME.trim()}}"`]
+          ...(process.env.XDG_DATA_HOME?.trim() || effectiveXdgData
+            ? [`export XDG_DATA_HOME="\${XDG_DATA_HOME:-${effectiveXdgData}}"`]
             : []),
-          ...(process.env.XDG_CONFIG_HOME?.trim()
-            ? [
-                `export XDG_CONFIG_HOME="\${XDG_CONFIG_HOME:-${process.env.XDG_CONFIG_HOME.trim()}}"`,
-              ]
+          ...(process.env.XDG_CONFIG_HOME?.trim() || effectiveXdgConfig
+            ? [`export XDG_CONFIG_HOME="\${XDG_CONFIG_HOME:-${effectiveXdgConfig}}"`]
             : []),
         ];
         const wrapperContent = [
@@ -805,34 +910,44 @@ export function installScheduleCommand(
         }
       },
       catch: (e) =>
-        new StoreError({
-          path: wrapperPath,
-          message: `Failed installing ntn-skills wrapper binary: ${String(e)}`,
-        }),
+        (e as { _tag?: string })?._tag === "ConflictError"
+          ? (e as ConflictError)
+          : new StoreError({
+              path: wrapperPath,
+              message: `Failed installing ntn-skills wrapper binary: ${String(e)}`,
+            }),
     });
 
     // 3) Clean-room headless preflight (`env -i`) before activating background timers
     if (!args?.skipPreflight) {
       const preflight = yield* Effect.tryPromise({
         try: () => {
+          const passthroughKeys = [
+            "NTN_SKILLS_TEST_ONLY",
+            "NTN_SKILLS_NOTION_API_BASE",
+            "NTN_SKILLS_PROTECTED_LIBRARY_IDS",
+            "NTN_SKILLS_TEST_LIBRARY_ID",
+            "NTN_SKILLS_TRASH_DIR",
+            "NTN_SKILLS_REAL_HOME",
+          ] as const;
+          const passthroughPairs = passthroughKeys.flatMap((k) => {
+            const v = process.env[k]?.trim();
+            return v ? [`${k}=${v}`] : [];
+          });
           const cleanEnvArgs = [
             "-i",
-            `HOME=${process.env.HOME?.trim() || os.homedir()}`,
+            `HOME=${currentHomeDir()}`,
             `USER=${os.userInfo().username}`,
             "PATH=/usr/bin:/bin",
-            ...(process.env.XDG_DATA_HOME?.trim()
-              ? [`XDG_DATA_HOME=${process.env.XDG_DATA_HOME.trim()}`]
-              : []),
-            ...(process.env.XDG_CONFIG_HOME?.trim()
-              ? [`XDG_CONFIG_HOME=${process.env.XDG_CONFIG_HOME.trim()}`]
-              : []),
+            `XDG_DATA_HOME=${currentXdgDataHome()}`,
+            `XDG_CONFIG_HOME=${currentXdgConfigHome()}`,
+            `XDG_STATE_HOME=${currentXdgStateHome()}`,
+            `XDG_CACHE_HOME=${currentXdgCacheHome()}`,
             ...(process.env.NTN_SKILLS_HOME ? [`NTN_SKILLS_HOME=${store.paths.homeDir}`] : []),
             ...(process.env.NTN_SKILLS_CONFIG
               ? [`NTN_SKILLS_CONFIG=${store.paths.configPath}`]
               : []),
-            ...(process.env.NTN_SKILLS_TEST_ONLY
-              ? [`NTN_SKILLS_TEST_ONLY=${process.env.NTN_SKILLS_TEST_ONLY}`]
-              : []),
+            ...passthroughPairs,
             wrapperPath,
             "schedule",
             "run",
@@ -872,6 +987,8 @@ export function installScheduleCommand(
 
       yield* Effect.tryPromise({
         try: async () => {
+          assertTestModeSafeTargetPath(agentsDir, "install-launchd-units");
+          assertTestModeSafeTargetPath(logsDir, "install-launchd-logs");
           await fsp.mkdir(agentsDir, { recursive: true });
           await fsp.mkdir(logsDir, { recursive: true });
 
@@ -982,6 +1099,7 @@ export function installScheduleCommand(
 
       yield* Effect.tryPromise({
         try: async () => {
+          assertTestModeSafeTargetPath(systemdDir, "install-systemd-units");
           await fsp.mkdir(systemdDir, { recursive: true });
           const unitsToWrite: Array<{
             base: string;
@@ -1186,6 +1304,18 @@ export function statusScheduleCommand(args?: {
           readTailLine(upstreamLogPath),
         ]);
 
+        let lastSyncReport: ScheduledSyncLastReport | null = null;
+        try {
+          const rawSyncRep = JSON.parse(
+            await fsp.readFile(nodePath.join(logsDir, "sync-last-report.json"), "utf8"),
+          ) as ScheduledSyncLastReport;
+          if (rawSyncRep && typeof rawSyncRep.finishedAt === "string") {
+            lastSyncReport = rawSyncRep;
+          }
+        } catch {
+          // optional report file
+        }
+
         let lastUpstreamReport: ScheduleStatusReport["logs"]["lastUpstreamReport"] = null;
         try {
           const rawRep = JSON.parse(
@@ -1214,6 +1344,7 @@ export function statusScheduleCommand(args?: {
             syncLogPath,
             syncLogBytes: syncTail.bytes,
             syncLastLine: syncTail.lastLine,
+            lastSyncReport,
             upstreamLogPath,
             upstreamLogBytes: upstreamTail.bytes,
             upstreamLastLine: upstreamTail.lastLine,

@@ -4,11 +4,14 @@ import * as nodePath from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import {
   type CatalogEntry,
+  ConflictError,
   type LibrarySnapshotState,
   type LoadedSkillResult,
   type SkillVisibility,
+  type SyncLocalPendingSummary,
   disambiguateCatalogEntriesSourceSlugs,
   findSkillsCommand,
+  formatCatalogEntryQualifiedName,
   formatLoadedSkillBlock,
   formatLoadedSourceBlock,
   formatSkillCatalogOverview,
@@ -20,8 +23,10 @@ import {
   normalizeUuid,
   resolveEntrySourceInfo,
   resolveStorePaths,
+  resolveUniqueCatalogEntryOrFail,
   sha256Hex,
   splitScopedSkillTarget,
+  statusCommand,
   syncCommand,
 } from "@ntn-skills/core";
 import { Clock, Effect } from "effect";
@@ -50,6 +55,7 @@ export class EscapeCancelledError extends Error {
 export interface CatalogView {
   readonly updatedAt: string | null;
   readonly catalogEntries: ReadonlyArray<CatalogEntry>;
+  readonly allProfileEntries?: ReadonlyArray<CatalogEntry>;
   readonly localSkillDirs: ReadonlyMap<string, string>;
 }
 
@@ -95,18 +101,20 @@ function buildSourceGroups(entries: ReadonlyArray<CatalogEntry>): Map<string, So
   const disambiguated = disambiguateCatalogEntriesSourceSlugs(entries);
   const groups = new Map<string, SourceGroup>();
   for (const e of disambiguated) {
-    if (!e.enabled) continue;
+    if (!e.enabled || e.skillId.startsWith("_router-")) continue;
     const info = resolveEntrySourceInfo(e);
-    if (!info.sourceSlug) continue;
-    const existing = groups.get(info.sourceSlug);
+    const slug = info.sourceSlug ?? "native";
+    const groupName = info.sourceSlug ? (info.sourceName ?? info.sourceSlug) : "Notion Native";
+    const repoUrl = info.sourceSlug ? e.originRepoUrl : null;
+    const existing = groups.get(slug);
     if (existing) {
       existing.members.push(e);
     } else {
-      groups.set(info.sourceSlug, {
+      groups.set(slug, {
         libraryId: e.libraryId,
-        slug: info.sourceSlug,
-        name: info.sourceName ?? info.sourceSlug,
-        repoUrl: e.originRepoUrl,
+        slug,
+        name: groupName,
+        repoUrl,
         members: [e],
       });
     }
@@ -377,10 +385,12 @@ async function scanLocalSkillDirs(cwd: string): Promise<Map<string, string>> {
 const defaultRunCore = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
   Effect.runPromise(eff.pipe(Effect.provide(makeCoreLiveLayer())) as Effect.Effect<A, E, never>);
 
-function makeDefaultRunner(): PrefetchRunner {
+function makeDefaultRunner(
+  runCoreFn: <A, E>(eff: Effect.Effect<A, E, any>) => Promise<A> = defaultRunCore,
+): PrefetchRunner {
   return {
     load: (name, libraryId, _sig, skillId) =>
-      defaultRunCore(
+      runCoreFn(
         loadSkillCommand({
           name,
           ...(skillId ? { skillId } : {}),
@@ -388,7 +398,7 @@ function makeDefaultRunner(): PrefetchRunner {
         }),
       ),
     syncIncremental: async (immediate = false) => {
-      await defaultRunCore(syncCommand({ dedupeWindowMs: immediate ? 0 : 5_000 }));
+      await runCoreFn(syncCommand({ dedupeWindowMs: immediate ? 0 : 5_000 }));
     },
     readCatalogEntries: async (cwd) => {
       const localSkillDirs = await scanLocalSkillDirs(cwd);
@@ -413,9 +423,14 @@ function makeDefaultRunner(): PrefetchRunner {
           ...disambiguateCatalogEntriesSourceSlugs(list, doc?.libraries?.[libId]?.sources),
         );
       }
+      const allProfRaw = await runCoreFn(findSkillsCommand({ allProfiles: true })).catch(
+        () => hydratedEntries,
+      );
+      const allProfileEntries = disambiguateCatalogEntriesSourceSlugs(allProfRaw);
       return {
         updatedAt: doc?.updatedAt ?? null,
         catalogEntries: hydratedEntries,
+        allProfileEntries,
         localSkillDirs,
       };
     },
@@ -427,13 +442,89 @@ function formatSkillBlock(
   dir: string,
   md: string,
   reqs?: Record<string, string>,
+  qualifiedName?: string,
 ): string {
   return formatLoadedSkillBlock({
     name,
     dir,
     markdown: md,
     ...(reqs ? { requiresPaths: reqs } : {}),
+    ...(qualifiedName ? { qualifiedName } : {}),
   });
+}
+
+function formatDuplicateSkillConflictMessage(err: ConflictError, prefixDollar = false): string {
+  const candidates = (err.details ?? []).filter((d) => d.trim().length > 0);
+  if (candidates.length === 0) return err.message;
+  const sig = prefixDollar ? "$<source>/<skill>" : "<source>/<skill>";
+  const rendered = candidates.map((c) => (prefixDollar ? `$${c}` : c)).join(", ");
+  const sample = prefixDollar ? `$${candidates[0]}` : `skill_load({ name: "${candidates[0]}" })`;
+  return `Multiple active skills match (${rendered}); specify '${sig}' explicitly (e.g. ${sample}).`;
+}
+
+function collectDuplicateSlugWarnings(entries: ReadonlyArray<CatalogEntry>): string[] {
+  const disambiguated = disambiguateCatalogEntriesSourceSlugs(entries);
+  const bySlug = new Map<string, string[]>();
+  for (const e of disambiguated) {
+    if (!e.enabled) continue;
+    const slug = normalizeSkillSlug(e.name) || e.name.toLowerCase();
+    const qName = formatCatalogEntryQualifiedName(e, true);
+    const list = bySlug.get(slug) ?? [];
+    if (!list.includes(qName)) list.push(qName);
+    bySlug.set(slug, list);
+  }
+  const warnings: string[] = [];
+  for (const [slug, candidates] of [...bySlug.entries()].sort((a, b) => a[0].localeCompare(b[0]))) {
+    if (candidates.length > 1) {
+      warnings.push(
+        `Duplicate active skill '${slug}': ${candidates.sort().join(", ")} (disambiguate via $<source>/${slug})`,
+      );
+    }
+  }
+  return warnings;
+}
+
+function formatLocalPendingStatusLines(pending: {
+  readonly unmanagedNewSkills: ReadonlyArray<{ readonly name: string }>;
+  readonly collidingExportDirs: ReadonlyArray<{
+    readonly name: string;
+    readonly qualifiedName?: string;
+    readonly rescueCommand?: string;
+  }>;
+  readonly danglingLinks: ReadonlyArray<{ readonly name: string }>;
+}): string[] {
+  const lines: string[] = [];
+  if (pending.unmanagedNewSkills.length > 0) {
+    const names = pending.unmanagedNewSkills
+      .slice(0, 5)
+      .map((u) => u.name)
+      .join(", ");
+    lines.push(
+      `localPending.unmanagedNewSkills (${pending.unmanagedNewSkills.length}): ${names} -> import via 'ntn-skills new --pending --discoverable'`,
+    );
+  }
+  if (pending.collidingExportDirs.length > 0) {
+    const names = pending.collidingExportDirs
+      .slice(0, 5)
+      .map((c) => (c.qualifiedName ? `${c.name}->${c.qualifiedName}` : c.name))
+      .join(", ");
+    const sampleRescue =
+      pending.collidingExportDirs[0]?.rescueCommand ??
+      'ntn-skills push "<dir>" --to "<source/name>" --overwrite --adopt';
+    lines.push(
+      `localPending.collidingExportDirs (${pending.collidingExportDirs.length}): ${names} -> rescue via '${sampleRescue}'`,
+    );
+  }
+  if (pending.danglingLinks.length > 0) {
+    const names = pending.danglingLinks
+      .slice(0, 5)
+      .map((d) => d.name)
+      .join(", ");
+    lines.push(
+      `localPending.danglingLinks (${pending.danglingLinks.length}): ${names} -> inspect via 'ntn-skills doctor'`,
+    );
+  }
+  return lines;
 }
 
 function getActiveLoadedIdentities(ctx: ExtensionContext): Set<string> {
@@ -485,7 +576,7 @@ export function registerNtnSkillsExtension(
         never
       >,
     );
-  const runner = customRunner ?? makeDefaultRunner();
+  const runner = customRunner ?? makeDefaultRunner(runCore);
   const coordinator = createPrefetchCoordinator(runner);
   let tuiAutocompleteInstalled = false;
   let pending: { tokensKey: string; items: ResolvedItem[] } | null = null;
@@ -538,6 +629,38 @@ export function registerNtnSkillsExtension(
     };
   };
 
+  const resolveAllProfileEntriesForSnap = async (
+    snap: CatalogView,
+  ): Promise<ReadonlyArray<CatalogEntry>> => {
+    if (snap.allProfileEntries && snap.allProfileEntries.length > 0) {
+      return disambiguateCatalogEntriesSourceSlugs(snap.allProfileEntries);
+    }
+    if (customCoreLayer || !customRunner) {
+      const fetched = await runCore(findSkillsCommand({ allProfiles: true })).catch(() => null);
+      if (fetched && fetched.length > 0) {
+        return disambiguateCatalogEntriesSourceSlugs(fetched);
+      }
+    }
+    return disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+  };
+
+  const tryReadOfflineSnapshotResult = async (
+    ce: CatalogEntry,
+  ): Promise<LoadedSkillResult | null> => {
+    if (!ce.materializedPath) return null;
+    const realDir = await fsp.realpath(ce.materializedPath).catch(() => ce.materializedPath!);
+    const mdPath = nodePath.join(realDir, "SKILL.md");
+    const md = await fsp.readFile(mdPath, "utf8").catch(() => null);
+    if (md === null) return null;
+    return {
+      entry: ce,
+      storeDir: realDir,
+      skillMarkdownPath: mdPath,
+      skillMarkdown: md,
+      requiresPaths: {},
+    };
+  };
+
   const prepareDollarSkills = async (text: string, ctx: ExtensionContext, interactive: boolean) => {
     const names = extractDollarSkillTokens(text);
     if (names.length === 0) return { ok: true as const, items: [] as ResolvedItem[] };
@@ -555,13 +678,35 @@ export function registerNtnSkillsExtension(
     const activeIds = getActiveLoadedIdentities(ctx);
     let snap = await runner.readCatalogEntries(ctx.cwd);
     let entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+    let allProfileView = await resolveAllProfileEntriesForSnap(snap);
     let sourceGroups = buildSourceGroups(entriesView);
+    let allProfileSourceGroups = buildSourceGroups(allProfileView);
     const seenTurnIds = new Set<string>();
     const items: ResolvedItem[] = [];
     const pushUniqueItem = (item: ResolvedItem) => {
       if (seenTurnIds.has(item.identity)) return;
       seenTurnIds.add(item.identity);
       items.push(item);
+    };
+    const emitNonTuiDiagnostic = (rawToken: string, detail: string) => {
+      if (process.env.NTN_SKILLS_QUIET !== "1") {
+        console.error(`[ntn-skills] Diagnostic ($${rawToken}): ${detail}`);
+      }
+      const identity = `diag:${rawToken}:${sha256Hex(detail).slice(0, 12)}`;
+      pushUniqueItem({
+        identity,
+        name: `$${rawToken} (diagnostic)`,
+        filePath: "",
+        block: `<skill-resolution-diagnostic token="$${rawToken}">\n${detail}\n</skill-resolution-diagnostic>`,
+        alreadyLoaded: activeIds.has(identity),
+      });
+    };
+    const refreshViewsAfterSync = async () => {
+      snap = await runner.readCatalogEntries(ctx.cwd);
+      entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+      allProfileView = await resolveAllProfileEntriesForSnap(snap);
+      sourceGroups = buildSourceGroups(entriesView);
+      allProfileSourceGroups = buildSourceGroups(allProfileView);
     };
 
     const resolveSourceGroupItem = (group: SourceGroup): ResolvedItem => {
@@ -597,16 +742,45 @@ export function registerNtnSkillsExtension(
       };
     };
 
-    const findSourceGroup = (rawSource: string): SourceGroup | undefined => {
+    const findSourceGroup = (
+      rawSource: string,
+      pool: Map<string, SourceGroup> = sourceGroups,
+    ): SourceGroup | undefined => {
       const qLower = rawSource.trim().toLowerCase();
       const qSlug = normalizeSkillSlug(rawSource);
       return (
-        sourceGroups.get(qLower) ??
-        (qSlug ? sourceGroups.get(qSlug) : undefined) ??
-        [...sourceGroups.values()].find(
+        pool.get(qLower) ??
+        (qSlug ? pool.get(qSlug) : undefined) ??
+        [...pool.values()].find(
           (g) => g.name.toLowerCase() === qLower || normalizeSkillSlug(g.name) === qSlug,
         )
       );
+    };
+
+    const resolveEntryWithConflict = async (
+      pool: ReadonlyArray<CatalogEntry>,
+      target: string,
+    ): Promise<
+      | { readonly kind: "ok"; readonly entry: CatalogEntry | null }
+      | { readonly kind: "conflict"; readonly message: string }
+    > => {
+      try {
+        const found = await Effect.runPromise(
+          resolveUniqueCatalogEntryOrFail({
+            entries: pool,
+            target,
+          }),
+        );
+        return { kind: "ok", entry: found };
+      } catch (err) {
+        if (err instanceof ConflictError && err.kind === "duplicate_name") {
+          return {
+            kind: "conflict",
+            message: formatDuplicateSkillConflictMessage(err, true),
+          };
+        }
+        throw err;
+      }
     };
 
     const loadCatalogEntry = async (
@@ -629,10 +803,21 @@ export function registerNtnSkillsExtension(
         });
       }
       try {
-        const r = await handle.promise;
+        const r = await handle.promise.catch(async (loadErr) => {
+          if (loadErr instanceof EscapeCancelledError) throw loadErr;
+          const offlineSnap = await tryReadOfflineSnapshotResult(ce);
+          if (offlineSnap) return offlineSnap;
+          throw loadErr;
+        });
         const id = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
         const reqs = r.requiresPaths as Record<string, string>;
-        const block = formatSkillBlock(r.entry.name, r.storeDir, r.skillMarkdown, reqs);
+        const block = formatSkillBlock(
+          r.entry.name,
+          r.storeDir,
+          r.skillMarkdown,
+          reqs,
+          formatCatalogEntryQualifiedName(r.entry),
+        );
         return {
           identity: id,
           name: r.entry.name,
@@ -649,6 +834,11 @@ export function registerNtnSkillsExtension(
             isEsc ? err.message : `Failed loading '$${rawTokenLabel}': ${String(err)}`,
             isEsc ? "warning" : "error",
           );
+        } else {
+          emitNonTuiDiagnostic(
+            rawTokenLabel,
+            `Failed loading '$${rawTokenLabel}': ${err instanceof Error ? err.message : String(err)}. Run 'ntn-skills sync' or call skill_load({ name: "${rawTokenLabel}" }).`,
+          );
         }
         return null;
       } finally {
@@ -661,20 +851,34 @@ export function registerNtnSkillsExtension(
         // 1) Explicit Source reference: `$source/` or `$source/*`
         if (name.endsWith("/") || name.endsWith("/*")) {
           const srcKey = name.replace(/\/\*?$/, "");
-          let group = findSourceGroup(srcKey);
-          if (!group) {
+          const isNativeScope = srcKey.trim().toLowerCase() === "native";
+          let group =
+            findSourceGroup(srcKey, sourceGroups) ??
+            findSourceGroup(srcKey, allProfileSourceGroups);
+          if (!group && isTui) {
             showPending(srcKey, "syncing catalog…", "source");
             await runner.syncIncremental(true).catch(() => undefined);
-            snap = await runner.readCatalogEntries(ctx.cwd);
-            entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
-            sourceGroups = buildSourceGroups(entriesView);
-            group = findSourceGroup(srcKey);
+            await refreshViewsAfterSync();
+            group =
+              findSourceGroup(srcKey, sourceGroups) ??
+              findSourceGroup(srcKey, allProfileSourceGroups);
           }
           if (!group) {
             clearPending();
             if (isTui) {
-              ctx.ui.notify(`Source '$${name}' not found in local skills catalog.`, "error");
+              ctx.ui.notify(
+                isNativeScope
+                  ? "No active Notion-native skills found in local skills catalog."
+                  : `Source '$${name}' not found in local skills catalog.`,
+                "error",
+              );
               return { ok: false as const };
+            }
+            if (isNativeScope) {
+              emitNonTuiDiagnostic(
+                name,
+                'No active Notion-native skills found in local skills catalog. Call skill_find({ source: "native", all_profiles: true }).',
+              );
             }
             continue;
           }
@@ -685,29 +889,57 @@ export function registerNtnSkillsExtension(
         // 2) Scoped member Skill reference: `$source/skill`
         if (name.includes("/")) {
           const { scopedSource: srcPart, skillName: skillPart } = splitScopedSkillTarget(name);
-          const findScoped = () =>
-            entriesView.find(
-              (e) =>
-                matchesSourceFilter(e, srcPart) &&
-                (e.name.toLowerCase() === skillPart.toLowerCase() ||
-                  normalizeSkillSlug(e.name) === normalizeSkillSlug(skillPart)),
-            );
-          let ce = findScoped();
-          if (!ce) {
+          const isNativeScope = srcPart.trim().toLowerCase() === "native";
+          const preKnownSrc =
+            findSourceGroup(srcPart, sourceGroups) ??
+            findSourceGroup(srcPart, allProfileSourceGroups);
+          let scopedRes = await resolveEntryWithConflict(entriesView, name);
+          if (scopedRes.kind === "ok" && !scopedRes.entry) {
+            scopedRes = await resolveEntryWithConflict(allProfileView, name);
+          }
+          if (
+            scopedRes.kind === "ok" &&
+            !scopedRes.entry &&
+            (isTui || Boolean(preKnownSrc) || isNativeScope)
+          ) {
             showPending(name, "syncing catalog…", "skill");
             await runner.syncIncremental(true).catch(() => undefined);
-            snap = await runner.readCatalogEntries(ctx.cwd);
-            entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
-            sourceGroups = buildSourceGroups(entriesView);
-            ce = findScoped();
+            await refreshViewsAfterSync();
+            scopedRes = await resolveEntryWithConflict(entriesView, name);
+            if (scopedRes.kind === "ok" && !scopedRes.entry) {
+              scopedRes = await resolveEntryWithConflict(allProfileView, name);
+            }
           }
+          if (scopedRes.kind === "conflict") {
+            clearPending();
+            if (isTui) {
+              ctx.ui.notify(scopedRes.message, "error");
+              return { ok: false as const };
+            }
+            emitNonTuiDiagnostic(name, scopedRes.message);
+            continue;
+          }
+          const ce = scopedRes.entry;
           if (!ce) {
-            const knownSrc = findSourceGroup(srcPart);
-            if (!knownSrc || !isTui) {
+            const knownSrc =
+              findSourceGroup(srcPart, sourceGroups) ??
+              findSourceGroup(srcPart, allProfileSourceGroups);
+            if (!knownSrc && !isNativeScope) {
               continue;
             }
+            const srcSlugLabel = knownSrc?.slug ?? "native";
             clearPending();
-            ctx.ui.notify(`Skill '$${skillPart}' not found under source '${srcPart}'.`, "error");
+            if (!isTui) {
+              emitNonTuiDiagnostic(
+                name,
+                `Skill '$${skillPart}' not found under source '${srcSlugLabel}'. Call skill_find({ source: "${srcSlugLabel}", all_profiles: true }) or run 'ntn-skills find --source ${srcSlugLabel} --all-profiles'.`,
+              );
+              continue;
+            }
+            ctx.ui.notify(
+              `Skill '$${skillPart}' not found under source '${srcSlugLabel}'.`,
+              "error",
+            );
             return { ok: false as const };
           }
           const loadedItem = await loadCatalogEntry(ce, name);
@@ -731,29 +963,54 @@ export function registerNtnSkillsExtension(
           pushUniqueItem(hi);
           continue;
         }
-        let ce = entriesView.find(
-          (e) =>
-            e.name.toLowerCase() === name.toLowerCase() ||
-            normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
-        );
+        let activeRes = await resolveEntryWithConflict(entriesView, name);
+        if (activeRes.kind === "conflict") {
+          clearPending();
+          if (isTui) {
+            ctx.ui.notify(activeRes.message, "error");
+            return { ok: false as const };
+          }
+          emitNonTuiDiagnostic(name, activeRes.message);
+          continue;
+        }
+        let ce = activeRes.entry;
         let lDir = !ce ? snap.localSkillDirs.get(name) : undefined;
         let lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
         if (lItem) {
           pushUniqueItem(lItem);
           continue;
         }
-        let fallbackGroup = !ce ? findSourceGroup(name) : undefined;
+        let fallbackGroup = !ce
+          ? (findSourceGroup(name, sourceGroups) ?? findSourceGroup(name, allProfileSourceGroups))
+          : undefined;
         if (!ce && !fallbackGroup) {
+          const inactiveRes = await resolveEntryWithConflict(allProfileView, name);
+          if (inactiveRes.kind === "conflict") {
+            clearPending();
+            if (isTui) {
+              ctx.ui.notify(inactiveRes.message, "error");
+              return { ok: false as const };
+            }
+            emitNonTuiDiagnostic(name, inactiveRes.message);
+            continue;
+          }
+          ce = inactiveRes.entry;
+        }
+        if (!ce && !fallbackGroup && isTui) {
           showPending(name, "syncing catalog…");
           await runner.syncIncremental(true).catch(() => undefined);
-          snap = await runner.readCatalogEntries(ctx.cwd);
-          entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
-          sourceGroups = buildSourceGroups(entriesView);
-          ce = entriesView.find(
-            (e) =>
-              e.name.toLowerCase() === name.toLowerCase() ||
-              normalizeSkillSlug(e.name) === normalizeSkillSlug(name),
-          );
+          await refreshViewsAfterSync();
+          activeRes = await resolveEntryWithConflict(entriesView, name);
+          if (activeRes.kind === "conflict") {
+            clearPending();
+            if (isTui) {
+              ctx.ui.notify(activeRes.message, "error");
+              return { ok: false as const };
+            }
+            emitNonTuiDiagnostic(name, activeRes.message);
+            continue;
+          }
+          ce = activeRes.entry;
           if (!ce) {
             lDir = snap.localSkillDirs.get(name);
             lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
@@ -761,7 +1018,21 @@ export function registerNtnSkillsExtension(
               pushUniqueItem(lItem);
               continue;
             }
-            fallbackGroup = findSourceGroup(name);
+            fallbackGroup =
+              findSourceGroup(name, sourceGroups) ?? findSourceGroup(name, allProfileSourceGroups);
+          }
+          if (!ce && !fallbackGroup) {
+            const inactiveAfterSync = await resolveEntryWithConflict(allProfileView, name);
+            if (inactiveAfterSync.kind === "conflict") {
+              clearPending();
+              if (isTui) {
+                ctx.ui.notify(inactiveAfterSync.message, "error");
+                return { ok: false as const };
+              }
+              emitNonTuiDiagnostic(name, inactiveAfterSync.message);
+              continue;
+            }
+            ce = inactiveAfterSync.entry;
           }
         }
         if (!ce && fallbackGroup) {
@@ -814,6 +1085,18 @@ export function registerNtnSkillsExtension(
             "Optional visibility filter (defaults to discoverable when only scene is set)",
         }),
       ),
+      profile: Type.Optional(
+        Type.String({
+          description:
+            "Optional profile filter (e.g. company, pro) to search an inactive or specific profile offline",
+        }),
+      ),
+      all_profiles: Type.Optional(
+        Type.Boolean({
+          description:
+            "Search across all profiles in the local catalog snapshot, including inactive profiles",
+        }),
+      ),
       limit: Type.Optional(
         Type.Number({ description: "Max results to return (default 20, max 50)" }),
       ),
@@ -824,15 +1107,24 @@ export function registerNtnSkillsExtension(
       const hasScene = Boolean(p.scene?.trim());
       const hasSource = Boolean(p.source?.trim());
       const hasVis = Boolean(p.visibility);
+      const hasProfile = Boolean(p.profile?.trim());
+      const allProfiles = p.all_profiles === true;
+      if (hasProfile && allProfiles) {
+        throw new Error("Cannot combine 'profile' with 'all_profiles'.");
+      }
+      const profileArgs = {
+        ...(hasProfile ? { profile: p.profile!.trim() } : {}),
+        ...(allProfiles ? { allProfiles: true } : {}),
+      };
 
       if (!hasQuery && !hasScene && !hasSource && !hasVis) {
-        let all = await runCore(findSkillsCommand({})).catch(async () => {
+        let all = await runCore(findSkillsCommand(profileArgs)).catch(async () => {
           await runner.syncIncremental(true);
-          return runCore(findSkillsCommand({}));
+          return runCore(findSkillsCommand(profileArgs));
         });
-        if (all.length === 0) {
+        if (all.length === 0 && !hasProfile && !allProfiles) {
           await runner.syncIncremental().catch(() => undefined);
-          all = await runCore(findSkillsCommand({}));
+          all = await runCore(findSkillsCommand(profileArgs));
         }
         const overview = formatSkillCatalogOverview(all);
         return {
@@ -850,6 +1142,7 @@ export function registerNtnSkillsExtension(
         ...(hasScene ? { scene: p.scene!.trim() } : {}),
         ...(hasSource ? { source: p.source!.trim() } : {}),
         ...(defaultSceneVis ? { visibility: defaultSceneVis } : {}),
+        ...profileArgs,
       };
       const items = await runCore(findSkillsCommand(q)).catch(async () => {
         await runner.syncIncremental(true);
@@ -859,7 +1152,7 @@ export function registerNtnSkillsExtension(
       let omittedManualCount = 0;
       if (hasScene && !hasSource && !hasQuery && !hasVis) {
         const manualInScene = await runCore(
-          findSkillsCommand({ scene: p.scene!.trim(), visibility: "manual" }),
+          findSkillsCommand({ scene: p.scene!.trim(), visibility: "manual", ...profileArgs }),
         ).catch(() => [] as ReadonlyArray<CatalogEntry>);
         omittedManualCount = manualInScene.length;
       }
@@ -872,8 +1165,30 @@ export function registerNtnSkillsExtension(
           ? { omittedManualCount, sceneName: p.scene!.trim() }
           : {}),
       });
+      let resultText = formatted.text;
+      if (items.length === 0 && !hasProfile && !allProfiles) {
+        const crossItems = await runCore(
+          findSkillsCommand({
+            ...(hasQuery ? { query: p.query!.trim() } : {}),
+            ...(hasScene ? { scene: p.scene!.trim() } : {}),
+            ...(hasSource ? { source: p.source!.trim() } : {}),
+            ...(defaultSceneVis ? { visibility: defaultSceneVis } : {}),
+            allProfiles: true,
+          }),
+        ).catch(() => [] as ReadonlyArray<CatalogEntry>);
+        if (crossItems.length > 0) {
+          const inactiveProfiles = [...new Set(crossItems.flatMap((m) => m.profiles))].sort();
+          const sampleProf = inactiveProfiles[0];
+          const sampleNames = crossItems.slice(0, 5).map((m) => formatCatalogEntryQualifiedName(m));
+          const moreSuffix = crossItems.length > 5 ? `, +${crossItems.length - 5} more` : "";
+          const profSuggestion = sampleProf
+            ? `profile: "${sampleProf}" or all_profiles: true`
+            : "all_profiles: true";
+          resultText = `${resultText}\nHint: 0 matches in active machine profile, but ${crossItems.length} matching skill(s) exist in inactive profile(s) [${inactiveProfiles.join(", ")}] (${sampleNames.join(", ")}${moreSuffix}). Re-run skill_find with ${profSuggestion}, or call skill_load directly.`;
+        }
+      }
       return {
-        content: [{ type: "text", text: formatted.text }],
+        content: [{ type: "text", text: resultText }],
         details: { count: formatted.totalCount, shown: formatted.shownCount },
       };
     },
@@ -894,11 +1209,55 @@ export function registerNtnSkillsExtension(
     annotations: { readOnlyHint: true },
     ...skillLoadToolRenderers,
     async execute(_id, p) {
-      const r = p.refresh
-        ? await runCore(loadSkillCommand({ name: p.name, refresh: true }))
-        : await runner.load(p.name, undefined, new AbortController().signal);
+      let r: LoadedSkillResult;
+      if (p.refresh) {
+        r = await runCore(loadSkillCommand({ name: p.name, refresh: true }));
+      } else {
+        const snap = await runner.readCatalogEntries(process.cwd());
+        const activePool = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
+        let resolved: CatalogEntry | null = null;
+        try {
+          resolved = await Effect.runPromise(
+            resolveUniqueCatalogEntryOrFail({
+              entries: activePool,
+              target: p.name,
+            }),
+          );
+          if (!resolved) {
+            const allProfPool = await resolveAllProfileEntriesForSnap(snap);
+            resolved = await Effect.runPromise(
+              resolveUniqueCatalogEntryOrFail({
+                entries: allProfPool,
+                target: p.name,
+              }),
+            );
+          }
+        } catch (err) {
+          if (err instanceof ConflictError && err.kind === "duplicate_name") {
+            throw new Error(formatDuplicateSkillConflictMessage(err, false));
+          }
+          throw err;
+        }
+        if (resolved) {
+          r = await runner
+            .load(p.name, resolved.libraryId, new AbortController().signal, resolved.skillId)
+            .catch(async (loadErr) => {
+              const offlineSnap = await tryReadOfflineSnapshotResult(resolved!);
+              if (offlineSnap) return offlineSnap;
+              throw loadErr;
+            });
+        } else {
+          r = await runner.load(p.name, undefined, new AbortController().signal);
+        }
+      }
       const reqs = r.requiresPaths as Record<string, string>;
-      const text = formatSkillBlock(r.entry.name, r.storeDir, r.skillMarkdown, reqs);
+      const text = formatSkillBlock(
+        r.entry.name,
+        r.storeDir,
+        r.skillMarkdown,
+        reqs,
+        formatCatalogEntryQualifiedName(r.entry),
+      );
       const identity = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
       const details = { identity, storeDir: r.storeDir, effectiveRev: r.entry.effectiveRev };
       return { content: [{ type: "text", text }], details };
@@ -917,18 +1276,57 @@ export function registerNtnSkillsExtension(
         const prev = defs((await runner.readCatalogEntries(ctx.cwd)).catalogEntries);
         const full = trimmed.includes("--full");
         const rep = await runCore(syncCommand({ full, dedupeWindowMs: 0 }));
-        const next = defs((await runner.readCatalogEntries(ctx.cwd)).catalogEntries);
+        const afterSnap = await runner.readCatalogEntries(ctx.cwd);
+        const next = defs(afterSnap.catalogEntries);
         const changed = prev.size !== next.size || [...next].some((k) => !prev.has(k));
         const hint = changed ? " Run `/reload` to refresh active session default skills." : "";
-        const msg = `Synced ${rep.catalogCount} skills (exported=${rep.exportedCount}).${hint}`;
-        if (ctx.mode === "tui") ctx.ui.notify(msg, "info");
+        const pendingLines = formatLocalPendingStatusLines(
+          rep.localPending as SyncLocalPendingSummary,
+        );
+        const dupWarns = [
+          ...new Set([
+            ...collectDuplicateSlugWarnings(afterSnap.catalogEntries),
+            ...rep.warnings.filter((w) => /duplicate|collision/i.test(w)),
+          ]),
+        ];
+        const extraLines = [...dupWarns, ...pendingLines];
+        const msg = [
+          `Synced ${rep.catalogCount} skills (exported=${rep.exportedCount}).${hint}`,
+          ...extraLines,
+        ].join("\n");
+        if (ctx.mode === "tui") {
+          ctx.ui.notify(msg, extraLines.length > 0 ? "warning" : "info");
+        }
         return;
       }
       const st = await runner.readCatalogEntries(ctx.cwd);
       const nAlways = st.catalogEntries.filter((e) => e.visibility === "always").length;
       const nDisc = st.catalogEntries.filter((e) => e.visibility === "discoverable").length;
-      const msg = `Skills catalog: ${st.catalogEntries.length} total (always=${nAlways}, discoverable=${nDisc}), updated ${st.updatedAt ?? "never"}.`;
-      if (ctx.mode === "tui") ctx.ui.notify(msg, "info");
+      const statusRep = await runCore(statusCommand({})).catch(() => null);
+      const pendingLines = statusRep
+        ? formatLocalPendingStatusLines({
+            unmanagedNewSkills: statusRep.exportAudit.unmanagedNewDirs,
+            collidingExportDirs: statusRep.exportAudit.collidingDirs,
+            danglingLinks: [
+              ...statusRep.exportAudit.brokenManagedLinks,
+              ...statusRep.exportAudit.externalDanglingLinks,
+            ],
+          })
+        : [];
+      const dupWarns = [
+        ...new Set([
+          ...collectDuplicateSlugWarnings(st.catalogEntries),
+          ...(statusRep?.catalogWarnings.filter((w) => /duplicate|collision/i.test(w)) ?? []),
+        ]),
+      ];
+      const extraLines = [...dupWarns, ...pendingLines];
+      const msg = [
+        `Skills catalog: ${st.catalogEntries.length} total (always=${nAlways}, discoverable=${nDisc}), updated ${st.updatedAt ?? "never"}.`,
+        ...extraLines,
+      ].join("\n");
+      if (ctx.mode === "tui") {
+        ctx.ui.notify(msg, extraLines.length > 0 ? "warning" : "info");
+      }
     },
   });
 
@@ -1121,15 +1519,18 @@ export function registerNtnSkillsExtension(
             }
             if (tier >= 0) {
               const desc = `${formatSkillSuggestionBadge(ce)}${ce.description}`.slice(0, 96);
-              const isAmbiguousLeaf = (slugCounts.get(nameSlug) ?? 0) > 1 && Boolean(srcSlug);
-              const itemVal = isAmbiguousLeaf ? `${srcSlug}/${nameSlug}` : ce.name;
-              const itemLabel = isAmbiguousLeaf ? `$${srcSlug}/${nameSlug}` : `$${ce.name}`;
+              const effectiveSrcSlug = srcSlug || "native";
+              const isAmbiguousLeaf = (slugCounts.get(nameSlug) ?? 0) > 1;
+              const itemVal = isAmbiguousLeaf ? `${effectiveSrcSlug}/${nameSlug}` : ce.name;
+              const itemLabel = isAmbiguousLeaf
+                ? `$${effectiveSrcSlug}/${nameSlug}`
+                : `$${ce.name}`;
               candidates.push({
                 value: itemVal,
                 label: itemLabel,
                 description: desc,
                 tier,
-                sortKey: `1:${nameSlug}:${srcSlug}`,
+                sortKey: `1:${nameSlug}:${effectiveSrcSlug}`,
               });
             }
           }

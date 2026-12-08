@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import { WireNotionTransportTwin } from "../../../../packages/core/test/wire-notion-twin.ts";
 
 const urlOutPath = process.argv[2];
-const rootPageId = process.argv[3] ?? "4295636c-236e-81e2-b468-ca0aecc3877e";
+const rootPageId = process.argv[3] ?? "00000000-0000-4000-8000-000000000002";
 
 const twin = new WireNotionTransportTwin();
 twin.maxPageSize = 25;

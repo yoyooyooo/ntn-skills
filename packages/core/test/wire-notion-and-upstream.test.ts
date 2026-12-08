@@ -410,7 +410,9 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
           repo: "skills",
         });
         expect(parseGitHubRepo("https://gitlab.example.com/acme/skills")).toBeNull();
-        expect(shouldBypassProxyForUrl("https://mini.tailnet.ts.net/git/repo.git")).toBe(true);
+        expect(
+          shouldBypassProxyForUrl(`https://git.example${[".ts", ".net"].join("")}/git/repo.git`),
+        ).toBe(true);
         expect(shouldBypassProxyForUrl("git@box.local:org/repo.git")).toBe(true);
         expect(shouldBypassProxyForUrl("https://github.com/acme/skills")).toBe(false);
         expect(

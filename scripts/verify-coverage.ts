@@ -1,11 +1,19 @@
 #!/usr/bin/env -S bun
 import { spawnSync } from "node:child_process";
-import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { makeIsolatedExecTmpRoot, removeIsolatedExecTmpRoot } from "./exec-tmp.ts";
+import {
+  buildIsolatedTestProcessEnv,
+  captureRealHostHomeDir,
+  makeIsolatedExecTmpRoot,
+  removeIsolatedExecTmpRoot,
+  sweepDeadProcessTestDirs,
+} from "./exec-tmp.ts";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const realHostHome = captureRealHostHomeDir();
+process.env.NTN_SKILLS_REAL_HOME = realHostHome;
+sweepDeadProcessTestDirs(repoRoot);
 
 // Hard line-coverage floors protecting core protocol, CLI entrypoint, parser & host adapters from regression
 const REQUIRED_LINE_FLOORS: Record<string, number> = {
@@ -18,6 +26,7 @@ const REQUIRED_LINE_FLOORS: Record<string, number> = {
   "packages/core/src/edit/local-upstreams.ts": 90.0,
   "packages/core/src/edit/skill-dir-scan.ts": 90.0,
   "packages/core/src/sync/sync-engine.ts": 85.0,
+  "packages/core/src/sync/workbench-audit.ts": 85.0,
   "packages/core/src/schedule/scheduler.ts": 85.0,
   "packages/core/src/upstream/upstream.ts": 85.0,
   "packages/cli/src/main.ts": 80.0,
@@ -28,10 +37,19 @@ const REQUIRED_LINE_FLOORS: Record<string, number> = {
 };
 
 const covTmpRoot = makeIsolatedExecTmpRoot(repoRoot, "ntn-cov-run-");
-const covTmpDir = path.join(covTmpRoot, "tmp");
-const covTrashDir = path.join(covTmpRoot, "trash");
-fs.mkdirSync(covTmpDir, { recursive: true });
-fs.mkdirSync(covTrashDir, { recursive: true });
+const isolated = buildIsolatedTestProcessEnv(process.env, covTmpRoot, realHostHome);
+const cleanupCovTmp = () => {
+  removeIsolatedExecTmpRoot(repoRoot, covTmpRoot);
+  sweepDeadProcessTestDirs(repoRoot);
+};
+process.on("SIGINT", () => {
+  cleanupCovTmp();
+  process.exit(130);
+});
+process.on("SIGTERM", () => {
+  cleanupCovTmp();
+  process.exit(143);
+});
 
 let r: ReturnType<typeof spawnSync>;
 try {
@@ -53,17 +71,14 @@ try {
       stdio: ["ignore", "pipe", "pipe"],
       encoding: "utf8",
       env: {
-        ...process.env,
-        TMPDIR: covTmpDir,
-        NTN_SKILLS_TEST_ONLY: "1",
-        NTN_SKILLS_TRASH_DIR: covTrashDir,
+        ...isolated.env,
         NTN_FUZZ_TRACES: process.env.NTN_FUZZ_TRACES ?? "16",
         UV_THREADPOOL_SIZE: process.env.UV_THREADPOOL_SIZE ?? "16",
       },
     },
   );
 } finally {
-  removeIsolatedExecTmpRoot(repoRoot, covTmpRoot);
+  cleanupCovTmp();
 }
 
 const combined = `${r.stdout}\n${r.stderr}`;

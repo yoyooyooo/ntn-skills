@@ -1,10 +1,13 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
+import { fileURLToPath } from "node:url";
 import { Clock, Context, Duration, Effect, Layer, Schema } from "effect";
-import { ConfigError, StoreError } from "../domain/errors.ts";
+import { ConfigError, ConflictError, StoreError } from "../domain/errors.ts";
 import {
   type CatalogDocument,
   CatalogDocumentSchema,
@@ -13,6 +16,192 @@ import {
   type MaterializedFile,
 } from "../domain/models.ts";
 import { libShortHash, normalizeUuid, sha256Hex } from "../domain/policy.ts";
+
+export interface ScopedEnvOverrides {
+  readonly HOME?: string;
+  readonly XDG_CONFIG_HOME?: string;
+  readonly XDG_DATA_HOME?: string;
+  readonly XDG_STATE_HOME?: string;
+  readonly XDG_CACHE_HOME?: string;
+  readonly NTN_SKILLS_HOME?: string | null;
+  readonly NTN_SKILLS_CONFIG?: string | null;
+}
+
+const scopedEnvStorage = new AsyncLocalStorage<ScopedEnvOverrides>();
+
+export function withScopedEnvOverrides<T>(
+  overrides: ScopedEnvOverrides,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const parent = scopedEnvStorage.getStore();
+  return scopedEnvStorage.run({ ...parent, ...overrides }, fn);
+}
+
+function readScopedOrProcessEnv(key: keyof ScopedEnvOverrides): string | undefined {
+  const scoped = scopedEnvStorage.getStore();
+  if (scoped && key in scoped) {
+    const val = scoped[key];
+    return val === null ? undefined : val;
+  }
+  return process.env[key];
+}
+
+export function resolveRealHostHomeDir(): string | null {
+  const fromEnv = process.env.NTN_SKILLS_REAL_HOME?.trim();
+  if (fromEnv) return nodePath.resolve(fromEnv);
+  try {
+    const fromPw = os.userInfo().homedir?.trim();
+    if (fromPw) return nodePath.resolve(fromPw);
+  } catch {
+    // ignore container environments without passwd entry
+  }
+  return null;
+}
+
+/**
+ * Resolves all existing and intermediate/dangling symlink components along `absPath`
+ * so a dangling symlink inside `.cache/exec-tmp` pointing into real `$HOME` is caught
+ * before creation/write rather than masked by `fs.realpathSync` throwing `ENOENT`.
+ */
+function resolveCanonicalTargetPath(absPath: string, maxHops = 40): string {
+  let current = nodePath.resolve(absPath);
+  for (let hop = 0; hop < maxHops; hop++) {
+    try {
+      return fs.realpathSync(current);
+    } catch {
+      // Peel non-existent tail segments until we reach the deepest existing lstat-able entry
+    }
+    let probe = current;
+    let resolvedViaLink = false;
+    while (true) {
+      let lst: fs.Stats | null = null;
+      try {
+        lst = fs.lstatSync(probe);
+      } catch {
+        lst = null;
+      }
+      if (lst) {
+        const suffix = nodePath.relative(probe, current);
+        if (lst.isSymbolicLink()) {
+          let linkTarget: string;
+          try {
+            linkTarget = fs.readlinkSync(probe);
+          } catch {
+            return current;
+          }
+          const nextBase = nodePath.resolve(nodePath.dirname(probe), linkTarget);
+          current = suffix ? nodePath.resolve(nextBase, suffix) : nextBase;
+          resolvedViaLink = true;
+          break;
+        }
+        try {
+          const realProbe = fs.realpathSync(probe);
+          return suffix ? nodePath.join(realProbe, suffix) : realProbe;
+        } catch {
+          return current;
+        }
+      }
+      const parent = nodePath.dirname(probe);
+      if (parent === probe) {
+        return current;
+      }
+      probe = parent;
+    }
+    if (!resolvedViaLink) {
+      return current;
+    }
+  }
+  return current;
+}
+
+function isSameOrSubpath(candidate: string, root: string): boolean {
+  if (process.platform === "win32") {
+    const lc = candidate.toLowerCase();
+    const lr = root.toLowerCase();
+    return lc === lr || lc.startsWith(`${lr}${nodePath.sep}`);
+  }
+  return candidate === root || candidate.startsWith(`${root}${nodePath.sep}`);
+}
+
+function detectRepoExecTmpRoot(): string | null {
+  try {
+    let dir = nodePath.dirname(fileURLToPath(import.meta.url));
+    for (let depth = 0; depth < 7; depth++) {
+      if (fs.existsSync(nodePath.join(dir, "bunfig.toml"))) {
+        return nodePath.join(dir, ".cache", "exec-tmp");
+      }
+      const parent = nodePath.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  } catch {
+    // ignore non-file module URLs
+  }
+  return null;
+}
+
+const REPO_EXEC_TMP_ROOT_ABS = detectRepoExecTmpRoot();
+
+/**
+ * Hard kernel test-isolation guard: when `NTN_SKILLS_TEST_ONLY=1` is active, block any
+ * write, symlink, copy, chmod, lock, trash, or delete whose target path resolves inside
+ * the host user's real HOME directory (`NTN_SKILLS_REAL_HOME` / `os.userInfo().homedir`).
+ */
+export function assertTestModeSafeTargetPath(targetPath: string, operation = "write"): void {
+  if (process.env.NTN_SKILLS_TEST_ONLY !== "1") return;
+  const realHome = resolveRealHostHomeDir();
+  if (!realHome) return;
+
+  const normRealHome = nodePath.resolve(realHome);
+  let canonicalRealHome = normRealHome;
+  try {
+    canonicalRealHome = fs.realpathSync(normRealHome);
+  } catch {
+    // keep normRealHome
+  }
+
+  const candidateAbs = nodePath.resolve(targetPath);
+  const candidateReal = resolveCanonicalTargetPath(candidateAbs);
+  if (REPO_EXEC_TMP_ROOT_ABS) {
+    const canonicalRepoExecTmpRoot = resolveCanonicalTargetPath(REPO_EXEC_TMP_ROOT_ABS);
+    if (
+      (isSameOrSubpath(candidateAbs, REPO_EXEC_TMP_ROOT_ABS) ||
+        isSameOrSubpath(candidateAbs, canonicalRepoExecTmpRoot)) &&
+      isSameOrSubpath(candidateReal, canonicalRepoExecTmpRoot)
+    ) {
+      return;
+    }
+  }
+
+  if (
+    isSameOrSubpath(candidateAbs, normRealHome) ||
+    isSameOrSubpath(candidateAbs, canonicalRealHome) ||
+    isSameOrSubpath(candidateReal, normRealHome) ||
+    isSameOrSubpath(candidateReal, canonicalRealHome)
+  ) {
+    throw new ConflictError({
+      kind: "production_guard",
+      message: `Blocked ${operation} targeting real host HOME (${candidateAbs}) while NTN_SKILLS_TEST_ONLY=1 (NTN_SKILLS_REAL_HOME=${normRealHome}).`,
+      details: [`operation=${operation}`, `target=${candidateAbs}`, `realHome=${normRealHome}`],
+    });
+  }
+}
+
+export function assertTestModeSafeTargetPathEffect(
+  targetPath: string,
+  operation = "write",
+): Effect.Effect<void, ConflictError> {
+  return Effect.try({
+    try: () => assertTestModeSafeTargetPath(targetPath, operation),
+    catch: (err) =>
+      err instanceof ConflictError
+        ? err
+        : new ConflictError({
+            kind: "production_guard",
+            message: String(err),
+          }),
+  });
+}
 
 export interface StorePaths {
   readonly homeDir: string;
@@ -29,46 +218,79 @@ export interface StorePaths {
 }
 
 export function currentHomeDir(): string {
-  return process.env.HOME?.trim() || os.homedir();
+  return readScopedOrProcessEnv("HOME")?.trim() || process.env.USERPROFILE?.trim() || os.homedir();
 }
 
 export function currentXdgDataHome(): string {
-  const raw = process.env.XDG_DATA_HOME?.trim();
+  const raw = readScopedOrProcessEnv("XDG_DATA_HOME")?.trim();
   return raw ? resolveHomePath(raw) : nodePath.join(currentHomeDir(), ".local", "share");
 }
 
 export function currentXdgConfigHome(): string {
-  const raw = process.env.XDG_CONFIG_HOME?.trim();
+  const raw = readScopedOrProcessEnv("XDG_CONFIG_HOME")?.trim();
   return raw ? resolveHomePath(raw) : nodePath.join(currentHomeDir(), ".config");
 }
 
+export function currentXdgStateHome(): string {
+  const raw = readScopedOrProcessEnv("XDG_STATE_HOME")?.trim();
+  return raw ? resolveHomePath(raw) : nodePath.join(currentHomeDir(), ".local", "state");
+}
+
+export function currentXdgCacheHome(): string {
+  const raw = readScopedOrProcessEnv("XDG_CACHE_HOME")?.trim();
+  return raw ? resolveHomePath(raw) : nodePath.join(currentHomeDir(), ".cache");
+}
+
+function resolveRelativeSubpath(baseDir: string, rawSubpath: string, winStyle: boolean): string {
+  const normalizedSub = winStyle ? rawSubpath.replace(/\\/g, nodePath.sep) : rawSubpath;
+  const cleaned = normalizedSub.replace(/[\\/]+$/, "");
+  return cleaned ? nodePath.resolve(baseDir, cleaned) : nodePath.resolve(baseDir);
+}
+
 export function resolveHomePath(rawPath: string): string {
-  const home = currentHomeDir();
+  const home = nodePath.resolve(currentHomeDir());
   const trimmed = rawPath.trim();
   if (trimmed === "~" || trimmed === "$HOME" || trimmed === "${HOME}") return home;
-  if (trimmed.startsWith("~/")) return nodePath.join(home, trimmed.slice(2));
-  if (trimmed.startsWith("$HOME/")) return nodePath.join(home, trimmed.slice(6));
-  if (trimmed.startsWith("${HOME}/")) return nodePath.join(home, trimmed.slice(8));
+  if (trimmed.startsWith("~/")) return resolveRelativeSubpath(home, trimmed.slice(2), false);
+  if (trimmed.startsWith("~\\")) return resolveRelativeSubpath(home, trimmed.slice(2), true);
+  if (trimmed.startsWith("$HOME/")) return resolveRelativeSubpath(home, trimmed.slice(6), false);
+  if (trimmed.startsWith("$HOME\\")) return resolveRelativeSubpath(home, trimmed.slice(6), true);
+  if (trimmed.startsWith("${HOME}/")) return resolveRelativeSubpath(home, trimmed.slice(8), false);
+  if (trimmed.startsWith("${HOME}\\")) return resolveRelativeSubpath(home, trimmed.slice(8), true);
 
-  const xdgConfig = process.env.XDG_CONFIG_HOME?.trim() || nodePath.join(home, ".config");
-  const xdgData = process.env.XDG_DATA_HOME?.trim() || nodePath.join(home, ".local", "share");
+  const xdgConfig =
+    readScopedOrProcessEnv("XDG_CONFIG_HOME")?.trim() || nodePath.join(home, ".config");
+  const xdgData =
+    readScopedOrProcessEnv("XDG_DATA_HOME")?.trim() || nodePath.join(home, ".local", "share");
   if (trimmed === "$XDG_CONFIG_HOME" || trimmed === "${XDG_CONFIG_HOME}") {
     return nodePath.resolve(xdgConfig);
   }
   if (trimmed.startsWith("$XDG_CONFIG_HOME/")) {
-    return nodePath.resolve(nodePath.join(xdgConfig, trimmed.slice(17)));
+    return resolveRelativeSubpath(xdgConfig, trimmed.slice(17), false);
+  }
+  if (trimmed.startsWith("$XDG_CONFIG_HOME\\")) {
+    return resolveRelativeSubpath(xdgConfig, trimmed.slice(17), true);
   }
   if (trimmed.startsWith("${XDG_CONFIG_HOME}/")) {
-    return nodePath.resolve(nodePath.join(xdgConfig, trimmed.slice(19)));
+    return resolveRelativeSubpath(xdgConfig, trimmed.slice(19), false);
+  }
+  if (trimmed.startsWith("${XDG_CONFIG_HOME}\\")) {
+    return resolveRelativeSubpath(xdgConfig, trimmed.slice(19), true);
   }
   if (trimmed === "$XDG_DATA_HOME" || trimmed === "${XDG_DATA_HOME}") {
     return nodePath.resolve(xdgData);
   }
   if (trimmed.startsWith("$XDG_DATA_HOME/")) {
-    return nodePath.resolve(nodePath.join(xdgData, trimmed.slice(15)));
+    return resolveRelativeSubpath(xdgData, trimmed.slice(15), false);
+  }
+  if (trimmed.startsWith("$XDG_DATA_HOME\\")) {
+    return resolveRelativeSubpath(xdgData, trimmed.slice(15), true);
   }
   if (trimmed.startsWith("${XDG_DATA_HOME}/")) {
-    return nodePath.resolve(nodePath.join(xdgData, trimmed.slice(17)));
+    return resolveRelativeSubpath(xdgData, trimmed.slice(17), false);
+  }
+  if (trimmed.startsWith("${XDG_DATA_HOME}\\")) {
+    return resolveRelativeSubpath(xdgData, trimmed.slice(17), true);
   }
   return nodePath.resolve(trimmed);
 }
@@ -80,10 +302,11 @@ export function resolveStorePaths(overrides?: {
   const defaultDataDir = nodePath.join(currentXdgDataHome(), "ntn-skills");
   const defaultConfigFile = nodePath.join(currentXdgConfigHome(), "ntn-skills", "config.json");
   const homeDir = resolveHomePath(
-    overrides?.homeDir ?? (process.env.NTN_SKILLS_HOME?.trim() || defaultDataDir),
+    overrides?.homeDir ?? (readScopedOrProcessEnv("NTN_SKILLS_HOME")?.trim() || defaultDataDir),
   );
   const configPath = resolveHomePath(
-    overrides?.configPath ?? (process.env.NTN_SKILLS_CONFIG?.trim() || defaultConfigFile),
+    overrides?.configPath ??
+      (readScopedOrProcessEnv("NTN_SKILLS_CONFIG")?.trim() || defaultConfigFile),
   );
   return {
     homeDir,
@@ -145,11 +368,12 @@ export async function pruneExpiredRepoTrees(args: {
 
 export async function removeInternalCachePath(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
+  assertTestModeSafeTargetPath(resolved, "remove");
   try {
     await fsp.rm(resolved, { recursive: true, force: true });
   } catch (err: any) {
     if (err?.code === "EACCES" || err?.code === "EPERM" || err?.code === "ENOTEMPTY") {
-      await makeDirectoriesWritableBestEffort(resolved);
+      await unsealDirectoryTreeWritable(resolved);
       await fsp.rm(resolved, { recursive: true, force: true });
     } else {
       throw err;
@@ -159,9 +383,12 @@ export async function removeInternalCachePath(absTargetPath: string): Promise<vo
 
 export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
+  assertTestModeSafeTargetPath(resolved, "trash");
 
   const sandboxTrash = process.env.NTN_SKILLS_TRASH_DIR?.trim();
   if (sandboxTrash) {
+    assertTestModeSafeTargetPath(sandboxTrash, "trash-dest");
+    await unsealDirectoryTreeWritable(resolved);
     const tmpBase = nodePath.resolve(os.tmpdir());
     const relFromTmp = nodePath.relative(tmpBase, resolved);
     const bucket =
@@ -188,8 +415,10 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   }
 
   const moveToXdgTrash = async (): Promise<void> => {
-    const xdgData = process.env.XDG_DATA_HOME || nodePath.join(currentHomeDir(), ".local", "share");
+    const xdgData =
+      readScopedOrProcessEnv("XDG_DATA_HOME") || nodePath.join(currentHomeDir(), ".local", "share");
     const trashFiles = nodePath.join(xdgData, "Trash", "files");
+    assertTestModeSafeTargetPath(trashFiles, "xdg-trash-dest");
     await fsp.mkdir(trashFiles, { recursive: true });
     const dest = nodePath.join(
       trashFiles,
@@ -207,7 +436,7 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
     }
   };
 
-  await makeDirectoriesWritableBestEffort(resolved);
+  await unsealDirectoryTreeWritable(resolved);
   const isHeadlessDaemon =
     process.env.NTN_SKILLS_HEADLESS === "1" || Boolean(process.env.NTN_SKILLS_CALLER?.trim());
   if (process.platform === "darwin" && !isHeadlessDaemon) {
@@ -246,21 +475,77 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
   await moveToXdgTrash();
 }
 
-async function makeDirectoriesWritableBestEffort(targetPath: string): Promise<void> {
+export async function unsealDirectoryTreeWritable(targetPath: string): Promise<void> {
+  const resolvedTarget = nodePath.resolve(targetPath);
   try {
-    const st = await fsp.lstat(targetPath);
+    const st = await fsp.lstat(resolvedTarget);
+    if (st.isSymbolicLink()) return;
+    if (st.isFile()) {
+      const exec = (st.mode & 0o111) !== 0;
+      await fsp.chmod(resolvedTarget, exec ? 0o755 : 0o644).catch(() => undefined);
+      return;
+    }
     if (!st.isDirectory()) return;
-    await fsp.chmod(targetPath, 0o755);
-    const entries = await fsp.readdir(targetPath, { withFileTypes: true });
-    const subdirs = entries.filter((e) => e.isDirectory());
-    if (subdirs.length > 0) {
+    await fsp.chmod(resolvedTarget, 0o755);
+    const entries = await fsp.readdir(resolvedTarget, { withFileTypes: true });
+    if (entries.length > 0) {
       await Promise.all(
-        subdirs.map((e) => makeDirectoriesWritableBestEffort(nodePath.join(targetPath, e.name))),
+        entries.map((e) => unsealDirectoryTreeWritable(nodePath.join(resolvedTarget, e.name))),
       );
     }
   } catch {
     // ignore missing
   }
+}
+
+export async function atomicReplaceDirectorySymlink(
+  targetDir: string,
+  linkPath: string,
+  options?: { readonly platform?: NodeJS.Platform },
+): Promise<void> {
+  const resolvedLinkPath = nodePath.resolve(linkPath);
+  const parentDir = nodePath.dirname(resolvedLinkPath);
+  assertTestModeSafeTargetPath(resolvedLinkPath, "symlink-dir");
+  await fsp.mkdir(parentDir, { recursive: true });
+  const platform = options?.platform ?? process.platform;
+  const effectiveTarget = platform === "win32" ? nodePath.resolve(targetDir) : targetDir;
+  const tmpLink = nodePath.join(
+    parentDir,
+    `.ntn-link-${nodePath.basename(resolvedLinkPath)}-${process.pid}-${randomUUID().slice(0, 8)}`,
+  );
+  const linkType = platform === "win32" ? "junction" : "dir";
+  await fsp.symlink(effectiveTarget, tmpLink, linkType);
+  try {
+    if (platform === "win32") {
+      const existingLst = await fsp.lstat(resolvedLinkPath).catch(() => null);
+      if (existingLst?.isSymbolicLink()) {
+        await fsp
+          .unlink(resolvedLinkPath)
+          .catch(() => fsp.rm(resolvedLinkPath, { recursive: true, force: true }));
+      }
+    }
+    await fsp.rename(tmpLink, resolvedLinkPath);
+  } catch (err) {
+    await fsp
+      .unlink(tmpLink)
+      .catch(() => fsp.rm(tmpLink, { recursive: true, force: true }).catch(() => undefined));
+    throw err;
+  }
+}
+
+export async function sealDirectoryTreeReadOnly(dir: string): Promise<void> {
+  const entries = await fsp.readdir(dir, { withFileTypes: true });
+  for (const e of entries) {
+    const full = nodePath.join(dir, e.name);
+    if (e.isDirectory()) {
+      await sealDirectoryTreeReadOnly(full);
+    } else if (e.isFile()) {
+      const st = await fsp.lstat(full);
+      const exec = (st.mode & 0o111) !== 0;
+      await fsp.chmod(full, exec ? 0o555 : 0o444);
+    }
+  }
+  await fsp.chmod(dir, 0o555);
 }
 
 export function isProcessAlive(pid: number): boolean {
@@ -278,6 +563,7 @@ export async function atomicWriteJson(
   data: unknown,
   options?: { readonly mode?: number },
 ): Promise<void> {
+  assertTestModeSafeTargetPath(filePath, "write-json");
   const dir = nodePath.dirname(filePath);
   await fsp.mkdir(dir, { recursive: true });
   const tmpPath = nodePath.join(
@@ -299,7 +585,7 @@ export async function atomicWriteJson(
 export interface StoreService {
   readonly paths: StorePaths;
   readonly readConfig: () => Effect.Effect<ConfigFile, ConfigError>;
-  readonly writeConfig: (config: ConfigFile) => Effect.Effect<void, StoreError>;
+  readonly writeConfig: (config: ConfigFile) => Effect.Effect<void, StoreError | ConflictError>;
   readonly readCatalog: () => Effect.Effect<CatalogDocument, StoreError>;
   readonly writeCatalog: (catalog: CatalogDocument) => Effect.Effect<void, StoreError>;
   readonly withExclusiveLock: <A, E, R>(
@@ -381,10 +667,12 @@ export function makeStoreService(overrides?: {
       Effect.tryPromise({
         try: () => atomicWriteJson(paths.configPath, config, { mode: 0o600 }),
         catch: (err) =>
-          new StoreError({
-            path: paths.configPath,
-            message: `Failed writing config: ${String(err)}`,
-          }),
+          err instanceof ConflictError
+            ? err
+            : new StoreError({
+                path: paths.configPath,
+                message: `Failed writing config: ${String(err)}`,
+              }),
       }),
 
     readCatalog: () =>
@@ -421,7 +709,10 @@ export function makeStoreService(overrides?: {
       Effect.acquireUseRelease(
         Effect.gen(function* () {
           yield* Effect.tryPromise({
-            try: () => fsp.mkdir(paths.locksRoot, { recursive: true }),
+            try: async () => {
+              assertTestModeSafeTargetPath(paths.locksRoot, "lock");
+              await fsp.mkdir(paths.locksRoot, { recursive: true });
+            },
             catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
           });
           const lockDir = nodePath.join(paths.locksRoot, `${lockName}.lock`);
@@ -508,12 +799,14 @@ export function makeStoreService(overrides?: {
         return yield* Effect.tryPromise({
           try: async () => {
             const targetDir = getStoreSkillDir(libraryId, skillId, effectiveRev);
+            assertTestModeSafeTargetPath(targetDir, "publish-store-package");
             if (await verifyStorePackageDir(targetDir, effectiveRev)) {
               return await fsp.realpath(targetDir);
             }
 
             const parentDir = nodePath.dirname(targetDir);
             const stagingRoot = nodePath.join(paths.storeRoot, ".staging");
+            assertTestModeSafeTargetPath(stagingRoot, "stage-store-package");
             await fsp.mkdir(parentDir, { recursive: true });
             await fsp.mkdir(stagingRoot, { recursive: true });
 
@@ -576,7 +869,7 @@ export function makeStoreService(overrides?: {
               }
 
               // Seal directory permissions to read-only (0555)
-              await sealDirectoriesReadOnly(targetDir);
+              await sealDirectoryTreeReadOnly(targetDir);
               return await fsp.realpath(targetDir);
             } catch (err) {
               await removeInternalCachePath(stagingDir).catch(() => undefined);
@@ -607,6 +900,7 @@ export function makeStoreService(overrides?: {
     putCachedAsset: (sha256, bytes) =>
       Effect.tryPromise({
         try: async () => {
+          assertTestModeSafeTargetPath(paths.assetsRoot, "put-cached-asset");
           const norm = sha256.toLowerCase();
           const actual = sha256Hex(bytes);
           if (actual !== norm) {
@@ -614,14 +908,46 @@ export function makeStoreService(overrides?: {
           }
           await fsp.mkdir(paths.assetsRoot, { recursive: true });
           const dest = nodePath.join(paths.assetsRoot, norm);
+          try {
+            const existing = await fsp.readFile(dest);
+            if (sha256Hex(existing) === norm) {
+              return dest;
+            }
+            await fsp.chmod(dest, 0o644).catch(() => undefined);
+            await fsp.rm(dest, { force: true }).catch(() => undefined);
+          } catch {
+            // dest does not exist yet
+          }
           const tmp = nodePath.join(
             paths.assetsRoot,
             `.${norm}.${process.pid}.${randomUUID().slice(0, 6)}.tmp`,
           );
-          await fsp.writeFile(tmp, bytes);
-          await fsp.chmod(tmp, 0o444);
-          await fsp.rename(tmp, dest);
-          return dest;
+          try {
+            await fsp.writeFile(tmp, bytes);
+            await fsp.chmod(tmp, 0o444);
+            try {
+              await fsp.rename(tmp, dest);
+            } catch (err: any) {
+              if (err?.code === "EPERM" || err?.code === "EACCES" || err?.code === "EEXIST") {
+                const raced = await fsp.readFile(dest).catch(() => null);
+                if (raced && sha256Hex(raced) === norm) {
+                  await fsp.chmod(tmp, 0o644).catch(() => undefined);
+                  await fsp.rm(tmp, { force: true }).catch(() => undefined);
+                  return dest;
+                }
+                await fsp.chmod(dest, 0o644).catch(() => undefined);
+                await fsp.rm(dest, { force: true }).catch(() => undefined);
+                await fsp.rename(tmp, dest);
+              } else {
+                throw err;
+              }
+            }
+            return dest;
+          } catch (err) {
+            await fsp.chmod(tmp, 0o644).catch(() => undefined);
+            await fsp.rm(tmp, { force: true }).catch(() => undefined);
+            throw err;
+          }
         },
         catch: (err) => new StoreError({ message: String(err) }),
       }),
@@ -641,6 +967,7 @@ export function makeStoreService(overrides?: {
         const nowMs = explicitNowMs ?? (yield* Clock.currentTimeMillis);
         return yield* Effect.tryPromise({
           try: async () => {
+            assertTestModeSafeTargetPath(paths.storeRoot, "prune-store");
             const pruned: string[] = [];
             const normalizedProtected = new Set<string>();
             for (const d of protectedDirs) {
@@ -801,16 +1128,6 @@ async function verifyStorePackageDir(dir: string, effectiveRev: string): Promise
   } catch {
     return false;
   }
-}
-
-async function sealDirectoriesReadOnly(dir: string): Promise<void> {
-  const entries = await fsp.readdir(dir, { withFileTypes: true });
-  for (const e of entries) {
-    if (e.isDirectory()) {
-      await sealDirectoriesReadOnly(nodePath.join(dir, e.name));
-    }
-  }
-  await fsp.chmod(dir, 0o555);
 }
 
 export const StoreLiveLayer = (overrides?: {
