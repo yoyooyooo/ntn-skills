@@ -35,6 +35,7 @@ export {
   isProcessAlive,
   makeStoreService,
   moveToSystemTrash,
+  pruneExpiredRepoTrees,
   removeInternalCachePath,
   repoGitCacheKey,
   resolveHomePath,
@@ -52,6 +53,7 @@ export {
   isRepoSkillMarkdownPathAllowed,
   makeUpstreamLiveLayer,
   parseGitHubRepo,
+  pickCanonicalLsRemoteSha,
   selectCanonicalRepoSkills,
   shouldBypassProxyForUrl,
 } from "./upstream/upstream.ts";
@@ -165,6 +167,7 @@ export {
   pushWorkdirsBatchCommand,
 } from "./edit/batch-commands.ts";
 export {
+  isGitSourceBoundLocalUpstream,
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
 } from "./edit/local-upstreams.ts";
@@ -176,12 +179,20 @@ export {
   type MigrateSkillItemResult,
   type MigrateSkillsReport,
   type MigrateTransitionKind,
+  type OwnedRepoCheckoutMatch,
+  type OwnedRepoRemovalHint,
   type ParsedGitPrRemote,
+  type RemoveSkillItemResult,
+  type RemoveSkillsBatchReport,
   attachSkillsBatchCommand,
   detachSkillsBatchCommand,
   migrateSkillsCommand,
   normalizePrUrlForOrigin,
+  normalizeRepoIdentity,
   parseGitRemoteForPr,
+  removeGitTrackedSubdirSafely,
+  removeSkillsBatchCommand,
+  resolveOwnedRepoCheckoutForSource,
 } from "./edit/provenance-migrate.ts";
 export { type LiveRuntimeOptions, makeCoreLiveLayer } from "./runtime/runtime.ts";
 export {
@@ -202,7 +213,6 @@ export {
   type ScheduledJobKind,
   type ScheduledRunResult,
   appendBoundedJobLog,
-  classifyErrorExitCode,
   exportScheduleTemplateCommand,
   installScheduleCommand,
   isMacOsTccProtectedPath,

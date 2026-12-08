@@ -83,7 +83,7 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
       });
 
       for (const [sub, expectedFlags] of [
-        ["sync", ["--dry-run", "--full", "--coalesce"]],
+        ["sync", ["--upstream", "--all", "--include-manual", "--dry-run", "--full", "--coalesce"]],
         ["export", ["--dry-run", "--spec", "--skills"]],
         ["new", ["--pending", "--exclude", "--include-symlinks", "--dry-run"]],
         ["push", ["--pending", "--exclude", "--overwrite", "--to", "--dry-run"]],
@@ -105,6 +105,9 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         ["push", "--overwrite", "--pending", tmp],
         ["push", "--overwrite", tmp, tmp],
         ["push", tmp],
+        ["sync", "--all"],
+        ["upstream", "check", "foo", "--all"],
+        ["upstream", "apply", "foo", "--include-manual"],
       ]) {
         const r = await invokeCli(badArgs, layer);
         expect(r.status).toBe(2);
@@ -639,6 +642,8 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         expect(rAttachDry.stdout).toContain("[dry-run] Attach preview");
 
         expect((await invokeCli(["upstream", "check"], layer)).status).toBe(0);
+        expect((await invokeCli(["upstream", "check", "--all"], layer)).status).toBe(0);
+        expect((await invokeCli(["upstream", "check", "--include-manual"], layer)).status).toBe(0);
 
         fakeUpstream.setRepo(
           "https://github.com/acme/cli-suite-skills",
@@ -654,16 +659,57 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
             },
           ],
         );
-        expect((await invokeCli(["upstream", "apply"], layer)).status).toBe(0);
+        const rOneShotDry = await invokeCli(["sync", "--upstream", "--all", "--dry-run"], layer);
+        expect(rOneShotDry.status).toBe(0);
+        expect(rOneShotDry.stdout).toContain("Upstream dry-run");
+        expect(rOneShotDry.stdout).toContain("[dry-run] Sync preview");
+
+        const rOneShotJson = await invokeCli(["sync", "--upstream", "--all", "--json"], layer);
+        expect(rOneShotJson.status).toBe(0);
+        const parsedOneShot = JSON.parse(rOneShotJson.stdout);
+        expect(parsedOneShot.upstream.applied).toBeGreaterThanOrEqual(1);
+        expect(parsedOneShot.catalogCount).toBeGreaterThanOrEqual(1);
+
+        const rApplySyncIdem = await invokeCli(["upstream", "apply", "--all", "--sync"], layer);
+        expect(rApplySyncIdem.status).toBe(0);
+        expect(rApplySyncIdem.stdout).toContain("Synced ");
+
         expect((await invokeCli(["reset-overlay", "up-alpha"], layer)).status).toBe(0);
         expect((await invokeCli(["detach", "up-alpha"], layer)).status).toBe(0);
+        expect((await invokeCli(["rm", "native-two", "--dry-run"], layer)).status).toBe(0);
         expect((await invokeCli(["rm", "native-two"], layer)).status).toBe(0);
+        const rRmArch = await invokeCli(["rm", "native-two", "--archive"], layer);
+        expect(rRmArch.status).toBe(0);
+        expect(rRmArch.stdout).toContain("notion=archived");
 
-        for (const tpl of ["dagu", "github-actions", "crontab"] as const) {
-          const rSched = await invokeCli(["schedule", "export", tpl], layer);
-          expect(rSched.status).toBe(0);
-          expect(rSched.stdout.length).toBeGreaterThan(20);
-        }
+        const daguAllCli = await invokeCli(["schedule", "export", "dagu"], layer);
+        expect(daguAllCli.status).toBe(0);
+        expect(daguAllCli.stdout).toContain('ALL_SOURCES: "true"');
+        expect(daguAllCli.stdout).toContain('MAX_SOURCES: "0"');
+        expect(daguAllCli.stdout).toContain("timeout_sec: 1200");
+
+        const daguTrackCli = await invokeCli(["schedule", "export", "dagu", "--track-only"], layer);
+        expect(daguTrackCli.status).toBe(0);
+        expect(daguTrackCli.stdout).toContain('ALL_SOURCES: "false"');
+        expect(daguTrackCli.stdout).toContain('MAX_SOURCES: "10"');
+
+        const ghaAllCli = await invokeCli(["schedule", "export", "github-actions"], layer);
+        expect(ghaAllCli.status).toBe(0);
+        expect(ghaAllCli.stdout).toContain("upstream apply --all");
+        expect(ghaAllCli.stdout).not.toContain("--max-sources");
+
+        const ghaTrackCli = await invokeCli(
+          ["schedule", "export", "github-actions", "--track-only"],
+          layer,
+        );
+        expect(ghaTrackCli.status).toBe(0);
+        expect(ghaTrackCli.stdout).toContain("--max-sources 10");
+
+        expect((await invokeCli(["schedule", "export", "crontab"], layer)).status).toBe(0);
+        expect(
+          (await invokeCli(["upstream", "apply", "--all", "--full", "--sync"], layer)).status,
+        ).toBe(0);
+        expect((await invokeCli(["schedule", "run", "upstream", "--all"], layer)).status).toBe(0);
       } finally {
         if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
         else process.env.NTN_SKILLS_HOME = prevHome;

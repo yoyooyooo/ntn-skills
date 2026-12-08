@@ -1,14 +1,15 @@
 type: graph
 description: Check or apply upstream Git commits in Notion Sources and refresh row-1 Upstream Files index.
 schedule: "0 */2 * * *"
-timeout_sec: 900
+timeout_sec: 1200
 hist_retention_days: 14
 max_active_runs: 1
 params:
   - MODE: apply
   - LIBRARY: ${NTN_SKILLS_LIBRARY_ID}
-  - MAX_SOURCES: "10"
-  - TIMEOUT_SEC: "600"
+  - ALL_SOURCES: "true"
+  - MAX_SOURCES: "0"
+  - TIMEOUT_SEC: "900"
   - STRICT_DRIFT: "false"
   - CONFIG_PATH: ""
   - HOME_DIR: ""
@@ -26,10 +27,14 @@ steps:
       [ -n "${HOME_DIR}" ] && export NTN_SKILLS_HOME="${HOME_DIR}"
       [ -n "${TEST_ONLY}" ] && export NTN_SKILLS_TEST_ONLY="${TEST_ONLY}"
       REPORT_FILE="${NTN_SKILLS_HOME:-${XDG_DATA_HOME:-$HOME/.local/share}/ntn-skills}/logs/upstream-last-report.json"
+      ALL_FLAG=""
+      [ "${ALL_SOURCES}" = "true" ] && ALL_FLAG="--all"
+      MAX_FLAG=""
+      [ -n "${MAX_SOURCES}" ] && [ "${MAX_SOURCES}" != "0" ] && MAX_FLAG="--max-sources ${MAX_SOURCES}"
       STRICT_FLAG=""
       [ "${STRICT_DRIFT}" = "true" ] && STRICT_FLAG="--strict-drift"
       if [ "${MODE}" = "check" ]; then
-        "$HOME/.local/bin/ntn-skills" upstream check --library "${LIBRARY}" --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null
+        "$HOME/.local/bin/ntn-skills" upstream check ${ALL_FLAG} --library "${LIBRARY}" --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null
       else
-        "$HOME/.local/bin/ntn-skills" upstream apply --library "${LIBRARY}" --max-sources "${MAX_SOURCES}" --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null
+        "$HOME/.local/bin/ntn-skills" sync --upstream ${ALL_FLAG} --library "${LIBRARY}" ${MAX_FLAG} --timeout-sec "${TIMEOUT_SEC}" --report-file "${REPORT_FILE}" ${STRICT_FLAG} </dev/null
       fi

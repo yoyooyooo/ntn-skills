@@ -106,6 +106,43 @@ export function repoGitCacheKey(repoUrl: string): string {
   return sha256Hex(repoUrl.trim()).slice(0, 16);
 }
 
+export async function pruneExpiredRepoTrees(args: {
+  readonly reposRoot: string;
+  readonly activeRepoCommits: ReadonlyArray<{
+    readonly repoUrl: string;
+    readonly commitSha: string;
+  }>;
+  readonly nowMs: number;
+  readonly repoTreeGraceMs?: number;
+  readonly dryRun?: boolean;
+}): Promise<string[]> {
+  const graceMs = args.repoTreeGraceMs ?? 3_600_000;
+  const dryRun = Boolean(args.dryRun);
+  const protectedTreeKeys = new Set<string>();
+  for (const rc of args.activeRepoCommits) {
+    const repoUrl = rc.repoUrl.trim();
+    const commitSha = rc.commitSha.trim();
+    if (repoUrl && commitSha) {
+      protectedTreeKeys.add(sha256Hex(`${repoUrl}@${commitSha}`).slice(0, 24));
+    }
+  }
+  const pruned: string[] = [];
+  const treesRoot = nodePath.join(args.reposRoot, "trees");
+  for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
+    if (name.startsWith(".") || protectedTreeKeys.has(name)) continue;
+    const full = nodePath.join(treesRoot, name);
+    const st = await fsp.lstat(full).catch(() => null);
+    if (!st || (!st.isDirectory() && !st.isSymbolicLink())) continue;
+    if (args.nowMs - st.mtimeMs <= graceMs) continue;
+    const targetToDelete = st.isSymbolicLink()
+      ? nodePath.resolve(full)
+      : await fsp.realpath(full).catch(() => nodePath.resolve(full));
+    if (!dryRun) await removeInternalCachePath(targetToDelete);
+    pruned.push(targetToDelete);
+  }
+  return pruned;
+}
+
 export async function removeInternalCachePath(absTargetPath: string): Promise<void> {
   const resolved = nodePath.resolve(absTargetPath);
   try {
@@ -150,32 +187,63 @@ export async function moveToSystemTrash(absTargetPath: string): Promise<void> {
     return;
   }
 
+  const moveToXdgTrash = async (): Promise<void> => {
+    const xdgData = process.env.XDG_DATA_HOME || nodePath.join(currentHomeDir(), ".local", "share");
+    const trashFiles = nodePath.join(xdgData, "Trash", "files");
+    await fsp.mkdir(trashFiles, { recursive: true });
+    const dest = nodePath.join(
+      trashFiles,
+      `${nodePath.basename(resolved)}.${Date.now()}-${randomUUID().slice(0, 8)}`,
+    );
+    try {
+      await fsp.rename(resolved, dest);
+    } catch (err: any) {
+      if (err?.code === "EXDEV") {
+        await fsp.cp(resolved, dest, { recursive: true, verbatimSymlinks: true });
+        await removeInternalCachePath(resolved);
+      } else {
+        throw err;
+      }
+    }
+  };
+
   await makeDirectoriesWritableBestEffort(resolved);
-  if (process.platform === "darwin") {
-    await new Promise<void>((resolve, reject) => {
+  const isHeadlessDaemon =
+    process.env.NTN_SKILLS_HEADLESS === "1" || Boolean(process.env.NTN_SKILLS_CALLER?.trim());
+  if (process.platform === "darwin" && !isHeadlessDaemon) {
+    const darwinTrashOk = await new Promise<boolean>((resolve) => {
       const child = spawn("/usr/bin/trash", [resolved], { stdio: ["ignore", "pipe", "pipe"] });
-      let stderr = "";
-      child.stderr.on("data", (d) => {
-        stderr += String(d);
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          try {
+            child.kill("SIGKILL");
+          } catch {}
+          resolve(false);
+        }
+      }, 4_000);
+      timer.unref?.();
+      child.on("error", () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
       });
-      child.on("error", (err) => reject(err));
       child.on("close", (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`/usr/bin/trash exited ${code}: ${stderr.trim()}`));
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(code === 0);
+        }
       });
     });
-    return;
+    if (darwinTrashOk) return;
   }
 
-  // Linux / POSIX XDG Trash specification fallback (zero permanent deletion!)
-  const xdgData = process.env.XDG_DATA_HOME || nodePath.join(currentHomeDir(), ".local", "share");
-  const trashFiles = nodePath.join(xdgData, "Trash", "files");
-  await fsp.mkdir(trashFiles, { recursive: true });
-  const dest = nodePath.join(
-    trashFiles,
-    `${nodePath.basename(resolved)}.${Date.now()}-${randomUUID().slice(0, 8)}`,
-  );
-  await fsp.rename(resolved, dest);
+  // Headless macOS TCC-safe fallback & Linux / POSIX XDG Trash specification (zero permanent deletion!)
+  await moveToXdgTrash();
 }
 
 async function makeDirectoriesWritableBestEffort(targetPath: string): Promise<void> {
@@ -653,17 +721,14 @@ export function makeStoreService(overrides?: {
                 }
               }
 
-              const treesRoot = nodePath.join(paths.reposRoot, "trees");
-              for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
-                if (name.startsWith(".") || protectedTreeKeys.has(name)) continue;
-                const full = nodePath.join(treesRoot, name);
-                const st = await fsp.stat(full).catch(() => null);
-                if (!st?.isDirectory()) continue;
-                if (nowMs - st.mtimeMs <= repoTreeGraceMs) continue;
-                const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-                if (!dryRun) await removeInternalCachePath(real);
-                pruned.push(real);
-              }
+              const prunedTrees = await pruneExpiredRepoTrees({
+                reposRoot: paths.reposRoot,
+                activeRepoCommits,
+                nowMs,
+                repoTreeGraceMs,
+                dryRun,
+              });
+              pruned.push(...prunedTrees);
 
               const subtreesRoot = nodePath.join(paths.reposRoot, "subtrees");
               const subRetMs = repoSubtreeRetentionDays * 86_400_000;

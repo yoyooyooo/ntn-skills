@@ -58,8 +58,6 @@ describe("Scheduler release snapshot, clean-room preflight, Dagu SSoT & local_up
             target: "dagu",
             libraryId: TEST_LIBRARY_ID,
             every: "2h",
-            maxSources: 10,
-            timeoutSec: 600,
           }),
         );
         const committedYaml = await fsp.readFile(

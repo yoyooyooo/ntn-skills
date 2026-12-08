@@ -582,7 +582,7 @@ function propFilesUrls(prop: any): string[] {
 export function decodeSourcePage(page: any): SourceRecord {
   const p = page.properties ?? {};
   const repoUrl = propPlain(p["Repo URL"]).trim();
-  const ref = propPlain(p.Ref).trim() || "main";
+  const ref = propPlain(p.Ref).trim() || "HEAD";
   const rootPrefix = normalizeRootPrefixSpec(propPlain(p["Root Prefix"]));
   const explicitPinned = propPlain(p["Pinned Commit"]).trim();
   const pinnedCommit = explicitPinned || (/^[0-9a-f]{40}$/i.test(ref) ? ref : "");

@@ -63,6 +63,23 @@ function computeLocalDirDigest(
   return sha256Hex(JSON.stringify(entries));
 }
 
+export async function isGitSourceBoundLocalUpstream(lu: LocalUpstreamConfig): Promise<boolean> {
+  if (lu.source?.trim()) return true;
+  if (lu.to?.trim()) return false;
+  const abs = resolveHomePath(lu.dir);
+  const [hasSkillMd, hasDotGit] = await Promise.all([
+    fsp
+      .stat(nodePath.join(abs, "SKILL.md"))
+      .then((s) => s.isFile())
+      .catch(() => false),
+    fsp
+      .stat(nodePath.join(abs, ".git"))
+      .then(() => true)
+      .catch(() => false),
+  ]);
+  return !hasSkillMd && hasDotGit;
+}
+
 export function matchesLocalUpstreamQuery(
   lu: LocalUpstreamConfig,
   rawQuery: string | undefined,
@@ -124,6 +141,7 @@ export function reconcileLocalUpstreamsCommand(args: {
 
     for (const lu of args.candidates) {
       if (lu.enabled === false) continue;
+      if (yield* Effect.promise(() => isGitSourceBoundLocalUpstream(lu))) continue;
       const absDir = resolveHomePath(lu.dir);
       const fallbackLabel = `local:${lu.to?.trim() || nodePath.basename(absDir)}`;
       const iterNowMs = yield* Clock.currentTimeMillis;

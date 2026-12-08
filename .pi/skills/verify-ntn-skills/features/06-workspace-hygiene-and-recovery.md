@@ -8,7 +8,7 @@ Covers the day-2 operational and recovery CLI subcommands: inspecting and cleani
 - `ntn-skills pull <name> <target-dir> --clean [--bake-patch]`
 - `ntn-skills reset-overlay <name> [<path>]`
 - `ntn-skills source list`, `source info <src>`, `source add [--root <prefix>] [--profiles <p1,p2>]`, `source set [--root <prefix>]`, `source sync [--prune] [--include-retired] [--profiles <p1,p2>]` (plus automatic uniform `childSkills` profile inheritance on `source sync` & `upstream apply`)
-- `ntn-skills rm <name>` (soft archive tombstone)
+- `ntn-skills rm <name...> [--rm-from-repo [--from-repo <dir>] [--push]] [--archive] [--dry-run]` (soft retire tombstone for third-party sources; owned-repo bilateral Git + Notion Trash removal via `local_upstreams`)
 - `ntn-skills status [--days 30]` & `ntn-skills telemetry [--hours 24]`
 
 ## How to get to it (user POV)

@@ -121,6 +121,7 @@ export type ExportSpecFile = typeof ExportSpecFileSchema.Type;
 export const LocalUpstreamConfigSchema = Schema.Struct({
   dir: Schema.String,
   to: Schema.optional(Schema.String),
+  source: Schema.optional(Schema.String),
   enabled: Schema.optional(Schema.Boolean),
 });
 export type LocalUpstreamConfig = typeof LocalUpstreamConfigSchema.Type;
@@ -134,9 +135,16 @@ export const ConfigFileSchema = Schema.Struct({
   bundles: Schema.optional(SkillBundlesSchema),
   include_exports: Schema.optional(Schema.Array(Schema.String)),
   local_upstreams: Schema.optional(Schema.Array(LocalUpstreamConfigSchema)),
+  localUpstreams: Schema.optional(Schema.Array(LocalUpstreamConfigSchema)),
   exports: Schema.Array(ExportTargetSchema),
 });
 export type ConfigFile = typeof ConfigFileSchema.Type;
+
+export function getConfiguredLocalUpstreams(
+  cfg: Pick<ConfigFile, "local_upstreams" | "localUpstreams">,
+): ReadonlyArray<LocalUpstreamConfig> {
+  return [...(cfg.local_upstreams ?? []), ...(cfg.localUpstreams ?? [])];
+}
 
 export const CatalogFileOverlaySchema = Schema.Struct({
   id: Schema.String,

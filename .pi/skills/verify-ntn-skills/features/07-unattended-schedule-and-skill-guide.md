@@ -5,8 +5,8 @@ Covers self-bootstrapping the built-in `ntn-skills` maintenance skill (`skill --
 ## Sub-features
 
 - `ntn-skills skill [--path | --install [--dest <dir>] [--force] | --uninstall]`
-- `ntn-skills schedule run <sync | sync-full | upstream>`
-- `ntn-skills schedule export <dagu | github-actions | crontab>`
+- `ntn-skills schedule run <sync | sync-full | upstream> [--all]`
+- `ntn-skills schedule export <dagu | github-actions | crontab> [--track-only]`
 - `ntn-skills schedule install | status | uninstall`
 
 ## How to get to it (user POV)

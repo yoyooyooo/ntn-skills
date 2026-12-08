@@ -211,14 +211,9 @@ export class FakeNotionBackend {
           const id = normalizeUuid(pageId);
           self.files.delete(id);
           self.fileBodies.delete(id);
-          const sk = self.skills.get(id);
-          if (sk) {
-            self.skills.set(id, {
-              ...sk,
-              enabled: false,
-              visibility: "manual",
-              lastEditedTime: self.minuteTruncatedIso(),
-            });
+          if (self.skills.has(id)) {
+            self.skills.delete(id);
+            self.skillBodies.delete(id);
           }
         }),
 
@@ -412,12 +407,20 @@ export class FakeUpstreamBackend {
         return UpstreamPort.of({
           resolveHeadCommit: (repoUrl, ref) =>
             Effect.suspend(() => {
-              if (/^[0-9a-f]{40}$/i.test(ref)) return Effect.succeed(ref.toLowerCase());
-              const sha = self.commits.get(`${repoUrl}@${ref}`);
+              const cleanRef = ref.trim() || "HEAD";
+              if (/^[0-9a-f]{40}$/i.test(cleanRef)) return Effect.succeed(cleanRef.toLowerCase());
+              const sha =
+                self.commits.get(`${repoUrl}@${cleanRef}`) ??
+                (cleanRef === "HEAD"
+                  ? (self.commits.get(`${repoUrl}@main`) ?? self.commits.get(`${repoUrl}@master`))
+                  : undefined);
               return sha
                 ? Effect.succeed(sha)
                 : Effect.fail(
-                    new UpstreamError({ url: repoUrl, message: `Unknown ref ${repoUrl}@${ref}` }),
+                    new UpstreamError({
+                      url: repoUrl,
+                      message: `Unknown ref ${repoUrl}@${cleanRef}`,
+                    }),
                   );
             }),
 

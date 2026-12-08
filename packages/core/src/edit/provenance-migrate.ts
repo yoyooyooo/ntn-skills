@@ -12,18 +12,21 @@ import {
   StoreError,
   UpstreamError,
 } from "../domain/errors.ts";
-import type {
-  FileRecord,
-  LibrarySnapshotState,
-  MaterializedFile,
-  SkillRecord,
-  SourceRecord,
+import {
+  type ConfigFile,
+  type FileRecord,
+  type LibrarySnapshotState,
+  type MaterializedFile,
+  type SkillRecord,
+  type SourceRecord,
+  getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
   computeSubtreeDigest,
   libShortHash,
   normalizeOverlayFiles,
+  normalizeRootPrefixSpec,
   normalizeSkillSlug,
   normalizeUuid,
   parseSkillFrontmatter,
@@ -31,20 +34,17 @@ import {
 } from "../domain/policy.ts";
 import { prepareSkillMarkdownForNotionBody } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
-import {
-  StorePort,
-  moveToSystemTrash,
-  removeInternalCachePath,
-  resolveHomePath,
-} from "../store/store.ts";
+import { StorePort, removeInternalCachePath, resolveHomePath } from "../store/store.ts";
 import { resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
 import {
   type DiscoveredRepoSkill,
   UpstreamPort,
+  isRepoSkillMarkdownPathAllowed,
   parseGitHubRepo,
   shouldBypassProxyForUrl,
 } from "../upstream/upstream.ts";
 import {
+  advanceSourcePinWithSiblingReconcile,
   encodeSupportingFileEffect,
   findSkillOrFail,
   findSourceOrFail,
@@ -242,21 +242,28 @@ function formatCompactUtcTimestamp(d: Date): string {
   return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
 }
 
-function normalizeRepoIdentity(rawUrl: string): string {
+export function normalizeRepoIdentity(rawUrl: string): string {
   const trimmed = rawUrl.trim();
+  if (!trimmed) return "";
   const gh = parseGitHubRepo(trimmed);
   if (gh) return `github.com/${gh.owner.toLowerCase()}/${gh.repo.toLowerCase()}`;
   if (/^file:\/\//i.test(trimmed)) {
     try {
-      return `file:${nodePath.resolve(new URL(trimmed).pathname)}`;
+      const p = nodePath.resolve(new URL(trimmed).pathname).replace(/\.git$/i, "");
+      return `file:${p}`;
     } catch {
       return trimmed.toLowerCase();
     }
   }
   if (trimmed.startsWith("/")) {
-    return `file:${nodePath.resolve(trimmed)}`;
+    return `file:${nodePath.resolve(trimmed).replace(/\.git$/i, "")}`;
+  }
+  const parsed = parseGitRemoteForPr(trimmed);
+  if (parsed?.host && parsed.ownerRepo) {
+    return `${parsed.host.toLowerCase().replace(/:\d+$/, "")}/${parsed.ownerRepo.toLowerCase()}`;
   }
   return trimmed
+    .replace(/\/+$/, "")
     .replace(/\.git$/i, "")
     .replace(/\/+$/, "")
     .toLowerCase();
@@ -265,20 +272,64 @@ function normalizeRepoIdentity(rawUrl: string): string {
 function assertSafeSubpath(repoRoot: string, relSubpath: string): string {
   const resolvedRoot = nodePath.resolve(repoRoot);
   const cleanRel = normalizeSourcePathKey(relSubpath);
-  if (!cleanRel || cleanRel === "." || cleanRel.startsWith("..")) {
+  if (
+    !cleanRel ||
+    cleanRel === "." ||
+    cleanRel.startsWith("..") ||
+    cleanRel.split("/").some((seg) => seg === ".." || seg === ".git")
+  ) {
     throw new ConfigError({
       path: relSubpath,
       message: `Unsafe or root-level repository subpath '${relSubpath}'; refusing directory-level operation.`,
     });
   }
   const resolvedFull = nodePath.resolve(resolvedRoot, cleanRel);
-  if (!resolvedFull.startsWith(`${resolvedRoot}${nodePath.sep}`)) {
+  if (resolvedFull === resolvedRoot || !resolvedFull.startsWith(`${resolvedRoot}${nodePath.sep}`)) {
     throw new ConfigError({
       path: resolvedFull,
       message: `Path '${resolvedFull}' escapes repository root '${resolvedRoot}'.`,
     });
   }
   return resolvedFull;
+}
+
+/**
+ * Headless TCC-safe Git subdirectory removal (zero ~/.Trash / /usr/bin/trash calls).
+ * Caller MUST verify Git working tree cleanliness beforehand via assertGitPathsCleanEffect.
+ */
+export async function removeGitTrackedSubdirSafely(
+  repoRoot: string,
+  relSubpath: string,
+): Promise<string | null> {
+  const candidateAbs = assertSafeSubpath(repoRoot, relSubpath);
+  const lst = await fsp.lstat(candidateAbs).catch(() => null);
+  if (!lst) return null;
+  if (lst.isSymbolicLink() || !lst.isDirectory()) {
+    throw new ConfigError({
+      path: candidateAbs,
+      message: `Refusing to remove symlink or non-directory repository subpath '${candidateAbs}'.`,
+    });
+  }
+  const [realRepoRoot, realTarget] = await Promise.all([
+    fsp.realpath(nodePath.resolve(repoRoot)),
+    fsp.realpath(candidateAbs),
+  ]);
+  if (
+    !realTarget ||
+    realTarget === realRepoRoot ||
+    !realTarget.startsWith(`${realRepoRoot}${nodePath.sep}`) ||
+    realTarget
+      .slice(realRepoRoot.length + 1)
+      .split(nodePath.sep)
+      .includes(".git")
+  ) {
+    throw new ConfigError({
+      path: candidateAbs,
+      message: `Resolved realpath '${realTarget}' escapes repository root '${realRepoRoot}'.`,
+    });
+  }
+  await removeInternalCachePath(realTarget);
+  return candidateAbs;
 }
 
 function synthesizeCleanSkillTree(args: {
@@ -361,30 +412,30 @@ async function writeCleanSkillTreeToDir(
   opts?: { readonly ephemeralWorktree?: boolean },
 ): Promise<number> {
   let removedStale = 0;
-  const removeStalePath = async (absPath: string): Promise<void> => {
-    if (opts?.ephemeralWorktree) {
-      await fsp.rm(absPath, { recursive: true, force: true });
-    } else {
-      await moveToSystemTrash(absPath);
-    }
-  };
-  const st = await fsp.stat(destDir).catch(() => null);
-  if (st?.isDirectory()) {
+  void opts;
+  const lst = await fsp.lstat(destDir).catch(() => null);
+  if (lst?.isSymbolicLink()) {
+    throw new ConfigError({
+      path: destDir,
+      message: `Refusing to write skill tree into symlinked destination '${destDir}'.`,
+    });
+  }
+  if (lst?.isDirectory()) {
     const existingScan = await scanLocalSkillDirectory(destDir);
     for (const oldRel of existingScan.files.keys()) {
       if (!tree.has(oldRel)) {
-        await removeStalePath(nodePath.join(destDir, oldRel));
+        await removeInternalCachePath(nodePath.join(destDir, oldRel));
         removedStale++;
       }
     }
     const workMeta = nodePath.join(destDir, ".ntn-skill.json");
     if (
       await fsp
-        .stat(workMeta)
+        .lstat(workMeta)
         .then(() => true)
         .catch(() => false)
     ) {
-      await removeStalePath(workMeta);
+      await removeInternalCachePath(workMeta);
     }
   }
   await fsp.mkdir(destDir, { recursive: true });
@@ -642,13 +693,22 @@ export function attachSkillsBatchCommand(args: {
           },
           catch: (e) => (e instanceof ConflictError ? e : new StoreError({ message: String(e) })),
         });
-        if (args.push && resolvedOldRepo) {
+        if (resolvedOldRepo && (args.push || !isDryRun)) {
+          const oldGitCheck = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
+          if (!oldGitCheck) {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: resolvedOldRepo,
+                message: `'--rm-from-repo ${resolvedOldRepo}' is not a valid Git repository checkout.`,
+              }),
+            );
+          }
           const oldRepoRelPaths = targetsWithOldCleanup.map((t) =>
             normalizeSourcePathKey(t.oldSourcePath),
           );
-          yield* assertGitPathsCleanEffect(resolvedOldRepo, oldRepoRelPaths);
-          if (!isDryRun) {
-            yield* preflightFastForwardPullIfClean(resolvedOldRepo);
+          yield* assertGitPathsCleanEffect(oldGitCheck.gitRoot, oldRepoRelPaths, true);
+          if (args.push && !isDryRun) {
+            yield* preflightFastForwardPullIfClean(oldGitCheck.gitRoot);
           }
         }
       }
@@ -841,16 +901,21 @@ export function attachSkillsBatchCommand(args: {
         };
       }
 
+      const siblingTouchedSkillIds: string[] = [];
       if (commitSha !== src.pinnedCommit) {
-        yield* notion.updateSourceProps({
+        const sibRes = yield* advanceSourcePinWithSiblingReconcile({
           libraryId,
-          sourceId: src.id,
-          pinnedCommit: commitSha,
-          lastCheckedIso: new Date().toISOString(),
+          sourcesDs: binding.sources_ds,
+          source: src,
+          newCommitSha: commitSha,
+          libState,
+          excludedSkillIds: new Set(rebindResults.map((r) => r.item.skillId)),
         });
+        siblingTouchedSkillIds.push(...sibRes.touchedSkillIds);
+        allArchivedFileIds.push(...sibRes.archivedFileIds);
       }
 
-      // Step (b): ONLY AFTER Notion Origin rebind succeeds, move old repo subdirectories to OS Trash!
+      // Step (b): ONLY AFTER Notion Origin rebind succeeds, remove clean Git-tracked old repo subdirectories (TCC-safe, zero ~/.Trash)!
       const attachedResults: AttachSkillItemResult[] = [];
       const removedOldRelPaths: string[] = [];
       const removedSkillNames: string[] = [];
@@ -859,19 +924,15 @@ export function attachSkillsBatchCommand(args: {
       for (const r of rebindResults) {
         let actualRemovedOldDir: string | null = null;
         if (r.candidateOldRemoveDir && oldRepoGitMeta) {
-          const exists = yield* Effect.promise(() =>
-            fsp
-              .stat(r.candidateOldRemoveDir!)
-              .then((s) => s.isDirectory())
-              .catch(() => false),
-          );
-          if (exists) {
-            yield* Effect.tryPromise(() => moveToSystemTrash(r.candidateOldRemoveDir!)).pipe(
-              Effect.mapError(
-                (e) => new StoreError({ path: r.candidateOldRemoveDir!, message: String(e) }),
-              ),
-            );
-            actualRemovedOldDir = r.candidateOldRemoveDir;
+          const removedPath = yield* Effect.tryPromise({
+            try: () => removeGitTrackedSubdirSafely(oldRepoGitMeta.gitRoot, r.oldSourcePath),
+            catch: (e) =>
+              e instanceof ConfigError
+                ? e
+                : new StoreError({ path: r.candidateOldRemoveDir!, message: String(e) }),
+          });
+          if (removedPath) {
+            actualRemovedOldDir = removedPath;
             removedOldRelPaths.push(normalizeSourcePathKey(r.oldSourcePath));
             removedSkillNames.push(r.item.skillName);
             if (r.oldSourceId) affectedOldSourceIds.add(r.oldSourceId);
@@ -898,12 +959,16 @@ export function attachSkillsBatchCommand(args: {
           for (const oldSrcId of affectedOldSourceIds) {
             const oldSrc = libState.sources[oldSrcId];
             if (oldSrc?.enabled && oldSrcId !== src.id) {
-              yield* notion.updateSourceProps({
+              const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
-                sourceId: oldSrcId,
-                pinnedCommit: pushedOldRepoCommit,
-                lastCheckedIso: new Date().toISOString(),
+                sourcesDs: binding.sources_ds,
+                source: oldSrc,
+                newCommitSha: pushedOldRepoCommit,
+                libState,
+                excludedSkillIds: new Set(rebindResults.map((r) => r.item.skillId)),
               });
+              siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
+              allArchivedFileIds.push(...oldSibRes.archivedFileIds);
               touchedSourceIds.push(oldSrcId);
             }
           }
@@ -916,7 +981,7 @@ export function attachSkillsBatchCommand(args: {
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
-          skillIds: attachedResults.map((r) => r.skillId),
+          skillIds: [...attachedResults.map((r) => r.skillId), ...siblingTouchedSkillIds],
           archivedFileIds: allArchivedFileIds,
         },
       });
@@ -1002,13 +1067,55 @@ export function detachSkillsBatchCommand(args: {
 
     const targetSkills: SkillRecord[] = [];
     for (const nm of requestedNames) {
-      const sk = yield* findSkillOrFail(libState, nm);
+      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
       if (!targetSkills.some((t) => t.id === sk.id)) targetSkills.push(sk);
     }
 
     const runDetach = Effect.gen(function* () {
-      if (!isDryRun && args.push && resolvedOldRepo) {
-        yield* preflightFastForwardPullIfClean(resolvedOldRepo);
+      if (resolvedOldRepo && (args.push || !isDryRun)) {
+        const oldGitInfo = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
+        if (!oldGitInfo) {
+          return yield* Effect.fail(
+            new ConfigError({
+              path: resolvedOldRepo,
+              message: `'--rm-from-repo ${resolvedOldRepo}' is not a valid Git repository checkout.`,
+            }),
+          );
+        }
+        if (args.push && !oldGitInfo.originUrl) {
+          return yield* Effect.fail(
+            new ConfigError({
+              path: resolvedOldRepo,
+              message: `Git repository '${resolvedOldRepo}' has no 'origin' remote configured; cannot --push.`,
+            }),
+          );
+        }
+        const detachRelPaths: string[] = [];
+        for (const sk of targetSkills) {
+          if (!sk.sourcePath) continue;
+          const cleanRel = normalizeSourcePathKey(sk.sourcePath);
+          if (!cleanRel || cleanRel === ".") continue;
+          const cand = yield* Effect.try({
+            try: () => assertSafeSubpath(oldGitInfo.gitRoot, cleanRel),
+            catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+          });
+          const nested = yield* Effect.promise(() => findNestedSiblingSkillMarkdown(cand));
+          if (nested) {
+            return yield* Effect.fail(
+              new ConflictError({
+                kind: "nested_skill_overlap",
+                message: `Refusing to remove directory '${cand}' for '${sk.name}' because it contains nested sibling skill '${nested}'. Relocate nested skills first.`,
+              }),
+            );
+          }
+          detachRelPaths.push(cleanRel);
+        }
+        if (detachRelPaths.length > 0) {
+          yield* assertGitPathsCleanEffect(oldGitInfo.gitRoot, detachRelPaths, true);
+        }
+        if (!isDryRun && args.push) {
+          yield* preflightFastForwardPullIfClean(oldGitInfo.gitRoot);
+        }
       }
 
       const itemsOut: DetachSkillItemResult[] = [];
@@ -1111,22 +1218,18 @@ export function detachSkillsBatchCommand(args: {
           revision: makeRevisionStamp(),
         });
 
-        // Only AFTER Notion holds 100% of the native skill do we trash the old repo folder!
+        // Only AFTER Notion holds 100% of the native skill do we remove the clean Git-tracked old repo folder (TCC-safe, zero ~/.Trash)!
         let actualRemovedRepoDir: string | null = null;
         if (candidateRemoveDir && resolvedOldRepo) {
-          const exists = yield* Effect.promise(() =>
-            fsp
-              .stat(candidateRemoveDir)
-              .then((s) => s.isDirectory())
-              .catch(() => false),
-          );
-          if (exists) {
-            yield* Effect.tryPromise(() => moveToSystemTrash(candidateRemoveDir)).pipe(
-              Effect.mapError(
-                (e) => new StoreError({ path: candidateRemoveDir, message: String(e) }),
-              ),
-            );
-            actualRemovedRepoDir = candidateRemoveDir;
+          const removedPath = yield* Effect.tryPromise({
+            try: () => removeGitTrackedSubdirSafely(resolvedOldRepo, sk.sourcePath),
+            catch: (e) =>
+              e instanceof ConfigError
+                ? e
+                : new StoreError({ path: candidateRemoveDir, message: String(e) }),
+          });
+          if (removedPath) {
+            actualRemovedRepoDir = removedPath;
             removedRelPaths.push(normalizeSourcePathKey(sk.sourcePath));
             if (sk.originSourceId) affectedOldSourceIds.add(sk.originSourceId);
           }
@@ -1149,6 +1252,7 @@ export function detachSkillsBatchCommand(args: {
 
       let pushedOldRepoCommit: string | null = null;
       const touchedSourceIds: string[] = [];
+      const siblingTouchedSkillIds: string[] = [];
       if (args.push && resolvedOldRepo && removedRelPaths.length > 0) {
         pushedOldRepoCommit = yield* commitAndPushPathsInRepo({
           repoDir: resolvedOldRepo,
@@ -1161,12 +1265,16 @@ export function detachSkillsBatchCommand(args: {
           for (const oldSrcId of affectedOldSourceIds) {
             const oldSrc = libState.sources[oldSrcId];
             if (oldSrc?.enabled) {
-              yield* notion.updateSourceProps({
+              const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
-                sourceId: oldSrcId,
-                pinnedCommit: pushedOldRepoCommit,
-                lastCheckedIso: new Date().toISOString(),
+                sourcesDs: binding.sources_ds,
+                source: oldSrc,
+                newCommitSha: pushedOldRepoCommit,
+                libState,
+                excludedSkillIds: new Set(targetSkills.map((s) => s.id)),
               });
+              siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
+              archivedFileIds.push(...oldSibRes.archivedFileIds);
               touchedSourceIds.push(oldSrcId);
             }
           }
@@ -1178,7 +1286,7 @@ export function detachSkillsBatchCommand(args: {
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
-          skillIds: targetSkills.map((s) => s.id),
+          skillIds: [...targetSkills.map((s) => s.id), ...siblingTouchedSkillIds],
           fileIds: touchedFileIds,
           archivedFileIds,
         },
@@ -1379,6 +1487,7 @@ function assertPathsNotNested(pathA: string, pathB: string, contextMsg: string):
 function assertGitPathsCleanEffect(
   repoDir: string,
   relPaths: ReadonlyArray<string>,
+  requireTrackedWhenPresent = false,
 ): Effect.Effect<void, ConflictError | UpstreamError> {
   const unique = [...new Set(relPaths.map((p) => p.trim()).filter(Boolean))];
   if (unique.length === 0) return Effect.void;
@@ -1399,6 +1508,23 @@ function assertGitPathsCleanEffect(
             .split("\n")
             .map((l) => l.trim()),
         });
+      }
+      if (requireTrackedWhenPresent) {
+        for (const rel of unique) {
+          const full = nodePath.resolve(repoDir, rel);
+          const exists = await fsp
+            .lstat(full)
+            .then(() => true)
+            .catch(() => false);
+          if (!exists) continue;
+          const lsRes = await runGitCmd(["ls-files", "--", rel], repoDir, true);
+          if (lsRes.code !== 0 || lsRes.stdout.trim().length === 0) {
+            throw new ConflictError({
+              kind: "dirty_worktree",
+              message: `Refusing to remove '${rel}' in '${repoDir}': directory has no tracked files in Git history (only ignored/untracked content).`,
+            });
+          }
+        }
       }
     },
     catch: (e) =>
@@ -2315,9 +2441,14 @@ export function migrateSkillsCommand(args: {
           const oldRepoRelPaths = prepared
             .filter((p) => Boolean(p.candidateOldRemoveDir))
             .map((p) => normalizeSourcePathKey(p.skill.sourcePath));
-          yield* assertGitPathsCleanEffect(fromRepoAbs, oldRepoRelPaths);
+          yield* assertGitPathsCleanEffect(fromRepoAbs, oldRepoRelPaths, true);
           yield* preflightFastForwardPullIfClean(fromRepoAbs);
         }
+      } else {
+        yield* assertGitPathsCleanEffect(
+          repoGitMeta.gitRoot,
+          prepared.map((p) => p.destRelPath),
+        );
       }
 
       const removedOldDirBySkillId = new Map<string, string>();
@@ -2465,7 +2596,7 @@ export function migrateSkillsCommand(args: {
       if (relocBackups.length > 0) {
         yield* Effect.promise(async () => {
           for (const b of relocBackups) {
-            await moveToSystemTrash(b.backupDir).catch(() => undefined);
+            await removeInternalCachePath(b.backupDir).catch(() => undefined);
           }
           await removeInternalCachePath(relocStageRoot).catch(() => undefined);
         });
@@ -2548,13 +2679,18 @@ export function migrateSkillsCommand(args: {
         { concurrency: MIGRATE_CONCURRENCY },
       );
 
+      const siblingTouchedSkillIds: string[] = [];
       if (!createdSource && commitSha !== activeTargetSource.pinnedCommit) {
-        yield* notion.updateSourceProps({
+        const targetSibRes = yield* advanceSourcePinWithSiblingReconcile({
           libraryId,
-          sourceId: activeTargetSource.id,
-          pinnedCommit: commitSha,
-          lastCheckedIso: new Date().toISOString(),
+          sourcesDs: binding.sources_ds,
+          source: activeTargetSource,
+          newCommitSha: commitSha,
+          libState,
+          excludedSkillIds: new Set(prepared.map((p) => p.skill.id)),
         });
+        siblingTouchedSkillIds.push(...targetSibRes.touchedSkillIds);
+        allArchivedFileIds.push(...targetSibRes.archivedFileIds);
       }
 
       // Step 4: ONLY AFTER Notion Origin points to target Source, remove old directories from --from-repo!
@@ -2564,19 +2700,15 @@ export function migrateSkillsCommand(args: {
       if (fromRepoGitMeta && fromRepoGitMeta.gitRoot !== repoGitMeta.gitRoot) {
         for (const p of prepared) {
           if (!p.candidateOldRemoveDir) continue;
-          const exists = yield* Effect.promise(() =>
-            fsp
-              .stat(p.candidateOldRemoveDir!)
-              .then((s) => s.isDirectory())
-              .catch(() => false),
-          );
-          if (exists) {
-            yield* Effect.tryPromise(() => moveToSystemTrash(p.candidateOldRemoveDir!)).pipe(
-              Effect.mapError(
-                (e) => new StoreError({ path: p.candidateOldRemoveDir!, message: String(e) }),
-              ),
-            );
-            removedOldDirBySkillId.set(p.skill.id, p.candidateOldRemoveDir);
+          const removedPath = yield* Effect.tryPromise({
+            try: () => removeGitTrackedSubdirSafely(fromRepoGitMeta.gitRoot, p.skill.sourcePath),
+            catch: (e) =>
+              e instanceof ConfigError
+                ? e
+                : new StoreError({ path: p.candidateOldRemoveDir!, message: String(e) }),
+          });
+          if (removedPath) {
+            removedOldDirBySkillId.set(p.skill.id, removedPath);
             removedOldRelPaths.push(normalizeSourcePathKey(p.skill.sourcePath));
             if (p.skill.originSourceId) affectedOldSourceIds.add(p.skill.originSourceId);
           }
@@ -2599,12 +2731,16 @@ export function migrateSkillsCommand(args: {
           for (const oldSrcId of affectedOldSourceIds) {
             const oldSrc = libState.sources[oldSrcId];
             if (oldSrc?.enabled && oldSrcId !== activeTargetSource.id) {
-              yield* notion.updateSourceProps({
+              const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
-                sourceId: oldSrcId,
-                pinnedCommit: pushedOldRepoCommit,
-                lastCheckedIso: new Date().toISOString(),
+                sourcesDs: binding.sources_ds,
+                source: oldSrc,
+                newCommitSha: pushedOldRepoCommit,
+                libState,
+                excludedSkillIds: new Set(prepared.map((p) => p.skill.id)),
               });
+              siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
+              allArchivedFileIds.push(...oldSibRes.archivedFileIds);
               touchedSourceIds.push(oldSrcId);
             }
           }
@@ -2617,7 +2753,7 @@ export function migrateSkillsCommand(args: {
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
-          skillIds: prepared.map((p) => p.skill.id),
+          skillIds: [...prepared.map((p) => p.skill.id), ...siblingTouchedSkillIds],
           archivedFileIds: allArchivedFileIds,
         },
       });
@@ -2654,5 +2790,657 @@ export function migrateSkillsCommand(args: {
           store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runMigrate, 120_000),
           120_000,
         );
+  });
+}
+
+// ============================================================================
+// 4. Owned-Repo Bilateral Removal & Notion Trash Archival (ntn-skills rm)
+// ============================================================================
+
+export interface OwnedRepoCheckoutMatch {
+  readonly repoRoot: string;
+  readonly gitDir: string;
+  readonly originUrl: string;
+  readonly branch: string;
+  readonly viaLocalUpstreams: boolean;
+}
+
+export interface OwnedRepoRemovalHint {
+  readonly skillId: string;
+  readonly skillName: string;
+  readonly sourceId: string;
+  readonly sourceName: string;
+  readonly localRepoDir: string;
+}
+
+export interface RemoveSkillItemResult {
+  readonly skillId: string;
+  readonly skillName: string;
+  readonly originSourceId: string | null;
+  readonly originSourceName: string | null;
+  readonly sourcePath: string;
+  readonly action: "retired" | "archived";
+  readonly removedRepoDir: string | null;
+  readonly archivedSupportingFiles: number;
+}
+
+export interface RemoveSkillsBatchReport {
+  readonly dryRun: boolean;
+  readonly items: ReadonlyArray<RemoveSkillItemResult>;
+  readonly pushedRepoCommits: Readonly<Record<string, string>>;
+  readonly ownedRepoHints: ReadonlyArray<OwnedRepoRemovalHint>;
+}
+
+function sourceMatchesConfiguredName(src: SourceRecord, rawQuery: string): boolean {
+  const q = rawQuery.trim();
+  if (!q) return false;
+  const lower = q.toLowerCase();
+  if (src.name.toLowerCase() === lower) return true;
+  const slug = normalizeSkillSlug(q);
+  if (slug && normalizeSkillSlug(src.name) === slug) return true;
+  if (/^[0-9a-f-]{32,36}$/i.test(q) && normalizeUuid(q) === src.id) return true;
+  return false;
+}
+
+function normalizeTrackedBranchRef(rawRef: string): string | null {
+  const trimmed = rawRef.trim().replace(/^refs\/heads\//, "");
+  if (!trimmed || trimmed === "HEAD" || /^[0-9a-f]{40}$/i.test(trimmed)) {
+    return null;
+  }
+  return trimmed;
+}
+
+export async function resolveOwnedRepoCheckoutForSource(args: {
+  readonly config: ConfigFile;
+  readonly source: SourceRecord;
+  readonly skillName: string;
+  readonly explicitFromRepoDir?: string;
+  readonly requireOwned: boolean;
+}): Promise<OwnedRepoCheckoutMatch | null> {
+  const srcIdentity = normalizeRepoIdentity(args.source.repoUrl);
+  if (args.explicitFromRepoDir?.trim()) {
+    const resolvedDir = resolveHomePath(args.explicitFromRepoDir.trim());
+    const gitInfo = await inspectGitRepoFast(resolvedDir);
+    if (!gitInfo) {
+      throw new ConfigError({
+        path: resolvedDir,
+        message: `'--from-repo ${resolvedDir}' is not a valid Git repository checkout.`,
+      });
+    }
+    const repoIdentity = gitInfo.originUrl ? normalizeRepoIdentity(gitInfo.originUrl) : "";
+    if (!repoIdentity || !srcIdentity || repoIdentity !== srcIdentity) {
+      throw new ConfigError({
+        path: resolvedDir,
+        message: `Refusing --rm-from-repo for '${args.skillName}': '--from-repo ${resolvedDir}' remote (${gitInfo.originUrl || "none"}) does not match Source '${args.source.name}' (${args.source.repoUrl}). Only owned repositories with a matching local checkout support bilateral deletion; for third-party open-source skills, run 'ntn-skills rm "${args.skillName}"' without --rm-from-repo to soft-retire in Notion.`,
+      });
+    }
+    return {
+      repoRoot: gitInfo.gitRoot,
+      gitDir: gitInfo.gitDir,
+      originUrl: gitInfo.originUrl,
+      branch: gitInfo.branch,
+      viaLocalUpstreams: false,
+    };
+  }
+
+  for (const lu of getConfiguredLocalUpstreams(args.config)) {
+    if (lu.enabled === false) continue;
+    const absDir = resolveHomePath(lu.dir);
+    const gitInfo = await inspectGitRepoFast(absDir);
+    if (!gitInfo) continue;
+    const repoIdentity = gitInfo.originUrl ? normalizeRepoIdentity(gitInfo.originUrl) : "";
+    const explicitSourceMatch = Boolean(
+      lu.source?.trim() && sourceMatchesConfiguredName(args.source, lu.source),
+    );
+    if (explicitSourceMatch) {
+      if (!repoIdentity || !srcIdentity || repoIdentity !== srcIdentity) {
+        if (args.requireOwned) {
+          throw new ConfigError({
+            path: absDir,
+            message: `Configured local_upstreams entry '${lu.dir}' for source '${lu.source}' has origin remote '${gitInfo.originUrl || "none"}' which does not match Notion Source '${args.source.name}' (${args.source.repoUrl}).`,
+          });
+        }
+        continue;
+      }
+      return {
+        repoRoot: gitInfo.gitRoot,
+        gitDir: gitInfo.gitDir,
+        originUrl: gitInfo.originUrl,
+        branch: gitInfo.branch,
+        viaLocalUpstreams: true,
+      };
+    }
+    if (repoIdentity && srcIdentity && repoIdentity === srcIdentity) {
+      return {
+        repoRoot: gitInfo.gitRoot,
+        gitDir: gitInfo.gitDir,
+        originUrl: gitInfo.originUrl,
+        branch: gitInfo.branch,
+        viaLocalUpstreams: true,
+      };
+    }
+  }
+
+  if (args.requireOwned) {
+    throw new ConfigError({
+      message: `Refusing --rm-from-repo for '${args.skillName}': Source '${args.source.name}' (${args.source.repoUrl}) is an external third-party repository (not registered in config.json 'local_upstreams' and no matching --from-repo <dir> was supplied). Third-party open-source skills only support 'ntn-skills rm "${args.skillName}"' to soft-retire in Notion while keeping an anti-reimport tombstone.`,
+    });
+  }
+  return null;
+}
+
+export function removeSkillsBatchCommand(args: {
+  readonly names: ReadonlyArray<string>;
+  readonly rmFromRepo?: boolean;
+  readonly fromRepoDir?: string;
+  readonly push?: boolean;
+  readonly commitMessage?: string;
+  readonly archive?: boolean;
+  readonly dryRun?: boolean;
+  readonly libraryId?: string;
+}): Effect.Effect<
+  RemoveSkillsBatchReport,
+  | ConfigError
+  | NotFoundError
+  | ConflictError
+  | NotionApiError
+  | AuthError
+  | UpstreamError
+  | StoreError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    const notion = yield* NotionPort;
+    const store = yield* StorePort;
+    const upstream = yield* UpstreamPort;
+    const requestedNames = args.names.map((n) => n.trim()).filter(Boolean);
+    if (requestedNames.length === 0) {
+      return yield* Effect.fail(
+        new ConfigError({ message: "Specify at least one skill <name...> to remove." }),
+      );
+    }
+    const effectiveRmFromRepo = Boolean(args.rmFromRepo || args.fromRepoDir?.trim());
+    if (args.push && !effectiveRmFromRepo) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "--push on rm requires --rm-from-repo (or --from-repo <local-repo-dir>).",
+        }),
+      );
+    }
+    if (effectiveRmFromRepo && args.archive && !args.push) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "--archive with --rm-from-repo requires --push so the directory deletion is pushed to the remote Git repository before removing the Notion tombstone (preventing re-import on next sync).",
+        }),
+      );
+    }
+
+    const isDryRun = Boolean(args.dryRun);
+    const shouldArchive = Boolean(args.archive || (effectiveRmFromRepo && args.push));
+    const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+
+    const targetSkills: SkillRecord[] = [];
+    for (const nm of requestedNames) {
+      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
+      if (!targetSkills.some((t) => t.id === sk.id)) targetSkills.push(sk);
+    }
+    const excludedTargetIds = new Set(targetSkills.map((t) => t.id));
+
+    interface PlannedRemovalTarget {
+      readonly skill: SkillRecord;
+      readonly source: SourceRecord | null;
+      readonly ownedRepo: OwnedRepoCheckoutMatch | null;
+      readonly normRelPath: string;
+      readonly candidateRemoveDir: string | null;
+    }
+
+    const planned: PlannedRemovalTarget[] = [];
+    for (const sk of targetSkills) {
+      const src = sk.originSourceId ? (libState.sources[sk.originSourceId] ?? null) : null;
+      if (effectiveRmFromRepo) {
+        if (!sk.originSourceId || !src) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: `Skill '${sk.name}' is a pure Notion-native skill (no Git Source Origin); omit --rm-from-repo (pass --archive to move its Notion page to Trash).`,
+            }),
+          );
+        }
+        const normRelPath = normalizeSourcePathKey(sk.sourcePath);
+        if (!normRelPath || normRelPath === ".") {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: `Refusing --rm-from-repo for '${sk.name}': Source Path '${sk.sourcePath || "."}' resolves to the repository root.`,
+            }),
+          );
+        }
+        const ownedRepo = (yield* Effect.tryPromise({
+          try: () =>
+            resolveOwnedRepoCheckoutForSource({
+              config,
+              source: src,
+              skillName: sk.name,
+              ...(args.fromRepoDir?.trim() ? { explicitFromRepoDir: args.fromRepoDir } : {}),
+              requireOwned: true,
+            }),
+          catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+        }))!;
+        if (args.push) {
+          if (!ownedRepo.originUrl) {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: ownedRepo.repoRoot,
+                message: `Git repository '${ownedRepo.repoRoot}' has no 'origin' remote configured; cannot --push.`,
+              }),
+            );
+          }
+          if (!ownedRepo.branch || ownedRepo.branch === "HEAD") {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: ownedRepo.repoRoot,
+                message: `Git repository '${ownedRepo.repoRoot}' is on detached HEAD; checkout branch '${src.ref || "main"}' before running 'rm --rm-from-repo --push'.`,
+              }),
+            );
+          }
+          const expectedBranch = normalizeTrackedBranchRef(src.ref);
+          if (expectedBranch && ownedRepo.branch !== expectedBranch) {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: ownedRepo.repoRoot,
+                message: `Refusing --rm-from-repo --push for '${sk.name}': local checkout '${ownedRepo.repoRoot}' is on branch '${ownedRepo.branch}', which does not match Source '${src.name}' tracked branch '${expectedBranch}'. Switch to '${expectedBranch}' so the deletion lands on the tracked upstream branch before archiving Notion.`,
+              }),
+            );
+          }
+        }
+        const candidateRemoveDir = yield* Effect.try({
+          try: () => assertSafeSubpath(ownedRepo.repoRoot, normRelPath),
+          catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+        });
+        planned.push({
+          skill: sk,
+          source: src,
+          ownedRepo,
+          normRelPath,
+          candidateRemoveDir,
+        });
+      } else {
+        const probeOwned = src
+          ? yield* Effect.promise(() =>
+              resolveOwnedRepoCheckoutForSource({
+                config,
+                source: src,
+                skillName: sk.name,
+                requireOwned: false,
+              }).catch(() => null),
+            )
+          : null;
+        planned.push({
+          skill: sk,
+          source: src,
+          ownedRepo: probeOwned,
+          normRelPath: sk.sourcePath ? normalizeSourcePathKey(sk.sourcePath) : "",
+          candidateRemoveDir: null,
+        });
+      }
+    }
+
+    // Anti-resurrection guard on standalone `--archive` (without `--rm-from-repo --push`):
+    // Refuse moving a skill page to Notion Trash if its canonical skill still exists at upstream HEAD
+    // within Source.rootPrefix (and no remaining active sibling owns that slug).
+    if (args.archive && !effectiveRmFromRepo) {
+      const activeNonTargetKeys = new Set<string>(
+        Object.values(libState.skills)
+          .filter((s) => s.enabled && !excludedTargetIds.has(s.id))
+          .flatMap((s) => [s.name.toLowerCase(), normalizeSkillSlug(s.name)].filter(Boolean)),
+      );
+      const discoveredCache = new Map<string, ReadonlyArray<DiscoveredRepoSkill>>();
+      for (const p of planned) {
+        if (!p.skill.originSourceId || !p.source || !p.source.enabled) continue;
+        let discovered = discoveredCache.get(p.source.id);
+        if (!discovered) {
+          const commitSha =
+            p.source.policy === "pinned" && p.source.pinnedCommit
+              ? p.source.pinnedCommit
+              : yield* upstream.resolveHeadCommit(p.source.repoUrl, p.source.ref);
+          const rootPref = normalizeRootPrefixSpec(p.source.rootPrefix);
+          discovered = yield* upstream.scanRepoSkills({
+            repoUrl: p.source.repoUrl,
+            commitSha,
+            ...(rootPref ? { rootPrefix: rootPref } : {}),
+          });
+          discoveredCache.set(p.source.id, discovered);
+        }
+        const skLower = p.skill.name.toLowerCase();
+        const skSlug = normalizeSkillSlug(p.skill.name);
+        const rel = p.normRelPath;
+        const mdPath = !rel || rel === "." ? "SKILL.md" : `${rel}/SKILL.md`;
+        const pathAllowed =
+          Boolean(rel) && isRepoSkillMarkdownPathAllowed(mdPath, p.source.rootPrefix);
+        const matchingAtHead = discovered.find((d) => {
+          const dLower = d.name.toLowerCase();
+          const dSlug = normalizeSkillSlug(d.name);
+          const dOwnedByActive =
+            activeNonTargetKeys.has(dLower) || (dSlug.length > 0 && activeNonTargetKeys.has(dSlug));
+          if (dOwnedByActive) return false;
+          if (pathAllowed && normalizeSourcePathKey(d.sourcePath) === rel) return true;
+          return dLower === skLower || (skSlug.length > 0 && dSlug === skSlug);
+        });
+        if (matchingAtHead) {
+          const hint = p.ownedRepo
+            ? `Run 'ntn-skills rm "${p.skill.name}" --rm-from-repo --push' to delete it from owned Git repo '${p.ownedRepo.repoRoot}' first.`
+            : `Run 'ntn-skills rm "${p.skill.name}"' without --archive so its retired tombstone blocks re-import from '${p.source.name}'.`;
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "baseline_drift",
+              message: `Refusing --archive for '${p.skill.name}': skill still exists at upstream HEAD in Source '${p.source.name}' ('${matchingAtHead.sourcePath}'), so moving its Notion page to Trash would erase its anti-reimport tombstone and resurrect it on next sync. ${hint}`,
+            }),
+          );
+        }
+      }
+    }
+
+    if (effectiveRmFromRepo) {
+      // Pairwise overlap check within same repoRoot & nested sibling SKILL.md check
+      for (let i = 0; i < planned.length; i++) {
+        for (let j = i + 1; j < planned.length; j++) {
+          const a = planned[i]!;
+          const b = planned[j]!;
+          if (a.ownedRepo?.repoRoot === b.ownedRepo?.repoRoot) {
+            yield* Effect.try({
+              try: () =>
+                assertPathsNotNested(
+                  a.normRelPath,
+                  b.normRelPath,
+                  `Batch rm paths in '${a.ownedRepo!.repoRoot}'`,
+                ),
+              catch: (e) =>
+                e instanceof ConflictError
+                  ? e
+                  : new ConflictError({ kind: "nested_skill_overlap", message: String(e) }),
+            });
+          }
+        }
+      }
+
+      yield* Effect.tryPromise({
+        try: async () => {
+          for (const p of planned) {
+            if (!p.candidateRemoveDir) continue;
+            const nestedSibling = await findNestedSiblingSkillMarkdown(p.candidateRemoveDir);
+            if (nestedSibling) {
+              throw new ConflictError({
+                kind: "nested_skill_overlap",
+                message: `Refusing to remove directory '${p.candidateRemoveDir}' for '${p.skill.name}' because it contains nested sibling skill '${nestedSibling}'. Relocate nested skills first.`,
+              });
+            }
+          }
+        },
+        catch: (e) => (e instanceof ConflictError ? e : new StoreError({ message: String(e) })),
+      });
+    }
+
+    const runRemove = Effect.gen(function* () {
+      const byRepoRoot = new Map<
+        string,
+        {
+          readonly repoRoot: string;
+          readonly gitDir: string;
+          readonly targets: PlannedRemovalTarget[];
+        }
+      >();
+      if (effectiveRmFromRepo) {
+        for (const p of planned) {
+          const root = p.ownedRepo!.repoRoot;
+          const group = byRepoRoot.get(root) ?? {
+            repoRoot: root,
+            gitDir: p.ownedRepo!.gitDir,
+            targets: [],
+          };
+          group.targets.push(p);
+          byRepoRoot.set(root, group);
+        }
+        // Always enforce clean & Git-tracked check before any fsp.rm (even without --push or during --dry-run!)
+        for (const group of byRepoRoot.values()) {
+          const relPaths = group.targets.map((t) => t.normRelPath);
+          yield* assertGitPathsCleanEffect(group.repoRoot, relPaths, true);
+          if (args.push && !isDryRun) {
+            yield* preflightFastForwardPullIfClean(group.repoRoot);
+          }
+        }
+      }
+
+      const ownedRepoHints: OwnedRepoRemovalHint[] = [];
+      if (!effectiveRmFromRepo && !shouldArchive) {
+        for (const p of planned) {
+          if (p.ownedRepo && p.source) {
+            ownedRepoHints.push({
+              skillId: p.skill.id,
+              skillName: p.skill.name,
+              sourceId: p.source.id,
+              sourceName: p.source.name,
+              localRepoDir: p.ownedRepo.repoRoot,
+            });
+          }
+        }
+      }
+
+      if (isDryRun) {
+        const dryItems: RemoveSkillItemResult[] = [];
+        for (const p of planned) {
+          const existingSupportingCount = shouldArchive
+            ? Object.values(libState.files).filter((f) => f.skillId === p.skill.id).length
+            : 0;
+          let wouldRemoveDir: string | null = null;
+          if (p.candidateRemoveDir) {
+            const dirExists = yield* Effect.promise(() =>
+              fsp
+                .lstat(p.candidateRemoveDir!)
+                .then((s) => !s.isSymbolicLink() && s.isDirectory())
+                .catch(() => false),
+            );
+            if (dirExists) wouldRemoveDir = p.candidateRemoveDir;
+          }
+          dryItems.push({
+            skillId: p.skill.id,
+            skillName: p.skill.name,
+            originSourceId: p.skill.originSourceId,
+            originSourceName: p.source?.name ?? null,
+            sourcePath: p.skill.sourcePath,
+            action: shouldArchive ? "archived" : "retired",
+            removedRepoDir: wouldRemoveDir,
+            archivedSupportingFiles: existingSupportingCount,
+          });
+        }
+        return {
+          dryRun: true,
+          items: dryItems,
+          pushedRepoCommits: {},
+          ownedRepoHints,
+        } satisfies RemoveSkillsBatchReport;
+      }
+
+      // Causal Step 1 & 2: Remove clean Git-tracked skill directories via lstat+realpath+fsp.rm (zero ~/.Trash TCC deadlock!)
+      // and commit & push to remote BEFORE advancing Source Pinned Commit or archiving Notion pages!
+      // If commit/push fails (e.g. offline), transactionally roll back HEAD & restore working tree directories from Git history!
+      const removedDirBySkillId = new Map<string, string>();
+      const removedRelPathsByRepo = new Map<string, string[]>();
+      const affectedSourcesByRepo = new Map<string, Set<string>>();
+      const preCommitHeadByRepo = new Map<string, string | null>();
+      const pushedRepoCommits: Record<string, string> = {};
+
+      if (effectiveRmFromRepo) {
+        for (const group of byRepoRoot.values()) {
+          const preSha = yield* Effect.promise(() =>
+            readGitHeadShaFast(group.gitDir, group.repoRoot),
+          );
+          preCommitHeadByRepo.set(group.repoRoot, preSha);
+        }
+
+        const removeAndPushEffect = Effect.gen(function* () {
+          for (const p of planned) {
+            if (!p.candidateRemoveDir || !p.ownedRepo) continue;
+            const removedPath = yield* Effect.tryPromise({
+              try: () => removeGitTrackedSubdirSafely(p.ownedRepo!.repoRoot, p.normRelPath),
+              catch: (e) =>
+                e instanceof ConfigError
+                  ? e
+                  : new StoreError({ path: p.candidateRemoveDir!, message: String(e) }),
+            });
+            if (removedPath) {
+              removedDirBySkillId.set(p.skill.id, removedPath);
+            }
+            const arr = removedRelPathsByRepo.get(p.ownedRepo.repoRoot) ?? [];
+            arr.push(p.normRelPath);
+            removedRelPathsByRepo.set(p.ownedRepo.repoRoot, arr);
+            if (p.source) {
+              const sset = affectedSourcesByRepo.get(p.ownedRepo.repoRoot) ?? new Set<string>();
+              sset.add(p.source.id);
+              affectedSourcesByRepo.set(p.ownedRepo.repoRoot, sset);
+            }
+          }
+
+          if (args.push) {
+            for (const [repoRoot, relPaths] of removedRelPathsByRepo.entries()) {
+              if (relPaths.length === 0) continue;
+              const repoSkills = planned
+                .filter((p) => p.ownedRepo?.repoRoot === repoRoot)
+                .map((p) => p.skill.name);
+              const pushedSha = yield* commitAndPushPathsInRepo({
+                repoDir: repoRoot,
+                relPaths,
+                message:
+                  args.commitMessage ?? `chore(skills): retire and remove ${repoSkills.join(", ")}`,
+              });
+              if (pushedSha) {
+                pushedRepoCommits[repoRoot] = pushedSha;
+              }
+            }
+          }
+        }).pipe(
+          Effect.tapError(() =>
+            Effect.promise(async () => {
+              for (const [repoRoot, relPaths] of removedRelPathsByRepo.entries()) {
+                if (pushedRepoCommits[repoRoot]) continue;
+                const preSha = preCommitHeadByRepo.get(repoRoot);
+                if (preSha) {
+                  await runGitCmd(["reset", "--soft", preSha], repoRoot, true).catch(
+                    () => undefined,
+                  );
+                }
+                if (relPaths.length > 0) {
+                  await runGitCmd(["reset", "-q", "HEAD", "--", ...relPaths], repoRoot, true).catch(
+                    () => undefined,
+                  );
+                  await runGitCmd(
+                    ["checkout", "-q", "HEAD", "--", ...relPaths],
+                    repoRoot,
+                    true,
+                  ).catch(() => undefined);
+                }
+              }
+            }),
+          ),
+        );
+
+        yield* removeAndPushEffect;
+      }
+
+      // Causal Step 2b: ONLY AFTER all Git pushes succeed, advance Source Pinned Commit in Notion!
+      const touchedSourceIds: string[] = [];
+      const siblingTouchedSkillIds: string[] = [];
+      const allArchivedFileIds: string[] = [];
+
+      if (effectiveRmFromRepo && args.push) {
+        for (const [repoRoot, pushedSha] of Object.entries(pushedRepoCommits)) {
+          for (const srcId of affectedSourcesByRepo.get(repoRoot) ?? []) {
+            const src = libState.sources[srcId];
+            if (src?.enabled) {
+              const sibRes = yield* advanceSourcePinWithSiblingReconcile({
+                libraryId,
+                sourcesDs: binding.sources_ds,
+                source: src,
+                newCommitSha: pushedSha,
+                libState,
+                excludedSkillIds: excludedTargetIds,
+              });
+              siblingTouchedSkillIds.push(...sibRes.touchedSkillIds);
+              allArchivedFileIds.push(...sibRes.archivedFileIds);
+              touchedSourceIds.push(srcId);
+            }
+          }
+        }
+      }
+
+      // Causal Step 3: Update Notion skill props (retired safety stamp) and optionally move to Notion Trash
+      const itemsOut: RemoveSkillItemResult[] = [];
+      const touchedSkillIds: string[] = [];
+      const archivedSkillIds: string[] = [];
+
+      for (const p of planned) {
+        yield* notion.updateSkillProps({
+          libraryId,
+          skillId: p.skill.id,
+          enabled: false,
+          visibility: "manual",
+          status: "retired",
+          revision: makeRevisionStamp(),
+        });
+
+        let archivedFilesCount = 0;
+        if (shouldArchive) {
+          const liveFiles = yield* notion.getSkillFiles({
+            filesDs: binding.files_ds,
+            skillId: p.skill.id,
+          });
+          for (const rf of liveFiles) {
+            yield* notion.archivePage({ libraryId, pageId: rf.id });
+            allArchivedFileIds.push(rf.id);
+            archivedFilesCount++;
+          }
+          yield* notion.archivePage({ libraryId, pageId: p.skill.id });
+          archivedSkillIds.push(p.skill.id);
+        } else {
+          touchedSkillIds.push(p.skill.id);
+        }
+
+        itemsOut.push({
+          skillId: p.skill.id,
+          skillName: p.skill.name,
+          originSourceId: p.skill.originSourceId,
+          originSourceName: p.source?.name ?? null,
+          sourcePath: p.skill.sourcePath,
+          action: shouldArchive ? "archived" : "retired",
+          removedRepoDir: removedDirBySkillId.get(p.skill.id) ?? null,
+          archivedSupportingFiles: archivedFilesCount,
+        });
+      }
+
+      // Causal Step 4: Coalesced local sync & export withdrawal
+      yield* syncCommand({
+        libraryId,
+        dedupeWindowMs: 0,
+        readYourWrites: {
+          sourceIds: touchedSourceIds,
+          skillIds: [...touchedSkillIds, ...siblingTouchedSkillIds],
+          archivedSkillIds,
+          archivedFileIds: allArchivedFileIds,
+        },
+      });
+
+      return {
+        dryRun: false,
+        items: itemsOut,
+        pushedRepoCommits,
+        ownedRepoHints,
+      } satisfies RemoveSkillsBatchReport;
+    });
+
+    if (isDryRun) {
+      return yield* runRemove;
+    }
+    const pushLocked = store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runRemove, 120_000);
+    return effectiveRmFromRepo && args.push
+      ? yield* store.withExclusiveLock(`upstream-${libShortHash(libraryId)}`, pushLocked, 120_000)
+      : yield* pushLocked;
   });
 }
