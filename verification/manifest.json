@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "e05a6abbf757ecd29d576d4f028bf1a9c4788de3",
+  "baseCommit": "01b0b484be329954328d615c28ad9726897d855d",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -92,7 +92,7 @@
         "packages/core/src/edit/edit-engine.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/provenance-migrate.ts": "5655a73fc1a6c029d344c7814f737141ce715ed3fd0c51026dc835a372de3c90",
+        "packages/core/src/edit/provenance-migrate.ts": "a183ca5bed4b4981ac51dbdd0e672e66e2aeac0f9b543dbbace5cdaf107b6669",
         "packages/core/src/edit/edit-engine.ts": "e66847013647d01a3f780b6fb98bc5748fa85157cd19012eafbcbeec15f6fd9e"
       }
     },

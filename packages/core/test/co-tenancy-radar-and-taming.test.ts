@@ -21,6 +21,7 @@ import {
   pushOverwriteDirectoryCommand,
   removeSkillsBatchCommand,
   resolveBypassHostAuditDirs,
+  resolveOwnedRepoCheckoutForSource,
   setSkillMetaCommand,
   statusCommand,
   syncCommand,
@@ -561,6 +562,65 @@ describe("5-tier co-tenancy state machine, cross-host radar & local app skill go
         ).rejects.toMatchObject({ _tag: "ConflictError", kind: "readonly_upstream" });
 
         expect(fs.existsSync(nodePath.join(appBundleSkillDir, "SKILL.md"))).toBe(true);
+
+        // Non-.app readonly local_upstreams directory & source-bound readonly entry also block reverse repo writes and return null when requireOwned=false
+        const plainReadonlyDir = nodePath.join(tmpRoot, "readonly-plain-upstream", "helper");
+        await fsp.mkdir(plainReadonlyDir, { recursive: true });
+        const cfgPlainRo = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgPlainRo.local_upstreams = [
+          ...cfgPlainRo.local_upstreams,
+          { dir: plainReadonlyDir, readonly: true },
+          {
+            dir: nodePath.join(tmpRoot, "readonly-source-checkout"),
+            source: "other-mac-app",
+            readonly: true,
+          },
+        ];
+        await fsp.writeFile(configPath, JSON.stringify(cfgPlainRo, null, 2), "utf8");
+
+        await expect(
+          runWithFake(
+            migrateSkillsCommand({ names: ["acme-helper"], toRepoDir: plainReadonlyDir }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "readonly_upstream" });
+
+        await expect(
+          runWithFake(
+            detachSkillsBatchCommand({ names: ["acme-helper"], rmFromRepoDir: plainReadonlyDir }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "readonly_upstream" });
+
+        await expect(
+          runWithFake(removeSkillsBatchCommand({ names: ["remote-mac-tool"], rmFromRepo: true })),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "readonly_upstream" });
+
+        const parsedCfgRo = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        const missingSrcRec = sb.fakeNotion.sources.get(missingFileSrc.id)!;
+        expect(
+          await resolveOwnedRepoCheckoutForSource({
+            config: parsedCfgRo,
+            source: missingSrcRec,
+            skillName: "remote-mac-tool",
+            explicitFromRepoDir: plainReadonlyDir,
+            requireOwned: false,
+          }),
+        ).toBeNull();
+        expect(
+          await resolveOwnedRepoCheckoutForSource({
+            config: parsedCfgRo,
+            source: missingSrcRec,
+            skillName: "remote-mac-tool",
+            requireOwned: false,
+          }),
+        ).toBeNull();
+        await expect(
+          resolveOwnedRepoCheckoutForSource({
+            config: parsedCfgRo,
+            source: missingSrcRec,
+            skillName: "remote-mac-tool",
+            requireOwned: true,
+          }),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "readonly_upstream" });
 
         const injectedVendorSrc = nodePath.join(exportDir, "acme-rogue-vendor");
         await fsp.mkdir(nodePath.join(injectedVendorSrc, "scripts"), { recursive: true });

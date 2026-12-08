@@ -98,21 +98,14 @@ async function findReadonlyLocalUpstreamPathConflict(
     if (lu.enabled === false || !lu.readonly) continue;
     const luAbs = resolveHomePath(lu.dir);
     const luReal = await fsp.realpath(luAbs).catch(() => luAbs);
-    const hitsDirect =
-      resolved === luAbs ||
-      resolved === luReal ||
-      real === luAbs ||
-      real === luReal ||
-      resolved.startsWith(`${luAbs}${nodePath.sep}`) ||
-      resolved.startsWith(`${luReal}${nodePath.sep}`) ||
-      real.startsWith(`${luAbs}${nodePath.sep}`) ||
-      real.startsWith(`${luReal}${nodePath.sep}`);
+    const candVars = [resolved, real];
+    const luVars = [luAbs, luReal];
+    const hitsDirect = candVars.some((c) =>
+      luVars.some((l) => c === l || c.startsWith(`${l}${nodePath.sep}`)),
+    );
     const hitsAncestor =
       !allowAncestorContainer &&
-      (pathsOverlapOrEqual(resolved, luAbs) ||
-        pathsOverlapOrEqual(resolved, luReal) ||
-        pathsOverlapOrEqual(real, luAbs) ||
-        pathsOverlapOrEqual(real, luReal));
+      candVars.some((c) => luVars.some((l) => pathsOverlapOrEqual(c, l)));
     if (hitsDirect || hitsAncestor) {
       return new ConflictError({
         kind: "readonly_upstream",
