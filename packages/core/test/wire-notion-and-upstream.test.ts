@@ -19,6 +19,7 @@ import {
   addSourceCommand,
   appendBoundedTelemetry,
   appendSkillUsageEvent,
+  attachSkillCommand,
   classifyErrorExitCode,
   compareCanonicalSkillSourcePaths,
   createNewSkillCommand,
@@ -887,6 +888,61 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             "no-prose@pstack/skills/no-prose",
             "second-brain@.claude/skills/second-brain",
           ]);
+
+          // Verify attachSkillCommand forwards src.rootPrefix so explicit .agents/skills/* sources attach without DEFAULT_FILTERED_REPO_DIRS false negatives
+          const repoDotAgents = "https://github.com/acme/dot-agents-attach";
+          const sha2 = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3";
+          fakeUpstream.setRepo(repoDotAgents, "main", sha, [
+            {
+              path: ".agents/skills/seed-agent/SKILL.md",
+              bytes: enc('---\nname: "seed-agent"\ndescription: "Seed"\n---\n# Seed\n'),
+              executable: false,
+            },
+          ]);
+          await runWire(
+            addSourceCommand({
+              repoUrl: repoDotAgents,
+              name: "ImpeccableSrc",
+              ref: "main",
+              rootPrefix: ".agents/skills",
+            }),
+          );
+          const draftImpeccableDir = nodePath.join(tmpRoot, "draft-impeccable");
+          await fsp.mkdir(draftImpeccableDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(draftImpeccableDir, "SKILL.md"),
+            '---\nname: "impeccable"\ndescription: "draft impeccable"\n---\n# Draft\n',
+            "utf8",
+          );
+          const draftCreated = await runWire(
+            createNewSkillCommand({
+              dir: draftImpeccableDir,
+              visibility: "discoverable",
+              adopt: false,
+            }),
+          );
+          fakeUpstream.setRepo(repoDotAgents, "main", sha2, [
+            {
+              path: ".agents/skills/seed-agent/SKILL.md",
+              bytes: enc('---\nname: "seed-agent"\ndescription: "Seed"\n---\n# Seed\n'),
+              executable: false,
+            },
+            {
+              path: ".agents/skills/impeccable/SKILL.md",
+              bytes: enc(
+                '---\nname: "impeccable"\ndescription: "draft impeccable"\n---\n# Draft\n',
+              ),
+              executable: false,
+            },
+          ]);
+          const attachedDotAgents = await runWire(
+            attachSkillCommand({
+              name: "impeccable",
+              sourceQuery: "ImpeccableSrc",
+            }),
+          );
+          expect(attachedDotAgents.skillId).toBe(draftCreated.skillId);
+          expect(attachedDotAgents.sourcePath).toBe(".agents/skills/impeccable");
         },
       );
     },

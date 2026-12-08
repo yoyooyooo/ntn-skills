@@ -364,12 +364,49 @@ export function extractDollarSkillTokens(text: string): ReadonlyArray<string> {
   return [...found];
 }
 
+async function isDistinctCwdAgentsRoot(cwd: string, homeDir: string): Promise<boolean> {
+  const resolvedHome = nodePath.resolve(homeDir);
+  const resolvedCwd = nodePath.resolve(cwd);
+  if (resolvedCwd === resolvedHome) return false;
+  const homeAgents = nodePath.join(resolvedHome, ".agents/skills");
+  const cwdAgents = nodePath.join(resolvedCwd, ".agents/skills");
+  if (cwdAgents === homeAgents) return false;
+  const [realHome, realCwd, realHomeAgents, realCwdAgents] = await Promise.all([
+    fsp.realpath(resolvedHome).catch(() => null),
+    fsp.realpath(resolvedCwd).catch(() => null),
+    fsp.realpath(homeAgents).catch(() => null),
+    fsp.realpath(cwdAgents).catch(() => null),
+  ]);
+  if (realHome && realCwd && realHome === realCwd) return false;
+  if (realHomeAgents && realCwdAgents && realHomeAgents === realCwdAgents) return false;
+  return true;
+}
+
+async function isManagedExportSkillDir(dir: string): Promise<boolean> {
+  const copyMarker = await fsp
+    .stat(nodePath.join(dir, ".ntn-managed-copy.json"))
+    .then((st) => st.isFile())
+    .catch(() => false);
+  if (copyMarker) return true;
+  const lst = await fsp.lstat(dir).catch(() => null);
+  if (!lst?.isSymbolicLink()) return false;
+  const storeRoot = resolveStorePaths().storeRoot;
+  const [realDir, realStoreRoot] = await Promise.all([
+    fsp.realpath(dir).catch(() => null),
+    fsp.realpath(storeRoot).catch(() => nodePath.resolve(storeRoot)),
+  ]);
+  if (!realDir) return false;
+  return realDir === realStoreRoot || realDir.startsWith(`${realStoreRoot}${nodePath.sep}`);
+}
+
 async function scanLocalSkillDirs(cwd: string): Promise<Map<string, string>> {
   const map = new Map<string, string>();
+  const homeDir = process.env.HOME?.trim() || os.homedir();
+  const includeCwdAgents = await isDistinctCwdAgentsRoot(cwd, homeDir);
   const roots = [
-    nodePath.join(process.env.HOME?.trim() || os.homedir(), ".agents/skills"),
-    nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills"),
-    nodePath.join(cwd, ".agents/skills"),
+    nodePath.join(homeDir, ".agents/skills"),
+    nodePath.join(homeDir, ".pi/agent/skills"),
+    ...(includeCwdAgents ? [nodePath.join(cwd, ".agents/skills")] : []),
     nodePath.join(cwd, ".pi/skills"),
   ];
   for (const root of roots) {
@@ -1003,10 +1040,15 @@ export function registerNtnSkillsExtension(
         }
 
         // 3) Bare `$name`: exact local/catalog Skill wins; falls back to Source index card if no same-name Skill exists
+        const homeDir = process.env.HOME?.trim() || os.homedir();
+        const includeCwdAgents = await isDistinctCwdAgentsRoot(ctx.cwd, homeDir);
+        const cwdAgentsCandidate = nodePath.join(ctx.cwd, ".agents/skills", name);
+        const allowCwdAgentsOverride =
+          includeCwdAgents && !(await isManagedExportSkillDir(cwdAgentsCandidate));
         const hiDirs = [
           nodePath.join(ctx.cwd, ".pi/skills", name),
-          nodePath.join(ctx.cwd, ".agents/skills", name),
-          nodePath.join(process.env.HOME?.trim() || os.homedir(), ".pi/agent/skills", name),
+          ...(allowCwdAgentsOverride ? [cwdAgentsCandidate] : []),
+          nodePath.join(homeDir, ".pi/agent/skills", name),
         ];
         let hi: ResolvedItem | null = null;
         for (const hd of hiDirs) {
