@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
+import { fileURLToPath } from "node:url";
 import { Clock, Duration, Effect, Option, Schema } from "effect";
 import {
   type AuthError,
@@ -80,6 +81,7 @@ import {
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
+import { detectExternalManagedFingerprint } from "../sync/workbench-audit.ts";
 import { type DiscoveredRepoSkill, UpstreamPort } from "../upstream/upstream.ts";
 import {
   isGitSourceBoundLocalUpstream,
@@ -192,6 +194,7 @@ export type UpstreamSourceStatus =
   | "dry_run"
   | "skipped_limit"
   | "skipped_deadline"
+  | "skipped_unreachable_local_source"
   | "failed";
 
 export interface UpstreamSourceCheckItem {
@@ -214,6 +217,7 @@ export interface UpstreamSourceCheckItem {
   readonly skippedRetired?: ReadonlyArray<string>;
   readonly unattachedDraftMatches?: ReadonlyArray<string>;
   readonly previewDriftWarnings: ReadonlyArray<string>;
+  readonly note?: string;
   readonly error?: string;
   readonly retryable?: boolean;
 }
@@ -234,6 +238,7 @@ export interface UpstreamBatchReport {
   readonly applied: number;
   readonly skippedLimit: number;
   readonly skippedDeadline: number;
+  readonly skippedUnreachableLocal?: number;
   readonly addedSkillsCount: number;
   readonly updatedSkillsCount: number;
   readonly retiredSkillsCount: number;
@@ -291,6 +296,7 @@ function isSameOrDescendantPath(descendantCandidate: string, rootPath: string): 
 export interface AdoptTargetSafetyContext {
   readonly storePaths: StorePaths;
   readonly configuredExportDirs: ReadonlyArray<string>;
+  readonly readonlyDirs?: ReadonlyArray<string>;
   readonly homeDir?: string;
   readonly cwd?: string;
 }
@@ -399,6 +405,7 @@ export async function inspectAdoptTargetSafety(
     ctx.storePaths.reposRoot,
     ctx.storePaths.assetsRoot,
     ctx.storePaths.locksRoot,
+    nodePath.join(ctx.storePaths.homeDir, "vendor"),
   ];
   for (const sub of internalSubroots) {
     for (const sv of await resolveBoth(sub)) {
@@ -459,7 +466,37 @@ export async function inspectAdoptTargetSafety(
     }
   }
 
+  for (const rawRo of ctx.readonlyDirs ?? []) {
+    const roResolved = resolveHomePath(rawRo);
+    for (const rv of await resolveBoth(roResolved)) {
+      for (const c of candidates) {
+        if (isSameOrAncestorPath(c, rv) || isSameOrDescendantPath(c, rv)) {
+          return {
+            safe: false,
+            isSymlink,
+            resolvedPath: candLex,
+            reason: `target '${candLex}' overlaps readonly local_upstreams directory '${rv}'`,
+          };
+        }
+      }
+    }
+  }
+
   if (!isSymlink) {
+    for (const c of candidates) {
+      const norm = c.replace(/\\/g, "/");
+      if (
+        /(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(norm) ||
+        /(?:^|\/)[^/]+\.app\/Contents(?:\/|$)/i.test(norm)
+      ) {
+        return {
+          safe: false,
+          isSymlink,
+          resolvedPath: candLex,
+          reason: `target '${candLex}' is inside a read-only application bundle '${c}'`,
+        };
+      }
+    }
     const dotGitLst = await fsp.lstat(nodePath.join(candCanonical, ".git")).catch(() => null);
     if (dotGitLst !== null) {
       return {
@@ -2534,6 +2571,9 @@ export function createNewSkillCommand(args: {
         ...config.exports.map((e) => e.dir),
         ...resolvedExports.targets.map((r) => r.target.dir),
       ],
+      readonlyDirs: getConfiguredLocalUpstreams(config)
+        .filter((u) => u.enabled !== false && u.readonly === true)
+        .map((u) => u.dir),
     };
     if (args.adopt === true) {
       yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
@@ -2584,10 +2624,75 @@ export function createNewSkillCommand(args: {
         : undefined;
     const duplicateId = duplicateEntry?.skillId ?? duplicateLibSkill?.id;
     if (duplicateId) {
+      const matchingLibSkills = Object.values(libState.skills).filter(
+        (s) =>
+          isSkillAndSourceEnabled(s, libState.sources) &&
+          (s.name.toLowerCase() === skillName.toLowerCase() ||
+            normalizeSkillSlug(s.name) === normalizeSkillSlug(skillName)),
+      );
+      const qualifiedCandidates =
+        matchingLibSkills.length > 0
+          ? [
+              ...new Set(
+                matchingLibSkills.map((s) => formatQualifiedSkillCandidate(s, libState.sources)),
+              ),
+            ].sort()
+          : [
+              duplicateEntry?.originSourceSlug
+                ? `${duplicateEntry.originSourceSlug}/${duplicateEntry.name}`
+                : `native/${duplicateEntry?.name ?? duplicateLibSkill?.name ?? skillName}`,
+            ];
+      const dupSkillName =
+        matchingLibSkills[0]?.name ?? duplicateEntry?.name ?? duplicateLibSkill?.name ?? skillName;
+      const dirBaseSlug = normalizeSkillSlug(nodePath.basename(absDir));
+      const dupSlug = normalizeSkillSlug(dupSkillName);
+      const isShadowRename = !args.name?.trim() && dirBaseSlug !== dupSlug;
+      const extFp = yield* Effect.promise(() => detectExternalManagedFingerprint(absDir));
+      if (isShadowRename || extFp.detected) {
+        const dirSlugCollision = Boolean(
+          dirBaseSlug &&
+            Object.values(libState.skills).some(
+              (s) => s.enabled && normalizeSkillSlug(s.name) === dirBaseSlug,
+            ),
+        );
+        const distinctSlug =
+          dirBaseSlug &&
+          isValidSkillSlug(dirBaseSlug) &&
+          dirBaseSlug !== dupSlug &&
+          !dirSlugCollision
+            ? dirBaseSlug
+            : `custom-${dupSlug || skillName}`;
+        const reasonDetail = extFp.detected
+          ? `and '${absDir}' carries an external managed fingerprint (${extFp.manager ?? extFp.kind})`
+          : `while directory basename '${nodePath.basename(absDir)}' differs from frontmatter name '${parsed.name ?? skillName}'`;
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "duplicate_name",
+            message: `Skill '${skillName}' already exists as '${qualifiedCandidates.join(", ")}' (${duplicateId}) ${reasonDetail}. Refusing overwrite suggestion; import under a distinct slug via 'ntn-skills new "${absDir}" --name "${distinctSlug}"' or remove/ignore the external injection.`,
+            details: qualifiedCandidates,
+            hints: [
+              `ntn-skills new "${absDir}" --name "${distinctSlug}"`,
+              `ntn-skills info "${qualifiedCandidates[0]!}"`,
+            ],
+          }),
+        );
+      }
+      const primaryTarget = qualifiedCandidates[0]!;
+      const adoptHints =
+        qualifiedCandidates.length === 1
+          ? [
+              `ntn-skills push "${absDir}" --to "${primaryTarget}" --overwrite --adopt`,
+              `ntn-skills edit "${primaryTarget}"`,
+            ]
+          : qualifiedCandidates.map(
+              (c) => `ntn-skills push "${absDir}" --to "${c}" --overwrite --adopt`,
+            );
       return yield* Effect.fail(
         new ConflictError({
           kind: "duplicate_name",
-          message: `Skill '${skillName}' already exists (${duplicateId}). Use 'ntn-skills push "${absDir}" --overwrite' or 'ntn-skills edit "${skillName}"' instead.`,
+          message: `Skill '${skillName}' already exists as '${qualifiedCandidates.join(", ")}' (${duplicateId}). Use '${adoptHints[0]!}' (or 'ntn-skills edit "${primaryTarget}"') instead.`,
+          details: qualifiedCandidates,
+          hints: adoptHints,
         }),
       );
     }
@@ -4495,6 +4600,36 @@ export function advanceSourcePinWithSiblingReconcile(args: {
   });
 }
 
+export async function inspectLocalFileSourceUrl(repoUrl: string): Promise<{
+  readonly isFileUrl: boolean;
+  readonly localPath: string | null;
+  readonly exists: boolean;
+}> {
+  const trimmed = repoUrl.trim();
+  if (!/^file:\/\//i.test(trimmed)) {
+    return { isFileUrl: false, localPath: null, exists: true };
+  }
+  let localPath: string | null = null;
+  try {
+    localPath = fileURLToPath(trimmed);
+  } catch {
+    try {
+      localPath = decodeURIComponent(new URL(trimmed).pathname);
+    } catch {
+      localPath = trimmed.replace(/^file:\/\//i, "");
+    }
+  }
+  if (!localPath) {
+    return { isFileUrl: true, localPath: null, exists: false };
+  }
+  const st = await fsp.stat(localPath).catch(() => null);
+  return {
+    isFileUrl: true,
+    localPath,
+    exists: Boolean(st),
+  };
+}
+
 export function upstreamCheckOrApplyCommand(
   args: UpstreamCommandOptions,
 ): Effect.Effect<
@@ -4554,6 +4689,7 @@ export function upstreamCheckOrApplyCommand(
       applied: 0,
       skippedLimit: 0,
       skippedDeadline: 0,
+      skippedUnreachableLocal: 0,
       driftWarningsCount: 0,
       failed: 0,
       retryableFailures: 0,
@@ -4636,6 +4772,7 @@ export function upstreamCheckOrApplyCommand(
       let applied = 0;
       let skippedLimit = 0;
       let skippedDeadline = 0;
+      let skippedUnreachableLocal = 0;
       let driftWarningsCount = 0;
       let failed = 0;
       let retryableFailures = 0;
@@ -4647,6 +4784,7 @@ export function upstreamCheckOrApplyCommand(
         progressState.applied = applied;
         progressState.skippedLimit = skippedLimit;
         progressState.skippedDeadline = skippedDeadline;
+        progressState.skippedUnreachableLocal = skippedUnreachableLocal;
         progressState.driftWarningsCount = driftWarningsCount;
         progressState.failed = failed;
         progressState.retryableFailures = retryableFailures;
@@ -4682,6 +4820,7 @@ export function upstreamCheckOrApplyCommand(
       // Stage 1: Bounded concurrent read-only Git/GitHub preflight (0 Notion API calls, deterministic Stage-2 ordering)
       type PreflightOutcome =
         | { readonly kind: "skipped_deadline" }
+        | { readonly kind: "skipped_unreachable_local_source"; readonly localPath: string }
         | { readonly kind: "timed_out" }
         | {
             readonly kind: "failed";
@@ -4703,6 +4842,13 @@ export function upstreamCheckOrApplyCommand(
               const pNowMs = yield* Clock.currentTimeMillis;
               if (deadlineMs !== undefined && pNowMs >= deadlineMs) {
                 return { kind: "skipped_deadline" } satisfies PreflightOutcome;
+              }
+              const fileProbe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
+              if (fileProbe.isFileUrl && !fileProbe.exists) {
+                return {
+                  kind: "skipped_unreachable_local_source",
+                  localPath: fileProbe.localPath ?? src.repoUrl,
+                } satisfies PreflightOutcome;
               }
               const preflightInner = Effect.gen(function* () {
                 const latestCommit = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
@@ -4886,6 +5032,25 @@ export function upstreamCheckOrApplyCommand(
       for (let srcIdx = 0; srcIdx < candidateSources.length; srcIdx++) {
         const src = candidateSources[srcIdx]!;
         const preflight = preflightOutcomes[srcIdx]!;
+        if (preflight.kind === "skipped_unreachable_local_source") {
+          skippedUnreachableLocal++;
+          sourcesOut.push({
+            sourceId: src.id,
+            sourceName: src.name,
+            policy: src.policy,
+            repoUrl: src.repoUrl,
+            ref: src.ref,
+            status: "skipped_unreachable_local_source",
+            currentCommit: src.pinnedCommit,
+            latestCommit: src.pinnedCommit,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            note: `Local file:// source path '${preflight.localPath}' is not present on this host; soft-skipped.`,
+          });
+          syncProgressCounters();
+          continue;
+        }
         if (preflight.kind === "skipped_deadline") {
           skippedDeadline++;
           retryableFailures++;
@@ -5871,6 +6036,7 @@ export function upstreamCheckOrApplyCommand(
         applied,
         skippedLimit,
         skippedDeadline,
+        skippedUnreachableLocal,
         addedSkillsCount,
         updatedSkillsCount,
         retiredSkillsCount,
@@ -5962,6 +6128,7 @@ export function upstreamCheckOrApplyCommand(
                 applied: progressState.applied,
                 skippedLimit: progressState.skippedLimit,
                 skippedDeadline: progressState.skippedDeadline,
+                skippedUnreachableLocal: progressState.skippedUnreachableLocal,
                 addedSkillsCount,
                 updatedSkillsCount,
                 retiredSkillsCount,

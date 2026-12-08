@@ -33,6 +33,7 @@ export class UpstreamError extends Data.TaggedError("UpstreamError")<{
 export class ConflictError extends Data.TaggedError("ConflictError")<{
   readonly message: string;
   readonly kind:
+    | "ambiguous_overwrite_target"
     | "baseline_drift"
     | "dirty_managed_copy"
     | "dirty_worktree"
@@ -40,6 +41,7 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
     | "foreign_target"
     | "nested_skill_overlap"
     | "production_guard"
+    | "readonly_upstream"
     | "sensitive_files"
     | "unsafe_adopt_target";
   readonly details?: ReadonlyArray<string>;

@@ -83,6 +83,7 @@ export const ExportTargetSchema = Schema.Struct({
   skills: Schema.optional(Schema.Array(Schema.String)),
   bundles: Schema.optional(Schema.Array(Schema.String)),
   exclude: Schema.optional(Schema.Array(Schema.String)),
+  ignore: Schema.optional(Schema.Array(Schema.String)),
   include_requires: Schema.optional(Schema.Boolean),
   router: Schema.optional(ExportRouterConfigSchema),
   mode: Schema.Literals(["symlink", "copy"]),
@@ -100,6 +101,7 @@ export const ExportSpecTargetSchema = Schema.Struct({
   skills: Schema.optional(Schema.Array(Schema.String)),
   bundles: Schema.optional(Schema.Array(Schema.String)),
   exclude: Schema.optional(Schema.Array(Schema.String)),
+  ignore: Schema.optional(Schema.Array(Schema.String)),
   include_requires: Schema.optional(Schema.Boolean),
   router: Schema.optional(ExportRouterConfigSchema),
   mode: Schema.optional(Schema.Literals(["symlink", "copy"])),
@@ -125,8 +127,17 @@ export const LocalUpstreamConfigSchema = Schema.Struct({
   to: Schema.optional(Schema.String),
   source: Schema.optional(Schema.String),
   enabled: Schema.optional(Schema.Boolean),
+  readonly: Schema.optional(Schema.Boolean),
 });
 export type LocalUpstreamConfig = typeof LocalUpstreamConfigSchema.Type;
+
+export const ForeignTameRuleSchema = Schema.Struct({
+  match: Schema.String,
+  require_external_fingerprint: Schema.optional(Schema.Boolean),
+  mode: Schema.Literals(["trash", "vendor"]),
+  vendor_dir: Schema.optional(Schema.String),
+});
+export type ForeignTameRule = typeof ForeignTameRuleSchema.Type;
 
 export const ConfigFileSchema = Schema.Struct({
   version: Schema.Literal(2),
@@ -136,8 +147,12 @@ export const ConfigFileSchema = Schema.Struct({
   prefetch: Schema.optional(Schema.Literals(["exports-only", "discoverable", "all-profiles"])),
   bundles: Schema.optional(SkillBundlesSchema),
   include_exports: Schema.optional(Schema.Array(Schema.String)),
+  export_ignore: Schema.optional(Schema.Array(Schema.String)),
+  extra_audit_dirs: Schema.optional(Schema.Array(Schema.String)),
+  auto_audit_host_dirs: Schema.optional(Schema.Boolean),
   local_upstreams: Schema.optional(Schema.Array(LocalUpstreamConfigSchema)),
   localUpstreams: Schema.optional(Schema.Array(LocalUpstreamConfigSchema)),
+  foreign_tame: Schema.optional(Schema.Array(ForeignTameRuleSchema)),
   exports: Schema.Array(ExportTargetSchema),
 });
 export type ConfigFile = typeof ConfigFileSchema.Type;

@@ -97,6 +97,7 @@ const PUBLIC_REPO_FORBIDDEN_RULES: ReadonlyArray<{
   { id: "internal-net-codename", re: new RegExp(`\\b${["fli", "nt"].join("")}\\b`, "i") },
   { id: "internal-gateway-name", re: new RegExp(["mag", "pie"].join(""), "i") },
   { id: "internal-proxy-name", re: new RegExp(`\\b${["res", "in"].join("")}\\b`, "i") },
+  { id: "internal-app-name-a", re: new RegExp(`\\b${["al", "ma"].join("")}\\b`, "i") },
   { id: "private-notion-id-a", re: new RegExp(["40c5", "636c"].join(""), "i") },
   { id: "private-notion-id-b", re: new RegExp(["4295", "636c"].join(""), "i") },
   { id: "tailnet-domain", re: new RegExp(["ts", "\\.", "net"].join(""), "i") },

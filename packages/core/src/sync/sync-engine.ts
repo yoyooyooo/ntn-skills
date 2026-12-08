@@ -21,6 +21,7 @@ import {
   type ExportSpecTarget,
   type ExportTarget,
   type FileRecord,
+  type ForeignTameRule,
   type LibraryBinding,
   type LibrarySnapshotState,
   type ManagedCopyMarker,
@@ -35,6 +36,7 @@ import {
 import {
   IGNORED_MANAGED_COPY_BASENAMES,
   type LocalPatchIssue,
+  VENDOR_TAMED_SENTINEL_FILE,
   applyAuthoritativeFrontmatter,
   applyAuthoritativeFrontmatterWithDiagnostics,
   computeEffectiveRev,
@@ -45,6 +47,7 @@ import {
   hydrateCatalogEntrySource,
   isValidSkillSlug,
   matchesProfiles,
+  matchesSimpleGlob,
   matchesSourceFilter,
   normalizeOverlayFiles,
   normalizeSkillSlug,
@@ -59,6 +62,13 @@ import {
   synthesizeSkillCatalogPackage,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
+import {
+  type AdoptTargetSafetyContext,
+  assertSafeAdoptTarget,
+  inspectAdoptTargetSafety,
+  inspectLocalFileSourceUrl,
+} from "../edit/edit-engine.ts";
+import { scanLocalSkillDirectory } from "../edit/skill-dir-scan.ts";
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
@@ -69,9 +79,11 @@ import {
   assertTestModeSafeTargetPathEffect,
   atomicReplaceDirectorySymlink,
   atomicWriteJson,
+  currentHomeDir,
   moveToSystemTrash,
   removeInternalCachePath,
   resolveHomePath,
+  resolveRealHostHomeDir,
   sealDirectoryTreeReadOnly,
   unsealDirectoryTreeWritable,
 } from "../store/store.ts";
@@ -84,8 +96,15 @@ import { UpstreamPort } from "../upstream/upstream.ts";
 import {
   type ExportBrokenLinkItem,
   type ExportCollidingItem,
+  type ExportCollisionClass,
+  type ExportDirtyManagedCopyItem,
+  type ExportExternalManagedItem,
+  type ExportIgnoredEntryItem,
+  type ExportRootsAuditCounts,
   type ExportRootsAuditSummary,
+  type ExportShadowingItem,
   type ExportUnmanagedNewDirItem,
+  type ExternalManagedFingerprint,
   type LocalUpstreamHealthItem,
   type OpenWorkdirsAuditSummary,
   type ScheduledSyncLastReport,
@@ -94,7 +113,9 @@ import {
   auditLocalUpstreamsOffline,
   auditOpenWorkdirsOffline,
   collectLibraryCatalogWarnings,
+  detectExternalManagedFingerprint,
   readBackgroundJobReportsOffline,
+  resolveBypassHostAuditDirs,
 } from "./workbench-audit.ts";
 
 export interface ReadYourWritesHint {
@@ -133,11 +154,17 @@ export interface SyncLocalPendingSummary {
     readonly name: string;
     readonly path: string;
     readonly qualifiedName: string;
-    readonly kind: "plain_dir" | "dirty_managed_copy" | "external_symlink" | "plain_file";
-    readonly dirtyDetails?: ReadonlyArray<string>;
+    readonly candidates?: ReadonlyArray<string>;
+    readonly collisionClass: ExportCollisionClass;
+    readonly kind: "plain_dir" | "external_symlink" | "plain_file";
+    readonly frontmatterName?: string | null;
+    readonly externalFingerprint?: ExternalManagedFingerprint;
     readonly linkTarget?: string;
-    readonly rescueCommand: string;
+    readonly rescueCommand: string | null;
+    readonly remediation: string;
   }>;
+  readonly dirtyManagedCopies: ReadonlyArray<ExportDirtyManagedCopyItem>;
+  readonly shadowingExportDirs: ReadonlyArray<ExportShadowingItem>;
   readonly danglingLinks: ReadonlyArray<{
     readonly name: string;
     readonly path: string;
@@ -145,6 +172,19 @@ export interface SyncLocalPendingSummary {
     readonly managedStoreLink: boolean;
   }>;
   readonly uninitializedSources: ReadonlyArray<string>;
+}
+
+export interface ForeignTamedItem {
+  readonly name: string;
+  readonly sourcePath: string;
+  readonly scanRoot: string;
+  readonly mode: "trash" | "vendor";
+  readonly ruleMatch: string;
+  readonly manager?: string;
+  readonly vendorDir?: string;
+  readonly copiedFiles?: number;
+  readonly deletedFiles?: number;
+  readonly dryRun: boolean;
 }
 
 export interface PlannedExportTargetReport {
@@ -177,6 +217,7 @@ export interface SyncReport {
   readonly plannedMaterializations?: ReadonlyArray<string>;
   readonly plannedPrunes?: ReadonlyArray<string>;
   readonly plannedExports?: ReadonlyArray<PlannedExportTargetReport>;
+  readonly tamedForeign?: ReadonlyArray<ForeignTamedItem>;
   readonly pulled: SyncPulledSummary;
   readonly localPending: SyncLocalPendingSummary;
   readonly warnings: ReadonlyArray<string>;
@@ -405,6 +446,88 @@ function formatDirtyManagedCopyRescueHint(
   return `ntn-skills push "${copyDir}" --to "${qualifiedName}" --overwrite --adopt`;
 }
 
+function makeEmptyExportRootsAuditSummary(): ExportRootsAuditSummary {
+  const zeroCounts: ExportRootsAuditCounts = {
+    healthyManaged: 0,
+    brokenManagedLinks: 0,
+    externalDanglingLinks: 0,
+    dirtyManagedCopies: 0,
+    slotCollisions: 0,
+    sameOriginUnpacked: 0,
+    foreignOccupants: 0,
+    shadowingDirs: 0,
+    externalManagedDirs: 0,
+    ignoredEntries: 0,
+    unmanagedNewDirs: 0,
+    totalCollisionsAndModified: 0,
+  };
+  return {
+    targets: [],
+    extraTargets: [],
+    brokenManagedLinks: [],
+    externalDanglingLinks: [],
+    collidingDirs: [],
+    slotCollisions: [],
+    shadowingDirs: [],
+    externalManagedDirs: [],
+    ignoredEntries: [],
+    unmanagedNewDirs: [],
+    dirtyManagedCopies: [],
+    counts: { ...zeroCounts },
+    radarCounts: { ...zeroCounts },
+  };
+}
+
+async function classifyForeignDirectorySlotCollision(args: {
+  readonly entryPath: string;
+  readonly slotSkillName: string;
+  readonly qualifiedName: string;
+  readonly skillId: string;
+}): Promise<{
+  readonly collisionClass: ExportCollisionClass;
+  readonly rescueCommand: string | null;
+  readonly remediation: string;
+}> {
+  if (args.skillId.startsWith("_router-")) {
+    return {
+      collisionClass: "foreign_occupant",
+      rescueCommand: null,
+      remediation: `relocate '${args.entryPath}', disable external injection, or configure a different router.name / router.enabled=false`,
+    };
+  }
+  const fp = await detectExternalManagedFingerprint(args.entryPath);
+  const mdRaw = await fsp
+    .readFile(nodePath.join(args.entryPath, "SKILL.md"), "utf8")
+    .catch(() => null);
+  const fmName = mdRaw !== null ? (parseSkillFrontmatter(mdRaw).name?.trim() ?? "") : "";
+  const fmNorm = fmName ? normalizeSkillSlug(fmName) || fmName.toLowerCase() : "";
+  const slotNorm =
+    normalizeSkillSlug(args.slotSkillName) || args.slotSkillName.trim().toLowerCase();
+  if (fp.detected) {
+    const mgr = fp.manager ? `external tool '${fp.manager}'` : "an external tool";
+    return {
+      collisionClass: "foreign_occupant",
+      rescueCommand: null,
+      remediation: `managed by ${mgr}; disable external auto-injection, configure 'foreign_tame', relocate '${args.entryPath}', or add '${args.slotSkillName}' to export 'exclude'`,
+    };
+  }
+  if (fmNorm && fmNorm !== slotNorm) {
+    return {
+      collisionClass: "foreign_occupant",
+      rescueCommand: null,
+      remediation: `declares mismatched frontmatter name '${fmName}' (expected '${args.slotSkillName}'); relocate '${args.entryPath}', import under a distinct slug via 'ntn-skills new "${args.entryPath}" --name "<distinct-slug>"', or add '${args.slotSkillName}' to export 'exclude'`,
+    };
+  }
+  const rescueCommand = formatDirtyManagedCopyRescueHint(args.entryPath, args.qualifiedName, {
+    skillId: args.skillId,
+  });
+  return {
+    collisionClass: "same_origin_unpacked",
+    rescueCommand,
+    remediation: `reconcile & adopt via '${rescueCommand}'`,
+  };
+}
+
 function formatDirtyManagedCopyWarning(args: {
   readonly skillName: string;
   readonly copyDir: string;
@@ -495,6 +618,7 @@ function normalizeSpecTarget(
     ...(raw.skills !== undefined ? { skills: [...raw.skills] } : {}),
     ...(raw.bundles !== undefined ? { bundles: [...raw.bundles] } : {}),
     ...(raw.exclude !== undefined ? { exclude: [...raw.exclude] } : {}),
+    ...(raw.ignore !== undefined ? { ignore: [...raw.ignore] } : {}),
     ...(raw.include_requires !== undefined ? { include_requires: raw.include_requires } : {}),
     ...(raw.router !== undefined ? { router: raw.router } : {}),
     mode: parsedSpec.mode,
@@ -633,6 +757,8 @@ function makeEmptyLocalPendingSummary(): SyncLocalPendingSummary {
     unmanagedLocalSkills: [],
     unmanagedNewSkills: [],
     collidingExportDirs: [],
+    dirtyManagedCopies: [],
+    shadowingExportDirs: [],
     danglingLinks: [],
     uninitializedSources: [],
   };
@@ -646,6 +772,11 @@ async function inspectLocalPendingState(args: {
   readonly sources: Readonly<Record<string, SourceRecord>>;
   readonly skills: Readonly<Record<string, SkillRecord>>;
   readonly hostProfiles?: ReadonlyArray<string>;
+  readonly bundles?: SkillBundles;
+  readonly targetBundlesByDir?: ReadonlyMap<string, SkillBundles>;
+  readonly exportIgnore?: ReadonlyArray<string>;
+  readonly extraAuditDirs?: ReadonlyArray<string>;
+  readonly autoAuditHostDirs?: boolean;
 }): Promise<SyncLocalPendingSummary> {
   // 1. Open unpushed edit workdirs belonging to this library
   const openWorkdirs: Array<{ skillName: string; workdir: string }> = [];
@@ -674,6 +805,11 @@ async function inspectLocalPendingState(args: {
     skills: args.skills,
     inspectManagedCopy: inspectManagedCopyDir,
     ...(args.hostProfiles ? { hostProfiles: args.hostProfiles } : {}),
+    ...(args.bundles ? { bundles: args.bundles } : {}),
+    ...(args.targetBundlesByDir ? { targetBundlesByDir: args.targetBundlesByDir } : {}),
+    ...(args.exportIgnore ? { exportIgnore: args.exportIgnore } : {}),
+    ...(args.extraAuditDirs ? { extraAuditDirs: args.extraAuditDirs } : {}),
+    ...(args.autoAuditHostDirs !== undefined ? { autoAuditHostDirs: args.autoAuditHostDirs } : {}),
   });
   const unmanagedNewSkills = exportAudit.unmanagedNewDirs.map((u) => ({
     name: u.name,
@@ -688,13 +824,17 @@ async function inspectLocalPendingState(args: {
     name: c.name,
     path: c.path,
     qualifiedName: c.qualifiedName,
+    ...(c.candidates ? { candidates: c.candidates } : {}),
+    collisionClass: c.collisionClass,
     kind: c.kind,
-    ...(c.dirtyDetails ? { dirtyDetails: c.dirtyDetails } : {}),
+    ...(c.frontmatterName !== undefined ? { frontmatterName: c.frontmatterName } : {}),
+    ...(c.externalFingerprint ? { externalFingerprint: c.externalFingerprint } : {}),
     ...(c.linkTarget ? { linkTarget: c.linkTarget } : {}),
     rescueCommand: c.rescueCommand,
+    remediation: c.remediation,
   }));
   const danglingLinks = [
-    ...exportAudit.brokenManagedLinks,
+    ...exportAudit.brokenManagedLinks.filter((l) => !l.isExtraAuditRoot),
     ...exportAudit.externalDanglingLinks,
   ].map((l) => ({
     name: l.name,
@@ -710,22 +850,28 @@ async function inspectLocalPendingState(args: {
       sourceIdsWithSkills.add(sk.originSourceId);
     }
   }
-  const uninitializedSources = Object.values(args.sources)
-    .filter(
-      (src) =>
-        src.enabled &&
-        Boolean(src.repoUrl.trim()) &&
-        !src.pinnedCommit &&
-        !sourceIdsWithSkills.has(src.id),
-    )
-    .map((src) => src.name)
-    .sort();
+  const candidateUninitSources = Object.values(args.sources).filter(
+    (src) =>
+      src.enabled &&
+      Boolean(src.repoUrl.trim()) &&
+      !src.pinnedCommit &&
+      !sourceIdsWithSkills.has(src.id),
+  );
+  const uninitializedSources: string[] = [];
+  for (const src of candidateUninitSources) {
+    const fileProbe = await inspectLocalFileSourceUrl(src.repoUrl);
+    if (fileProbe.isFileUrl && !fileProbe.exists) continue;
+    uninitializedSources.push(src.name);
+  }
+  uninitializedSources.sort();
 
   return {
     openWorkdirs,
     unmanagedLocalSkills,
     unmanagedNewSkills,
     collidingExportDirs,
+    dirtyManagedCopies: exportAudit.dirtyManagedCopies,
+    shadowingExportDirs: exportAudit.shadowingDirs,
     danglingLinks,
     uninitializedSources,
   };
@@ -911,6 +1057,14 @@ export function initLibraryCommand(
       ...(resolvedProfiles && resolvedProfiles.length > 0 ? { profiles: resolvedProfiles } : {}),
       ...(existing?.bundles ? { bundles: existing.bundles } : {}),
       ...(existing?.include_exports ? { include_exports: existing.include_exports } : {}),
+      ...(existing?.export_ignore ? { export_ignore: existing.export_ignore } : {}),
+      ...(existing?.extra_audit_dirs ? { extra_audit_dirs: existing.extra_audit_dirs } : {}),
+      ...(existing?.auto_audit_host_dirs !== undefined
+        ? { auto_audit_host_dirs: existing.auto_audit_host_dirs }
+        : {}),
+      ...(existing?.local_upstreams ? { local_upstreams: existing.local_upstreams } : {}),
+      ...(existing?.localUpstreams ? { localUpstreams: existing.localUpstreams } : {}),
+      ...(existing?.foreign_tame ? { foreign_tame: existing.foreign_tame } : {}),
       exports: resolvedExports,
     };
 
@@ -1189,6 +1343,46 @@ export function doctorCommand(args: {
     }
 
     // 4c. local_upstreams local Git repo & directory offline health
+    if (libState) {
+      const enabledFileSources = Object.values(libState.sources).filter(
+        (s) => s.enabled && /^file:\/\//i.test(s.repoUrl.trim()),
+      );
+      if (enabledFileSources.length > 0) {
+        const unreachableFileSources: Array<{ name: string; localPath: string }> = [];
+        for (const fsSrc of enabledFileSources) {
+          const inspected = yield* Effect.tryPromise(() =>
+            inspectLocalFileSourceUrl(fsSrc.repoUrl),
+          ).pipe(
+            Effect.catch(() =>
+              Effect.succeed({ isFileUrl: true, localPath: fsSrc.repoUrl, exists: false }),
+            ),
+          );
+          if (inspected.isFileUrl && !inspected.exists) {
+            unreachableFileSources.push({
+              name: fsSrc.name,
+              localPath: inspected.localPath || fsSrc.repoUrl,
+            });
+          }
+        }
+        if (unreachableFileSources.length > 0) {
+          checks.push({
+            name: "local_file_sources",
+            status: "warn",
+            detail: `${unreachableFileSources.length}/${enabledFileSources.length} file:// Source(s) not present on this host (soft-skipped during upstream sync): ${unreachableFileSources
+              .map((u) => `${u.name} (${u.localPath})`)
+              .join(", ")}.`,
+            hint: "Host-specific file:// Sources are safely skipped with exit code 0 on other machines.",
+          });
+        } else {
+          checks.push({
+            name: "local_file_sources",
+            status: "pass",
+            detail: `${enabledFileSources.length} file:// Source(s) reachable on this host.`,
+          });
+        }
+      }
+    }
+
     const enabledLocalUpstreams = getConfiguredLocalUpstreams(cfg).filter(
       (u) => u.enabled !== false,
     );
@@ -1292,6 +1486,9 @@ export function doctorCommand(args: {
     }
 
     // 5. Four-category export target inspection (broken managed links via stat, external dangling links, colliding dirs, unmanaged new dirs, dirty :copy)
+    const doctorTargetBundlesByDir = new Map(
+      resolvedExports.targets.map((r) => [resolveHomePath(r.target.dir), r.bundles]),
+    );
     const exportAudit = yield* Effect.tryPromise(() =>
       auditExportRootsOffline({
         exports: resolvedExports.targets.map((r) => r.target),
@@ -1299,19 +1496,16 @@ export function doctorCommand(args: {
         sources: libState?.sources ?? {},
         skills: libState?.skills ?? {},
         inspectManagedCopy: inspectManagedCopyDir,
+        ...(cfg.profiles ? { hostProfiles: cfg.profiles } : {}),
+        ...(cfg.bundles ? { bundles: cfg.bundles } : {}),
+        targetBundlesByDir: doctorTargetBundlesByDir,
+        ...(cfg.export_ignore ? { exportIgnore: cfg.export_ignore } : {}),
+        ...(cfg.extra_audit_dirs ? { extraAuditDirs: cfg.extra_audit_dirs } : {}),
+        ...(cfg.auto_audit_host_dirs !== undefined
+          ? { autoAuditHostDirs: cfg.auto_audit_host_dirs }
+          : {}),
       }),
-    ).pipe(
-      Effect.catch(() =>
-        Effect.succeed({
-          targets: [],
-          brokenManagedLinks: [],
-          externalDanglingLinks: [],
-          collidingDirs: [],
-          unmanagedNewDirs: [],
-          dirtyManagedCopies: [],
-        } as ExportRootsAuditSummary),
-      ),
-    );
+    ).pipe(Effect.catch(() => Effect.succeed(makeEmptyExportRootsAuditSummary())));
 
     for (const targetRep of exportAudit.targets) {
       if (!targetRep.exists) {
@@ -1344,17 +1538,43 @@ export function doctorCommand(args: {
         );
         hints.push("remove or repoint broken external symlinks");
       }
-      const nonCopyCollisions = targetRep.collidingDirs.filter(
-        (c) => c.kind !== "dirty_managed_copy",
+      const sameOriginCollisions = targetRep.collidingDirs.filter(
+        (c) => c.collisionClass === "same_origin_unpacked",
       );
-      if (nonCopyCollisions.length > 0) {
+      if (sameOriginCollisions.length > 0) {
         problemParts.push(
-          `${nonCopyCollisions.length} colliding entry(s) matching known Notion skills (${nonCopyCollisions
+          `${sameOriginCollisions.length} same-origin unpacked slot collision(s) (${sameOriginCollisions
             .slice(0, 4)
             .map((c) => `${c.name}->${c.qualifiedName}`)
             .join(", ")})`,
         );
-        hints.push(`reconcile & adopt via '${nonCopyCollisions[0]!.rescueCommand}'`);
+        const firstSame = sameOriginCollisions[0]!;
+        hints.push(
+          firstSame.rescueCommand
+            ? `reconcile & adopt via '${firstSame.rescueCommand}'`
+            : firstSame.remediation,
+        );
+      }
+      const foreignSlotOccupants = targetRep.collidingDirs.filter(
+        (c) => c.collisionClass === "foreign_occupant",
+      );
+      if (foreignSlotOccupants.length > 0) {
+        problemParts.push(
+          `${foreignSlotOccupants.length} foreign slot occupant(s) (${foreignSlotOccupants
+            .slice(0, 4)
+            .map((c) => `${c.name}->${c.qualifiedName}`)
+            .join(", ")})`,
+        );
+        hints.push(foreignSlotOccupants[0]!.remediation);
+      }
+      if (targetRep.shadowingDirs.length > 0) {
+        problemParts.push(
+          `${targetRep.shadowingDirs.length} name-shadowing skill(s) [name_shadowing] (${targetRep.shadowingDirs
+            .slice(0, 4)
+            .map((s) => `${s.name}[name="${s.frontmatterName}"]->${s.shadowedCandidates.join("|")}`)
+            .join(", ")})`,
+        );
+        hints.push(targetRep.shadowingDirs[0]!.remediation);
       }
       if (targetRep.dirtyManagedCopies.length > 0) {
         problemParts.push(
@@ -1376,15 +1596,6 @@ export function doctorCommand(args: {
           "import new skills via 'ntn-skills new --pending --discoverable' (preview with '--dry-run')",
         );
       }
-      if (targetRep.externalAliveLinks.length > 0 || targetRep.foreignFiles.length > 0) {
-        const extNames = [
-          ...targetRep.externalAliveLinks.map((e) => e.name),
-          ...targetRep.foreignFiles.map((f) => f.name),
-        ];
-        problemParts.push(
-          `${extNames.length} external non-managed entry(s) (${extNames.slice(0, 4).join(", ")})`,
-        );
-      }
 
       if (problemParts.length > 0) {
         checks.push({
@@ -1397,7 +1608,68 @@ export function doctorCommand(args: {
         checks.push({
           name: `export:${targetRep.dir}`,
           status: "pass",
-          detail: `${targetRep.resolvedDir} clean with ${targetRep.healthyManagedCount} managed skill(s).`,
+          detail: `${targetRep.resolvedDir} clean with ${targetRep.healthyManagedCount} managed skill(s)${
+            targetRep.externalManagedDirs.length + targetRep.ignoredEntries.length > 0
+              ? ` (coexisting external=${targetRep.externalManagedDirs.length}, ignored=${targetRep.ignoredEntries.length})`
+              : ""
+          }.`,
+        });
+      }
+    }
+
+    for (const extraRep of exportAudit.extraTargets) {
+      if (!extraRep.exists) {
+        checks.push({
+          name: `host_radar:${extraRep.dir}`,
+          status: "warn",
+          detail: `Bypass host skill directory ${extraRep.resolvedDir} does not exist.`,
+          hint: "Verify extra_audit_dirs in config.json.",
+        });
+        continue;
+      }
+      const radarProblems: string[] = [];
+      const radarHints: string[] = [];
+      if (extraRep.brokenManagedLinks.length > 0) {
+        radarProblems.push(
+          `${extraRep.brokenManagedLinks.length} broken managed store symlink(s) (${extraRep.brokenManagedLinks
+            .slice(0, 4)
+            .map((b) => b.name)
+            .join(", ")})`,
+        );
+        radarHints.push("remove stale broken managed symlinks in bypass host directory");
+      }
+      if (extraRep.dirtyManagedCopies.length > 0) {
+        radarProblems.push(
+          `${extraRep.dirtyManagedCopies.length} dirty managed :copy remnant(s) (${extraRep.dirtyManagedCopies
+            .slice(0, 4)
+            .map((d) => d.name)
+            .join(", ")})`,
+        );
+        radarHints.push(
+          `rescue modified copy via '${extraRep.dirtyManagedCopies[0]!.rescueCommand}'`,
+        );
+      }
+      if (extraRep.shadowingDirs.length > 0) {
+        radarProblems.push(
+          `${extraRep.shadowingDirs.length} name-shadowing skill(s) [name_shadowing] (${extraRep.shadowingDirs
+            .slice(0, 4)
+            .map((s) => `${s.name}[name="${s.frontmatterName}"]->${s.shadowedCandidates.join("|")}`)
+            .join(", ")})`,
+        );
+        radarHints.push(extraRep.shadowingDirs[0]!.remediation);
+      }
+      if (radarProblems.length > 0) {
+        checks.push({
+          name: `host_radar:${extraRep.dir}`,
+          status: extraRep.brokenManagedLinks.length > 0 ? "fail" : "warn",
+          detail: `${extraRep.resolvedDir} bypass radar detected ${radarProblems.join("; ")}.`,
+          ...(radarHints.length > 0 ? { hint: radarHints.join("; ") } : {}),
+        });
+      } else {
+        checks.push({
+          name: `host_radar:${extraRep.dir}`,
+          status: "pass",
+          detail: `${extraRep.resolvedDir} read-only bypass radar clean (0 shadowing or broken managed remnants).`,
         });
       }
     }
@@ -1624,6 +1896,8 @@ export interface ExportSkippedConflict {
     | "dirty_managed_copy";
   readonly linkTarget?: string;
   readonly qualifiedName?: string;
+  readonly collisionClass?: ExportCollisionClass;
+  readonly rescueCommand?: string | null;
   readonly dirtyFiles?: ReadonlyArray<string>;
   readonly reason: string;
 }
@@ -1798,15 +2072,20 @@ export function planExportTarget(args: {
             }
           } else if (lst.isDirectory()) {
             if (!(await isManagedCopyDir(entryPath))) {
-              const rescue = formatDirtyManagedCopyRescueHint(entryPath, qualifiedName, {
+              const classified = await classifyForeignDirectorySlotCollision({
+                entryPath,
+                slotSkillName: skillName,
+                qualifiedName,
                 skillId: entry.skillId,
               });
               const reason = `Refusing to overwrite non-managed foreign directory '${entryPath}'.`;
               if (onConflict === "error") {
                 throw new ConflictError({
                   kind: "foreign_target",
-                  message: `${reason} Reconcile & adopt via '${rescue}'.`,
-                  hints: [rescue],
+                  message: classified.rescueCommand
+                    ? `${reason} Reconcile & adopt via '${classified.rescueCommand}'.`
+                    : `${reason} Entry is ${classified.remediation}.`,
+                  ...(classified.rescueCommand ? { hints: [classified.rescueCommand] } : {}),
                 });
               }
               wouldSkipConflicts.push({
@@ -1814,10 +2093,12 @@ export function planExportTarget(args: {
                 path: entryPath,
                 kind: "foreign_directory",
                 qualifiedName,
+                collisionClass: classified.collisionClass,
+                rescueCommand: classified.rescueCommand,
                 reason,
               });
               warnings.push(
-                `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory collides with active Notion skill '${qualifiedName}' (left untouched; reconcile & adopt via '${rescue}', or run 'ntn-skills doctor' to inspect).`,
+                `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory collides with active Notion skill '${qualifiedName}' (left untouched; ${classified.remediation}, or run 'ntn-skills doctor' to inspect).`,
               );
               continue;
             }
@@ -2141,15 +2422,20 @@ export function publishExportTarget(args: {
               }
             } else if (lst.isDirectory()) {
               if (!(await isManagedCopyDir(entryPath))) {
-                const rescue = formatDirtyManagedCopyRescueHint(entryPath, qualifiedName, {
+                const classified = await classifyForeignDirectorySlotCollision({
+                  entryPath,
+                  slotSkillName: skillName,
+                  qualifiedName,
                   skillId: entry.skillId,
                 });
                 const reason = `Refusing to overwrite non-managed foreign directory '${entryPath}'.`;
                 if (onConflict === "error") {
                   throw new ConflictError({
                     kind: "foreign_target",
-                    message: `${reason} Reconcile & adopt via '${rescue}'.`,
-                    hints: [rescue],
+                    message: classified.rescueCommand
+                      ? `${reason} Reconcile & adopt via '${classified.rescueCommand}'.`
+                      : `${reason} Entry is ${classified.remediation}.`,
+                    ...(classified.rescueCommand ? { hints: [classified.rescueCommand] } : {}),
                   });
                 }
                 skippedConflicts.push({
@@ -2157,10 +2443,12 @@ export function publishExportTarget(args: {
                   path: entryPath,
                   kind: "foreign_directory",
                   qualifiedName,
+                  collisionClass: classified.collisionClass,
+                  rescueCommand: classified.rescueCommand,
                   reason,
                 });
                 warnings.push(
-                  `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory collides with active Notion skill '${qualifiedName}' (left untouched; reconcile & adopt via '${rescue}', or run 'ntn-skills doctor' to inspect).`,
+                  `Skipped exporting '${skillName}' to '${entryPath}': non-managed directory collides with active Notion skill '${qualifiedName}' (left untouched; ${classified.remediation}, or run 'ntn-skills doctor' to inspect).`,
                 );
                 continue;
               }
@@ -2715,6 +3003,578 @@ async function reconcileBySourceDirectory(args: {
   }
 }
 
+const VENDOR_SKIP_ENTRY_NAMES: ReadonlySet<string> = new Set([
+  ".DS_Store",
+  "Thumbs.db",
+  "desktop.ini",
+  ".git",
+  VENDOR_TAMED_SENTINEL_FILE,
+]);
+
+const SENSITIVE_HOME_REL_PREFIXES: ReadonlyArray<string> = [
+  ".ssh",
+  ".gnupg",
+  ".aws",
+  ".kube",
+  ".docker",
+  ".gcloud",
+  ".azure",
+  ".1password",
+  ".password-store",
+  ".pki",
+  ".config/gh",
+  ".config/gcloud",
+  ".config/1password",
+  ".config/op",
+  "library/keychains",
+  "library/cookies",
+  "library/mail",
+  "library/messages",
+];
+
+async function resolveCanonicalWithMissingTail(rawPath: string): Promise<ReadonlyArray<string>> {
+  const lex = nodePath.resolve(rawPath);
+  const tailSegments: string[] = [];
+  let cur = lex;
+  while (true) {
+    const real = await fsp.realpath(cur).catch(() => null);
+    if (real) {
+      const joined =
+        tailSegments.length > 0 ? nodePath.join(real, ...tailSegments.reverse()) : real;
+      return joined === lex ? [lex] : [lex, joined];
+    }
+    const parent = nodePath.dirname(cur);
+    if (parent === cur) {
+      return [lex];
+    }
+    tailSegments.push(nodePath.basename(cur));
+    cur = parent;
+  }
+}
+
+function pathsOverlapEitherWay(a: string, b: string): boolean {
+  if (a === b) return true;
+  const aPref = a === nodePath.sep ? nodePath.sep : `${a}${nodePath.sep}`;
+  const bPref = b === nodePath.sep ? nodePath.sep : `${b}${nodePath.sep}`;
+  return a.startsWith(bPref) || b.startsWith(aPref);
+}
+
+function isAppBundlePathString(p: string): boolean {
+  const norm = p.replace(/\\/g, "/");
+  return (
+    /(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(norm) ||
+    /(?:^|\/)[^/]+\.app\/Contents(?:\/|$)/i.test(norm)
+  );
+}
+
+async function hasGitRepositoryAtOrAbove(dirPath: string): Promise<string | null> {
+  let cur = nodePath.resolve(dirPath);
+  while (true) {
+    const gitLst = await fsp.lstat(nodePath.join(cur, ".git")).catch(() => null);
+    if (gitLst !== null) return cur;
+    const parent = nodePath.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+async function inspectVendorSymlinkSourceSafety(args: {
+  readonly realSourceDir: string;
+  readonly storePaths: StoreService["paths"];
+  readonly scanRoots: ReadonlyArray<string>;
+}): Promise<{ readonly safe: boolean; readonly reason?: string }> {
+  const srcVariants = await resolveCanonicalWithMissingTail(args.realSourceDir);
+  const homeRoots = new Set<string>();
+  for (const h of [currentHomeDir(), resolveRealHostHomeDir(), os.homedir()]) {
+    if (!h) continue;
+    for (const v of await resolveCanonicalWithMissingTail(h)) homeRoots.add(v);
+  }
+  const exactForbiddenRoots = new Set<string>([nodePath.parse(args.realSourceDir).root]);
+  for (const v of await resolveCanonicalWithMissingTail(process.cwd())) exactForbiddenRoots.add(v);
+  for (const h of homeRoots) exactForbiddenRoots.add(h);
+
+  const systemProtectedPrefixes: string[] = [];
+  for (const sysRoot of ["/etc", "/private/etc", "/var/root", "/root"]) {
+    for (const v of await resolveCanonicalWithMissingTail(sysRoot)) {
+      systemProtectedPrefixes.push(v);
+    }
+  }
+
+  const internalProtected: string[] = [];
+  for (const ip of [
+    args.storePaths.homeDir,
+    args.storePaths.storeRoot,
+    args.storePaths.workRoot,
+    args.storePaths.reposRoot,
+    args.storePaths.assetsRoot,
+    args.storePaths.locksRoot,
+    nodePath.dirname(args.storePaths.configPath),
+  ]) {
+    for (const v of await resolveCanonicalWithMissingTail(ip)) internalProtected.push(v);
+  }
+
+  const scanRootVariants: string[] = [];
+  for (const sr of args.scanRoots) {
+    for (const v of await resolveCanonicalWithMissingTail(sr)) scanRootVariants.push(v);
+  }
+
+  for (const sv of srcVariants) {
+    if (exactForbiddenRoots.has(sv)) {
+      return { safe: false, reason: `symlink target resolves to protected root '${sv}'` };
+    }
+    for (const sysPref of systemProtectedPrefixes) {
+      if (sv === sysPref || sv.startsWith(`${sysPref}${nodePath.sep}`)) {
+        return { safe: false, reason: `symlink target resolves inside system area '${sysPref}'` };
+      }
+    }
+    for (const ip of internalProtected) {
+      if (pathsOverlapEitherWay(sv, ip)) {
+        return {
+          safe: false,
+          reason: `symlink target overlaps ntn-skills internal directory '${ip}'`,
+        };
+      }
+    }
+    for (const sr of scanRootVariants) {
+      const svPref = sv === nodePath.sep ? nodePath.sep : `${sv}${nodePath.sep}`;
+      if (sv === sr || sr.startsWith(svPref)) {
+        return { safe: false, reason: `symlink target overlaps export/scan root '${sr}'` };
+      }
+    }
+    for (const h of homeRoots) {
+      const rel = nodePath.relative(h, sv);
+      if (rel && !rel.startsWith("..") && !nodePath.isAbsolute(rel)) {
+        const relPosixLower = rel.split(nodePath.sep).join("/").toLowerCase();
+        for (const sens of SENSITIVE_HOME_REL_PREFIXES) {
+          if (relPosixLower === sens || relPosixLower.startsWith(`${sens}/`)) {
+            return {
+              safe: false,
+              reason: `symlink target resolves inside sensitive home directory '~/${sens}'`,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  if (!srcVariants.some(isAppBundlePathString)) {
+    const gitRoot = await hasGitRepositoryAtOrAbove(args.realSourceDir);
+    if (gitRoot) {
+      return {
+        safe: false,
+        reason: `symlink target resolves inside Git repository '${gitRoot}'`,
+      };
+    }
+  }
+
+  return { safe: true };
+}
+
+async function incrementalSyncDirectoryToVendor(
+  scannedFiles: ReadonlyMap<string, MaterializedFile>,
+  srcDir: string,
+  vendorDir: string,
+  slug: string,
+): Promise<{ readonly copiedFiles: number; readonly deletedFiles: number }> {
+  const srcFiles = new Map<string, { readonly bytes: Buffer; readonly mode: number }>();
+  for (const [rel, mf] of scannedFiles) {
+    const srcFull = nodePath.join(srcDir, ...rel.split("/"));
+    const srcSt = await fsp.stat(srcFull).catch(() => null);
+    const rawPerms = srcSt ? srcSt.mode & 0o777 : 0;
+    const isOwnerOnlyRestricted = srcSt !== null && (rawPerms & 0o077) === 0;
+    const targetMode = isOwnerOnlyRestricted
+      ? rawPerms || (mf.executable ? 0o700 : 0o600)
+      : mf.executable
+        ? 0o755
+        : 0o644;
+    srcFiles.set(rel, { bytes: Buffer.from(mf.bytes), mode: targetMode });
+  }
+
+  await fsp.mkdir(vendorDir, { recursive: true, mode: 0o755 });
+  const existingDestFiles = new Map<string, { readonly sha256: string; readonly mode: number }>();
+  let trashedSymlinks = 0;
+  const walkDst = async (curAbs: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(curAbs, { withFileTypes: true }).catch(() => []);
+    for (const ent of entries) {
+      if (VENDOR_SKIP_ENTRY_NAMES.has(ent.name)) continue;
+      const full = nodePath.join(curAbs, ent.name);
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      const lst = await fsp.lstat(full).catch(() => null);
+      if (!lst) continue;
+      if (lst.isSymbolicLink()) {
+        await moveToSystemTrash(full);
+        trashedSymlinks++;
+      } else if (lst.isDirectory()) {
+        await walkDst(full, rel);
+      } else if (lst.isFile()) {
+        const bytes = await fsp.readFile(full);
+        existingDestFiles.set(rel, {
+          sha256: sha256Hex(bytes),
+          mode: lst.mode & 0o777,
+        });
+      }
+    }
+  };
+  await walkDst(vendorDir, "");
+
+  let copiedFiles = 0;
+  for (const [rel, srcFile] of srcFiles) {
+    const dstFull = nodePath.join(vendorDir, ...rel.split("/"));
+    const prev = existingDestFiles.get(rel);
+    const nextSha = sha256Hex(srcFile.bytes);
+    if (prev && prev.sha256 === nextSha && prev.mode === srcFile.mode) {
+      continue;
+    }
+    await fsp.mkdir(nodePath.dirname(dstFull), { recursive: true, mode: 0o755 });
+    const prevLst = await fsp.lstat(dstFull).catch(() => null);
+    if (prevLst) {
+      await fsp.chmod(dstFull, 0o600).catch(() => undefined);
+    }
+    await fsp.writeFile(dstFull, srcFile.bytes);
+    await fsp.chmod(dstFull, srcFile.mode);
+    copiedFiles++;
+  }
+
+  let deletedFiles = trashedSymlinks;
+  for (const [rel] of existingDestFiles) {
+    if (srcFiles.has(rel)) continue;
+    const dstFull = nodePath.join(vendorDir, ...rel.split("/"));
+    await fsp.chmod(dstFull, 0o600).catch(() => undefined);
+    await moveToSystemTrash(dstFull);
+    deletedFiles++;
+  }
+
+  await atomicWriteJson(nodePath.join(vendorDir, VENDOR_TAMED_SENTINEL_FILE), {
+    version: 1,
+    managedBy: "ntn-skills",
+    slug,
+    updatedAt: new Date().toISOString(),
+  });
+
+  return { copiedFiles, deletedFiles };
+}
+
+export async function applyForeignTameRules(args: {
+  readonly rules: ReadonlyArray<ForeignTameRule>;
+  readonly exportTargets: ReadonlyArray<ExportTarget>;
+  readonly extraAuditDirs?: ReadonlyArray<string>;
+  readonly autoAuditHostDirs?: boolean;
+  readonly storePaths: StoreService["paths"];
+  readonly readonlyDirs: ReadonlyArray<string>;
+  readonly dryRun: boolean;
+}): Promise<{
+  readonly items: ReadonlyArray<ForeignTamedItem>;
+  readonly warnings: ReadonlyArray<string>;
+}> {
+  if (args.rules.length === 0) return { items: [], warnings: [] };
+  const items: ForeignTamedItem[] = [];
+  const warnings: string[] = [];
+
+  const storeRootResolved = nodePath.resolve(args.storePaths.storeRoot);
+  const storeRootReal = await fsp.realpath(storeRootResolved).catch(() => storeRootResolved);
+  const storePrefixes = Array.from(
+    new Set([`${storeRootResolved}${nodePath.sep}`, `${storeRootReal}${nodePath.sep}`]),
+  );
+
+  const bypassDirs = await resolveBypassHostAuditDirs({
+    configuredExportDirs: args.exportTargets.map((t) => t.dir),
+    ...(args.extraAuditDirs ? { extraAuditDirs: args.extraAuditDirs } : {}),
+    ...(args.autoAuditHostDirs !== undefined ? { autoAuditHostDirs: args.autoAuditHostDirs } : {}),
+  });
+
+  const scanRoots: string[] = [];
+  const seenScanCanon = new Set<string>();
+  for (const rawDir of [
+    ...args.exportTargets.map((t) => parseExportDirSpec(t.dir).dir),
+    ...bypassDirs.filter((b) => b.exists).map((b) => b.resolvedDir),
+  ]) {
+    const abs = resolveHomePath(rawDir);
+    const real = await fsp.realpath(abs).catch(() => abs);
+    if (seenScanCanon.has(abs) || seenScanCanon.has(real)) continue;
+    seenScanCanon.add(abs);
+    seenScanCanon.add(real);
+    scanRoots.push(abs);
+  }
+
+  const adoptCtx: AdoptTargetSafetyContext = {
+    storePaths: args.storePaths,
+    configuredExportDirs: scanRoots,
+    readonlyDirs: args.readonlyDirs,
+  };
+
+  for (const scanRoot of scanRoots) {
+    const entries = await fsp.readdir(scanRoot).catch(() => [] as string[]);
+    for (const entryName of entries.sort()) {
+      if (entryName.startsWith(".")) continue;
+      const entryPath = nodePath.join(scanRoot, entryName);
+      const lst = await fsp.lstat(entryPath).catch(() => null);
+      if (!lst || (!lst.isDirectory() && !lst.isSymbolicLink())) continue;
+
+      if (lst.isSymbolicLink()) {
+        const rawLink = await fsp.readlink(entryPath).catch(() => "");
+        const resolvedLink = rawLink ? nodePath.resolve(scanRoot, rawLink) : "";
+        const realLink = resolvedLink
+          ? await fsp.realpath(resolvedLink).catch(() => resolvedLink)
+          : "";
+        if (
+          storePrefixes.some((pref) => resolvedLink.startsWith(pref) || realLink.startsWith(pref))
+        ) {
+          continue;
+        }
+      } else {
+        const managedCopyStat = await fsp
+          .stat(nodePath.join(entryPath, ".ntn-managed-copy.json"))
+          .catch(() => null);
+        if (managedCopyStat?.isFile()) continue;
+      }
+
+      const matchedRule = args.rules.find((r) => matchesSimpleGlob(entryName, r.match));
+      if (!matchedRule) continue;
+
+      const fp = await detectExternalManagedFingerprint(entryPath);
+      const requireFp = matchedRule.require_external_fingerprint !== false;
+      if (requireFp && !fp.detected) {
+        continue;
+      }
+
+      assertTestModeSafeTargetPath(entryPath, "foreign-tame-source");
+      let safety: Awaited<ReturnType<typeof assertSafeAdoptTarget>>;
+      try {
+        safety = await assertSafeAdoptTarget(entryPath, adoptCtx);
+      } catch (err) {
+        if (err instanceof ConflictError && err.kind === "production_guard") {
+          throw err;
+        }
+        warnings.push(
+          `[foreign_tame] Skipped unsafe target '${entryPath}': ${err instanceof Error ? err.message : String(err)}`,
+        );
+        continue;
+      }
+
+      if (matchedRule.mode === "trash") {
+        if (!args.dryRun) {
+          if (!safety.isSymlink) {
+            await unsealDirectoryTreeWritable(safety.resolvedPath).catch(() => undefined);
+          }
+          await moveToSystemTrash(entryPath);
+        }
+        items.push({
+          name: entryName,
+          sourcePath: entryPath,
+          scanRoot,
+          mode: "trash",
+          ruleMatch: matchedRule.match,
+          ...(fp.manager ? { manager: fp.manager } : {}),
+          dryRun: args.dryRun,
+        });
+        continue;
+      }
+
+      // mode === "vendor"
+      const resolvedSourceStat = await fsp.stat(entryPath).catch(() => null);
+      if (!resolvedSourceStat?.isDirectory()) {
+        warnings.push(
+          `[foreign_tame] Skipped vendoring '${entryPath}': source is not a readable directory.`,
+        );
+        continue;
+      }
+      const realSourceDir = await fsp.realpath(entryPath).catch(() => null);
+      if (!realSourceDir) {
+        warnings.push(
+          `[foreign_tame] Skipped vendoring '${entryPath}': unable to resolve canonical source path.`,
+        );
+        continue;
+      }
+
+      if (lst.isSymbolicLink()) {
+        const symCheck = await inspectVendorSymlinkSourceSafety({
+          realSourceDir,
+          storePaths: args.storePaths,
+          scanRoots,
+        });
+        if (!symCheck.safe) {
+          warnings.push(
+            `[foreign_tame] Refusing to vendor unsafe symlink '${entryPath}' -> '${realSourceDir}': ${symCheck.reason}.`,
+          );
+          continue;
+        }
+      }
+
+      const slug = normalizeSkillSlug(entryName) || entryName;
+      if (
+        !slug ||
+        slug === "." ||
+        slug === ".." ||
+        slug.startsWith(".") ||
+        nodePath.basename(slug) !== slug
+      ) {
+        warnings.push(
+          `[foreign_tame] Skipped vendoring '${entryPath}': invalid normalized skill slug '${slug}'.`,
+        );
+        continue;
+      }
+
+      const defaultVendorBase = nodePath.resolve(nodePath.join(args.storePaths.homeDir, "vendor"));
+      const resolvedVendorBase = matchedRule.vendor_dir?.trim()
+        ? nodePath.resolve(resolveHomePath(matchedRule.vendor_dir.trim()))
+        : defaultVendorBase;
+      const vendorDir = nodePath.join(resolvedVendorBase, slug);
+
+      const baseLst = await fsp.lstat(resolvedVendorBase).catch(() => null);
+      const targetLst = await fsp.lstat(vendorDir).catch(() => null);
+      if (
+        baseLst?.isSymbolicLink() ||
+        targetLst?.isSymbolicLink() ||
+        (baseLst !== null && !baseLst.isDirectory()) ||
+        (targetLst !== null && !targetLst.isDirectory())
+      ) {
+        warnings.push(
+          `[foreign_tame] Refusing unsafe vendor_dir '${vendorDir}' for '${entryPath}': target or parent container is a symlink or non-directory.`,
+        );
+        continue;
+      }
+
+      const defaultBaseVariants = new Set(await resolveCanonicalWithMissingTail(defaultVendorBase));
+      const baseVariants = await resolveCanonicalWithMissingTail(resolvedVendorBase);
+      const targetVariants = await resolveCanonicalWithMissingTail(vendorDir);
+      const isDefaultVendorContainer = baseVariants.every((bv) => defaultBaseVariants.has(bv));
+
+      let unsafeVendorReason: string | null = null;
+      if (!isDefaultVendorContainer) {
+        const baseAdoptCheck = await inspectAdoptTargetSafety(resolvedVendorBase, adoptCtx);
+        if (!baseAdoptCheck.safe) {
+          unsafeVendorReason = baseAdoptCheck.reason ?? "unsafe parent vendor_dir";
+        } else {
+          const targetAdoptCheck = await inspectAdoptTargetSafety(vendorDir, adoptCtx);
+          if (!targetAdoptCheck.safe) {
+            unsafeVendorReason = targetAdoptCheck.reason ?? "unsafe target vendor_dir";
+          }
+        }
+        if (!unsafeVendorReason) {
+          for (const hv of await resolveCanonicalWithMissingTail(args.storePaths.homeDir)) {
+            if (
+              baseVariants.some((bv) => pathsOverlapEitherWay(bv, hv)) ||
+              targetVariants.some((tv) => pathsOverlapEitherWay(tv, hv))
+            ) {
+              unsafeVendorReason = `overlaps ntn-skills home directory '${hv}'`;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!unsafeVendorReason) {
+        const bidirectionalForbidden: string[] = [
+          ...scanRoots,
+          ...args.readonlyDirs,
+          args.storePaths.storeRoot,
+          args.storePaths.workRoot,
+          args.storePaths.reposRoot,
+          args.storePaths.assetsRoot,
+          args.storePaths.locksRoot,
+          nodePath.dirname(args.storePaths.configPath),
+          entryPath,
+          realSourceDir,
+        ];
+        for (const fb of bidirectionalForbidden) {
+          for (const fv of await resolveCanonicalWithMissingTail(fb)) {
+            if (
+              baseVariants.some((bv) => pathsOverlapEitherWay(bv, fv)) ||
+              targetVariants.some((tv) => pathsOverlapEitherWay(tv, fv))
+            ) {
+              unsafeVendorReason = `overlaps protected path '${fv}'`;
+              break;
+            }
+          }
+          if (unsafeVendorReason) break;
+        }
+      }
+
+      if (!unsafeVendorReason) {
+        if ([...baseVariants, ...targetVariants].some(isAppBundlePathString)) {
+          unsafeVendorReason = "lies inside an application (.app) bundle";
+        } else {
+          for (const gitCheckDir of [...baseVariants, ...targetVariants]) {
+            const dotGit = await fsp.lstat(nodePath.join(gitCheckDir, ".git")).catch(() => null);
+            if (dotGit !== null) {
+              unsafeVendorReason = `points to Git repository root '${gitCheckDir}'`;
+              break;
+            }
+          }
+        }
+      }
+
+      if (unsafeVendorReason) {
+        warnings.push(
+          `[foreign_tame] Refusing unsafe vendor_dir '${vendorDir}' for '${entryPath}': ${unsafeVendorReason}.`,
+        );
+        continue;
+      }
+
+      if (targetLst?.isDirectory()) {
+        const existingEntries = await fsp.readdir(vendorDir).catch(() => [] as string[]);
+        const sentinelLst = await fsp
+          .lstat(nodePath.join(vendorDir, VENDOR_TAMED_SENTINEL_FILE))
+          .catch(() => null);
+        const hasValidSentinel = Boolean(sentinelLst?.isFile() && !sentinelLst.isSymbolicLink());
+        if (existingEntries.length > 0 && !hasValidSentinel) {
+          warnings.push(
+            `[foreign_tame] Refusing to overwrite or clean non-empty pre-existing directory '${vendorDir}' without '${VENDOR_TAMED_SENTINEL_FILE}' sentinel.`,
+          );
+          continue;
+        }
+      }
+
+      const scanned = await scanLocalSkillDirectory(realSourceDir).catch(() => null);
+      if (!scanned || !scanned.files.has("SKILL.md")) {
+        warnings.push(`[foreign_tame] Skipped vendoring '${entryPath}': missing valid SKILL.md.`);
+        continue;
+      }
+      if (scanned.blockedFiles.length > 0) {
+        warnings.push(
+          `[foreign_tame] Skipped vendoring '${entryPath}': blocked sensitive or unsafe file(s) detected (${scanned.blockedFiles
+            .map((b) => `${b.path}: ${b.reason}`)
+            .join(", ")}).`,
+        );
+        continue;
+      }
+
+      assertTestModeSafeTargetPath(resolvedVendorBase, "foreign-tame-vendor-base");
+      assertTestModeSafeTargetPath(vendorDir, "foreign-tame-vendor");
+
+      let copiedFiles = 0;
+      let deletedFiles = 0;
+      if (!args.dryRun) {
+        const syncStats = await incrementalSyncDirectoryToVendor(
+          scanned.files,
+          realSourceDir,
+          vendorDir,
+          slug,
+        );
+        copiedFiles = syncStats.copiedFiles;
+        deletedFiles = syncStats.deletedFiles;
+        if (!safety.isSymlink) {
+          await unsealDirectoryTreeWritable(safety.resolvedPath).catch(() => undefined);
+        }
+        await moveToSystemTrash(entryPath);
+      }
+      items.push({
+        name: entryName,
+        sourcePath: entryPath,
+        scanRoot,
+        mode: "vendor",
+        ruleMatch: matchedRule.match,
+        ...(fp.manager ? { manager: fp.manager } : {}),
+        vendorDir,
+        ...(args.dryRun ? {} : { copiedFiles, deletedFiles }),
+        dryRun: args.dryRun,
+      });
+    }
+  }
+
+  return { items, warnings };
+}
+
 export function syncCommand(
   options: SyncOptions = {},
 ): Effect.Effect<
@@ -2751,11 +3611,41 @@ export function syncCommand(
 
       const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
       const allExportTargets = resolvedExports.targets.map((r) => r.target);
+      const syncTargetBundlesByDir = new Map(
+        resolvedExports.targets.map((r) => [resolveHomePath(r.target.dir), r.bundles]),
+      );
+      const readonlyUpstreamDirs = getConfiguredLocalUpstreams(config)
+        .filter((lu) => lu.enabled !== false && Boolean(lu.readonly))
+        .map((lu) => lu.dir);
       const entryNowMs = options.nowMs ?? (yield* Clock.currentTimeMillis);
 
       if (!isDryRun && !options.full && prevLib.lastSyncedAt && dedupeWindowMs > 0) {
         const age = entryNowMs - Date.parse(prevLib.lastSyncedAt);
         if (age >= 0 && age < dedupeWindowMs) {
+          let coalescedTamed: ReadonlyArray<ForeignTamedItem> = [];
+          const coalescedWarnings: string[] = [...resolvedExports.warnings];
+          if (config.foreign_tame && config.foreign_tame.length > 0) {
+            const tameRes = yield* Effect.tryPromise({
+              try: () =>
+                applyForeignTameRules({
+                  rules: config.foreign_tame!,
+                  exportTargets: allExportTargets,
+                  ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+                  ...(config.auto_audit_host_dirs !== undefined
+                    ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+                    : {}),
+                  storePaths: store.paths,
+                  readonlyDirs: readonlyUpstreamDirs,
+                  dryRun: false,
+                }),
+              catch: (err) =>
+                err instanceof ConflictError
+                  ? err
+                  : new StoreError({ message: `foreign_tame failed: ${String(err)}` }),
+            });
+            coalescedTamed = tameRes.items;
+            coalescedWarnings.push(...tameRes.warnings);
+          }
           const libEntries = currentCatalog.entries.filter((e) => e.libraryId === libraryId);
           const pending = yield* Effect.tryPromise(() =>
             inspectLocalPendingState({
@@ -2766,8 +3656,20 @@ export function syncCommand(
               sources: prevLib.sources,
               skills: prevLib.skills,
               ...(config.profiles ? { hostProfiles: config.profiles } : {}),
+              ...(config.bundles ? { bundles: config.bundles } : {}),
+              targetBundlesByDir: syncTargetBundlesByDir,
+              ...(config.export_ignore ? { exportIgnore: config.export_ignore } : {}),
+              ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+              ...(config.auto_audit_host_dirs !== undefined
+                ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+                : {}),
             }),
           ).pipe(Effect.catch(() => Effect.succeed(makeEmptyLocalPendingSummary())));
+          for (const sh of pending.shadowingExportDirs) {
+            if (!coalescedWarnings.includes(sh.warningMessage)) {
+              coalescedWarnings.push(sh.warningMessage);
+            }
+          }
           return {
             libraryId,
             coalesced: true,
@@ -2781,9 +3683,10 @@ export function syncCommand(
             materializedCount: 0,
             exportedCount: 0,
             prunedCount: 0,
+            ...(coalescedTamed.length > 0 ? { tamedForeign: coalescedTamed } : {}),
             pulled: { added: [], updated: [], removed: [] },
             localPending: pending,
-            warnings: resolvedExports.warnings,
+            warnings: coalescedWarnings,
           };
         }
       }
@@ -3200,10 +4103,24 @@ export function syncCommand(
 
       const resolvedCommits = new Map<string, string>();
       const failedSourceHeadErrors = new Map<string, string>();
+      const unreachableFileSourceIds = new Set<string>();
+      for (const src of sourcesById.values()) {
+        const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
+        if (probe.isFileUrl && !probe.exists) {
+          unreachableFileSourceIds.add(src.id);
+        }
+      }
       for (const sk of effectiveSkills) {
         if (!sk.originSourceId) continue;
         const src = sourcesById.get(sk.originSourceId);
         if (!src) continue;
+        if (unreachableFileSourceIds.has(src.id)) {
+          resolvedCommits.set(
+            src.id,
+            src.pinnedCommit || cachedSourceCommits.get(src.id) || `ref:${src.ref}`,
+          );
+          continue;
+        }
         if (src.pinnedCommit) {
           resolvedCommits.set(src.id, src.pinnedCommit);
         } else if (cachedSourceCommits.has(src.id)) {
@@ -3300,6 +4217,34 @@ export function syncCommand(
           Effect.gen(function* () {
             const sk = effectiveById.get(sid)!;
             const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+
+            if (src && unreachableFileSourceIds.has(src.id)) {
+              const revCandidate = getEffectiveRevFor(sid);
+              const alreadyInStore = yield* store.hasVerifiedStorePackage(
+                libraryId,
+                sid,
+                revCandidate,
+              );
+              if (alreadyInStore) {
+                const expectedDir = store.getStoreSkillDir(libraryId, sid, revCandidate);
+                const real = yield* Effect.tryPromise(() =>
+                  fsp.realpath(expectedDir).catch(() => expectedDir),
+                ).pipe(Effect.catch(() => Effect.succeed(expectedDir)));
+                materializedPaths.set(sid, real);
+                return;
+              }
+              const fallbackPath = prevEntryById.get(sid)?.materializedPath;
+              if (fallbackPath) {
+                const exists = yield* Effect.tryPromise(() =>
+                  fsp
+                    .stat(fallbackPath)
+                    .then((s) => s.isDirectory())
+                    .catch(() => false),
+                ).pipe(Effect.catch(() => Effect.succeed(false)));
+                if (exists) materializedPaths.set(sid, fallbackPath);
+              }
+              return;
+            }
 
             if (src && failedSourceHeadErrors.has(src.id)) {
               const errText = failedSourceHeadErrors.get(src.id)!;
@@ -3733,6 +4678,30 @@ export function syncCommand(
       }
 
       // Publish (or plan in dryRun) each configured export target with per-entry conflict isolation and target-level fault isolation
+      let tamedForeignItems: ReadonlyArray<ForeignTamedItem> = [];
+      if (config.foreign_tame && config.foreign_tame.length > 0) {
+        const tameRes = yield* Effect.tryPromise({
+          try: () =>
+            applyForeignTameRules({
+              rules: config.foreign_tame!,
+              exportTargets: allExportTargets,
+              ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+              ...(config.auto_audit_host_dirs !== undefined
+                ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+                : {}),
+              storePaths: store.paths,
+              readonlyDirs: readonlyUpstreamDirs,
+              dryRun: isDryRun,
+            }),
+          catch: (err) =>
+            err instanceof ConflictError
+              ? err
+              : new StoreError({ message: `foreign_tame failed: ${String(err)}` }),
+        });
+        tamedForeignItems = tameRes.items;
+        warnings.push(...tameRes.warnings);
+      }
+
       let exportedCount = 0;
       let allExportsScanned = true;
       const plannedExports: PlannedExportTargetReport[] = [];
@@ -3860,8 +4829,20 @@ export function syncCommand(
           sources: workingLibState.sources,
           skills: workingLibState.skills,
           ...(config.profiles ? { hostProfiles: config.profiles } : {}),
+          ...(config.bundles ? { bundles: config.bundles } : {}),
+          targetBundlesByDir: syncTargetBundlesByDir,
+          ...(config.export_ignore ? { exportIgnore: config.export_ignore } : {}),
+          ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+          ...(config.auto_audit_host_dirs !== undefined
+            ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+            : {}),
         }),
       ).pipe(Effect.catch(() => Effect.succeed(makeEmptyLocalPendingSummary())));
+      for (const sh of localPending.shadowingExportDirs) {
+        if (!warnings.includes(sh.warningMessage)) {
+          warnings.push(sh.warningMessage);
+        }
+      }
 
       return {
         libraryId,
@@ -3884,6 +4865,7 @@ export function syncCommand(
               plannedExports,
             }
           : {}),
+        ...(tamedForeignItems.length > 0 ? { tamedForeign: tamedForeignItems } : {}),
         pulled: {
           added: addedNames.sort(),
           updated: updatedNames.sort(),
@@ -5423,6 +6405,13 @@ export function exportCommand(
     const targetResults: ExportCommandTargetResult[] = [];
     const allWarnings: string[] = [];
     const nowIso = new Date().toISOString();
+    const unreachableExportFileSourceIds = new Set<string>();
+    for (const src of sourcesById.values()) {
+      const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
+      if (probe.isFileUrl && !probe.exists) {
+        unreachableExportFileSourceIds.add(src.id);
+      }
+    }
 
     for (const planItem of planItems) {
       const target = planItem.target;
@@ -5454,6 +6443,22 @@ export function exportCommand(
 
       const selectedEntries: CatalogEntry[] = [];
       for (const sk of selection.selected) {
+        if (sk.originSourceId && unreachableExportFileSourceIds.has(sk.originSourceId)) {
+          if (!isDryRun) {
+            const cached = entryCacheById.get(sk.id);
+            if (cached?.materializedPath) {
+              const verified = yield* store.hasVerifiedStorePackage(
+                libraryId,
+                sk.id,
+                cached.effectiveRev,
+              );
+              if (verified) {
+                selectedEntries.push(cached);
+              }
+            }
+          }
+          continue;
+        }
         selectedEntries.push(yield* ensureMaterializedEntry(sk));
       }
 
@@ -5707,6 +6712,9 @@ export function statusCommand(args?: {
       }));
 
     const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const statusTargetBundlesByDir = new Map(
+      resolvedExports.targets.map((r) => [resolveHomePath(r.target.dir), r.bundles]),
+    );
     const nowMs = yield* Clock.currentTimeMillis;
     const [openWorkdirs, exportAudit, localUpstreams, backgroundReports, usage] = yield* Effect.all(
       [
@@ -5735,20 +6743,22 @@ export function statusCommand(args?: {
             sources: libState?.sources ?? {},
             skills: libState?.skills ?? {},
             inspectManagedCopy: inspectManagedCopyDir,
-            ...(config.profiles ? { hostProfiles: config.profiles } : {}),
+            ...(args?.allProfiles
+              ? { includeAllProfiles: true }
+              : explicitProfile
+                ? { hostProfiles: [explicitProfile] }
+                : config.profiles
+                  ? { hostProfiles: config.profiles }
+                  : {}),
+            ...(config.bundles ? { bundles: config.bundles } : {}),
+            targetBundlesByDir: statusTargetBundlesByDir,
+            ...(config.export_ignore ? { exportIgnore: config.export_ignore } : {}),
+            ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+            ...(config.auto_audit_host_dirs !== undefined
+              ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+              : {}),
           }),
-        ).pipe(
-          Effect.catch(() =>
-            Effect.succeed({
-              targets: [],
-              brokenManagedLinks: [],
-              externalDanglingLinks: [],
-              collidingDirs: [],
-              unmanagedNewDirs: [],
-              dirtyManagedCopies: [],
-            } as ExportRootsAuditSummary),
-          ),
-        ),
+        ).pipe(Effect.catch(() => Effect.succeed(makeEmptyExportRootsAuditSummary()))),
         Effect.tryPromise(() => auditLocalUpstreamsOffline({ config, libState })).pipe(
           Effect.catch(() => Effect.succeed([] as ReadonlyArray<LocalUpstreamHealthItem>)),
         ),
@@ -5774,6 +6784,7 @@ export function statusCommand(args?: {
               ? { activeProfiles: config.profiles }
               : {}),
       }),
+      ...exportAudit.shadowingDirs.map((s) => s.warningMessage),
     ];
 
     const topOnDemandLoads = usage
@@ -5826,8 +6837,15 @@ export function statusCommand(args?: {
 export type {
   ExportBrokenLinkItem,
   ExportCollidingItem,
+  ExportCollisionClass,
+  ExportDirtyManagedCopyItem,
+  ExportExternalManagedItem,
+  ExportIgnoredEntryItem,
   ExportRootsAuditSummary,
+  ExportRootsAuditCounts,
+  ExportShadowingItem,
   ExportUnmanagedNewDirItem,
+  ExternalManagedFingerprint,
   LocalUpstreamHealthItem,
   OpenWorkdirsAuditSummary,
   ScheduledSyncLastReport,

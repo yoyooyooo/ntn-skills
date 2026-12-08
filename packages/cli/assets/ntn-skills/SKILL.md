@@ -175,7 +175,7 @@ ntn-skills rm <name-or-source/name...> [--rm-from-repo [--from-repo <local-git-r
 - **阶段 ① 孵化草稿**：临时想法无需建 Git 分支，直接 `ntn-skills new <dir>` 放入 Notion 缓冲池，通过 `edit -> push` 跨机器快速迭代试跑。
 - **阶段 ② 在线打补丁调优（无分叉定制 + Overlay）**：
   - **无分叉上游矫正（首选，保持 `Custom Main = false` 持续自动跟进上游正文更新）**：用 `ntn-skills set <name-or-source/name> --description "..."` 开启 `Custom Description` 锁死本地选路触发边界（不被 `upstream apply` 或 `push --overwrite` 覆盖）；用 `--patch`（或 Notion `Local Patch` 列）声明物化规则：`@replace "from" => "to"`（默认自动跳过代码块与行内反引号命令，全局替换用 `@replace-all`）、`@prepend`（置顶本机红线）、`@append`（追加联动说明）。`set --patch` 会前置拦截语法错误，Notion 手改拼写错误或 0 次命中规则会由 `sync`、`doctor`（`local_patches`）与 `info` 自动检出告警。
-  - **本机桌面 App 自带技能目录跟随**：首次运行 `ntn-skills new <app-skill-dir> --no-adopt` 保源入库，并在该机 `~/.config/ntn-skills/config.json` 配置 `"local_upstreams": [{ "dir": "<app-skill-dir>", "to": "<skill-name>" }]`，`upstream check | apply` 即按本地文件哈希自动增量同步。
+  - **本机桌面 App 自带技能目录跟随**：首次运行 `ntn-skills new <app-skill-dir> [--name <distinct-slug>] --no-adopt` 保源入库，并在该机 `~/.config/ntn-skills/config.json` 配置 `"local_upstreams": [{ "dir": "<app-skill-dir>", "to": "<skill-name>", "readonly": true }]`（对 `/Applications/*.app/...` 等只读包开启 `"readonly": true` 防反向删改），`upstream check | apply` 即按本地文件哈希自动单向增量同步。
   - **文件级覆盖 / 全文接管**：对附属脚本跑 `edit -> 修改/新增/删除 -> push`（写入 `Files` 表 `override | delete`）；仅当需整篇接管 `SKILL.md` 时修改主文置 `Custom Main = true`，不理想用 `reset-overlay` 秒退。
 - **阶段 ③ 全向归属流转（入仓毕业 / 补丁回流 / 跨仓搬家 / 脱离回炉）**：
   - **一键入仓、回流与同源子目录迁移**：执行 `ntn-skills migrate <name-or-source/name...> --to-repo <repo-dir> [--subdir <dir>] --push </dev/null`（或 `graduate`；注意同仓沉淀严禁传 `--from-repo`）。前置校验目标/旧子目录无未提交脏文件（`dirty_worktree`）且无父子嵌套兄弟 `SKILL.md`（`nested_skill_overlap`，违规退出 `2`）；未传 `--push` 时仅在目标目录写出预览文件，绝不删除旧目录；传 `--push` 时自动 `git pull --ff-only`、支持 APFS 仅大小写变更重命名与事务级暂存（若远端 `git push` 失败自动回滚提交并恢复旧目录），成功后原地更新 Notion `Origin`/`Source Path` 并清零已吸收的 Overlay、`Local Patch` 与描述锁。
@@ -234,3 +234,9 @@ ntn-skills schedule uninstall </dev/null
 # 一键导出标准外部调度配置模板（Dagu YAML / GitHub Actions Workflow / POSIX Crontab）
 ntn-skills schedule export <dagu | github-actions | crontab> [--track-only] [--every 2h] [--max-sources <n>] [--timeout-sec <sec>] [--library <uuid>] </dev/null
 ```
+
+## 多租户宿主共存与本地 App 治理速查
+
+- **Slot Collision vs Name Shadowing**：物理占槽（`slotCollisions`）仅在 `same_origin_unpacked` 时允许 `push --overwrite --adopt`；外部占槽（`foreign_occupant`）与异名目录遮蔽（`shadowingDirs` / `[name_shadowing]`，如 `acme-swarm` 声明 `name: swarm`）**严禁** `push --overwrite --adopt`，应关闭外部注入、配置 `export_ignore`（或目标 `ignore`），或通过 `ntn-skills new "<dir>" --name "<distinct-slug>"` 改名导入。未带 `--to` 的 `push <dir> --overwrite` 若遇目录名与 `frontmatter.name` 不符或外部指纹，会以 `ambiguous_overwrite_target` 拦截。
+- **旁路宿主只读雷达**：`auto_audit_host_dirs`（默认 `true`）与 `extra_audit_dirs` 会只读扫描未纳入 `exports` 的宿主全局目录，在 `status`（`Host Radar:` 独立统计，不与 `Exports:` 重复累加）与 `doctor` 暴露跨目录 `[name_shadowing]`。
+- **只读本地 App 源与边缘收容**：`local_upstreams` 支持 `"readonly": true` 单向同步并在 `rm --rm-from-repo`、`migrate --to-repo/--from-repo`、`attach --rm-from-repo`、`detach --rm-from-repo` 全反向写仓入口（含跨本地克隆远端匹配）硬拦截；异机不可达 `file://` 源在 `sync`、`export`、`sync --upstream` 自动软跳过（`skipped_unreachable_local_source`）；无开关外部注入可配置 `foreign_tame`（`{ "match": "acme-*", "mode": "vendor", "require_external_fingerprint": true, "vendor_dir": "~/.local/share/ntn-skills/vendor" }`，`vendor_dir` 始终作为父容器落盘至 `<vendor_dir>/<slug>` 并写入 `.ntn-vendor-tamed.json` 哨兵、前置通过 `scanLocalSkillDirectory` 敏感扫描且旧文件 100% 走废纸篓回收）。

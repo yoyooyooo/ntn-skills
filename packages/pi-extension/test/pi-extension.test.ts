@@ -1556,6 +1556,12 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         nodePath.join(tmpRoot, "missing-link-target"),
         nodePath.join(exportDir, "dangling-ext"),
       );
+      await fsp.mkdir(nodePath.join(exportDir, "acme-shared-shadow"), { recursive: true });
+      await fsp.writeFile(
+        nodePath.join(exportDir, "acme-shared-shadow", "SKILL.md"),
+        '---\nname: "shared-check"\ndescription: "Shadowing external skill"\n---\n<!-- acme-managed-skill: v1 -->\n# Shadow\n',
+        "utf8",
+      );
 
       const prevHome = process.env.NTN_SKILLS_HOME;
       const prevCfg = process.env.NTN_SKILLS_CONFIG;
@@ -1705,6 +1711,9 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
           );
           expect(statusNote.msg).toContain("localPending.collidingExportDirs (1): native-exp");
           expect(statusNote.msg).toContain("--overwrite --adopt");
+          expect(statusNote.msg).toContain(
+            "localPending.shadowingExportDirs (1) [name_shadowing]: acme-shared-shadow",
+          );
           expect(statusNote.msg).toContain("localPending.danglingLinks (1): dangling-ext");
         } finally {
           if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");

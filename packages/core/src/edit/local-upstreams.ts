@@ -247,6 +247,10 @@ export function reconcileLocalUpstreamsCommand(args: {
         );
         if (targetSkillRes._tag === "Failure") {
           if (targetSkillRes.failure._tag === "NotFoundError") {
+            const explicitToSlug = lu.to?.trim()
+              ? normalizeSkillSlug(lu.to.trim()) || lu.to.trim()
+              : "";
+            const nameFlag = explicitToSlug ? ` --name "${explicitToSlug}"` : "";
             return {
               sourceId: `local:${targetQuery}`,
               sourceName: `local:${targetQuery}`,
@@ -258,7 +262,7 @@ export function reconcileLocalUpstreamsCommand(args: {
               hasUpdate: false,
               updatedSkills: [],
               previewDriftWarnings: [],
-              error: `Target active skill '${targetQuery}' not found in Notion. Run 'ntn-skills new "${absDir}" --no-adopt' first.`,
+              error: `Target active skill '${targetQuery}' not found in Notion. Run 'ntn-skills new "${absDir}"${nameFlag} --no-adopt' first.`,
               retryable: false,
             };
           }

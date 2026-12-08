@@ -9,9 +9,12 @@ import type {
   SourceRecord,
 } from "./models.ts";
 
+export const VENDOR_TAMED_SENTINEL_FILE = ".ntn-vendor-tamed.json";
+
 export const IGNORED_MANAGED_COPY_BASENAMES: ReadonlySet<string> = new Set([
   ".ntn-manifest.json",
   ".ntn-managed-copy.json",
+  VENDOR_TAMED_SENTINEL_FILE,
   ".DS_Store",
   "Thumbs.db",
   "desktop.ini",
@@ -133,6 +136,32 @@ export function libShortHash(libraryId: string): string {
 }
 
 export const SKILL_SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+export const EXTERNAL_MANAGED_SKILL_COMMENT_RE = /<!--\s*([a-z0-9_.-]+)-managed-skill\b/i;
+export const EXTERNAL_SKILLS_MARKER_FILE_RE = /^\.([a-z0-9_.-]*)-skills\.marker$/i;
+
+export function extractExternalManagedSkillComment(
+  headText: string,
+): { readonly manager: string; readonly matchedComment: string } | null {
+  const m = headText.match(EXTERNAL_MANAGED_SKILL_COMMENT_RE);
+  if (!m?.[1]) return null;
+  return {
+    manager: m[1].trim().toLowerCase(),
+    matchedComment: m[0],
+  };
+}
+
+export function matchesSimpleGlob(candidate: string, pattern: string): boolean {
+  const trimmedCandidate = candidate.trim();
+  const trimmedPattern = pattern.trim();
+  if (!trimmedCandidate || !trimmedPattern) return false;
+  const escaped = trimmedPattern.replace(/[.+^${}()|[\]\\?]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`, "i").test(trimmedCandidate);
+}
+
+export function matchesAnySimpleGlob(candidate: string, patterns?: ReadonlyArray<string>): boolean {
+  if (!patterns || patterns.length === 0) return false;
+  return patterns.some((p) => matchesSimpleGlob(candidate, p));
+}
 
 export function isValidSkillSlug(raw: string): boolean {
   return SKILL_SLUG_RE.test(raw);

@@ -489,7 +489,20 @@ function formatLocalPendingStatusLines(pending: {
   readonly collidingExportDirs: ReadonlyArray<{
     readonly name: string;
     readonly qualifiedName?: string;
-    readonly rescueCommand?: string;
+    readonly collisionClass?: "same_origin_unpacked" | "foreign_occupant";
+    readonly rescueCommand?: string | null;
+    readonly remediation?: string;
+  }>;
+  readonly dirtyManagedCopies?: ReadonlyArray<{
+    readonly name: string;
+    readonly qualifiedName?: string;
+    readonly rescueCommand: string;
+  }>;
+  readonly shadowingExportDirs?: ReadonlyArray<{
+    readonly name: string;
+    readonly frontmatterName: string;
+    readonly shadowedCandidates: ReadonlyArray<string>;
+    readonly remediation: string;
   }>;
   readonly danglingLinks: ReadonlyArray<{ readonly name: string }>;
 }): string[] {
@@ -504,15 +517,52 @@ function formatLocalPendingStatusLines(pending: {
     );
   }
   if (pending.collidingExportDirs.length > 0) {
-    const names = pending.collidingExportDirs
+    const sameOrigin = pending.collidingExportDirs.filter(
+      (c) => c.collisionClass !== "foreign_occupant",
+    );
+    if (sameOrigin.length > 0) {
+      const names = sameOrigin
+        .slice(0, 5)
+        .map((c) => (c.qualifiedName ? `${c.name}->${c.qualifiedName}` : c.name))
+        .join(", ");
+      const sampleAction = sameOrigin[0]?.rescueCommand
+        ? `rescue via '${sameOrigin[0].rescueCommand}'`
+        : (sameOrigin[0]?.remediation ?? "inspect via 'ntn-skills doctor'");
+      lines.push(
+        `localPending.collidingExportDirs (${sameOrigin.length}): ${names} -> ${sampleAction}`,
+      );
+    }
+    const foreignOcc = pending.collidingExportDirs.filter(
+      (c) => c.collisionClass === "foreign_occupant",
+    );
+    if (foreignOcc.length > 0) {
+      const names = foreignOcc
+        .slice(0, 5)
+        .map((c) => (c.qualifiedName ? `${c.name}->${c.qualifiedName}` : c.name))
+        .join(", ");
+      const remediation =
+        foreignOcc[0]?.remediation ?? "relocate foreign occupant or configure exclude";
+      lines.push(
+        `localPending.collidingExportDirs (foreign_occupant, ${foreignOcc.length}): ${names} -> ${remediation}`,
+      );
+    }
+  }
+  if (pending.dirtyManagedCopies && pending.dirtyManagedCopies.length > 0) {
+    const names = pending.dirtyManagedCopies
       .slice(0, 5)
-      .map((c) => (c.qualifiedName ? `${c.name}->${c.qualifiedName}` : c.name))
+      .map((d) => (d.qualifiedName ? `${d.name}->${d.qualifiedName}` : d.name))
       .join(", ");
-    const sampleRescue =
-      pending.collidingExportDirs[0]?.rescueCommand ??
-      'ntn-skills push "<dir>" --to "<source/name>" --overwrite --adopt';
     lines.push(
-      `localPending.collidingExportDirs (${pending.collidingExportDirs.length}): ${names} -> rescue via '${sampleRescue}'`,
+      `localPending.dirtyManagedCopies (${pending.dirtyManagedCopies.length}): ${names} -> rescue via '${pending.dirtyManagedCopies[0]!.rescueCommand}'`,
+    );
+  }
+  if (pending.shadowingExportDirs && pending.shadowingExportDirs.length > 0) {
+    const names = pending.shadowingExportDirs
+      .slice(0, 5)
+      .map((s) => `${s.name}[name="${s.frontmatterName}"]->${s.shadowedCandidates.join("|")}`)
+      .join(", ");
+    lines.push(
+      `localPending.shadowingExportDirs (${pending.shadowingExportDirs.length}) [name_shadowing]: ${names} -> ${pending.shadowingExportDirs[0]!.remediation}`,
     );
   }
   if (pending.danglingLinks.length > 0) {
@@ -1307,6 +1357,8 @@ export function registerNtnSkillsExtension(
         ? formatLocalPendingStatusLines({
             unmanagedNewSkills: statusRep.exportAudit.unmanagedNewDirs,
             collidingExportDirs: statusRep.exportAudit.collidingDirs,
+            dirtyManagedCopies: statusRep.exportAudit.dirtyManagedCopies,
+            shadowingExportDirs: statusRep.exportAudit.shadowingDirs,
             danglingLinks: [
               ...statusRep.exportAudit.brokenManagedLinks,
               ...statusRep.exportAudit.externalDanglingLinks,

@@ -776,7 +776,7 @@ describe("Round-1 blind-audit regressions: cross-platform safety, adopt/workdir 
         expect(fs.existsSync(nodePath.join(homeDir, "by-name", "shared-helper"))).toBe(false);
         expect(fs.existsSync(nativeBySourceMd)).toBe(true);
 
-        // 2) [P0-B4] Colliding directory in export root matching multiple active sources lists ALL `<source>/<slug>` candidates!
+        // 2) [P0-B4] Shadowing vs Physical Slot Collision in export root matching multiple active sources lists ALL `<source>/<slug>` candidates!
         const collidingPlainDir = nodePath.join(exportDir, "shared-helper");
         await fsp.mkdir(collidingPlainDir, { recursive: true });
         await fsp.writeFile(
@@ -784,15 +784,40 @@ describe("Round-1 blind-audit regressions: cross-platform safety, adopt/workdir 
           '---\nname: "shared-helper"\ndescription: "Local unmanaged copy"\n---\n# Local\n',
           "utf8",
         );
+        // While all 3 `shared-helper` skills are `discoverable` (not in `default_only` desiredSlots), it is classified as `shadowingDirs` (never suggesting `--overwrite --adopt`)
+        const stShadow = await runWithFake(statusCommand());
+        const shadowItem = stShadow.exportAudit.shadowingDirs.find(
+          (s) => s.name === "shared-helper",
+        );
+        expect(shadowItem).toBeDefined();
+        expect(shadowItem!.shadowedCandidates).toEqual([
+          "native/shared-helper",
+          "source-alpha/shared-helper",
+          "source-beta/shared-helper",
+        ]);
+        expect(shadowItem!.warningMessage).not.toContain("--overwrite --adopt");
+
+        // Promoting native/shared-helper to `always` places `shared-helper` into `desiredSlots` -> `collidingDirs` (`same_origin_unpacked`) listing all 3 `<source>/shared-helper` candidates!
+        fakeNotion.skills.set(nativeSk.id, {
+          ...fakeNotion.skills.get(nativeSk.id)!,
+          visibility: "always",
+        });
+        await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
         const stCollision = await runWithFake(statusCommand());
         const colItem = stCollision.exportAudit.collidingDirs.find(
           (c) => c.name === "shared-helper",
         );
         expect(colItem).toBeDefined();
+        expect(colItem!.collisionClass).toBe("same_origin_unpacked");
         expect(colItem!.rescueCommand).toContain('--to "<source>/shared-helper"');
         expect(colItem!.rescueCommand).toContain("native/shared-helper");
         expect(colItem!.rescueCommand).toContain("source-alpha/shared-helper");
         expect(colItem!.rescueCommand).toContain("source-beta/shared-helper");
+        fakeNotion.skills.set(nativeSk.id, {
+          ...fakeNotion.skills.get(nativeSk.id)!,
+          visibility: "discoverable",
+        });
+        await runWithFake(syncCommand({ dedupeWindowMs: 0 }));
 
         // 3) [P1-B6] `local_upstreams` bound to `native/shared-helper` preserves `"native/shared-helper"` prefix instead of colliding!
         const localNativeDir = nodePath.join(tmpRoot, "local-native-upstream", "shared-helper");

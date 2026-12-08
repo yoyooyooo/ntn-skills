@@ -65,6 +65,78 @@ const MIGRATE_CONCURRENCY = 3;
 const TAILSCALE_DOMAIN_SUFFIX = [".ts", ".net"].join("");
 const DEFAULT_INTERNAL_NO_PROXY = `${TAILSCALE_DOMAIN_SUFFIX},.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1`;
 
+function isInsideAppBundlePath(targetPath: string): boolean {
+  const normalized = targetPath.replace(/\\/g, "/");
+  if (/(?:^|\/)Applications\/[^/]+\.app(?:\/|$)/i.test(normalized)) return true;
+  if (/(?:^|\/)[^/]+\.app\/Contents(?:\/|$)/i.test(normalized)) return true;
+  return false;
+}
+
+function pathsOverlapOrEqual(pathA: string, pathB: string): boolean {
+  return (
+    pathA === pathB ||
+    pathA.startsWith(`${pathB}${nodePath.sep}`) ||
+    pathB.startsWith(`${pathA}${nodePath.sep}`)
+  );
+}
+
+async function findReadonlyLocalUpstreamPathConflict(
+  config: ConfigFile,
+  rawCandidatePath: string,
+  flagLabel: string,
+  allowAncestorContainer = false,
+): Promise<ConflictError | null> {
+  const resolved = resolveHomePath(rawCandidatePath);
+  const real = await fsp.realpath(resolved).catch(() => resolved);
+  if (isInsideAppBundlePath(resolved) || isInsideAppBundlePath(real)) {
+    return new ConflictError({
+      kind: "readonly_upstream",
+      message: `Refusing ${flagLabel} '${resolved}': application bundle (.app) paths are read-only and never accept reverse repository writes or deletions.`,
+    });
+  }
+  for (const lu of getConfiguredLocalUpstreams(config)) {
+    if (lu.enabled === false || !lu.readonly) continue;
+    const luAbs = resolveHomePath(lu.dir);
+    const luReal = await fsp.realpath(luAbs).catch(() => luAbs);
+    const candVars = [resolved, real];
+    const luVars = [luAbs, luReal];
+    const hitsDirect = candVars.some((c) =>
+      luVars.some((l) => c === l || c.startsWith(`${l}${nodePath.sep}`)),
+    );
+    const hitsAncestor =
+      !allowAncestorContainer &&
+      candVars.some((c) => luVars.some((l) => pathsOverlapOrEqual(c, l)));
+    if (hitsDirect || hitsAncestor) {
+      return new ConflictError({
+        kind: "readonly_upstream",
+        message: `Refusing ${flagLabel} '${resolved}': directory is protected by read-only local_upstreams entry '${lu.dir}' (readonly: true). Reverse repository writes and deletions are blocked.`,
+      });
+    }
+  }
+  return null;
+}
+
+function assertNotReadonlyUpstreamPathEffect(
+  config: ConfigFile,
+  rawCandidatePath: string,
+  flagLabel: string,
+  allowAncestorContainer = false,
+): Effect.Effect<void, ConflictError> {
+  return Effect.gen(function* () {
+    const conflict = yield* Effect.promise(() =>
+      findReadonlyLocalUpstreamPathConflict(
+        config,
+        rawCandidatePath,
+        flagLabel,
+        allowAncestorContainer,
+      ),
+    );
+    if (conflict) {
+      return yield* Effect.fail(conflict);
+    }
+  });
+}
+
 function buildSubprocessEnvForRemote(
   bypassProxy: boolean,
   extraEnv?: Readonly<Record<string, string>>,
@@ -532,6 +604,15 @@ export function attachSkillsBatchCommand(args: {
     }
 
     const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const preflightConfig = yield* store.readConfig();
+    if (resolvedOldRepo) {
+      yield* assertNotReadonlyUpstreamPathEffect(
+        preflightConfig,
+        resolvedOldRepo,
+        "--rm-from-repo",
+        true,
+      );
+    }
     const src = yield* findSourceOrFail(libState, args.sourceQuery);
     if (!src.enabled) {
       return yield* Effect.fail(
@@ -676,6 +757,33 @@ export function attachSkillsBatchCommand(args: {
         pushedOldRepoCommit: null,
         attached: [],
       };
+    }
+
+    if (resolvedOldRepo) {
+      for (const t of targets) {
+        const oldSrc = t.oldSourceId ? (libState.sources[t.oldSourceId] ?? null) : null;
+        const oldQual = t.oldSourceId
+          ? formatQualifiedSkillCandidate(t.skill, libState.sources)
+          : t.skill.name;
+        const roBoundDir = yield* Effect.promise(() =>
+          findReadonlyLocalUpstreamBindingForSkillAsync(preflightConfig, t.skill, oldQual, oldSrc),
+        );
+        if (roBoundDir) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "readonly_upstream",
+              message: `Refusing --rm-from-repo for '${oldQual}': skill is bound to read-only local_upstreams entry '${roBoundDir}' (readonly: true).`,
+            }),
+          );
+        }
+        if (t.candidateOldRemoveDir) {
+          yield* assertNotReadonlyUpstreamPathEffect(
+            preflightConfig,
+            t.candidateOldRemoveDir,
+            "--rm-from-repo",
+          );
+        }
+      }
     }
 
     const runAttach = Effect.gen(function* () {
@@ -1066,11 +1174,54 @@ export function detachSkillsBatchCommand(args: {
     const isDryRun = Boolean(args.dryRun);
     const resolvedOldRepo = args.rmFromRepoDir ? resolveHomePath(args.rmFromRepoDir) : null;
     const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const preflightConfig = yield* store.readConfig();
+    if (resolvedOldRepo) {
+      yield* assertNotReadonlyUpstreamPathEffect(
+        preflightConfig,
+        resolvedOldRepo,
+        "--rm-from-repo",
+        true,
+      );
+    }
 
     const targetSkills: SkillRecord[] = [];
     for (const nm of requestedNames) {
       const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
       if (!targetSkills.some((t) => t.id === sk.id)) targetSkills.push(sk);
+    }
+
+    if (resolvedOldRepo) {
+      const detachRepoInspect = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
+      const detachBaseRoot = detachRepoInspect?.gitRoot ?? resolvedOldRepo;
+      for (const sk of targetSkills) {
+        const oldSrc = sk.originSourceId ? (libState.sources[sk.originSourceId] ?? null) : null;
+        const oldQual = sk.originSourceId
+          ? formatQualifiedSkillCandidate(sk, libState.sources)
+          : sk.name;
+        const roBoundDir = yield* Effect.promise(() =>
+          findReadonlyLocalUpstreamBindingForSkillAsync(preflightConfig, sk, oldQual, oldSrc),
+        );
+        if (roBoundDir) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "readonly_upstream",
+              message: `Refusing --rm-from-repo for '${oldQual}': skill is bound to read-only local_upstreams entry '${roBoundDir}' (readonly: true).`,
+            }),
+          );
+        }
+        if (sk.sourcePath) {
+          const candSub = (() => {
+            try {
+              return assertSafeSubpath(detachBaseRoot, sk.sourcePath);
+            } catch {
+              return null;
+            }
+          })();
+          if (candSub) {
+            yield* assertNotReadonlyUpstreamPathEffect(preflightConfig, candSub, "--rm-from-repo");
+          }
+        }
+      }
     }
 
     const runDetach = Effect.gen(function* () {
@@ -1786,6 +1937,11 @@ export function migrateSkillsCommand(args: {
     const isDryRun = Boolean(args.dryRun);
     const isPrMode = Boolean(args.pr);
     const bakePatch = args.bakePatch !== false;
+    const preflightConfig = yield* store.readConfig();
+    yield* assertNotReadonlyUpstreamPathEffect(preflightConfig, toRepoAbs, "--to-repo", true);
+    if (fromRepoAbs) {
+      yield* assertNotReadonlyUpstreamPathEffect(preflightConfig, fromRepoAbs, "--from-repo", true);
+    }
 
     // Verify toRepoDir is a valid Git working tree and inspect its remote/branch
     const repoGitMeta = yield* Effect.tryPromise({
@@ -1901,6 +2057,35 @@ export function migrateSkillsCommand(args: {
           (s) => s.enabled && normalizeRepoIdentity(s.repoUrl) === normOrigin,
         ) ?? null;
     }
+    if (matchedSource) {
+      const roSourceDir = yield* Effect.promise(() =>
+        findReadonlyLocalUpstreamForRepoOrSource(
+          preflightConfig,
+          matchedSource,
+          repoGitMeta.originUrl,
+        ),
+      );
+      if (roSourceDir) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "readonly_upstream",
+            message: `Refusing --to-repo for Source '${matchedSource.name}': bound to read-only local_upstreams entry '${roSourceDir}' (readonly: true).`,
+          }),
+        );
+      }
+    } else if (repoGitMeta.originUrl) {
+      const roRepoDir = yield* Effect.promise(() =>
+        findReadonlyLocalUpstreamForRepoOrSource(preflightConfig, null, repoGitMeta.originUrl),
+      );
+      if (roRepoDir) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "readonly_upstream",
+            message: `Refusing --to-repo '${repoGitMeta.gitRoot}': remote matches read-only local_upstreams entry '${roRepoDir}' (readonly: true).`,
+          }),
+        );
+      }
+    }
 
     const prMeta = isPrMode
       ? yield* Effect.tryPromise({
@@ -1948,6 +2133,9 @@ export function migrateSkillsCommand(args: {
 
       for (const sk of targetSkills) {
         const currentSrc = sk.originSourceId ? (libState.sources[sk.originSourceId] ?? null) : null;
+        const currentQual = sk.originSourceId
+          ? formatQualifiedSkillCandidate(sk, libState.sources)
+          : sk.name;
         const isSameSource = Boolean(
           matchedSource && sk.originSourceId && sk.originSourceId === matchedSource.id,
         );
@@ -1956,6 +2144,24 @@ export function migrateSkillsCommand(args: {
           : isSameSource
             ? "roundtrip"
             : "cross_repo";
+        if (transition === "roundtrip" || fromRepoGitMeta) {
+          const roBoundDir = yield* Effect.promise(() =>
+            findReadonlyLocalUpstreamBindingForSkillAsync(
+              preflightConfig,
+              sk,
+              currentQual,
+              currentSrc,
+            ),
+          );
+          if (roBoundDir) {
+            return yield* Effect.fail(
+              new ConflictError({
+                kind: "readonly_upstream",
+                message: `Refusing migrate for '${currentQual}': skill is bound to read-only local_upstreams entry '${roBoundDir}' (readonly: true).`,
+              }),
+            );
+          }
+        }
 
         let destRelPath: string;
         if (transition === "roundtrip" && sk.sourcePath && explicitSubdir === undefined) {
@@ -1969,6 +2175,7 @@ export function migrateSkillsCommand(args: {
           try: () => assertSafeSubpath(repoGitMeta.gitRoot, destRelPath),
           catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
         });
+        yield* assertNotReadonlyUpstreamPathEffect(preflightConfig, destAbsDir, "--to-repo");
 
         const tree = yield* synthesizeCleanSkillTree({
           skill: sk,
@@ -2017,6 +2224,13 @@ export function migrateSkillsCommand(args: {
                 }
               })()
             : null;
+        if (candidateOldRemoveDir) {
+          yield* assertNotReadonlyUpstreamPathEffect(
+            preflightConfig,
+            candidateOldRemoveDir,
+            "--from-repo",
+          );
+        }
 
         const oldNormRel = sk.sourcePath ? normalizeSourcePathKey(sk.sourcePath) : "";
         const isSameRepoRelocation =
@@ -2032,6 +2246,13 @@ export function migrateSkillsCommand(args: {
               }
             })()
           : null;
+        if (candidateSameRepoOldDir) {
+          yield* assertNotReadonlyUpstreamPathEffect(
+            preflightConfig,
+            candidateSameRepoOldDir,
+            "--to-repo",
+          );
+        }
 
         prepared.push({
           skill: sk,
@@ -2845,6 +3066,87 @@ export interface RemoveSkillsBatchReport {
   readonly ownedRepoHints: ReadonlyArray<OwnedRepoRemovalHint>;
 }
 
+async function findReadonlyLocalUpstreamForRepoOrSource(
+  config: ConfigFile,
+  source: SourceRecord | null,
+  originUrl?: string,
+): Promise<string | null> {
+  const targetIdentity = normalizeRepoIdentity(originUrl || source?.repoUrl || "");
+  for (const lu of getConfiguredLocalUpstreams(config)) {
+    if (lu.enabled === false || !lu.readonly) continue;
+    if (source && lu.source?.trim() && sourceMatchesConfiguredName(source, lu.source)) {
+      return lu.dir;
+    }
+    if (lu.to?.trim()) continue;
+    const absDir = resolveHomePath(lu.dir);
+    const realDir = await fsp.realpath(absDir).catch(() => absDir);
+    const gitInfo = await inspectGitRepoFast(absDir);
+    if (gitInfo && (gitInfo.gitRoot === absDir || gitInfo.gitRoot === realDir)) {
+      const luIdentity = normalizeRepoIdentity(gitInfo.originUrl || `file:${gitInfo.gitRoot}`);
+      if (targetIdentity && luIdentity && luIdentity === targetIdentity) {
+        return lu.dir;
+      }
+    }
+  }
+  return null;
+}
+
+async function findReadonlyLocalUpstreamBindingForSkillAsync(
+  config: ConfigFile,
+  skill: SkillRecord,
+  qualifiedName: string,
+  source: SourceRecord | null,
+): Promise<string | null> {
+  const skillLower = skill.name.toLowerCase();
+  const skillSlug = normalizeSkillSlug(skill.name);
+  const qualLower = qualifiedName.toLowerCase();
+  const srcIdentity = source ? normalizeRepoIdentity(source.repoUrl) : "";
+  const cleanSkillSourcePath = skill.sourcePath ? normalizeSourcePathKey(skill.sourcePath) : "";
+  for (const lu of getConfiguredLocalUpstreams(config)) {
+    if (lu.enabled === false || !lu.readonly) continue;
+    if (source && lu.source?.trim() && sourceMatchesConfiguredName(source, lu.source)) {
+      return lu.dir;
+    }
+    const rawTo = lu.to?.trim() ?? "";
+    if (rawTo) {
+      const toLower = rawTo.toLowerCase();
+      const toStripped = toLower.includes("/") ? toLower.split("/").slice(1).join("/") : toLower;
+      const toSlug = normalizeSkillSlug(toStripped);
+      const scopedMatch = toLower.includes("/") ? toLower === qualLower : true;
+      if (
+        toLower === qualLower ||
+        (scopedMatch &&
+          (toStripped === skillLower || (Boolean(skillSlug) && toSlug === skillSlug))) ||
+        (!skill.originSourceId && toLower === `native/${skillLower}`)
+      ) {
+        return lu.dir;
+      }
+    } else if (!lu.source?.trim()) {
+      const absDir = resolveHomePath(lu.dir);
+      const realDir = await fsp.realpath(absDir).catch(() => absDir);
+      const gitInfo = await inspectGitRepoFast(absDir);
+      if (gitInfo && source) {
+        const luIdentity = normalizeRepoIdentity(gitInfo.originUrl || `file:${gitInfo.gitRoot}`);
+        if (srcIdentity && luIdentity === srcIdentity) {
+          if (gitInfo.gitRoot === absDir || gitInfo.gitRoot === realDir) {
+            return lu.dir;
+          }
+          const relInGit = normalizeSourcePathKey(nodePath.relative(gitInfo.gitRoot, realDir));
+          if (cleanSkillSourcePath && relInGit === cleanSkillSourcePath) {
+            return lu.dir;
+          }
+        }
+        continue;
+      }
+      const baseSlug = normalizeSkillSlug(nodePath.basename(absDir));
+      if (!source && baseSlug && baseSlug === skillSlug) {
+        return lu.dir;
+      }
+    }
+  }
+  return null;
+}
+
 function sourceMatchesConfiguredName(src: SourceRecord, rawQuery: string): boolean {
   const q = rawQuery.trim();
   if (!q) return false;
@@ -2876,6 +3178,26 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
   const targetLabel = args.qualifiedName ?? args.skillName;
   if (args.explicitFromRepoDir?.trim()) {
     const resolvedDir = resolveHomePath(args.explicitFromRepoDir.trim());
+    const roConflict = await findReadonlyLocalUpstreamPathConflict(
+      args.config,
+      resolvedDir,
+      "--from-repo",
+      true,
+    );
+    if (roConflict) {
+      if (args.requireOwned) throw roConflict;
+      return null;
+    }
+    const roSourceDir = await findReadonlyLocalUpstreamForRepoOrSource(args.config, args.source);
+    if (roSourceDir) {
+      if (args.requireOwned) {
+        throw new ConflictError({
+          kind: "readonly_upstream",
+          message: `Refusing --rm-from-repo for '${targetLabel}': Source '${args.source.name}' is bound to read-only local_upstreams entry '${roSourceDir}' (readonly: true). Run 'ntn-skills rm "${targetLabel}"' without --rm-from-repo to soft-retire in Notion.`,
+        });
+      }
+      return null;
+    }
     const gitInfo = await inspectGitRepoFast(resolvedDir);
     if (!gitInfo) {
       throw new ConfigError({
@@ -2902,12 +3224,24 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
   for (const lu of getConfiguredLocalUpstreams(args.config)) {
     if (lu.enabled === false) continue;
     const absDir = resolveHomePath(lu.dir);
-    const gitInfo = await inspectGitRepoFast(absDir);
-    if (!gitInfo) continue;
-    const repoIdentity = gitInfo.originUrl ? normalizeRepoIdentity(gitInfo.originUrl) : "";
     const explicitSourceMatch = Boolean(
       lu.source?.trim() && sourceMatchesConfiguredName(args.source, lu.source),
     );
+    if (lu.readonly && (explicitSourceMatch || isInsideAppBundlePath(absDir))) {
+      if (explicitSourceMatch) {
+        if (args.requireOwned) {
+          throw new ConflictError({
+            kind: "readonly_upstream",
+            message: `Refusing --rm-from-repo for '${targetLabel}': Source '${args.source.name}' is bound to read-only local_upstreams entry '${lu.dir}' (readonly: true). Run 'ntn-skills rm "${targetLabel}"' without --rm-from-repo to soft-retire in Notion.`,
+          });
+        }
+        return null;
+      }
+      continue;
+    }
+    const gitInfo = await inspectGitRepoFast(absDir);
+    if (!gitInfo) continue;
+    const repoIdentity = gitInfo.originUrl ? normalizeRepoIdentity(gitInfo.originUrl) : "";
     if (explicitSourceMatch) {
       if (!repoIdentity || !srcIdentity || repoIdentity !== srcIdentity) {
         if (args.requireOwned) {
@@ -2927,6 +3261,21 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
       };
     }
     if (repoIdentity && srcIdentity && repoIdentity === srcIdentity) {
+      if (lu.readonly) {
+        if (gitInfo.gitRoot !== absDir) {
+          const realLuDir = await fsp.realpath(absDir).catch(() => absDir);
+          if (gitInfo.gitRoot !== realLuDir) {
+            continue;
+          }
+        }
+        if (args.requireOwned) {
+          throw new ConflictError({
+            kind: "readonly_upstream",
+            message: `Refusing --rm-from-repo for '${targetLabel}': local_upstreams entry '${lu.dir}' matching Source '${args.source.name}' is marked readonly: true. Run 'ntn-skills rm "${targetLabel}"' without --rm-from-repo to soft-retire in Notion.`,
+          });
+        }
+        return null;
+      }
       return {
         repoRoot: gitInfo.gitRoot,
         gitDir: gitInfo.gitDir,
@@ -2995,6 +3344,9 @@ export function removeSkillsBatchCommand(args: {
     const isDryRun = Boolean(args.dryRun);
     const shouldArchive = Boolean(args.archive || (effectiveRmFromRepo && args.push));
     const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+    if (args.fromRepoDir?.trim()) {
+      yield* assertNotReadonlyUpstreamPathEffect(config, args.fromRepoDir, "--from-repo", true);
+    }
 
     const targetSkills: SkillRecord[] = [];
     for (const nm of requestedNames) {
@@ -3019,6 +3371,17 @@ export function removeSkillsBatchCommand(args: {
         ? formatQualifiedSkillCandidate(sk, libState.sources)
         : sk.name;
       if (effectiveRmFromRepo) {
+        const roBoundDir = yield* Effect.promise(() =>
+          findReadonlyLocalUpstreamBindingForSkillAsync(config, sk, qualifiedName, src),
+        );
+        if (roBoundDir) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "readonly_upstream",
+              message: `Refusing --rm-from-repo for '${qualifiedName}': skill is bound to read-only local_upstreams entry '${roBoundDir}' (readonly: true). Run 'ntn-skills rm "${qualifiedName}"' without --rm-from-repo to soft-retire in Notion.`,
+            }),
+          );
+        }
         if (!sk.originSourceId || !src) {
           return yield* Effect.fail(
             new ConfigError({
@@ -3044,7 +3407,10 @@ export function removeSkillsBatchCommand(args: {
               ...(args.fromRepoDir?.trim() ? { explicitFromRepoDir: args.fromRepoDir } : {}),
               requireOwned: true,
             }),
-          catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+          catch: (e) =>
+            e instanceof ConflictError || e instanceof ConfigError
+              ? e
+              : new ConfigError({ message: String(e) }),
         }))!;
         if (args.push) {
           if (!ownedRepo.originUrl) {
@@ -3077,6 +3443,7 @@ export function removeSkillsBatchCommand(args: {
           try: () => assertSafeSubpath(ownedRepo.repoRoot, normRelPath),
           catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
         });
+        yield* assertNotReadonlyUpstreamPathEffect(config, candidateRemoveDir, "--rm-from-repo");
         planned.push({
           skill: sk,
           qualifiedName,

@@ -367,7 +367,7 @@ Example `mcp_config.json` (pass `"args": ["mcp", "--scenes", "ops,coding"]` to s
 
 Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/extensions/ntn-skills`) to unlock:
 - **Inline `$skill` & `$source/skill` triggers**: Type `$my-skill`, `$source/my-skill`, or `$native/my-skill` in any prompt — automatically disambiguates multi-source collisions, falls back offline to inactive-profile snapshots in `catalog.json` / `store/`, and emits actionable diagnostics on collisions or missing scoped skills while ignoring ordinary `$var` tokens in headless/RPC mode.
-- **`skill_find`, `skill_load` & `/skills`**: Zero-network catalog search with `profile` / `all_profiles` support and `Hot Loads` tracking, while `/skills` surfaces `localPending` (`unmanagedNewSkills`, `collidingExportDirs`, `danglingLinks`) and duplicate-slug warnings.
+- **`skill_find`, `skill_load` & `/skills`**: Zero-network catalog search with `profile` / `all_profiles` support and `Hot Loads` tracking, while `/skills` surfaces `localPending` (`unmanagedNewSkills`, `collidingExportDirs`, `dirtyManagedCopies`, `shadowingExportDirs`, `danglingLinks`) and duplicate-slug warnings.
 
 ---
 
@@ -440,3 +440,36 @@ bash verification/run-tlc.sh           # Runs 6 TLA+ formal models + 21 countere
 - [Security Policy (`SECURITY.md`)](./SECURITY.md)
 - [Changelog (`CHANGELOG.md`)](./CHANGELOG.md)
 - [MIT License (`LICENSE`)](./LICENSE)
+
+## Multi-Tenant Host Co-Tenancy, Bypass Radar & Local App Governance
+
+- **5-Tier Export & Host Conflict State Machine**:
+  1. **Managed**: healthy store symlinks / `:copy`, broken store links (`danglingLinks`), and locally modified `:copy` (`dirtyManagedCopies`).
+  2. **Physical Slot Collisions (`slotCollisions` / `collidingDirs`)**: only entries occupying a target's active `desiredSlots`, split into `same_origin_unpacked` (eligible for `ntn-skills push "<dir>" --to "<source>/<skill>" --overwrite --adopt`) and `foreign_occupant` (external tool fingerprint, external symlink, plain file, or mismatched `frontmatter.name` — never suggests `--overwrite --adopt`).
+  3. **Name Shadowing (`shadowingDirs` / `[name_shadowing]`)**: non-slot directories (e.g. `acme-swarm`) whose `SKILL.md` declares `name: swarm` matching an active managed skill across `always`, `discoverable`, or `manual`. Never suggests `--overwrite --adopt`; surfaces remediation in `sync`, `status`, `doctor`, and Pi `/skills`.
+  4. **Coexisting External / Ignored (`externalManagedDirs` / `ignoredEntries`)**: dot-hidden system dirs (`.system`), `ignore` / `export_ignore` globs (e.g. `"acme-*"`), and external-fingerprinted skills (`<!-- <tool>-managed-skill -->`, `.*-skills.marker`, `.sync-manifest.json`, or `/Applications/*.app/...` symlinks) without unexempted shadowing.
+  5. **Unmanaged New Drafts (`unmanagedNewDirs`)**: plain user drafts eligible for `ntn-skills new --pending`.
+- **Cross-Host Read-Only Bypass Radar (`extra_audit_dirs` & `auto_audit_host_dirs`)**: automatically audits existing standard host roots (`~/.codex/skills`, `~/.pi/agent/skills`, `~/.omp/agent/skills`, `~/.agents/skills`, `~/.claude/skills`) not in `exports` in strict read-only mode (`auto_audit_host_dirs: true` by default) to detect cross-directory `[name_shadowing]` and stale managed remnants (kept separate in `Host Radar:` without double-counting `Exports:`).
+- **Repo-less Local App Governance**:
+  - `local_upstreams[].readonly: true`: one-way SHA-256 sync from read-only local `.app` skill directories into Notion (preserving authoritative `Name`, `Custom Description`, `Visibility`, and `Local Patch`) while hard-blocking reverse repo writes across `rm --rm-from-repo`, `migrate --to-repo` / `--from-repo`, `attach --rm-from-repo`, and `detach --rm-from-repo` (including cross-clone remote identity checks).
+  - `file://` Sources missing on another machine soft-skip across `sync`, `export --to/--spec`, `sync --upstream`, and `status` (`skipped_unreachable_local_source`, exit code `0`, `doctor` stays healthy).
+  - `foreign_tame`: declarative `"trash"` or incremental `"vendor"` rules (default `require_external_fingerprint: true`; `vendor_dir` acts as a parent container writing `<vendor_dir>/<slug>/.ntn-vendor-tamed.json`, scans via `scanLocalSkillDirectory` before copying, refuses non-empty foreign folders without `.ntn-vendor-tamed.json`, and retires obsolete files strictly via OS Trash):
+
+```json
+{
+  "export_ignore": ["acme-internal-*"],
+  "auto_audit_host_dirs": true,
+  "extra_audit_dirs": ["~/.custom-host/skills"],
+  "local_upstreams": [
+    { "dir": "/Applications/Acme.app/Contents/Resources/skills/acme-helper", "to": "acme-helper", "readonly": true }
+  ],
+  "foreign_tame": [
+    {
+      "match": "acme-*",
+      "mode": "vendor",
+      "require_external_fingerprint": true,
+      "vendor_dir": "~/.local/share/ntn-skills/vendor"
+    }
+  ]
+}
+```
