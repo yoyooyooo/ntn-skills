@@ -513,10 +513,17 @@ export function reconcileLocalUpstreamsCommand(args: {
               previewDriftWarnings: [],
             };
           }
-          const qualTarget = formatQualifiedSkillCandidate(preflightSkill, args.libState.sources);
+          const freshOriginSrc = yield* notion.getSourceRecord(preflightSkill.originSourceId);
+          const effectiveSources = freshOriginSrc
+            ? { ...args.libState.sources, [preflightSkill.originSourceId]: freshOriginSrc }
+            : args.libState.sources;
+          const qualTarget = formatQualifiedSkillCandidate(preflightSkill, effectiveSources);
           const owRep = yield* pushOverwriteDirectoryCommand({
             dir: absDir,
             toSkillName: qualTarget,
+            targetSkillId: preflightSkill.id,
+            adopt: false,
+            deferSync: true,
             libraryId: normLibraryId,
             dryRun: !willWriteLive,
           });
@@ -568,7 +575,13 @@ export function reconcileLocalUpstreamsCommand(args: {
             };
           }
           allTouchedSkillIds.push(preflightSkill.id);
-          args.rywCollector?.skillIds.push(preflightSkill.id);
+          allTouchedFileIds.push(...(owRep.touchedFileIds ?? []));
+          allArchivedFileIds.push(...(owRep.archivedFileIds ?? []));
+          if (args.rywCollector) {
+            args.rywCollector.skillIds.push(preflightSkill.id);
+            args.rywCollector.fileIds.push(...(owRep.touchedFileIds ?? []));
+            args.rywCollector.archivedFileIds.push(...(owRep.archivedFileIds ?? []));
+          }
           processedUpdates++;
           recordCacheSynced(
             cacheKey,

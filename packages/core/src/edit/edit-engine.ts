@@ -534,7 +534,7 @@ export async function inspectAdoptTargetSafety(
             safe: false,
             isSymlink,
             resolvedPath: candLex,
-            reason: `target '${candLex}' overlaps readonly local_upstreams directory '${rv}'`,
+            reason: `target '${candLex}' overlaps configured local_upstreams directory '${rv}'`,
           };
         }
       }
@@ -2634,7 +2634,7 @@ export function createNewSkillCommand(args: {
         ...resolvedExports.targets.map((r) => r.target.dir),
       ],
       readonlyDirs: getConfiguredLocalUpstreams(config)
-        .filter((u) => u.enabled !== false && u.readonly === true)
+        .filter((u) => u.enabled !== false)
         .map((u) => u.dir),
     };
     if (args.adopt === true) {

@@ -2639,4 +2639,441 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
       });
     },
   );
+
+  test.concurrent(
+    "39g. [R3 P0-1..3] local_upstreams in-export adopt protection, Phase-1/2 lagged pinnedCommit & deferred RYW fileIds, and detach --rm-from-repo no-origin/gitRoot guards",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, configPath, exportDir, fakeNotion, fakeUpstream, runWithFake } = __sb;
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        const enc = (s: string) => new TextEncoder().encode(s);
+
+        // ------------------------------------------------------------------
+        // 1) [P0-1] Non-readonly `local_upstreams` inside `exportDir` (with `export_ignore`)
+        //    is NEVER trashed/adopted during `upstreamCheckOrApplyCommand` delegation, and
+        //    `adopt: true` fails closed with `unsafe_adopt_target` across all create/overwrite paths
+        // ------------------------------------------------------------------
+        const r3RepoUrl = "https://github.com/example/r3-git-source.git";
+        const r3Commit1 = "1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa";
+        fakeUpstream.setRepo(r3RepoUrl, "main", r3Commit1, [
+          {
+            path: "skills/in-export-git-tool/SKILL.md",
+            bytes: enc(
+              '---\nname: "in-export-git-tool"\ndescription: "In-export Git v1"\n---\n# In-Export Git v1\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/in-export-git-tool/scripts/base.sh",
+            bytes: enc("#!/usr/bin/env bash\necho base-v1\n"),
+            executable: true,
+          },
+        ]);
+        await runWithFake(
+          addSourceCommand({
+            repoUrl: r3RepoUrl,
+            name: "r3-git-source",
+            ref: "main",
+            visibility: "always",
+          }),
+        );
+
+        const inExportLuDir = nodePath.join(exportDir, "in-export-local-src");
+        await fsp.mkdir(nodePath.join(inExportLuDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(inExportLuDir, "SKILL.md"),
+          '---\nname: "in-export-git-tool"\ndescription: "In-export Git v1"\n---\n# Local Overlay Inside Export Root\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(inExportLuDir, "scripts/base.sh"),
+          "#!/usr/bin/env bash\necho base-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        const cfg1 = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfg1.export_ignore = ["in-export-local-src"];
+        cfg1.local_upstreams = [{ dir: inExportLuDir, to: "r3-git-source/in-export-git-tool" }];
+        await fsp.writeFile(configPath, JSON.stringify(cfg1, null, 2), "utf8");
+
+        const luInExportApply = await runWithFake(
+          upstreamCheckOrApplyCommand({
+            apply: true,
+            sourceQuery: "local:r3-git-source/in-export-git-tool",
+          }),
+        );
+        expect(luInExportApply.applied).toBe(1);
+        // Source directory inside exportDir MUST survive untouched on disk (never auto-adopted to Trash)!
+        expect(await fsp.readFile(nodePath.join(inExportLuDir, "SKILL.md"), "utf8")).toContain(
+          "# Local Overlay Inside Export Root",
+        );
+        const inExportSkillRec = [...fakeNotion.skills.values()].find(
+          (s) => s.name === "in-export-git-tool",
+        )!;
+        expect(inExportSkillRec.customMain).toBe(true);
+
+        // Explicit `adopt: true` on any enabled `local_upstreams` dir MUST fail closed across all 3 commands!
+        await expect(
+          runWithFake(
+            pushOverwriteDirectoryCommand({
+              dir: inExportLuDir,
+              toSkillName: "r3-git-source/in-export-git-tool",
+              adopt: true,
+            }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "unsafe_adopt_target" });
+        await expect(
+          runWithFake(
+            createNewSkillCommand({
+              dir: inExportLuDir,
+              name: "blocked-adopt-single",
+              adopt: true,
+            }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "unsafe_adopt_target" });
+        await expect(
+          runWithFake(
+            createNewSkillsBatchCommand({
+              dirs: [inExportLuDir],
+              adopt: true,
+            }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConflictError", kind: "unsafe_adopt_target" });
+
+        // Clear local_upstreams before testing P0-3 detach on `in-export-git-tool`
+        cfg1.local_upstreams = [];
+        await fsp.writeFile(configPath, JSON.stringify(cfg1, null, 2), "utf8");
+
+        // ------------------------------------------------------------------
+        // 2) [P0-3] `detachSkillsBatchCommand --rm-from-repo` enforces valid Git checkout (even on dryRun),
+        //    blocks unrelated no-`origin` Git repos, and anchors removal to `gitRoot` (not nested subdir)
+        // ------------------------------------------------------------------
+        const plainNonGitDir = nodePath.join(tmpRoot, "plain-non-git-dir");
+        await fsp.mkdir(nodePath.join(plainNonGitDir, "skills/in-export-git-tool"), {
+          recursive: true,
+        });
+        await fsp.writeFile(
+          nodePath.join(plainNonGitDir, "skills/in-export-git-tool/SKILL.md"),
+          "PLAIN-DIR-KEEP\n",
+          "utf8",
+        );
+        await expect(
+          runWithFake(
+            detachSkillsBatchCommand({
+              names: ["in-export-git-tool"],
+              rmFromRepoDir: plainNonGitDir,
+              dryRun: true,
+            }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConfigError" });
+        expect(
+          await fsp.readFile(
+            nodePath.join(plainNonGitDir, "skills/in-export-git-tool/SKILL.md"),
+            "utf8",
+          ),
+        ).toBe("PLAIN-DIR-KEEP\n");
+
+        // Unrelated local `git init` repository WITHOUT `origin` remote MUST fail closed!
+        const noOriginRepo = nodePath.join(tmpRoot, "no-origin-local-git");
+        await fsp.mkdir(nodePath.join(noOriginRepo, "skills/in-export-git-tool"), {
+          recursive: true,
+        });
+        const noOriginSkillMd = nodePath.join(noOriginRepo, "skills/in-export-git-tool/SKILL.md");
+        await fsp.writeFile(noOriginSkillMd, "NO-ORIGIN-DO-NOT-DELETE\n", "utf8");
+        const runGitIn = (cwd: string, gitArgs: string[]) => {
+          const r = spawnSync("git", gitArgs, { cwd, encoding: "utf8" });
+          if (r.status !== 0) throw new Error(`git ${gitArgs.join(" ")} failed: ${r.stderr}`);
+        };
+        runGitIn(noOriginRepo, ["init", "-b", "main"]);
+        runGitIn(noOriginRepo, ["config", "user.email", "ci@example.invalid"]);
+        runGitIn(noOriginRepo, ["config", "user.name", "CI Fixture"]);
+        runGitIn(noOriginRepo, ["add", "."]);
+        runGitIn(noOriginRepo, ["commit", "-m", "seed local skill without origin"]);
+
+        await expect(
+          runWithFake(
+            detachSkillsBatchCommand({
+              names: ["in-export-git-tool"],
+              rmFromRepoDir: noOriginRepo,
+            }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConfigError" });
+        expect(await fsp.readFile(noOriginSkillMd, "utf8")).toBe("NO-ORIGIN-DO-NOT-DELETE\n");
+
+        // Genuine origin-matched Git clone passed via a nested subdirectory `nested/sub` removes
+        // `<gitRoot>/skills/in-export-git-tool` and NEVER touches `<gitRoot>/nested/sub/skills/...`!
+        const matchingRepo = nodePath.join(tmpRoot, "matching-r3-clone");
+        const rootSkillSubdir = nodePath.join(matchingRepo, "skills/in-export-git-tool");
+        const nestedSubArg = nodePath.join(matchingRepo, "nested/sub");
+        const decoyNestedSkillMd = nodePath.join(
+          nestedSubArg,
+          "skills/in-export-git-tool/SKILL.md",
+        );
+        await fsp.mkdir(rootSkillSubdir, { recursive: true });
+        await fsp.mkdir(nodePath.dirname(decoyNestedSkillMd), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(rootSkillSubdir, "SKILL.md"),
+          '---\nname: "in-export-git-tool"\ndescription: "In-export Git v1"\n---\n# Tracked At Git Root\n',
+          "utf8",
+        );
+        await fsp.writeFile(decoyNestedSkillMd, "DECOY-NESTED-KEEP\n", "utf8");
+        runGitIn(matchingRepo, ["init", "-b", "main"]);
+        runGitIn(matchingRepo, ["config", "user.email", "ci@example.invalid"]);
+        runGitIn(matchingRepo, ["config", "user.name", "CI Fixture"]);
+        runGitIn(matchingRepo, ["remote", "add", "origin", r3RepoUrl]);
+        runGitIn(matchingRepo, ["add", "."]);
+        runGitIn(matchingRepo, ["commit", "-m", "seed root skill and nested decoy"]);
+
+        const realRootSkillSubdir = await fsp.realpath(rootSkillSubdir);
+        const detachedFromSub = await runWithFake(
+          detachSkillsBatchCommand({
+            names: ["in-export-git-tool"],
+            rmFromRepoDir: nestedSubArg,
+          }),
+        );
+        expect(detachedFromSub.detached[0]?.removedRepoDir).toBe(realRootSkillSubdir);
+        expect(await fsp.stat(rootSkillSubdir).catch(() => null)).toBeNull();
+        expect(await fsp.readFile(decoyNestedSkillMd, "utf8")).toBe("DECOY-NESTED-KEEP\n");
+
+        // ------------------------------------------------------------------
+        // 3) [P0-2] Same-run Phase 1 (`C1 -> C2`) + Phase 2 (`local_upstreams` -> `pushOverwriteDirectoryCommand`)
+        //    under simultaneous `sources_ds/query` AND `files_ds/query` lag over `WireNotionTransportTwin`:
+        //    - reads fresh `C2` via `getSourceRecord` (0 false `customMain`, 0 phantom `Files` override)
+        //    - `deferSync: true` + `touchedFileIds`/`archivedFileIds` RYW materializes & evicts immediately
+        // ------------------------------------------------------------------
+        const wireHome = nodePath.join(tmpRoot, "wire-r3-home");
+        const wireExport = nodePath.join(tmpRoot, "wire-r3-export");
+        const wireCfgPath = nodePath.join(wireHome, "config.json");
+        await fsp.mkdir(wireHome, { recursive: true });
+        await fsp.mkdir(wireExport, { recursive: true });
+
+        const twin = new WireNotionTransportTwin();
+        twin.seedRootPage(TEST_LIBRARY_ID);
+
+        let lagSourcesQuery = false;
+        let lagFilesQuery = false;
+        const frozenSourcesById = new Map<string, any>();
+        const frozenFilesById = new Map<string, any>();
+
+        const laggedFetch: typeof fetch = async (input, init) => {
+          const urlStr =
+            typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const parsedUrl = new URL(urlStr);
+          const method = (init?.method ?? "GET").toUpperCase();
+          const dsQueryMatch = parsedUrl.pathname.match(/^\/v1\/data_sources\/([^/]+)\/query$/);
+          const realRes = await twin.fetchImpl(input, init);
+          if (method === "POST" && dsQueryMatch && realRes.ok) {
+            const dsId = dsQueryMatch[1]!.toLowerCase();
+            const dsMeta = twin.dataSources.get(dsId);
+            const dsTitle = dsMeta?.title.toLowerCase() ?? "";
+            if (lagSourcesQuery && dsTitle === "sources") {
+              const payload = (await realRes.json()) as {
+                object: string;
+                results?: any[];
+              };
+              const laggedResults = (payload.results ?? [])
+                .filter((p) => frozenSourcesById.has(p.id))
+                .map((p) => frozenSourcesById.get(p.id));
+              return new Response(
+                JSON.stringify({
+                  ...payload,
+                  results: laggedResults,
+                  has_more: false,
+                  next_cursor: null,
+                }),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    date: new Date(twin.clockMs).toUTCString(),
+                    "x-notion-server-time-ms": String(twin.clockMs),
+                  },
+                },
+              );
+            }
+            if (lagFilesQuery && dsTitle === "files") {
+              const payload = (await realRes.json()) as {
+                object: string;
+                results?: any[];
+              };
+              const laggedResults = (payload.results ?? [])
+                .filter((p) => frozenFilesById.has(p.id))
+                .map((p) => frozenFilesById.get(p.id));
+              return new Response(
+                JSON.stringify({
+                  ...payload,
+                  results: laggedResults,
+                  has_more: false,
+                  next_cursor: null,
+                }),
+                {
+                  status: 200,
+                  headers: {
+                    "content-type": "application/json",
+                    date: new Date(twin.clockMs).toUTCString(),
+                    "x-notion-server-time-ms": String(twin.clockMs),
+                  },
+                },
+              );
+            }
+          }
+          return realRes;
+        };
+
+        const wireStoreLayer = StoreLiveLayer({ homeDir: wireHome, configPath: wireCfgPath });
+        const wireLayer = Layer.mergeAll(
+          wireStoreLayer,
+          Layer.succeed(
+            NotionPort,
+            makeNotionServiceFromTransport(
+              makeHttpOrNtnTransport({
+                notionToken: "ntn_test_r3_lag_token",
+                minIntervalMs: 0,
+                fetchImpl: laggedFetch,
+                homeDir: wireHome,
+                configPath: wireCfgPath,
+              }),
+            ),
+          ),
+          fakeUpstream.toLayer().pipe(Layer.provide(wireStoreLayer)),
+        ).pipe(Layer.provideMerge(twin.clock.toLayer()));
+
+        const runWire = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(wireLayer)));
+
+        const wireInit = await runWire(
+          initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [wireExport] }),
+        );
+        const lagRepoUrl = "https://github.com/example/r3-lag-source.git";
+        const c1 = "1111111111111111111111111111111111111111";
+        const c2 = "2222222222222222222222222222222222222222";
+        fakeUpstream.setRepo(lagRepoUrl, "main", c1, [
+          {
+            path: "skills/lag-git-tool/SKILL.md",
+            bytes: enc(
+              '---\nname: "lag-git-tool"\ndescription: "Lag Git v1"\n---\n# Lag Git Body V1\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/lag-git-tool/scripts/base.sh",
+            bytes: enc("#!/usr/bin/env bash\necho base-c1\n"),
+            executable: true,
+          },
+        ]);
+        await runWire(
+          addSourceCommand({
+            repoUrl: lagRepoUrl,
+            name: "r3-lag-source",
+            ref: "main",
+            visibility: "always",
+          }),
+        );
+
+        // Snapshot C1 `Sources` raw pages in `twin` before advancing Git upstream to C2
+        for (const p of twin.pages.values()) {
+          if (p.parentDsId === normalizeUuid(wireInit.binding.sources_ds) && !p.archived) {
+            frozenSourcesById.set(p.id, structuredClone(p.raw));
+          }
+        }
+
+        // Advance Git upstream to C2 AND point non-readonly `local_upstreams` to C2 + `scripts/local-addon.sh`
+        fakeUpstream.setRepo(lagRepoUrl, "main", c2, [
+          {
+            path: "skills/lag-git-tool/SKILL.md",
+            bytes: enc(
+              '---\nname: "lag-git-tool"\ndescription: "Lag Git v2"\n---\n# Lag Git Body V2\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/lag-git-tool/scripts/base.sh",
+            bytes: enc("#!/usr/bin/env bash\necho base-c2\n"),
+            executable: true,
+          },
+        ]);
+        const lagLocalDir = nodePath.join(tmpRoot, "lag-local-c2-dir");
+        await fsp.mkdir(nodePath.join(lagLocalDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(lagLocalDir, "SKILL.md"),
+          '---\nname: "lag-git-tool"\ndescription: "Lag Git v2"\n---\n# Lag Git Body V2\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(lagLocalDir, "scripts/base.sh"),
+          "#!/usr/bin/env bash\necho base-c2\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(lagLocalDir, "scripts/local-addon.sh"),
+          "#!/usr/bin/env bash\necho addon-from-local-upstream\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        const wireCfg = JSON.parse(await fsp.readFile(wireCfgPath, "utf8"));
+        wireCfg.local_upstreams = [{ dir: lagLocalDir, to: "r3-lag-source/lag-git-tool" }];
+        await fsp.writeFile(wireCfgPath, JSON.stringify(wireCfg, null, 2), "utf8");
+
+        // Turn ON simultaneous `sources_ds/query` (frozen at C1) and `files_ds/query` (frozen empty) lag!
+        lagSourcesQuery = true;
+        lagFilesQuery = true;
+
+        const combinedApply = await runWire(upstreamCheckOrApplyCommand({ apply: true }));
+        expect(combinedApply.applied).toBe(2);
+
+        // Inspect authoritative twin state (bypassing laggedFetch):
+        // - `customMain` MUST stay `false` (compared against fresh C2, NOT stale C1!)
+        // - `Files` table MUST have 0 phantom override for `scripts/base.sh`, and only 1 row for `scripts/local-addon.sh`
+        const authSnap = await Effect.runPromise(
+          twin.toNotionService().queryDelta({
+            libraryId: TEST_LIBRARY_ID,
+            binding: wireInit.binding,
+            watermarkIso: null,
+          }),
+        );
+        const authSkill = authSnap.skills.find((s) => s.name === "lag-git-tool")!;
+        expect(authSkill.customMain).toBe(false);
+        const authFiles = authSnap.files.filter((f) => f.skillId === authSkill.id);
+        expect(authFiles.map((f) => f.path)).toEqual(["scripts/local-addon.sh"]);
+
+        // Both C2 `scripts/base.sh` AND RYW-forwarded `scripts/local-addon.sh` MUST already be materialized in export!
+        expect(
+          await fsp.readFile(nodePath.join(wireExport, "lag-git-tool/scripts/base.sh"), "utf8"),
+        ).toBe("#!/usr/bin/env bash\necho base-c2\n");
+        expect(
+          await fsp.readFile(
+            nodePath.join(wireExport, "lag-git-tool/scripts/local-addon.sh"),
+            "utf8",
+          ),
+        ).toBe("#!/usr/bin/env bash\necho addon-from-local-upstream\n");
+
+        // Now freeze `files_ds/query` WITH the unarchived `scripts/local-addon.sh` page, remove `scripts/local-addon.sh`
+        // locally, and verify `archivedFileIds` RYW forwarding evicts it immediately without stale resurrection!
+        for (const p of twin.pages.values()) {
+          if (p.parentDsId === normalizeUuid(wireInit.binding.files_ds) && !p.archived) {
+            frozenFilesById.set(p.id, structuredClone(p.raw));
+          }
+        }
+        await moveToSystemTrash(nodePath.join(lagLocalDir, "scripts/local-addon.sh"));
+        const evictApply = await runWire(
+          upstreamCheckOrApplyCommand({
+            apply: true,
+            sourceQuery: "local:r3-lag-source/lag-git-tool",
+          }),
+        );
+        expect(evictApply.applied).toBe(1);
+        expect(
+          await fsp
+            .stat(nodePath.join(wireExport, "lag-git-tool/scripts/local-addon.sh"))
+            .catch(() => null),
+        ).toBeNull();
+      });
+    },
+  );
 });
