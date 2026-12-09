@@ -33,10 +33,12 @@ import {
   buildDisambiguatedSourceSlugMap,
   computeSubtreeDigest,
   deriveDefaultSourceNameFromUrl,
+  expandActiveRepoCommitVariants,
   extractFileUrlPath,
   extractSubtreeDigestFromRevision,
   findSkillOrFail,
   formatQualifiedSkillCandidate,
+  hasEmbeddedHttpCredentials,
   hasInvalidRootPrefixTraversal,
   hydrateCatalogEntrySource,
   isPathWithinRootPrefixes,
@@ -54,6 +56,7 @@ import {
   parseExportDirSpec,
   parseLocalPatch,
   parseSkillFrontmatter,
+  redactUrlCredentials,
   resolveCanonicalSkillName,
   resolveEntrySourceInfo,
   sha256Hex,
@@ -3474,6 +3477,13 @@ export function addSourceCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
+    if (hasEmbeddedHttpCredentials(args.repoUrl)) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Refusing HTTP(S) repository URL with embedded plaintext credentials (${redactUrlCredentials(args.repoUrl.trim())}). Configure a local Git credential helper / ~/.netrc or use SSH instead so secrets are never stored in Notion Sources.`,
+        }),
+      );
+    }
     const normRootPrefix = yield* validateRootPrefixOrFail(args.rootPrefix);
     const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
     const policy: SourcePolicy = args.policy ?? "track";
@@ -4555,7 +4565,7 @@ export async function inspectLocalFileSourceUrl(repoUrl: string): Promise<{
   readonly exists: boolean;
 }> {
   const trimmed = repoUrl.trim();
-  if (!/^file:\/\//i.test(trimmed)) {
+  if (!/^file:(?:\/\/|\/)/i.test(trimmed)) {
     return { isFileUrl: false, localPath: null, exists: true };
   }
   const localPath = extractFileUrlPath(trimmed);
@@ -6027,7 +6037,7 @@ export function upstreamCheckOrApplyCommand(
         const sweepMs = yield* Clock.currentTimeMillis;
         const activeRepoCommits = Object.values(libState.sources)
           .filter((s) => s.enabled && Boolean(s.repoUrl.trim()) && Boolean(s.pinnedCommit.trim()))
-          .map((s) => ({ repoUrl: s.repoUrl, commitSha: s.pinnedCommit }));
+          .flatMap((s) => expandActiveRepoCommitVariants(s.repoUrl, s.pinnedCommit));
         yield* Effect.promise(() =>
           pruneExpiredRepoTrees({
             reposRoot: store.paths.reposRoot,

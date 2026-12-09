@@ -16,6 +16,7 @@ import {
   parseGitRemoteUrl,
   parseRootPrefixes,
   parseSkillFrontmatter,
+  redactUrlCredentials,
   resolveCanonicalSkillName,
   sha256Hex,
 } from "../domain/policy.ts";
@@ -429,7 +430,7 @@ function matchesNoProxySpec(
 
 export function shouldBypassProxyForUrl(rawUrl: string, noProxyEnv?: string): boolean {
   const trimmed = rawUrl.trim();
-  if (trimmed.startsWith("/") || /^file:\/\//i.test(trimmed)) {
+  if (trimmed.startsWith("/") || /^file:(?:\/\/|\/)/i.test(trimmed)) {
     return true;
   }
   const extracted = extractHostAndPortForProxyCheck(rawUrl);
@@ -479,6 +480,54 @@ export function isProxyOrGatewayInterceptionError(errText: string): boolean {
   return /received http code \d+ from proxy|proxy connect|connect tunnel failed|could not resolve proxy|proxy authentication|407 |returned error: (?:403|502|503|504)\b|http\/[12](?:\.[01])?\s+(?:403|502|503|504)\b|\bhttp (?:403|502|503|504)\b|status code (?:403|502|503|504)\b|failed to connect to .* port|couldn't connect to server|connection refused|econnrefused|connection reset|econnreset|timed out|etimedout|empty reply from server|recv failure|ssl_error_syscall|unexpected eof|tls handshake/i.test(
     errText,
   );
+}
+
+export function isSshTransientHandshakeError(errText: string): boolean {
+  if (!errText) return false;
+  return /kex_exchange_identification|connection closed by .* port|connection reset by peer|broken pipe/i.test(
+    errText,
+  );
+}
+
+const SINGLE_COMMIT_OR_OBJECT_ERROR_RE =
+  /not our ref|unadvertised object|couldn't find remote ref|could not find remote ref|remote ref .* does not exist|no such ref|bad object|reference is not a tree|unable to read tree|did not match any file\(s\) known to git|want [0-9a-f]{7,40} not valid|missing object/i;
+
+const REPO_LEVEL_UNREACHABLE_OR_AUTH_RE =
+  /could not resolve host|could not resolve hostname|could not resolve proxy|enotfound|eai_again|nodename nor servname provided|temporary failure in name resolution|name or service not known|failed to connect to|couldn't connect to server|could not connect to server|connection refused|econnrefused|connection reset|econnreset|connection timed out|operation timed out|timed out|etimedout|network is unreachable|enetunreach|no route to host|ehostunreach|empty reply from server|recv failure|ssl_error_syscall|unexpected eof|tls handshake|unable to access|kex_exchange_identification|connection closed by|broken pipe|permission denied|host key verification failed|could not read from remote repository|received http code \d+ from proxy|proxy connect|connect tunnel failed|proxy authentication|\b407\b|returned error: (?:401|403|404|500|502|503|504)\b|http\/[12](?:\.[01])?\s+(?:401|403|404|500|502|503|504)\b|\bhttp (?:401|403|404|500|502|503|504)\b|status code (?:401|403|404|500|502|503|504)\b|authentication failed|could not read username|terminal prompts disabled|access denied|unauthorized|forbidden|repository ['"].*['"] not found|repository not found|does not appear to be a git repository|project not found/i;
+
+export function isRepoLevelUnreachableOrAuthFailure(msg: string): boolean {
+  if (!msg) return false;
+  if (SINGLE_COMMIT_OR_OBJECT_ERROR_RE.test(msg)) {
+    return false;
+  }
+  return REPO_LEVEL_UNREACHABLE_OR_AUTH_RE.test(msg);
+}
+
+function makeSafeUpstreamError(url: string, message: string): UpstreamError {
+  return new UpstreamError({
+    url: redactUrlCredentials(url),
+    message: redactUrlCredentials(message),
+  });
+}
+
+function coerceSafeUpstreamError(err: unknown, fallbackUrl: string): UpstreamError | AuthError {
+  if (err instanceof AuthError) {
+    const cleanMsg = redactUrlCredentials(err.message);
+    return cleanMsg === err.message
+      ? err
+      : new AuthError({ provider: err.provider, message: cleanMsg });
+  }
+  if (err instanceof UpstreamError) {
+    const cleanUrl = err.url !== undefined ? redactUrlCredentials(err.url) : undefined;
+    const cleanMsg = redactUrlCredentials(err.message);
+    return cleanUrl === err.url && cleanMsg === err.message
+      ? err
+      : new UpstreamError({
+          ...(cleanUrl !== undefined ? { url: cleanUrl } : {}),
+          message: cleanMsg,
+        });
+  }
+  return makeSafeUpstreamError(fallbackUrl, String(err));
 }
 
 function isSparseProtocolFallbackCandidate(errText: string): boolean {
@@ -604,14 +653,22 @@ async function runCmd(
     });
     child.on("error", (err) => {
       clearTimeout(timer);
+      const cleanMsg = redactUrlCredentials(err.message);
+      if (cleanMsg !== err.message) {
+        err.message = cleanMsg;
+      }
       reject(err);
     });
     child.on("close", (code) => {
       clearTimeout(timer);
       if (timedOut) {
-        reject(new Error(`${bin} ${args.join(" ")} timed out after ${timeoutMs}ms`));
+        reject(
+          new Error(
+            redactUrlCredentials(`${bin} ${args.join(" ")} timed out after ${timeoutMs}ms`),
+          ),
+        );
       } else {
-        resolve({ code: code ?? 1, stdout, stderr });
+        resolve({ code: code ?? 1, stdout, stderr: redactUrlCredentials(stderr) });
       }
     });
   });
@@ -639,10 +696,10 @@ function normalizeAndValidateSubpath(
   commitSha: string,
 ): { readonly cleanSub: string; readonly segments: ReadonlyArray<string> } {
   if (rawSourcePath.includes("\0")) {
-    throw new UpstreamError({
-      url: repoUrl,
-      message: `Unsafe null byte in upstream subpath for ${repoUrl}@${commitSha.slice(0, 12)}`,
-    });
+    throw makeSafeUpstreamError(
+      repoUrl,
+      `Unsafe null byte in upstream subpath for ${repoUrl}@${commitSha.slice(0, 12)}`,
+    );
   }
   const normalized = rawSourcePath
     .trim()
@@ -654,10 +711,10 @@ function normalizeAndValidateSubpath(
   }
   const segments = cleanSub.split("/").filter(Boolean);
   if (segments.some((seg) => seg === "." || seg === "..")) {
-    throw new UpstreamError({
-      url: repoUrl,
-      message: `Unsafe traversal in upstream subpath '${rawSourcePath}' (${repoUrl}@${commitSha.slice(0, 12)})`,
-    });
+    throw makeSafeUpstreamError(
+      repoUrl,
+      `Unsafe traversal in upstream subpath '${rawSourcePath}' (${repoUrl}@${commitSha.slice(0, 12)})`,
+    );
   }
   return { cleanSub, segments };
 }
@@ -676,10 +733,10 @@ async function resolveVerifiedSubtreeDir(args: {
   });
   if (!rootLst) return null;
   if (rootLst.isSymbolicLink()) {
-    throw new UpstreamError({
-      url: repoUrl,
-      message: `Refusing symlink tree root for ${repoUrl}@${commitSha.slice(0, 12)}`,
-    });
+    throw makeSafeUpstreamError(
+      repoUrl,
+      `Refusing symlink tree root for ${repoUrl}@${commitSha.slice(0, 12)}`,
+    );
   }
   if (!rootLst.isDirectory()) return null;
   const realTreeRoot = await fsp.realpath(treeRoot);
@@ -694,10 +751,10 @@ async function resolveVerifiedSubtreeDir(args: {
     });
     if (!lst) return null;
     if (lst.isSymbolicLink()) {
-      throw new UpstreamError({
-        url: repoUrl,
-        message: `Refusing symlink in upstream subpath '${rawSourcePath || "."}' (${repoUrl}@${commitSha.slice(0, 12)})`,
-      });
+      throw makeSafeUpstreamError(
+        repoUrl,
+        `Refusing symlink in upstream subpath '${rawSourcePath || "."}' (${repoUrl}@${commitSha.slice(0, 12)})`,
+      );
     }
     curLst = lst;
   }
@@ -709,10 +766,10 @@ async function resolveVerifiedSubtreeDir(args: {
       ? realTargetDir === realTreeRoot
       : realTargetDir.startsWith(realTreeRoot + nodePath.sep);
   if (!isContained) {
-    throw new UpstreamError({
-      url: repoUrl,
-      message: `Upstream subpath '${rawSourcePath || "."}' escapes tree root (${repoUrl}@${commitSha.slice(0, 12)})`,
-    });
+    throw makeSafeUpstreamError(
+      repoUrl,
+      `Upstream subpath '${rawSourcePath || "."}' escapes tree root (${repoUrl}@${commitSha.slice(0, 12)})`,
+    );
   }
   return realTargetDir;
 }
@@ -783,22 +840,24 @@ export function makeUpstreamLiveLayer(options?: {
     readonly sparseFetch?: number;
     readonly fullFetch?: number;
   };
+  readonly sshRetryBackoffMs?: number;
 }): Layer.Layer<UpstreamPort, never, StorePort> {
   const doFetch: typeof fetch =
     options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
   const lsRemoteTimeoutMs = options?.gitTimeoutMs?.lsRemote ?? 30_000;
   const sparseFetchTimeoutMs = options?.gitTimeoutMs?.sparseFetch ?? 60_000;
   const fullFetchTimeoutMs = options?.gitTimeoutMs?.fullFetch ?? 120_000;
+  const sshRetryBackoffMs = options?.sshRetryBackoffMs ?? 500;
   const NEGATIVE_REPO_CACHE_TTL_MS = 30_000;
-  const negativeRepoCache = new Map<
-    string,
-    { readonly expiresAtMs: number; readonly message: string }
-  >();
-  const verifiedDirectBypassRepos = new Set<string>();
   return Layer.effect(
     UpstreamPort,
     Effect.gen(function* () {
       const store = yield* StorePort;
+      const negativeRepoCache = new Map<
+        string,
+        { readonly expiresAtMs: number; readonly message: string }
+      >();
+      const verifiedDirectBypassRepos = new Set<string>();
 
       const getRepoCacheKey = (rawUrl: string): string =>
         normalizeRepoIdentity(rawUrl) || normalizeGitRemoteUrl(rawUrl).toLowerCase();
@@ -812,15 +871,17 @@ export function makeUpstreamLiveLayer(options?: {
           negativeRepoCache.delete(key);
           return;
         }
-        throw new UpstreamError({ url: repoUrl, message: hit.message });
+        throw makeSafeUpstreamError(repoUrl, hit.message);
       };
 
       const recordNegativeRepoFailure = (repoUrl: string, message: string): void => {
+        const cleanMessage = redactUrlCredentials(message);
+        if (!isRepoLevelUnreachableOrAuthFailure(cleanMessage)) return;
         const key = getRepoCacheKey(repoUrl);
         if (!key) return;
         negativeRepoCache.set(key, {
           expiresAtMs: Date.now() + NEGATIVE_REPO_CACHE_TTL_MS,
-          message,
+          message: cleanMessage,
         });
       };
 
@@ -840,6 +901,7 @@ export function makeUpstreamLiveLayer(options?: {
           (key.length > 0 && verifiedDirectBypassRepos.has(key));
         const canRetryDirect =
           !initialBypass && isNonGitHubHttpRemote(normUrl) && hasActiveProxyEnv();
+        const isSshRemote = /^ssh:\/\//i.test(normUrl);
 
         let firstErr: unknown = null;
         let firstRes: {
@@ -859,6 +921,12 @@ export function makeUpstreamLiveLayer(options?: {
         const errText = firstErr
           ? String(firstErr)
           : `${firstRes?.stderr ?? ""}\n${firstRes?.stdout ?? ""}`;
+        if (isSshRemote && isSshTransientHandshakeError(errText)) {
+          if (sshRetryBackoffMs > 0) {
+            await Effect.runPromise(Effect.sleep(sshRetryBackoffMs));
+          }
+          return await runCmd("git", gitArgs, { ...opts, bypassProxy: initialBypass });
+        }
         if (canRetryDirect && isProxyOrGatewayInterceptionError(errText)) {
           const retryRes = await runCmd("git", gitArgs, { ...opts, bypassProxy: true });
           if (retryRes.code === 0 && key.length > 0) {
@@ -888,14 +956,16 @@ export function makeUpstreamLiveLayer(options?: {
             ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
           });
         } catch (err) {
-          const msg = `${args.errPrefix}: ${String(err)}`;
+          const msg = redactUrlCredentials(`${args.errPrefix}: ${String(err)}`);
           recordNegativeRepoFailure(args.normUrl, msg);
-          throw new UpstreamError({ url: args.repoUrl, message: msg });
+          throw makeSafeUpstreamError(args.repoUrl, msg);
         }
         if (res.code !== 0) {
-          const msg = `${args.errPrefix}: ${res.stderr.trim() || `git exited ${res.code}`}`;
+          const msg = redactUrlCredentials(
+            `${args.errPrefix}: ${res.stderr.trim() || `git exited ${res.code}`}`,
+          );
           recordNegativeRepoFailure(args.normUrl, msg);
-          throw new UpstreamError({ url: args.repoUrl, message: msg });
+          throw makeSafeUpstreamError(args.repoUrl, msg);
         }
         return res.stdout;
       };
@@ -1026,7 +1096,8 @@ export function makeUpstreamLiveLayer(options?: {
 
       const fullTreeInFlight = new Map<string, Promise<string>>();
       const ensureFullCommitTree = (repoUrl: string, commitSha: string): Promise<string> => {
-        const treeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+        const normRepoUrl = normalizeGitRemoteUrl(repoUrl);
+        const treeKey = sha256Hex(`${normRepoUrl}@${commitSha.trim()}`).slice(0, 24);
         const existingFlight = fullTreeInFlight.get(treeKey);
         if (existingFlight) return existingFlight;
         const p = ensureFullCommitTreeImpl(repoUrl, commitSha, treeKey).finally(() => {
@@ -1187,10 +1258,10 @@ export function makeUpstreamLiveLayer(options?: {
                   },
                 );
                 if (coRes.code !== 0) {
-                  throw new UpstreamError({
-                    url: repoUrl,
-                    message: `Failed checking out tree for ${repoUrl}@${commitSha}: ${coRes.stderr.trim()}`,
-                  });
+                  throw makeSafeUpstreamError(
+                    repoUrl,
+                    `Failed checking out tree for ${repoUrl}@${commitSha}: ${coRes.stderr.trim()}`,
+                  );
                 }
                 return subOut;
               },
@@ -1232,10 +1303,10 @@ export function makeUpstreamLiveLayer(options?: {
                     return { ref: localBranch ?? candidate, commitSha: fallbackSha };
                   }
                 }
-                throw new UpstreamError({
-                  url: repoUrl,
-                  message: `Could not resolve default branch or HEAD commit in ${repoUrl}`,
-                });
+                throw makeSafeUpstreamError(
+                  repoUrl,
+                  `Could not resolve default branch or HEAD commit in ${repoUrl}`,
+                );
               }
 
               checkNegativeRepoCache(normUrl);
@@ -1316,15 +1387,12 @@ export function makeUpstreamLiveLayer(options?: {
                 const masterSha = pickCanonicalLsRemoteSha(fallbackLs.stdout, "master");
                 if (masterSha) return { ref: "master", commitSha: masterSha };
               }
-              throw new UpstreamError({
-                url: repoUrl,
-                message: `HEAD or default branch not found in remote ${repoUrl}`,
-              });
+              throw makeSafeUpstreamError(
+                repoUrl,
+                `HEAD or default branch not found in remote ${repoUrl}`,
+              );
             },
-            catch: (err) =>
-              err instanceof UpstreamError || err instanceof AuthError
-                ? err
-                : new UpstreamError({ url: repoUrl, message: String(err) }),
+            catch: (err) => coerceSafeUpstreamError(err, repoUrl),
           }),
 
         resolveHeadCommit: (repoUrl, ref) =>
@@ -1339,10 +1407,7 @@ export function makeUpstreamLiveLayer(options?: {
               if (localGitDir) {
                 const localSha = await readLocalGitRefSha(localGitDir, cleanRef);
                 if (localSha) return localSha;
-                throw new UpstreamError({
-                  url: repoUrl,
-                  message: `Ref '${cleanRef}' not found in ${repoUrl}`,
-                });
+                throw makeSafeUpstreamError(repoUrl, `Ref '${cleanRef}' not found in ${repoUrl}`);
               }
               checkNegativeRepoCache(normUrl);
               const gh = parseGitHubRepo(normUrl);
@@ -1394,24 +1459,22 @@ export function makeUpstreamLiveLayer(options?: {
                 ? pickCanonicalLsRemoteSha(lsStdout, cleanRef)
                 : null;
               if (!resolvedSha) {
-                throw new UpstreamError({
-                  url: repoUrl,
-                  message: `Ref '${cleanRef}' not found in remote ${repoUrl}`,
-                });
+                throw makeSafeUpstreamError(
+                  repoUrl,
+                  `Ref '${cleanRef}' not found in remote ${repoUrl}`,
+                );
               }
               return resolvedSha;
             },
-            catch: (err) =>
-              err instanceof UpstreamError || err instanceof AuthError
-                ? err
-                : new UpstreamError({ url: repoUrl, message: String(err) }),
+            catch: (err) => coerceSafeUpstreamError(err, repoUrl),
           }),
 
         fetchSubtree: ({ repoUrl, commitSha, sourcePath }) =>
           Effect.tryPromise({
             try: async () => {
+              const normRepoUrl = normalizeGitRemoteUrl(repoUrl);
               const { cleanSub } = normalizeAndValidateSubpath(sourcePath, repoUrl, commitSha);
-              const fullTreeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+              const fullTreeKey = sha256Hex(`${normRepoUrl}@${commitSha.trim()}`).slice(0, 24);
               const fullTreeDir = nodePath.join(store.paths.reposRoot, "trees", fullTreeKey);
               const fullTreeReady = await fsp
                 .stat(nodePath.join(fullTreeDir, ".ntn-tree-ready"))
@@ -1431,7 +1494,7 @@ export function makeUpstreamLiveLayer(options?: {
                 }
               }
               if (cleanSub !== ".") {
-                const subKey = `${sha256Hex(repoUrl.trim()).slice(0, 12)}-${commitSha.slice(0, 16)}-${sha256Hex(cleanSub).slice(0, 12)}`;
+                const subKey = `${sha256Hex(normRepoUrl).slice(0, 12)}-${commitSha.slice(0, 16)}-${sha256Hex(cleanSub).slice(0, 12)}`;
                 const subCacheDir = nodePath.join(store.paths.reposRoot, "subtrees", subKey);
                 const subReady = await fsp
                   .stat(nodePath.join(subCacheDir, ".ntn-tree-ready"))
@@ -1562,7 +1625,6 @@ export function makeUpstreamLiveLayer(options?: {
                 // For non-GitHub remotes (file://, local bare repos, Forgejo/Gitea/GHE), use sparse subpath git checkout first;
                 // for GitHub remotes with >24 files (e.g. Archify, last30days), skip slow blob:none promisor roundtrips and use 1-shot codeload tarball in ensureFullCommitTree below!
                 if (!gh) {
-                  const normRepoUrl = normalizeGitRemoteUrl(repoUrl);
                   checkNegativeRepoCache(normRepoUrl);
                   const repoLockKey = repoGitCacheKey(normRepoUrl);
                   const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
@@ -1643,9 +1705,11 @@ export function makeUpstreamLiveLayer(options?: {
                           if (!fetchThrown && isSparseProtocolFallbackCandidate(errDetail)) {
                             return null;
                           }
-                          const msg = `Failed fetching ${repoUrl}@${commitSha}: ${errDetail}`;
+                          const msg = redactUrlCredentials(
+                            `Failed fetching ${repoUrl}@${commitSha}: ${errDetail}`,
+                          );
                           recordNegativeRepoFailure(normRepoUrl, msg);
-                          throw new UpstreamError({ url: repoUrl, message: msg });
+                          throw makeSafeUpstreamError(repoUrl, msg);
                         }
                         if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
                       }
@@ -1693,15 +1757,17 @@ export function makeUpstreamLiveLayer(options?: {
                             coRes?.stdout.trim() ||
                             `git checkout exited ${coRes?.code ?? 1}`;
                         if (/did not match any file\(s\) known to git/i.test(coDetail)) {
-                          throw new UpstreamError({
-                            url: repoUrl,
-                            message: `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
-                          });
+                          throw makeSafeUpstreamError(
+                            repoUrl,
+                            `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
+                          );
                         }
                         if (coThrown || !isSparseProtocolFallbackCandidate(coDetail)) {
-                          const msg = `Failed checking out '${cleanSub}' for ${repoUrl}@${commitSha}: ${coDetail}`;
+                          const msg = redactUrlCredentials(
+                            `Failed checking out '${cleanSub}' for ${repoUrl}@${commitSha}: ${coDetail}`,
+                          );
                           recordNegativeRepoFailure(normRepoUrl, msg);
-                          throw new UpstreamError({ url: repoUrl, message: msg });
+                          throw makeSafeUpstreamError(repoUrl, msg);
                         }
                         return null;
                       }
@@ -1759,24 +1825,22 @@ export function makeUpstreamLiveLayer(options?: {
                 commitSha,
               });
               if (!verifiedTargetDir) {
-                throw new UpstreamError({
-                  url: repoUrl,
-                  message: `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
-                });
+                throw makeSafeUpstreamError(
+                  repoUrl,
+                  `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
+                );
               }
               const files = await readAllTreeFiles(verifiedTargetDir);
               return files.filter((f) => f.path !== ".ntn-tree-ready");
             },
-            catch: (err) =>
-              err instanceof UpstreamError || err instanceof AuthError
-                ? err
-                : new UpstreamError({ url: repoUrl, message: String(err) }),
+            catch: (err) => coerceSafeUpstreamError(err, repoUrl),
           }),
 
         scanRepoSkills: ({ repoUrl, commitSha, rootPrefix }) =>
           Effect.tryPromise({
             try: async () => {
-              const fullTreeKey = sha256Hex(`${repoUrl.trim()}@${commitSha.trim()}`).slice(0, 24);
+              const normRepoUrl = normalizeGitRemoteUrl(repoUrl);
+              const fullTreeKey = sha256Hex(`${normRepoUrl}@${commitSha.trim()}`).slice(0, 24);
               const fullTreeDir = nodePath.join(store.paths.reposRoot, "trees", fullTreeKey);
               const fullTreeReady = await fsp
                 .stat(nodePath.join(fullTreeDir, ".ntn-tree-ready"))
@@ -1908,10 +1972,7 @@ export function makeUpstreamLiveLayer(options?: {
                 ...(rootPrefix !== undefined ? { rootPrefix } : {}),
               });
             },
-            catch: (err) =>
-              err instanceof UpstreamError || err instanceof AuthError
-                ? err
-                : new UpstreamError({ url: repoUrl, message: String(err) }),
+            catch: (err) => coerceSafeUpstreamError(err, repoUrl),
           }),
 
         renderUpstreamFilesIndex: ({ repoUrl, commitSha, sourcePath, files }) => {
@@ -2015,31 +2076,30 @@ export function makeUpstreamLiveLayer(options?: {
                 if (res.status === 401 || res.status === 403) {
                   throw new AuthError({
                     provider: isGitHubHost || isGitHubApiAsset ? "github" : "external",
-                    message: `Asset download unauthorized (HTTP ${res.status}): ${url}`,
+                    message: redactUrlCredentials(
+                      `Asset download unauthorized (HTTP ${res.status}): ${url}`,
+                    ),
                   });
                 }
                 if (!res.ok) {
-                  throw new UpstreamError({
+                  throw makeSafeUpstreamError(
                     url,
-                    message: `Asset download failed (HTTP ${res.status}): ${url}`,
-                  });
+                    `Asset download failed (HTTP ${res.status}): ${url}`,
+                  );
                 }
                 return new Uint8Array(await res.arrayBuffer());
               },
-              catch: (err) =>
-                err instanceof AuthError || err instanceof UpstreamError
-                  ? err
-                  : new UpstreamError({ url, message: String(err) }),
+              catch: (err) => coerceSafeUpstreamError(err, url),
             });
 
             if (normSha) {
               const actual = sha256Hex(bytes);
               if (actual !== normSha) {
                 return yield* Effect.fail(
-                  new UpstreamError({
+                  makeSafeUpstreamError(
                     url,
-                    message: `External asset SHA256 mismatch for ${url}: expected ${normSha}, got ${actual}`,
-                  }),
+                    `External asset SHA256 mismatch for ${url}: expected ${normSha}, got ${actual}`,
+                  ),
                 );
               }
               yield* store.putCachedAsset(normSha, bytes);

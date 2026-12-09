@@ -1655,9 +1655,7 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
         await runWire(
           upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "fixture-upstream" }),
         );
-        const manualDetached = await runWire(
-          detachSkillsBatchCommand({ names: ["fixture-keep"] }),
-        );
+        const manualDetached = await runWire(detachSkillsBatchCommand({ names: ["fixture-keep"] }));
         expect(manualDetached.detached[0]?.persistedSupportingFiles).toBe(1);
         expect(
           await fsp.readFile(

@@ -853,24 +853,24 @@ export async function renderBlocksToMarkdown(
 }
 
 /**
- * Dual-track Notion Markdown equivalence check:
- * compares `liveRenderedBodyMd` (clean Notion body without authoritative `name`/`description` frontmatter)
- * against `rawOrPreparedCandidateMd` (either full `SKILL.md` with frontmatter or pre-stripped clean Notion Markdown),
- * accepting both direct prepared text equality (fast path / FakeNotionBackend) and Notion block-roundtrip equality
+ * Symmetric dual-track Notion Markdown equivalence check:
+ * strips authoritative `name`/`description` frontmatter on both `leftMd` and `rightMd`,
+ * accepting both direct prepared text equality (fast path / FakeNotionBackend) and symmetric Notion block-roundtrip equality
  * (`markdownToBlocks -> renderBlocksToMarkdown`, handling code fence aliases like `sh` -> `shell`, table padding, and blank lines).
  */
-export function isNotionMarkdownEquivalent(
-  liveRenderedBodyMd: string,
-  rawOrPreparedCandidateMd: string,
-): boolean {
-  const trimmedLive = liveRenderedBodyMd.replace(/\r\n/g, "\n").trim();
-  const trimmedPrepared =
-    prepareSkillMarkdownForNotionBody(rawOrPreparedCandidateMd).cleanNotionMarkdown.trim();
-  if (trimmedLive === trimmedPrepared) {
+export function isNotionMarkdownEquivalent(leftMd: string, rightMd: string): boolean {
+  const preparedLeft = prepareSkillMarkdownForNotionBody(leftMd).cleanNotionMarkdown.trim();
+  const preparedRight = prepareSkillMarkdownForNotionBody(rightMd).cleanNotionMarkdown.trim();
+  if (preparedLeft === preparedRight) {
     return true;
   }
-  const renderedPrepared = renderBlocksSync(markdownToBlocks(trimmedPrepared)).trim();
-  return trimmedLive === renderedPrepared;
+  const renderedLeft = renderBlocksSync(markdownToBlocks(preparedLeft)).trim();
+  const renderedRight = renderBlocksSync(markdownToBlocks(preparedRight)).trim();
+  return (
+    preparedLeft === renderedRight ||
+    renderedLeft === preparedRight ||
+    renderedLeft === renderedRight
+  );
 }
 
 export async function extractSkillPageContent(

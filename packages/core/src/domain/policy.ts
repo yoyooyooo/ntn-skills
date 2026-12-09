@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import * as nodePath from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import { ConfigError, ConflictError, NotFoundError } from "./errors.ts";
 import type {
@@ -235,17 +235,37 @@ export interface ParsedGitPrRemote {
 
 export function extractFileUrlPath(rawUrl: string): string | null {
   const trimmed = rawUrl.trim();
-  if (!/^file:\/\//i.test(trimmed)) return null;
+  if (!/^file:(?:\/\/|\/)/i.test(trimmed)) return null;
   try {
     return nodePath.resolve(fileURLToPath(trimmed));
   } catch {
     try {
       return nodePath.resolve(decodeURIComponent(new URL(trimmed).pathname));
     } catch {
-      const fallback = trimmed.replace(/^file:\/\//i, "");
+      const fallback = trimmed.replace(/^file:(?:\/\/)?/i, "");
       return fallback ? nodePath.resolve(fallback) : null;
     }
   }
+}
+
+export function hasEmbeddedHttpCredentials(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return false;
+  if (/^https?:\/\/[^/@\s]*:[^/@\s]+@/i.test(trimmed)) return true;
+  try {
+    const u = new URL(trimmed);
+    return Boolean(u.password);
+  } catch {
+    return false;
+  }
+}
+
+export function redactUrlCredentials(text: string): string {
+  if (!text) return text;
+  return text.replace(
+    /(https?:\/\/)([^/@\s:]*):([^/@\s]+)@/gi,
+    (_match, scheme: string, user: string) => `${scheme}${user}:***@`,
+  );
 }
 
 function splitCleanRepoPathSegments(rawPath: string): ReadonlyArray<string> {
@@ -269,7 +289,7 @@ export function parseGitRemoteUrl(rawUrl?: string | null): ParsedGitRemoteUrl | 
   const trimmed = rawUrl?.trim() ?? "";
   if (!trimmed) return null;
 
-  const isFileUri = /^file:\/\//i.test(trimmed);
+  const isFileUri = /^file:(?:\/\/|\/)/i.test(trimmed);
   const isLocalPath =
     !isFileUri &&
     (trimmed.startsWith("/") ||
@@ -291,9 +311,11 @@ export function parseGitRemoteUrl(rawUrl?: string | null): ParsedGitRemoteUrl | 
       .replace(/\/+$/, "")
       .split("/")
       .filter(Boolean);
+    const normalizedUrl =
+      isFileUri && !/^file:\/\//i.test(trimmed) ? pathToFileURL(filePath).toString() : trimmed;
     return {
       raw: trimmed,
-      normalizedUrl: trimmed,
+      normalizedUrl,
       scheme: "file",
       user: null,
       host: "",
@@ -322,6 +344,23 @@ export function parseGitRemoteUrl(rawUrl?: string | null): ParsedGitRemoteUrl | 
           user = u.username;
         }
       }
+      let normalizedUrl = trimmed;
+      if (
+        (scheme === "https" || scheme === "http") &&
+        (Boolean(u.password) || /^https?:\/\/[^/@\s]*:[^/@\s]+@/i.test(trimmed))
+      ) {
+        const sanitized = new URL(trimmed);
+        sanitized.password = "";
+        normalizedUrl = sanitized.toString();
+        if (
+          !trimmed.endsWith("/") &&
+          sanitized.pathname === "/" &&
+          !sanitized.search &&
+          !sanitized.hash
+        ) {
+          normalizedUrl = normalizedUrl.slice(0, -1);
+        }
+      }
       const pathSegments = splitCleanRepoPathSegments(u.pathname);
       const originOrigin =
         scheme === "https" || scheme === "http"
@@ -331,7 +370,7 @@ export function parseGitRemoteUrl(rawUrl?: string | null): ParsedGitRemoteUrl | 
             : null;
       return {
         raw: trimmed,
-        normalizedUrl: trimmed,
+        normalizedUrl,
         scheme,
         user,
         host,
@@ -352,11 +391,10 @@ export function parseGitRemoteUrl(rawUrl?: string | null): ParsedGitRemoteUrl | 
     const rawAuthorityHost = scpMatch[2].toLowerCase();
     const host = rawAuthorityHost.replace(/^\[|\]$/g, "");
     const rawPathPart = scpMatch[3];
-    const looksLikeScp =
-      Boolean(user) ||
-      host.includes(".") ||
-      rawPathPart.includes("/") ||
-      /\.git(?:[#?].*)?$/i.test(rawPathPart);
+    const isIpv6Literal =
+      rawAuthorityHost.startsWith("[") && rawAuthorityHost.endsWith("]") && host.includes(":");
+    const hasValidScpHost = Boolean(user) || host.includes(".") || isIpv6Literal;
+    const looksLikeScp = hasValidScpHost && !/^\d+$/.test(rawPathPart);
     if (host && looksLikeScp) {
       const cleanRelUriPath = rawPathPart.replace(/^\/+/, "");
       const userPrefix = user ? `${user}@` : "";
@@ -384,6 +422,22 @@ export function normalizeGitRemoteUrl(rawUrl: string): string {
   if (!trimmed) return "";
   const parsed = parseGitRemoteUrl(trimmed);
   return parsed ? parsed.normalizedUrl : trimmed;
+}
+
+export function expandActiveRepoCommitVariants(
+  repoUrl: string,
+  commitSha: string,
+): ReadonlyArray<{ readonly repoUrl: string; readonly commitSha: string }> {
+  const raw = repoUrl.trim();
+  if (!raw) return [];
+  const norm = normalizeGitRemoteUrl(raw);
+  if (norm && norm !== raw) {
+    return [
+      { repoUrl: raw, commitSha },
+      { repoUrl: norm, commitSha },
+    ];
+  }
+  return [{ repoUrl: raw, commitSha }];
 }
 
 export function parseGitHubRepoUrl(

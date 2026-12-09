@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
+import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import {
   type AuthError,
@@ -532,6 +533,17 @@ export function attachSkillsBatchCommand(args: {
 
     const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
     const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
+    if (
+      effectiveRootPrefix &&
+      args.sourcePath !== undefined &&
+      normalizeSourcePathKey(args.sourcePath) === "."
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot attach repository-root skill (--path '.') to source '${src.name}' while Root Prefix '${effectiveRootPrefix}' is non-empty. Clear the source Root Prefix first with 'ntn-skills source set "${src.name}" --root ""'.`,
+        }),
+      );
+    }
     const discovered: ReadonlyArray<DiscoveredRepoSkill> = args.sourcePath
       ? []
       : yield* upstream.scanRepoSkills({
@@ -545,6 +557,36 @@ export function attachSkillsBatchCommand(args: {
       discoveredByNameOrSlug.set(d.name.toLowerCase(), d);
       const slug = normalizeSkillSlug(d.name);
       if (slug) discoveredByNameOrSlug.set(slug, d);
+    }
+
+    const requestedSkills: SkillRecord[] = [];
+    for (const nm of requestedNames) {
+      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
+      if (!requestedSkills.some((existing) => existing.id === sk.id)) {
+        requestedSkills.push(sk);
+      }
+    }
+
+    let fallbackByNameOrSlug: Map<string, DiscoveredRepoSkill> | null = null;
+    if (!args.sourcePath && effectiveRootPrefix && requestedSkills.length > 0) {
+      const hasOutOfScopeMiss = requestedSkills.some(
+        (sk) =>
+          !discoveredByNameOrSlug.has(sk.name.toLowerCase()) &&
+          !discoveredByNameOrSlug.has(normalizeSkillSlug(sk.name)),
+      );
+      if (hasOutOfScopeMiss) {
+        const fallbackDiscovered = yield* upstream.scanRepoSkills({
+          repoUrl: src.repoUrl,
+          commitSha,
+          rootPrefix: "",
+        });
+        fallbackByNameOrSlug = new Map<string, DiscoveredRepoSkill>();
+        for (const d of fallbackDiscovered) {
+          fallbackByNameOrSlug.set(d.name.toLowerCase(), d);
+          const slug = normalizeSkillSlug(d.name);
+          if (slug) fallbackByNameOrSlug.set(slug, d);
+        }
+      }
     }
 
     const targets: Array<{
@@ -603,15 +645,16 @@ export function attachSkillsBatchCommand(args: {
         }
       }
     }
-    for (const nm of requestedNames) {
-      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
+    for (const sk of requestedSkills) {
       if (targets.some((t) => t.skill.id === sk.id)) continue;
       if (args.sourcePath) {
         targets.push(yield* buildTarget(sk, normalizeSourcePathKey(args.sourcePath)));
       } else {
         const match =
           discoveredByNameOrSlug.get(sk.name.toLowerCase()) ??
-          discoveredByNameOrSlug.get(normalizeSkillSlug(sk.name));
+          discoveredByNameOrSlug.get(normalizeSkillSlug(sk.name)) ??
+          fallbackByNameOrSlug?.get(sk.name.toLowerCase()) ??
+          fallbackByNameOrSlug?.get(normalizeSkillSlug(sk.name));
         if (!match) {
           return yield* Effect.fail(
             new NotFoundError({
@@ -621,7 +664,15 @@ export function attachSkillsBatchCommand(args: {
             }),
           );
         }
-        targets.push(yield* buildTarget(sk, normalizeSourcePathKey(match.sourcePath)));
+        const normMatchedPath = normalizeSourcePathKey(match.sourcePath);
+        if (effectiveRootPrefix && normMatchedPath === ".") {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: `Cannot attach repository-root skill '${sk.name}' (at '.') to source '${src.name}' while Root Prefix '${effectiveRootPrefix}' is non-empty. Clear the source Root Prefix first with 'ntn-skills source set "${src.name}" --root ""'.`,
+            }),
+          );
+        }
+        targets.push(yield* buildTarget(sk, normMatchedPath));
       }
     }
 
@@ -1660,7 +1711,7 @@ function preflightFastForwardPullIfClean(
       }
 
       // Fast-path for local file:// bare remotes when local HEAD SHA already equals remote branch SHA
-      if (/^file:\/\//i.test(originUrl) && info.branch && info.branch !== "HEAD") {
+      if (/^file:(?:\/\/|\/)/i.test(originUrl) && info.branch && info.branch !== "HEAD") {
         const [localSha, remoteSha] = await Promise.all([
           readGitHeadShaFast(info.gitDir, repoDir),
           readLocalOriginHeadSha(originUrl, info.branch),
@@ -3059,7 +3110,9 @@ async function findReadonlyLocalUpstreamForRepoOrSource(
     const realDir = await fsp.realpath(absDir).catch(() => absDir);
     const gitInfo = await inspectGitRepoFast(absDir);
     if (gitInfo && (gitInfo.gitRoot === absDir || gitInfo.gitRoot === realDir)) {
-      const luIdentity = normalizeRepoIdentity(gitInfo.originUrl || `file:${gitInfo.gitRoot}`);
+      const luIdentity = normalizeRepoIdentity(
+        gitInfo.originUrl || pathToFileURL(gitInfo.gitRoot).toString(),
+      );
       if (targetIdentity && luIdentity && luIdentity === targetIdentity) {
         return lu.dir;
       }
@@ -3103,7 +3156,9 @@ async function findReadonlyLocalUpstreamBindingForSkillAsync(
       const realDir = await fsp.realpath(absDir).catch(() => absDir);
       const gitInfo = await inspectGitRepoFast(absDir);
       if (gitInfo && source) {
-        const luIdentity = normalizeRepoIdentity(gitInfo.originUrl || `file:${gitInfo.gitRoot}`);
+        const luIdentity = normalizeRepoIdentity(
+          gitInfo.originUrl || pathToFileURL(gitInfo.gitRoot).toString(),
+        );
         if (srcIdentity && luIdentity === srcIdentity) {
           if (gitInfo.gitRoot === absDir || gitInfo.gitRoot === realDir) {
             return lu.dir;

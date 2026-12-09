@@ -2080,7 +2080,11 @@ export function pushOverwriteDirectoryCommand(
         ...(descriptionChanged
           ? {
               description: descriptionChanged.to,
-              ...(nextLuCustomDesc !== undefined ? { customDescription: nextLuCustomDesc } : {}),
+              ...(liveSkill.originSourceId
+                ? { customDescription: true }
+                : nextLuCustomDesc !== undefined
+                  ? { customDescription: nextLuCustomDesc }
+                  : {}),
             }
           : {}),
         ...(liveSkill.originSourceId && updatedMain
