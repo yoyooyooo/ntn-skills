@@ -1,7 +1,7 @@
 {
   "name": "ntn-skills-monorepo",
   "private": true,
-  "version": "0.3.0",
+  "version": "2.9.0",
   "type": "module",
   "workspaces": ["packages/*"],
   "scripts": {
