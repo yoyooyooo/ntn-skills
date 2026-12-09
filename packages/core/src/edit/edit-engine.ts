@@ -162,7 +162,9 @@ export function getSkillFilesHydrated(args: {
         .getFileRecord(cid)
         .pipe(
           Effect.catchTag("NotionApiError", (err) =>
-            err.status === 404 ? Effect.succeed(null) : Effect.fail(err),
+            err.status === 404 || err.code === "object_not_found"
+              ? Effect.succeed(null)
+              : Effect.fail(err),
           ),
         );
       if (verified && verified.skillId === normSkillId) {
@@ -2019,7 +2021,12 @@ export function pushSingleWorkdirInternal(args: {
         const existingForPath = remoteFilesByPath.get(item.path) ?? [];
         const newestExistingId =
           existingForPath.length > 0 ? existingForPath[existingForPath.length - 1]!.id : null;
-        const primaryExistingId = baseEntry?.pageId ?? newestExistingId;
+        const normBasePageId = baseEntry?.pageId ? normalizeUuid(baseEntry.pageId) : null;
+        const verifiedBaseId =
+          normBasePageId && existingForPath.some((rf) => rf.id === normBasePageId)
+            ? normBasePageId
+            : null;
+        const primaryExistingId = verifiedBaseId ?? newestExistingId;
         const extraDuplicateIds = existingForPath
           .map((rf) => rf.id)
           .filter((id) => id !== primaryExistingId);
@@ -3262,6 +3269,7 @@ export function detachSkillCommand(args: {
         originSourceId: null,
         sourcePath: "",
         customMain: false,
+        customDescription: false,
         previewHash: "",
         revision: makeRevisionStamp(),
       });
@@ -3376,11 +3384,16 @@ export function attachSkillCommand(args: {
     );
 
     const [liveFiles, liveBody] = yield* Effect.all([
-      notion.getSkillFiles({ filesDs: binding.files_ds, skillId: sk.id }),
+      getSkillFilesHydrated({
+        filesDs: binding.files_ds,
+        skillId: sk.id,
+        knownFiles: libState.files,
+      }),
       notion.readSkillBody(sk.id),
     ]);
 
     const archivedFileIds: string[] = [];
+    const remainingFileIds: string[] = [];
     let remainingOverrides = 0;
     for (const rf of liveFiles) {
       const upf = upByPath.get(rf.path);
@@ -3390,6 +3403,7 @@ export function attachSkillCommand(args: {
           archivedFileIds.push(rf.id);
         } else {
           remainingOverrides++;
+          remainingFileIds.push(rf.id);
         }
         continue;
       }
@@ -3403,6 +3417,7 @@ export function attachSkillCommand(args: {
         archivedFileIds.push(rf.id);
       } else {
         remainingOverrides++;
+        remainingFileIds.push(rf.id);
       }
     }
 
@@ -3462,6 +3477,7 @@ export function attachSkillCommand(args: {
       readYourWrites: {
         sourceIds: [src.id],
         skillIds: [sk.id, ...siblingPinRes.touchedSkillIds],
+        ...(remainingFileIds.length > 0 ? { fileIds: remainingFileIds } : {}),
         archivedFileIds: [...archivedFileIds, ...siblingPinRes.archivedFileIds],
       },
     });
@@ -3695,9 +3711,10 @@ export function resetOverlayCommand(args: {
     const resetMain = !args.path || args.path === "SKILL.md";
     const archivedOverlayIds: string[] = [];
     if (!args.path || args.path !== "SKILL.md") {
-      const remoteFiles = yield* notion.getSkillFiles({
+      const remoteFiles = yield* getSkillFilesHydrated({
         filesDs: binding.files_ds,
         skillId: sk.id,
+        knownFiles: libState.files,
       });
       for (const rf of remoteFiles) {
         if (!args.path || rf.path === args.path) {

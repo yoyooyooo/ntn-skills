@@ -2211,6 +2211,431 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
         expect(p2Items[0]?.status).toBe("failed");
         expect(p2Items[0]?.error).toContain("active 'ntn-skills edit' workspace");
         expect(["up_to_date", "applied"]).toContain(p2Items[1]?.status ?? "");
+
+        // 6) [P3] push --overwrite auto-resetting customMain -> false refreshes previewHash even when updatedMain=false
+        await runWithFake(resetOverlayCommand({ name: "edge-vendor-tool" }));
+        const curEdge = fakeNotion.skills.get(created.skillId)!;
+        fakeNotion.skills.set(created.skillId, {
+          ...curEdge,
+          description: "Edge v1",
+          customMain: true,
+          customDescription: false,
+          previewHash: "",
+          lastEditedTime: new Date().toISOString(),
+        });
+        await runWithFake(syncCommand({ full: true }));
+        const p3Rep = await runWithFake(
+          pushOverwriteDirectoryCommand({
+            dir: vendorDir,
+            toSkillName: "edge-vendor-tool",
+          }),
+        );
+        expect(p3Rep.noChanges).toBe(false);
+        expect(p3Rep.updatedMain).toBe(false);
+        expect(fakeNotion.skills.get(created.skillId)?.customMain).toBe(false);
+        expect(Boolean(fakeNotion.skills.get(created.skillId)?.previewHash)).toBe(true);
+      });
+    },
+  );
+
+  test.concurrent(
+    "39f. [R2 P0-1..4] Git Source local_upstreams zero phantom Files, detach --rm-from-repo local-upstream guard & lagged batch detach/migrate, stale baseEntry.pageId anti-hijack, and ntn CLI 404 object_not_found parsing",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, homeDir, configPath, exportDir, fakeNotion, fakeUpstream, runWithFake } =
+          __sb;
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        // ------------------------------------------------------------------
+        // 1) [P0-1] Git Source-backed skills in config.local_upstreams:
+        //    - readonly sub-skill lock emits 0 warnings and 0 phantom Files overrides
+        //    - stale non-readonly entry after migration to Git Source skips overwrite, emits warning, and preserves sourcePath
+        // ------------------------------------------------------------------
+        const enc = (s: string) => new TextEncoder().encode(s);
+        const gitRepoUrl = "https://github.com/example/r2-git-source.git";
+        const gitSha1 = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
+        fakeUpstream.setRepo(gitRepoUrl, "main", gitSha1, [
+          {
+            path: "skills/locked-git-sub/SKILL.md",
+            bytes: enc(
+              '---\nname: "locked-git-sub"\ndescription: "Git sub v1"\n---\n# Locked Git Sub\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/locked-git-sub/scripts/from-git.sh",
+            bytes: enc("#!/usr/bin/env bash\necho from-git\n"),
+            executable: true,
+          },
+          {
+            path: "skills/graduated-tool/SKILL.md",
+            bytes: enc(
+              '---\nname: "graduated-tool"\ndescription: "Graduated v1"\n---\n# Graduated Tool\n',
+            ),
+            executable: false,
+          },
+          {
+            path: "skills/graduated-tool/scripts/grad-base.sh",
+            bytes: enc("#!/usr/bin/env bash\necho grad-base\n"),
+            executable: true,
+          },
+        ]);
+        await runWithFake(
+          addSourceCommand({
+            repoUrl: gitRepoUrl,
+            name: "r2-git-source",
+            ref: "main",
+            visibility: "always",
+          }),
+        );
+
+        const localLockedCloneDir = nodePath.join(tmpRoot, "local-locked-git-sub");
+        const localStaleGradDir = nodePath.join(tmpRoot, "local-stale-graduated");
+        await fsp.mkdir(nodePath.join(localLockedCloneDir, "scripts"), { recursive: true });
+        await fsp.mkdir(nodePath.join(localStaleGradDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(localLockedCloneDir, "SKILL.md"),
+          '---\nname: "locked-git-sub"\ndescription: "Local clone copy"\n---\n# Local Clone Copy\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(localLockedCloneDir, "scripts/from-git.sh"),
+          "#!/usr/bin/env bash\necho local-clone-script\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(localStaleGradDir, "SKILL.md"),
+          '---\nname: "graduated-tool"\ndescription: "Graduated v1"\n---\n# Graduated Tool\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(localStaleGradDir, "scripts/grad-base.sh"),
+          "#!/usr/bin/env bash\necho grad-base\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        const cfgRoOnly = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgRoOnly.local_upstreams = [
+          { dir: localLockedCloneDir, to: "r2-git-source/locked-git-sub", readonly: true },
+        ];
+        await fsp.writeFile(configPath, JSON.stringify(cfgRoOnly, null, 2), "utf8");
+
+        const roApply = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, strictDrift: true }),
+        );
+        expect(roApply.recommendedExitCode).toBe(0);
+        expect(roApply.driftWarningsCount).toBe(0);
+
+        const cfgWithStale = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgWithStale.local_upstreams = [
+          { dir: localLockedCloneDir, to: "r2-git-source/locked-git-sub", readonly: true },
+          { dir: localStaleGradDir, to: "graduated-tool" },
+        ];
+        await fsp.writeFile(configPath, JSON.stringify(cfgWithStale, null, 2), "utf8");
+
+        const staleApply = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+        expect(staleApply.upToDate).toBeGreaterThanOrEqual(2);
+
+        const lockedGitRec = [...fakeNotion.skills.values()].find(
+          (s) => s.name === "locked-git-sub",
+        )!;
+        const gradGitRec = [...fakeNotion.skills.values()].find(
+          (s) => s.name === "graduated-tool",
+        )!;
+        expect(lockedGitRec.sourcePath).toBe("skills/locked-git-sub");
+        expect(gradGitRec.sourcePath).toBe("skills/graduated-tool");
+        expect(
+          [...fakeNotion.files.values()].filter(
+            (f) => f.skillId === lockedGitRec.id || f.skillId === gradGitRec.id,
+          ),
+        ).toEqual([]);
+
+        // Even if localStaleGradDir modifies ONLY SKILL.md while keeping `scripts/grad-base.sh` identical to Git,
+        // `scripts/grad-base.sh` is NEVER poured into Notion Files table as a phantom override and sourcePath stays untouched!
+        await fsp.writeFile(
+          nodePath.join(localStaleGradDir, "SKILL.md"),
+          '---\nname: "graduated-tool"\ndescription: "Graduated v1"\n---\n# Local Modified Body Only\n',
+          "utf8",
+        );
+        const partialGitLuApply = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "local:graduated-tool" }),
+        );
+        expect(partialGitLuApply.applied).toBe(1);
+        expect(fakeNotion.skills.get(gradGitRec.id)?.sourcePath).toBe("skills/graduated-tool");
+        expect(fakeNotion.skills.get(gradGitRec.id)?.customMain).toBe(true);
+        expect([...fakeNotion.files.values()].filter((f) => f.skillId === gradGitRec.id)).toEqual(
+          [],
+        );
+
+        // Reset local_upstreams for subsequent steps
+        cfgWithStale.local_upstreams = [];
+        await fsp.writeFile(configPath, JSON.stringify(cfgWithStale, null, 2), "utf8");
+
+        // ------------------------------------------------------------------
+        // 2) [P0-2] detachSkillsBatchCommand --rm-from-repo NEVER deletes `<repo>/local-upstream`
+        // ------------------------------------------------------------------
+        const realGitRepo = nodePath.join(tmpRoot, "guard-git-repo");
+        await fsp.mkdir(nodePath.join(realGitRepo, "local-upstream"), { recursive: true });
+        const preciousFile = nodePath.join(realGitRepo, "local-upstream", "precious.txt");
+        await fsp.writeFile(preciousFile, "DO-NOT-DELETE\n", "utf8");
+        const runGit = (gitArgs: string[]) => {
+          const r = spawnSync("git", gitArgs, { cwd: realGitRepo, encoding: "utf8" });
+          if (r.status !== 0) throw new Error(`git ${gitArgs.join(" ")} failed: ${r.stderr}`);
+        };
+        runGit(["init", "-b", "main"]);
+        runGit(["config", "user.email", "ci@example.invalid"]);
+        runGit(["config", "user.name", "CI Fixture"]);
+        runGit(["remote", "add", "origin", "https://github.com/example/unrelated-repo.git"]);
+        runGit(["add", "."]);
+        runGit(["commit", "-m", "seed local-upstream folder"]);
+
+        const sentinelVendorDir = nodePath.join(tmpRoot, "sentinel-vendor-dir");
+        await fsp.mkdir(nodePath.join(sentinelVendorDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(sentinelVendorDir, "SKILL.md"),
+          '---\nname: "sentinel-detach-tool"\ndescription: "Sentinel v1"\n---\n# Sentinel v1\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(sentinelVendorDir, "scripts/s.sh"),
+          "#!/usr/bin/env bash\necho s1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const cfgSentinel = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgSentinel.local_upstreams = [{ dir: sentinelVendorDir, to: "sentinel-detach-tool" }];
+        await fsp.writeFile(configPath, JSON.stringify(cfgSentinel, null, 2), "utf8");
+        const sentinelCreated = await runWithFake(
+          createNewSkillCommand({ dir: sentinelVendorDir, visibility: "always", adopt: false }),
+        );
+        expect(fakeNotion.skills.get(sentinelCreated.skillId)?.sourcePath).toBe(
+          LOCAL_UPSTREAM_SOURCE_PATH,
+        );
+
+        const detachBatchRep = await runWithFake(
+          detachSkillsBatchCommand({
+            names: ["sentinel-detach-tool"],
+            rmFromRepoDir: realGitRepo,
+          }),
+        );
+        expect(detachBatchRep.detached[0]?.removedRepoDir).toBeNull();
+        expect(await fsp.readFile(preciousFile, "utf8")).toBe("DO-NOT-DELETE\n");
+        expect(fakeNotion.skills.get(sentinelCreated.skillId)?.sourcePath).toBe("");
+
+        // Cross-repo --rm-from-repo mismatch on actual Git Source skill ALSO fails closed with ConfigError!
+        await expect(
+          runWithFake(
+            detachSkillsBatchCommand({
+              names: ["graduated-tool"],
+              rmFromRepoDir: realGitRepo,
+            }),
+          ),
+        ).rejects.toMatchObject({ _tag: "ConfigError" });
+
+        // ------------------------------------------------------------------
+        // 3) [P0-3] pushSingleWorkdirInternal NEVER hijacks rebound baseEntry.pageId or crashes on 404 pageId
+        // ------------------------------------------------------------------
+        const dirSkillA = nodePath.join(tmpRoot, "hijack-skill-a");
+        const dirSkillB = nodePath.join(tmpRoot, "hijack-skill-b");
+        await fsp.mkdir(nodePath.join(dirSkillA, "scripts"), { recursive: true });
+        await fsp.mkdir(nodePath.join(dirSkillB, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(dirSkillA, "SKILL.md"),
+          '---\nname: "hijack-skill-a"\ndescription: "A"\n---\n# Skill A\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(dirSkillA, "scripts/shared.sh"),
+          "#!/usr/bin/env bash\necho from-a-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(dirSkillA, "scripts/vanish.sh"),
+          "#!/usr/bin/env bash\necho vanish-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(dirSkillB, "SKILL.md"),
+          '---\nname: "hijack-skill-b"\ndescription: "B"\n---\n# Skill B\n',
+          "utf8",
+        );
+        const skA = await runWithFake(
+          createNewSkillCommand({ dir: dirSkillA, visibility: "always", adopt: false }),
+        );
+        const skB = await runWithFake(
+          createNewSkillCommand({ dir: dirSkillB, visibility: "always", adopt: false }),
+        );
+
+        const workA = await runWithFake(editOrPullSkillCommand({ name: "hijack-skill-a" }));
+        const reboundPageId = workA.meta.baseFiles["scripts/shared.sh"]!.pageId!;
+        const vanishedPageId = workA.meta.baseFiles["scripts/vanish.sh"]!.pageId!;
+
+        // Rebind `reboundPageId` in Notion to `skB`, and permanently purge `vanishedPageId` (404)!
+        const origReboundRow = fakeNotion.files.get(reboundPageId)!;
+        fakeNotion.files.set(reboundPageId, {
+          ...origReboundRow,
+          skillId: skB.skillId,
+          sha256: sha256Hex(enc("#!/usr/bin/env bash\necho owned-by-b\n")),
+          lastEditedTime: new Date().toISOString(),
+        });
+        fakeNotion.fileBodies.set(reboundPageId, "#!/usr/bin/env bash\necho owned-by-b\n");
+        fakeNotion.files.delete(vanishedPageId);
+        fakeNotion.fileBodies.delete(vanishedPageId);
+
+        await fsp.writeFile(
+          nodePath.join(workA.workdir, "scripts/shared.sh"),
+          "#!/usr/bin/env bash\necho updated-on-a-v2\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await moveToSystemTrash(nodePath.join(workA.workdir, "scripts/vanish.sh"));
+
+        await runWithFake(pushWorkdirCommand({ workdir: workA.workdir, force: true }));
+
+        // Skill B's rebound page MUST be 100% untouched, while Skill A created its own fresh page!
+        expect(fakeNotion.files.get(reboundPageId)?.skillId).toBe(skB.skillId);
+        expect(fakeNotion.fileBodies.get(reboundPageId)).toBe(
+          "#!/usr/bin/env bash\necho owned-by-b\n",
+        );
+        const newSkillARow = [...fakeNotion.files.values()].find(
+          (f) => f.skillId === skA.skillId && f.path === "scripts/shared.sh",
+        )!;
+        expect(newSkillARow.id).not.toBe(reboundPageId);
+        expect(
+          await fsp.readFile(nodePath.join(exportDir, "hijack-skill-a/scripts/shared.sh"), "utf8"),
+        ).toBe("#!/usr/bin/env bash\necho updated-on-a-v2\n");
+
+        // ------------------------------------------------------------------
+        // 4) [P0-4 & P0-2b] ntn CLI 404 object_not_found parsing + Wire-Twin 404 RYW & lagged CLI detachSkillsBatchCommand
+        // ------------------------------------------------------------------
+        const mockNtn404 = nodePath.join(tmpRoot, "mock-ntn-404");
+        await fsp.writeFile(
+          mockNtn404,
+          [
+            "#!/usr/bin/env bash",
+            'if [[ "$2" == *00000000-0000-4000-8000-000000000404* ]]; then',
+            '  echo "error: Public API request failed (404 Not Found object_not_found): Could not find page with ID: 00000000-0000-4000-8000-000000000404." >&2',
+            "  exit 5",
+            "fi",
+            'echo "error: Public API request failed (400 Bad Request validation_error): Invalid property." >&2',
+            "exit 5",
+            "",
+          ].join("\n"),
+          { mode: 0o755 },
+        );
+        const isolatedEmptyCfgPath = nodePath.join(tmpRoot, "no-creds", "config.json");
+        const ntnCliSvc = makeNotionServiceFromTransport(
+          makeHttpOrNtnTransport({
+            notionToken: "",
+            ntnBin: mockNtn404,
+            configPath: isolatedEmptyCfgPath,
+            homeDir: nodePath.join(tmpRoot, "no-creds"),
+            minIntervalMs: 0,
+          }),
+        );
+        const missingFileRec = await Effect.runPromise(
+          ntnCliSvc.getFileRecord("00000000-0000-4000-8000-000000000404"),
+        );
+        expect(missingFileRec).toBeNull();
+        const missingSkillRec = await Effect.runPromise(
+          ntnCliSvc.getSkillRecord("00000000-0000-4000-8000-000000000404"),
+        );
+        expect(missingSkillRec).toBeNull();
+        const badReqRes = await Effect.runPromise(
+          Effect.result(ntnCliSvc.getFileRecord("00000000-0000-4000-8000-000000000400")),
+        );
+        expect(badReqRes._tag).toBe("Failure");
+        if (badReqRes._tag === "Failure") {
+          expect(badReqRes.failure).toMatchObject({
+            _tag: "NotionApiError",
+            status: 400,
+            code: "validation_error",
+            retryable: false,
+          });
+        }
+
+        // Also verify Wire-Twin lagged `detachSkillsBatchCommand` preserves newly added overlay file AND `syncCommand` RYW survives 404 fileId!
+        const wireHome = nodePath.join(tmpRoot, "wire-p04-home");
+        const wireExport = nodePath.join(tmpRoot, "wire-p04-export");
+        await fsp.mkdir(wireHome, { recursive: true });
+        await fsp.mkdir(wireExport, { recursive: true });
+        const twin = new WireNotionTransportTwin();
+        let lagTwinFilesQuery = false;
+        const laggedFetch: typeof fetch = async (input, init) => {
+          const url =
+            typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+          if (
+            lagTwinFilesQuery &&
+            (init?.method ?? "GET").toUpperCase() === "POST" &&
+            /\/v1\/data_sources\/[^/]+\/query$/.test(url) &&
+            url.includes(normalizeUuid(wireInit.binding.files_ds))
+          ) {
+            return new Response(
+              JSON.stringify({ object: "list", results: [], has_more: false, next_cursor: null }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
+          return twin.fetchImpl(input, init);
+        };
+        const wireStorePaths = resolveStorePaths(wireHome);
+        const wireStoreLayer = StoreLiveLayer(wireStorePaths);
+        const wireLayer = Layer.mergeAll(
+          wireStoreLayer,
+          Layer.succeed(
+            NotionPort,
+            makeNotionServiceFromTransport(
+              makeHttpOrNtnTransport({
+                notionToken: "ntn_test_wire_token",
+                fetchImpl: laggedFetch,
+                minIntervalMs: 0,
+                homeDir: wireHome,
+                configPath: wireStorePaths.configPath,
+              }),
+            ),
+          ),
+          fakeUpstream.toLayer().pipe(Layer.provide(wireStoreLayer)),
+        );
+        const runWire = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(wireLayer)));
+        const wireInit = await runWire(
+          initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [wireExport] }),
+        );
+        await runWire(
+          addSourceCommand({
+            repoUrl: gitRepoUrl,
+            name: "r2-git-source",
+            ref: "main",
+            visibility: "always",
+          }),
+        );
+        lagTwinFilesQuery = true;
+        const wEdit = await runWire(editOrPullSkillCommand({ name: "graduated-tool" }));
+        await fsp.writeFile(
+          nodePath.join(wEdit.workdir, "scripts/lagged-overlay.sh"),
+          "#!/usr/bin/env bash\necho survived-cli-detach\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await runWire(pushWorkdirCommand({ workdir: wEdit.workdir }));
+        const cliDetached = await runWire(detachSkillsBatchCommand({ names: ["graduated-tool"] }));
+        expect(cliDetached.detached[0]?.persistedSupportingFiles).toBe(2);
+        expect(
+          await fsp.readFile(
+            nodePath.join(wireExport, "graduated-tool/scripts/lagged-overlay.sh"),
+            "utf8",
+          ),
+        ).toBe("#!/usr/bin/env bash\necho survived-cli-detach\n");
+
+        // RYW with a permanently purged (HTTP 404 object_not_found) fileId self-heals smoothly without throwing!
+        const ryw404Rep = await runWire(
+          syncCommand({
+            dedupeWindowMs: 0,
+            readYourWrites: { fileIds: ["00000000-0000-4000-8000-000000009404"] },
+          }),
+        );
+        expect(ryw404Rep.libraryId).toBe(normalizeUuid(TEST_LIBRARY_ID));
       });
     },
   );

@@ -16,6 +16,7 @@ import {
   applyAuthoritativeFrontmatter,
   extractSubtreeDigestFromRevision,
   findSkillOrFail,
+  formatQualifiedSkillCandidate,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeUuid,
@@ -32,6 +33,7 @@ import { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, atomicWriteJson, resolveHomePath } from "../store/store.ts";
 import { loadResolvedLibrary, resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
 import type { UpstreamPort } from "../upstream/upstream.ts";
+import { pushOverwriteDirectoryCommand } from "./batch-commands.ts";
 import {
   type UpstreamSourceCheckItem,
   bakeLocalPatchPreservingFrontmatter,
@@ -120,6 +122,7 @@ export async function resolveBoundLocalUpstreamDirectory(args: {
   readonly libState?: LibrarySnapshotState | null;
   readonly skill: Pick<SkillRecord, "id" | "name" | "originSourceId"> & Partial<SkillRecord>;
 }): Promise<{ readonly entry: LocalUpstreamConfig; readonly absDir: string } | null> {
+  if (args.skill.originSourceId) return null;
   const synthesizedSkill: SkillRecord = {
     id: args.skill.id,
     name: args.skill.name,
@@ -482,9 +485,120 @@ export function reconcileLocalUpstreamsCommand(args: {
         const willHitLimit =
           args.apply && args.maxSources !== undefined && processedUpdates >= args.maxSources;
         const willWriteLive = args.apply && !args.dryRun && !willHitLimit;
+        const preflightSkill = yield* notion.getSkillRecord(targetSkill.id);
+        if (!preflightSkill || !preflightSkill.enabled) {
+          return yield* Effect.fail(
+            new NotFoundError({
+              entity: "skill",
+              target: targetSkill.name,
+              message: `Skill '${targetSkill.name}' is disabled or archived in Notion.`,
+            }),
+          );
+        }
+
+        // [P0-1] Git Source-backed skills: skip readonly sub-skill locks cleanly, or delegate non-readonly
+        // reconciliation against the Git subtree baseline via pushOverwriteDirectoryCommand (0 phantom Files, 0 sourcePath pollution)!
+        if (preflightSkill.originSourceId !== null) {
+          if (lu.readonly === true) {
+            return {
+              sourceId: sourceLabel,
+              sourceName: sourceLabel,
+              repoUrl: absDir,
+              ref: "local",
+              status: "up_to_date" as const,
+              currentCommit: dirDigest,
+              latestCommit: dirDigest,
+              hasUpdate: false,
+              updatedSkills: [],
+              previewDriftWarnings: [],
+            };
+          }
+          const qualTarget = formatQualifiedSkillCandidate(preflightSkill, args.libState.sources);
+          const owRep = yield* pushOverwriteDirectoryCommand({
+            dir: absDir,
+            toSkillName: qualTarget,
+            libraryId: normLibraryId,
+            dryRun: !willWriteLive,
+          });
+          const prevGitDigest = cached?.dirDigest ?? "";
+          if (owRep.noChanges) {
+            if (willWriteLive) {
+              recordCacheSynced(
+                cacheKey,
+                legacyCacheKey,
+                {
+                  dirDigest,
+                  skillId: preflightSkill.id,
+                  skillRevision: preflightSkill.revision,
+                  updatedAt: new Date().toISOString(),
+                },
+                false,
+              );
+            }
+            return {
+              sourceId: sourceLabel,
+              sourceName: sourceLabel,
+              repoUrl: absDir,
+              ref: "local",
+              status: "up_to_date" as const,
+              currentCommit: dirDigest,
+              latestCommit: dirDigest,
+              hasUpdate: false,
+              updatedSkills: [],
+              previewDriftWarnings: [],
+            };
+          }
+          if (!args.apply || willHitLimit || args.dryRun) {
+            if (args.dryRun && !willHitLimit) processedUpdates++;
+            return {
+              sourceId: sourceLabel,
+              sourceName: sourceLabel,
+              repoUrl: absDir,
+              ref: "local",
+              status: !args.apply
+                ? ("update_available" as const)
+                : willHitLimit
+                  ? ("skipped_limit" as const)
+                  : ("dry_run" as const),
+              currentCommit: prevGitDigest,
+              latestCommit: dirDigest,
+              hasUpdate: true,
+              updatedSkills: willHitLimit ? [] : [preflightSkill.name],
+              previewDriftWarnings: [],
+            };
+          }
+          allTouchedSkillIds.push(preflightSkill.id);
+          args.rywCollector?.skillIds.push(preflightSkill.id);
+          processedUpdates++;
+          recordCacheSynced(
+            cacheKey,
+            legacyCacheKey,
+            {
+              dirDigest,
+              skillId: preflightSkill.id,
+              skillRevision: owRep.newRevision ?? preflightSkill.revision,
+              updatedAt: new Date().toISOString(),
+            },
+            false,
+          );
+          return {
+            sourceId: sourceLabel,
+            sourceName: sourceLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "applied" as const,
+            currentCommit: prevGitDigest,
+            latestCommit: dirDigest,
+            hasUpdate: true,
+            updatedSkills: [preflightSkill.name],
+            previewDriftWarnings: [],
+          };
+        }
 
         const reconcileSinglePass = Effect.gen(function* () {
-          const liveSkill = yield* notion.getSkillRecord(targetSkill.id);
+          const liveSkill = willWriteLive
+            ? yield* notion.getSkillRecord(targetSkill.id)
+            : preflightSkill;
           if (!liveSkill || !liveSkill.enabled) {
             return yield* Effect.fail(
               new NotFoundError({
@@ -493,6 +607,20 @@ export function reconcileLocalUpstreamsCommand(args: {
                 message: `Skill '${targetSkill.name}' is disabled or archived in Notion.`,
               }),
             );
+          }
+          if (liveSkill.originSourceId !== null) {
+            return {
+              sourceId: sourceLabel,
+              sourceName: sourceLabel,
+              repoUrl: absDir,
+              ref: "local",
+              status: "up_to_date" as const,
+              currentCommit: dirDigest,
+              latestCommit: dirDigest,
+              hasUpdate: false,
+              updatedSkills: [],
+              previewDriftWarnings: [],
+            };
           }
 
           const [liveFiles, liveBody] = yield* Effect.all([
@@ -603,6 +731,7 @@ export function reconcileLocalUpstreamsCommand(args: {
 
           const cachedMainInCatalog = args.libState.mainHashCache[liveSkill.id];
           const needsCatalogMainHeal =
+            !liveSkill.originSourceId &&
             !liveSkill.customMain &&
             bodyMatchesUpstream &&
             Boolean(cachedMainInCatalog && cachedMainInCatalog.rawBodySha256 !== liveRawMainSha);

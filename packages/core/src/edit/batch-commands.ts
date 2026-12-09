@@ -1791,6 +1791,8 @@ export function pushOverwriteDirectoryCommand(
       }
 
       const fileItemCount = items.filter((i) => i.path !== "SKILL.md").length;
+      const customMainResetOnly = Boolean(nextLuCustomMain === false && liveSkill.customMain);
+      const hasAnyMutation = items.length > 0 || descriptionChanged !== null || customMainResetOnly;
 
       if (isDryRun) {
         return {
@@ -1799,7 +1801,7 @@ export function pushOverwriteDirectoryCommand(
           targetSkillName: liveSkill.name,
           overwrite: true as const,
           dryRun: true,
-          noChanges: items.length === 0 && !descriptionChanged,
+          noChanges: !hasAnyMutation,
           descriptionChanged,
           ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
           willSetCustomMain,
@@ -1830,7 +1832,7 @@ export function pushOverwriteDirectoryCommand(
         };
       }
 
-      if (items.length === 0 && !descriptionChanged) {
+      if (!hasAnyMutation) {
         let adoptedSourceDir = false;
         let exportedAtSourcePath = false;
         let syncWarnings: ReadonlyArray<string> = [];
@@ -2035,6 +2037,14 @@ export function pushOverwriteDirectoryCommand(
         ) {
           const afterBody = yield* notion.readSkillBody(liveSkill.id);
           nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+        }
+      } else if (
+        isLocalUpstreamBacked &&
+        (nextLuCustomMain === false || (!liveSkill.customMain && localMatchesLuMain))
+      ) {
+        const liveRawMainSha = sha256Hex(liveBody.rawMarkdown);
+        if (liveSkill.previewHash !== liveRawMainSha) {
+          nextPreviewHash = liveRawMainSha;
         }
       }
 

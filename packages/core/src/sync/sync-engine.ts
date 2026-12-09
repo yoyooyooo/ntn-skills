@@ -3787,7 +3787,9 @@ export function syncCommand(
                   .getFileRecord(normFid)
                   .pipe(
                     Effect.catchTag("NotionApiError", (err) =>
-                      err.status === 404 ? Effect.succeed(null) : Effect.fail(err),
+                      err.status === 404 || err.code === "object_not_found"
+                        ? Effect.succeed(null)
+                        : Effect.fail(err),
                     ),
                   );
                 if (verifiedLive && verifiedLive.skillId === sk.id) {
@@ -3815,11 +3817,31 @@ export function syncCommand(
       for (const fId of verifiedUpdatedFileSet) rywFileSet.add(fId);
       if (ryw) {
         for (const srcId of ryw.sourceIds ?? []) {
-          const liveSrc = yield* notion.getSourceRecord(srcId);
-          if (liveSrc) mergedSources[liveSrc.id] = liveSrc;
+          const liveSrc = yield* notion
+            .getSourceRecord(srcId)
+            .pipe(
+              Effect.catchTag("NotionApiError", (err) =>
+                err.status === 404 || err.code === "object_not_found"
+                  ? Effect.succeed(null)
+                  : Effect.fail(err),
+              ),
+            );
+          if (liveSrc) {
+            mergedSources[liveSrc.id] = liveSrc;
+          } else {
+            delete mergedSources[normalizeUuid(srcId)];
+          }
         }
         for (const skId of ryw.skillIds ?? []) {
-          const liveSk = yield* notion.getSkillRecord(skId);
+          const liveSk = yield* notion
+            .getSkillRecord(skId)
+            .pipe(
+              Effect.catchTag("NotionApiError", (err) =>
+                err.status === 404 || err.code === "object_not_found"
+                  ? Effect.succeed(null)
+                  : Effect.fail(err),
+              ),
+            );
           if (liveSk) {
             mergedSkills[liveSk.id] = liveSk;
             rywSkillSet.add(liveSk.id);
@@ -3839,10 +3861,20 @@ export function syncCommand(
           }
         }
         for (const fId of ryw.fileIds ?? []) {
-          const liveFile = yield* notion.getFileRecord(fId);
+          const liveFile = yield* notion
+            .getFileRecord(fId)
+            .pipe(
+              Effect.catchTag("NotionApiError", (err) =>
+                err.status === 404 || err.code === "object_not_found"
+                  ? Effect.succeed(null)
+                  : Effect.fail(err),
+              ),
+            );
           if (liveFile) {
             mergedFiles[liveFile.id] = liveFile;
             rywFileSet.add(liveFile.id);
+          } else {
+            delete mergedFiles[normalizeUuid(fId)];
           }
         }
         for (const afId of ryw.archivedFileIds ?? []) {
