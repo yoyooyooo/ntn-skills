@@ -223,7 +223,10 @@ export {
   pushWorkdirsBatchCommand,
 } from "./edit/batch-commands.ts";
 export {
+  LOCAL_UPSTREAM_SOURCE_PATH,
+  ZERO_BASE_SHA256,
   isGitSourceBoundLocalUpstream,
+  isLocalUpstreamSentinelSkill,
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
   resolveBoundLocalUpstreamDirectory,

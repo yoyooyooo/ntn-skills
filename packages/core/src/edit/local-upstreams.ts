@@ -1,14 +1,8 @@
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Clock, Duration, Effect, Exit, Option } from "effect";
-import type {
-  AuthError,
-  ConfigError,
-  NotionApiError,
-  StoreError,
-  UpstreamError,
-} from "../domain/errors.ts";
-import { type ConflictError, NotFoundError } from "../domain/errors.ts";
+import type { AuthError, ConfigError, NotionApiError, UpstreamError } from "../domain/errors.ts";
+import { type ConflictError, NotFoundError, StoreError } from "../domain/errors.ts";
 import {
   type ConfigFile,
   type FileRecord,
@@ -42,12 +36,21 @@ import {
   type UpstreamSourceCheckItem,
   bakeLocalPatchPreservingFrontmatter,
   encodeSupportingFileEffect,
+  getSkillFilesHydrated,
   makeRevisionStamp,
+  readWorkMeta,
   withRetryableReadback,
 } from "./edit-engine.ts";
 import { formatBlockedFilesMessage, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
 
+export const LOCAL_UPSTREAM_SOURCE_PATH = "local-upstream";
 export const ZERO_BASE_SHA256 = "0".repeat(64);
+
+export function isLocalUpstreamSentinelSkill(
+  skill: Pick<SkillRecord, "originSourceId" | "sourcePath">,
+): boolean {
+  return !skill.originSourceId && skill.sourcePath.trim() === LOCAL_UPSTREAM_SOURCE_PATH;
+}
 
 interface LocalUpstreamCacheEntry {
   readonly dirDigest: string;
@@ -212,11 +215,18 @@ export function reconcileLocalUpstreamsCommand(args: {
   };
 }): Effect.Effect<
   ReadonlyArray<UpstreamSourceCheckItem>,
-  AuthError | ConflictError,
+  | AuthError
+  | ConfigError
+  | ConflictError
+  | NotFoundError
+  | NotionApiError
+  | StoreError
+  | UpstreamError,
   NotionPort | StorePort | UpstreamPort
 > {
   return Effect.gen(function* () {
     if (args.candidates.length === 0) return [];
+    const normLibraryId = normalizeUuid(args.libraryId);
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const cache = yield* Effect.tryPromise(() => readLocalUpstreamCache(store.paths.homeDir)).pipe(
@@ -228,6 +238,27 @@ export function reconcileLocalUpstreamsCommand(args: {
     const allTouchedSkillIds: string[] = [];
     const allTouchedFileIds: string[] = [];
     const allArchivedFileIds: string[] = [];
+
+    const recordCacheSynced = (
+      cacheKey: string,
+      legacyCacheKey: string,
+      entry: LocalUpstreamCacheEntry,
+      hasActiveWarnings: boolean,
+    ) => {
+      if (legacyCacheKey !== cacheKey && legacyCacheKey in cache) {
+        delete cache[legacyCacheKey];
+        cacheDirty = true;
+      }
+      if (hasActiveWarnings) {
+        if (cacheKey in cache) {
+          delete cache[cacheKey];
+          cacheDirty = true;
+        }
+        return;
+      }
+      cache[cacheKey] = entry;
+      cacheDirty = true;
+    };
 
     for (const lu of args.candidates) {
       if (lu.enabled === false) continue;
@@ -265,6 +296,40 @@ export function reconcileLocalUpstreamsCommand(args: {
         | StoreError,
         NotionPort | StorePort | UpstreamPort
       > = Effect.gen(function* () {
+        const workMetaRes = yield* readWorkMeta(absDir).pipe(Effect.result);
+        if (workMetaRes._tag === "Success") {
+          return {
+            sourceId: fallbackLabel,
+            sourceName: fallbackLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Refusing local_upstreams directory '${absDir}': directory is an active 'ntn-skills edit' workspace for '${workMetaRes.success.skillName}' (contains .ntn-skill.json).`,
+            retryable: false,
+          };
+        }
+        if (workMetaRes.failure._tag === "StoreError") {
+          return {
+            sourceId: fallbackLabel,
+            sourceName: fallbackLabel,
+            repoUrl: absDir,
+            ref: "local",
+            status: "failed" as const,
+            currentCommit: "",
+            latestCommit: "",
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            error: `Refusing local_upstreams directory '${absDir}': invalid edit workspace metadata (${workMetaRes.failure.message}).`,
+            retryable: false,
+          };
+        }
+
         const scanRes = yield* Effect.tryPromise(() => scanLocalSkillDirectory(absDir)).pipe(
           Effect.result,
         );
@@ -381,16 +446,23 @@ export function reconcileLocalUpstreamsCommand(args: {
           };
         }
         const targetSkill = targetSkillRes.success;
+        const normTargetSkillId = normalizeUuid(targetSkill.id);
 
         const sourceLabel = `local:${targetSkill.name}`;
         const dirDigest = computeLocalDirDigest(scan.files);
-        const cacheKey = `${args.libraryId}::${absDir}::${targetSkill.id}`;
-        const cached = cache[cacheKey];
+        const cacheKey = `${normLibraryId}::${absDir}::${normTargetSkillId}`;
+        const legacyCacheKey = `${args.libraryId}::${absDir}::${targetSkill.id}`;
+        const cached = cache[cacheKey] ?? cache[legacyCacheKey];
+        const targetHasCloudSentinel =
+          targetSkill.originSourceId !== null ||
+          (targetSkill.sourcePath.trim() === LOCAL_UPSTREAM_SOURCE_PATH &&
+            (targetSkill.customMain || Boolean(targetSkill.previewHash)));
 
         if (
           cached &&
           cached.dirDigest === dirDigest &&
-          cached.skillRevision === targetSkill.revision
+          cached.skillRevision === targetSkill.revision &&
+          targetHasCloudSentinel
         ) {
           return {
             sourceId: sourceLabel,
@@ -406,7 +478,7 @@ export function reconcileLocalUpstreamsCommand(args: {
           };
         }
 
-        const { binding } = yield* loadResolvedLibrary(args.libraryId);
+        const { binding } = yield* loadResolvedLibrary(normLibraryId);
         const willHitLimit =
           args.apply && args.maxSources !== undefined && processedUpdates >= args.maxSources;
         const willWriteLive = args.apply && !args.dryRun && !willHitLimit;
@@ -424,9 +496,15 @@ export function reconcileLocalUpstreamsCommand(args: {
           }
 
           const [liveFiles, liveBody] = yield* Effect.all([
-            notion.getSkillFiles({ filesDs: binding.files_ds, skillId: liveSkill.id }),
+            getSkillFilesHydrated({
+              filesDs: binding.files_ds,
+              skillId: liveSkill.id,
+              knownFiles: args.libState.files,
+            }),
             notion.readSkillBody(liveSkill.id),
           ]);
+          const liveRawMainSha = sha256Hex(liveBody.rawMarkdown);
+          const overlayWarnings: string[] = [];
 
           const descriptionLocked = Boolean(liveSkill.customDescription);
           const nextDescription = descriptionLocked
@@ -468,6 +546,7 @@ export function reconcileLocalUpstreamsCommand(args: {
           let autoResetCustomMain = false;
           let autoClearLocalPatch = false;
           let shouldWriteMain = false;
+          let remoteMainDrifted = false;
 
           if (liveSkill.customMain) {
             let bakedMatches = false;
@@ -500,17 +579,33 @@ export function reconcileLocalUpstreamsCommand(args: {
                 autoClearLocalPatch = true;
               }
             }
-            shouldWriteMain = !bodyMatchesUpstream;
+            if (!bodyMatchesUpstream) {
+              const hasPreviewHashDrift = Boolean(
+                liveSkill.previewHash && liveRawMainSha !== liveSkill.previewHash,
+              );
+              const hasUnstampedRevisionDrift = Boolean(
+                !liveSkill.previewHash &&
+                  cached &&
+                  normalizeUuid(cached.skillId) === liveSkill.id &&
+                  cached.skillRevision !== liveSkill.revision,
+              );
+              if ((hasPreviewHashDrift || hasUnstampedRevisionDrift) && !autoClearLocalPatch) {
+                remoteMainDrifted = true;
+                shouldWriteMain = false;
+                overlayWarnings.push(
+                  `Skill '${liveSkill.name}': 远端 SKILL.md 正文相对上次上游基线已发生漂移（Custom Main=false），已拒绝静默覆盖远端正文；如需保留定制请执行 edit -> push，如需回退至本地上游请执行 reset-overlay。`,
+                );
+              } else {
+                shouldWriteMain = true;
+              }
+            }
           }
 
           const cachedMainInCatalog = args.libState.mainHashCache[liveSkill.id];
           const needsCatalogMainHeal =
             !liveSkill.customMain &&
             bodyMatchesUpstream &&
-            Boolean(
-              cachedMainInCatalog &&
-                cachedMainInCatalog.rawBodySha256 !== sha256Hex(liveBody.rawMarkdown),
-            );
+            Boolean(cachedMainInCatalog && cachedMainInCatalog.rawBodySha256 !== liveRawMainSha);
 
           type FileReconcilePlan =
             | {
@@ -520,11 +615,11 @@ export function reconcileLocalUpstreamsCommand(args: {
                 readonly localFile: MaterializedFile;
               }
             | {
-                readonly kind: "absorb_file_overlay";
+                readonly kind: "migrate_file_base";
                 readonly path: string;
-                readonly pageId: string;
-                readonly sha256: string;
-                readonly executable: boolean;
+                readonly remoteRow: FileRecord;
+                readonly nextSha256: string;
+                readonly nextBaseSha256: string;
               }
             | {
                 readonly kind: "archive_file";
@@ -534,16 +629,15 @@ export function reconcileLocalUpstreamsCommand(args: {
           const primaryByPath = new Map<string, FileRecord>();
           const filePlans: FileReconcilePlan[] = [];
           for (const ov of normalizeOverlayFiles(liveFiles)) {
-            if (primaryByPath.has(ov.path)) {
-              filePlans.push({ kind: "archive_file", pageId: ov.id });
-            } else {
-              primaryByPath.set(ov.path, ov);
+            const prev = primaryByPath.get(ov.path);
+            if (prev) {
+              filePlans.push({ kind: "archive_file", pageId: prev.id });
             }
+            primaryByPath.set(ov.path, ov);
           }
 
           const allSubPaths = new Set<string>([...primaryByPath.keys(), ...scan.files.keys()]);
           allSubPaths.delete("SKILL.md");
-          const overlayWarnings: string[] = [];
 
           for (const relPath of [...allSubPaths].sort()) {
             const remoteRow = primaryByPath.get(relPath);
@@ -569,27 +663,46 @@ export function reconcileLocalUpstreamsCommand(args: {
             }
 
             if (remoteRow.baseSha256) {
+              const remoteSha =
+                remoteRow.sha256 || sha256Hex(yield* resolveOverlayBytes(remoteRow));
+              const remoteExec = remoteRow.executable || relPath.toLowerCase().endsWith(".sh");
               if (localFile) {
                 const newUpSha = sha256Hex(localFile.bytes);
                 const localExec = localFile.executable || relPath.toLowerCase().endsWith(".sh");
-                const remoteExec = remoteRow.executable || relPath.toLowerCase().endsWith(".sh");
-                if (remoteRow.sha256 && remoteRow.sha256 === newUpSha && remoteExec === localExec) {
+                if (remoteSha === newUpSha && remoteExec === localExec) {
                   filePlans.push({
-                    kind: "absorb_file_overlay",
+                    kind: "upsert_file",
                     path: relPath,
-                    pageId: remoteRow.id,
-                    sha256: newUpSha,
-                    executable: localFile.executable,
+                    existingPageId: remoteRow.id,
+                    localFile,
                   });
-                } else if (
-                  willWriteLive &&
-                  remoteRow.baseSha256 !== ZERO_BASE_SHA256 &&
-                  remoteRow.baseSha256 !== newUpSha
-                ) {
+                } else if (remoteRow.baseSha256 === ZERO_BASE_SHA256) {
+                  overlayWarnings.push(
+                    `Skill '${liveSkill.name}': 用户新增文件 '${relPath}' 与上游新引入的同名文件发生冲突（上游=${newUpSha.slice(0, 8)}），当前保留本地 override 并绑定上游基线，请复核或执行 reset-overlay。`,
+                  );
+                  filePlans.push({
+                    kind: "migrate_file_base",
+                    path: relPath,
+                    remoteRow,
+                    nextSha256: remoteSha,
+                    nextBaseSha256: newUpSha,
+                  });
+                } else if (remoteRow.baseSha256 !== newUpSha) {
                   overlayWarnings.push(
                     `Skill '${liveSkill.name}': Overlay 文件 '${relPath}' 的上游基线已变更（${remoteRow.baseSha256.slice(0, 8)} -> ${newUpSha.slice(0, 8)}），当前保留本地 override，请复核或执行 reset-overlay。`,
                   );
                 }
+              } else if (remoteRow.baseSha256 !== ZERO_BASE_SHA256) {
+                overlayWarnings.push(
+                  `Skill '${liveSkill.name}': Overlay 文件 '${relPath}' 已在上游被删除（原基线=${remoteRow.baseSha256.slice(0, 8)}），当前保留本地 override 并转为本地独占新增文件，请复核或执行 reset-overlay。`,
+                );
+                filePlans.push({
+                  kind: "migrate_file_base",
+                  path: relPath,
+                  remoteRow,
+                  nextSha256: remoteSha,
+                  nextBaseSha256: ZERO_BASE_SHA256,
+                });
               }
               continue;
             }
@@ -622,13 +735,42 @@ export function reconcileLocalUpstreamsCommand(args: {
             needsCatalogMainHeal;
 
           if (!hasDiff) {
-            cache[cacheKey] = {
-              dirDigest,
-              skillId: liveSkill.id,
-              skillRevision: liveSkill.revision,
-              updatedAt: new Date().toISOString(),
-            };
-            cacheDirty = true;
+            let effectiveRevision = liveSkill.revision;
+            if (willWriteLive && !liveSkill.originSourceId) {
+              const wantSentinelPath = liveSkill.sourcePath.trim() !== LOCAL_UPSTREAM_SOURCE_PATH;
+              const wantPreviewHash =
+                !liveSkill.customMain &&
+                !remoteMainDrifted &&
+                liveSkill.previewHash !== liveRawMainSha;
+              if (wantSentinelPath || wantPreviewHash) {
+                const backfillRev = makeRevisionStamp();
+                yield* notion.updateSkillProps({
+                  libraryId: normLibraryId,
+                  skillId: liveSkill.id,
+                  ...(wantSentinelPath ? { sourcePath: LOCAL_UPSTREAM_SOURCE_PATH } : {}),
+                  ...(wantPreviewHash ? { previewHash: liveRawMainSha } : {}),
+                  revision: backfillRev,
+                });
+                effectiveRevision = backfillRev;
+                allTouchedSkillIds.push(liveSkill.id);
+                if (args.rywCollector) {
+                  args.rywCollector.skillIds.push(liveSkill.id);
+                }
+              }
+            }
+            if (willWriteLive) {
+              recordCacheSynced(
+                cacheKey,
+                legacyCacheKey,
+                {
+                  dirDigest,
+                  skillId: liveSkill.id,
+                  skillRevision: effectiveRevision,
+                  updatedAt: new Date().toISOString(),
+                },
+                overlayWarnings.length > 0,
+              );
+            }
             return {
               sourceId: sourceLabel,
               sourceName: sourceLabel,
@@ -639,7 +781,7 @@ export function reconcileLocalUpstreamsCommand(args: {
               latestCommit: dirDigest,
               hasUpdate: false,
               updatedSkills: [],
-              previewDriftWarnings: [],
+              previewDriftWarnings: overlayWarnings,
             };
           }
 
@@ -655,7 +797,7 @@ export function reconcileLocalUpstreamsCommand(args: {
               latestCommit: dirDigest,
               hasUpdate: true,
               updatedSkills: [liveSkill.name],
-              previewDriftWarnings: [],
+              previewDriftWarnings: overlayWarnings,
             };
           }
 
@@ -670,7 +812,7 @@ export function reconcileLocalUpstreamsCommand(args: {
               latestCommit: dirDigest,
               hasUpdate: true,
               updatedSkills: [],
-              previewDriftWarnings: [],
+              previewDriftWarnings: overlayWarnings,
             };
           }
 
@@ -686,7 +828,7 @@ export function reconcileLocalUpstreamsCommand(args: {
               latestCommit: dirDigest,
               hasUpdate: true,
               updatedSkills: [liveSkill.name],
-              previewDriftWarnings: [],
+              previewDriftWarnings: overlayWarnings,
             };
           }
 
@@ -710,38 +852,39 @@ export function reconcileLocalUpstreamsCommand(args: {
           // 1. Ordered write: Files first
           for (const plan of filePlans) {
             if (plan.kind === "archive_file") {
-              yield* notion.archivePage({ libraryId: args.libraryId, pageId: plan.pageId });
+              yield* notion.archivePage({ libraryId: normLibraryId, pageId: plan.pageId });
               itemArchivedFileIds.push(plan.pageId);
               continue;
             }
 
-            if (plan.kind === "absorb_file_overlay") {
+            if (plan.kind === "migrate_file_base") {
               const up = yield* withRetryableReadback(
                 notion.upsertFilePage({
-                  libraryId: args.libraryId,
+                  libraryId: normLibraryId,
                   filesDs: binding.files_ds,
-                  existingPageId: plan.pageId,
+                  existingPageId: plan.remoteRow.id,
                   skillId: liveSkill.id,
                   path: plan.path,
                   status: "override",
-                  externalUrl: "",
-                  sha256: plan.sha256,
-                  executable: plan.executable,
+                  externalUrl: plan.remoteRow.externalUrl,
+                  sha256: plan.nextSha256,
+                  baseSha256: plan.nextBaseSha256,
+                  executable: plan.remoteRow.executable,
                   textContent: null,
                 }),
                 () =>
-                  notion.getSkillFiles({ filesDs: binding.files_ds, skillId: liveSkill.id }).pipe(
-                    Effect.map((rf) => {
-                      const landed = rf.find(
-                        (f) =>
-                          f.path === plan.path &&
-                          f.status === "override" &&
-                          !f.baseSha256 &&
-                          f.sha256 === plan.sha256,
-                      );
-                      return landed ? { pageId: landed.id } : null;
-                    }),
-                  ),
+                  notion
+                    .getFileRecord(plan.remoteRow.id)
+                    .pipe(
+                      Effect.map((rf) =>
+                        rf &&
+                        rf.status === "override" &&
+                        rf.baseSha256 === plan.nextBaseSha256 &&
+                        rf.sha256 === plan.nextSha256
+                          ? { pageId: rf.id }
+                          : null,
+                      ),
+                    ),
               );
               itemTouchedFileIds.push(up.pageId);
               continue;
@@ -750,7 +893,7 @@ export function reconcileLocalUpstreamsCommand(args: {
             const prepared = encodedSupporting.get(plan.path)!;
             const ovRes = yield* withRetryableReadback(
               notion.upsertFilePage({
-                libraryId: args.libraryId,
+                libraryId: normLibraryId,
                 filesDs: binding.files_ds,
                 existingPageId: plan.existingPageId,
                 skillId: liveSkill.id,
@@ -786,10 +929,11 @@ export function reconcileLocalUpstreamsCommand(args: {
           }
 
           // 2. Ordered write: SKILL.md body second
+          let nextPreviewHash: string | undefined;
           if (shouldWriteMain) {
             yield* withRetryableReadback(
               notion.writeSkillBody({
-                libraryId: args.libraryId,
+                libraryId: normLibraryId,
                 skillId: liveSkill.id,
                 markdownBody: localRawMain,
                 preserveUpstreamChild: Boolean(liveSkill.originSourceId),
@@ -808,6 +952,14 @@ export function reconcileLocalUpstreamsCommand(args: {
                   }),
                 ),
             );
+            const afterBody = yield* notion.readSkillBody(liveSkill.id);
+            nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+          } else if (
+            (!liveSkill.customMain || autoResetCustomMain) &&
+            !remoteMainDrifted &&
+            liveSkill.previewHash !== liveRawMainSha
+          ) {
+            nextPreviewHash = liveRawMainSha;
           }
 
           // 3. Ordered write: Skills properties last
@@ -816,11 +968,13 @@ export function reconcileLocalUpstreamsCommand(args: {
             : null;
           const newRevision = makeRevisionStamp(preservedSubDigest);
           yield* notion.updateSkillProps({
-            libraryId: args.libraryId,
+            libraryId: normLibraryId,
             skillId: liveSkill.id,
+            ...(!liveSkill.originSourceId ? { sourcePath: LOCAL_UPSTREAM_SOURCE_PATH } : {}),
             ...(descriptionChanged ? { description: descriptionChanged.to } : {}),
             ...(autoResetCustomMain ? { customMain: false } : {}),
             ...(autoClearLocalPatch ? { localPatch: "" } : {}),
+            ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
             revision: newRevision,
           });
 
@@ -834,13 +988,17 @@ export function reconcileLocalUpstreamsCommand(args: {
           }
 
           processedUpdates++;
-          cache[cacheKey] = {
-            dirDigest,
-            skillId: liveSkill.id,
-            skillRevision: newRevision,
-            updatedAt: new Date().toISOString(),
-          };
-          cacheDirty = true;
+          recordCacheSynced(
+            cacheKey,
+            legacyCacheKey,
+            {
+              dirDigest,
+              skillId: liveSkill.id,
+              skillRevision: newRevision,
+              updatedAt: new Date().toISOString(),
+            },
+            overlayWarnings.length > 0,
+          );
           return {
             sourceId: sourceLabel,
             sourceName: sourceLabel,
@@ -856,10 +1014,7 @@ export function reconcileLocalUpstreamsCommand(args: {
         });
 
         return willWriteLive
-          ? yield* store.withExclusiveLock(
-              `push-${args.libraryId.slice(0, 8)}`,
-              reconcileSinglePass,
-            )
+          ? yield* store.withExclusiveLock(`push-${normLibraryId.slice(0, 8)}`, reconcileSinglePass)
           : yield* reconcileSinglePass;
       });
 
@@ -928,13 +1083,8 @@ export function reconcileLocalUpstreamsCommand(args: {
       out.push(item);
     }
 
-    if (cacheDirty && !args.dryRun) {
-      yield* Effect.tryPromise(() => writeLocalUpstreamCache(store.paths.homeDir, cache)).pipe(
-        Effect.catch(() => Effect.void),
-      );
-    }
-
     if (
+      args.apply &&
       !args.dryRun &&
       !args.deferSync &&
       (allTouchedSkillIds.length > 0 ||
@@ -942,25 +1092,26 @@ export function reconcileLocalUpstreamsCommand(args: {
         allArchivedFileIds.length > 0)
     ) {
       yield* syncCommand({
-        libraryId: args.libraryId,
+        libraryId: normLibraryId,
         dedupeWindowMs: 0,
         readYourWrites: {
           skillIds: allTouchedSkillIds,
           fileIds: allTouchedFileIds,
           archivedFileIds: allArchivedFileIds,
         },
-      }).pipe(
-        Effect.catch((err: unknown): Effect.Effect<void, AuthError | ConflictError> => {
-          const tagged = err as { _tag?: string; provider?: string; kind?: string };
-          if (tagged._tag === "AuthError" && tagged.provider === "notion") {
-            return Effect.fail(err as AuthError);
-          }
-          if (tagged._tag === "ConflictError" && tagged.kind === "production_guard") {
-            return Effect.fail(err as ConflictError);
-          }
-          return Effect.void;
-        }),
-      );
+      });
+    }
+
+    if (cacheDirty && args.apply && !args.dryRun) {
+      const cacheFile = nodePath.join(store.paths.homeDir, LOCAL_UPSTREAMS_CACHE_FILE);
+      yield* Effect.tryPromise({
+        try: () => writeLocalUpstreamCache(store.paths.homeDir, cache),
+        catch: (e) =>
+          new StoreError({
+            path: cacheFile,
+            message: `Failed writing ${LOCAL_UPSTREAMS_CACHE_FILE}: ${String(e)}`,
+          }),
+      });
     }
 
     return out;

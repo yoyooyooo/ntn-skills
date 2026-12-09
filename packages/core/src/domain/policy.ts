@@ -1364,7 +1364,12 @@ export function normalizeOverlayFiles(files: Iterable<FileRecord>): FileRecord[]
     if (!f.path || f.path === "SKILL.md") continue;
     result.push(f);
   }
-  return result.sort((a, b) => a.path.localeCompare(b.path));
+  return result.sort(
+    (a, b) =>
+      a.path.localeCompare(b.path) ||
+      a.lastEditedTime.localeCompare(b.lastEditedTime) ||
+      a.id.localeCompare(b.id),
+  );
 }
 
 export function computeSubtreeDigest(files: ReadonlyArray<MaterializedFile>): string {

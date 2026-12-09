@@ -7,6 +7,7 @@ import { Effect, Layer } from "effect";
 import {
   type ConfigError,
   type ConflictError,
+  LOCAL_UPSTREAM_SOURCE_PATH,
   NotFoundError,
   NotionPort,
   PRODUCTION_LIBRARY_ID,
@@ -15,6 +16,7 @@ import {
   TEST_LIBRARY_ID,
   UPSTREAM_FILES_PAGE_TITLE,
   UpstreamLiveLayer,
+  ZERO_BASE_SHA256,
   addSourceCommand,
   applyAuthoritativeFrontmatter,
   applyLocalPatch,
@@ -47,6 +49,8 @@ import {
   markdownToBlocks,
   migrateSkillsCommand,
   moveToSystemTrash,
+  normalizeOverlayFiles,
+  normalizeUuid,
   packSkillCommand,
   parseSkillFrontmatter,
   publishExportTarget,
@@ -74,6 +78,7 @@ import {
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
 } from "../src/core.public.ts";
+import { makeCoreFakeLayer } from "./fakes.ts";
 import { withCoreSandbox } from "./test-harness.ts";
 import { WireNotionTransportTwin } from "./wire-notion-twin.ts";
 
@@ -1568,6 +1573,644 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
         expect(
           await fsp.readFile(nodePath.join(expVendor, "scripts/standalone-lagged.sh"), "utf8"),
         ).toBe("#!/usr/bin/env bash\necho standalone-ryw\n");
+
+        // 3) [RA-P1-2] Subsequent metadata update (advancing Skills.Revision without passing fileIds in RYW)
+        // MUST NOT wipe recently written scripts when files_ds/query is STILL lagging!
+        await runWire(
+          setSkillMetaCommand({
+            name: "lagged-vendor-skill",
+            description: "Metadata update while files_ds/query still lags",
+          }),
+        );
+        expect(await fsp.readFile(nodePath.join(expVendor, "scripts/new-lagged.sh"), "utf8")).toBe(
+          "#!/usr/bin/env bash\necho brand-new-under-lag\n",
+        );
+        expect(
+          await fsp.readFile(nodePath.join(expVendor, "scripts/standalone-lagged.sh"), "utf8"),
+        ).toBe("#!/usr/bin/env bash\necho standalone-ryw\n");
+
+        // 4) [RA-P1-2] Follow-up upstream apply AND edit -> push while files_ds/query still lags
+        // MUST reuse known filePageId via primary-key readback and create ZERO duplicate Files pages!
+        await fsp.writeFile(
+          nodePath.join(vendorDir, "scripts/new-lagged.sh"),
+          "#!/usr/bin/env bash\necho brand-new-under-lag-v2\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const upRep2 = await runWire(
+          upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "lagged-vendor-skill" }),
+        );
+        expect(upRep2.applied).toBe(1);
+        expect(await fsp.readFile(nodePath.join(expVendor, "scripts/new-lagged.sh"), "utf8")).toBe(
+          "#!/usr/bin/env bash\necho brand-new-under-lag-v2\n",
+        );
+
+        const laggedEdit = await runWire(editOrPullSkillCommand({ name: "lagged-vendor-skill" }));
+        await fsp.writeFile(
+          nodePath.join(laggedEdit.workdir, "scripts/standalone-lagged.sh"),
+          "#!/usr/bin/env bash\necho standalone-customized-under-lag\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await runWire(pushWorkdirCommand({ workdir: laggedEdit.workdir }));
+        expect(
+          await fsp.readFile(nodePath.join(expVendor, "scripts/standalone-lagged.sh"), "utf8"),
+        ).toBe("#!/usr/bin/env bash\necho standalone-customized-under-lag\n");
+
+        const catAfterLaggedEdits = JSON.parse(
+          await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+        );
+        const vendorSkillEntry = Object.values(
+          catAfterLaggedEdits.libraries[TEST_LIBRARY_ID].skills as Record<string, SkillRecord>,
+        ).find((s) => s.name === "lagged-vendor-skill")!;
+        const activeVendorFilePages = [...twin.pages.values()].filter(
+          (p) =>
+            p.parent?.type === "data_source_id" &&
+            p.parent.data_source_id === initRes.binding.files_ds &&
+            !p.in_trash &&
+            !p.archived &&
+            p.properties?.Skill?.relation?.some(
+              (r: { id: string }) => normalizeUuid(r.id) === normalizeUuid(vendorSkillEntry.id),
+            ),
+        );
+        const activeVendorPaths = activeVendorFilePages
+          .map((p) => p.properties?.Path?.rich_text?.[0]?.plain_text ?? "")
+          .sort();
+        expect(activeVendorPaths).toEqual([
+          "scripts/existing.sh",
+          "scripts/new-lagged.sh",
+          "scripts/standalone-lagged.sh",
+        ]);
+
+        // 5) [RB-P2-1] Manual detachSkillCommand ALSO forwards readYourWrites.fileIds under files_ds/query lag!
+        const sha3 = "3333333333333333333333333333333333333333";
+        fakeUpstream.setRepo(repoUrl, "main", sha3, [
+          {
+            path: "skills/fixture-keep/SKILL.md",
+            bytes: enc('---\nname: "fixture-keep"\ndescription: "Keep v3"\n---\n# Keep v3\n'),
+            executable: false,
+          },
+          {
+            path: "skills/fixture-keep/scripts/manual-detach.sh",
+            bytes: enc("#!/usr/bin/env bash\necho manual-detach-ok\n"),
+            executable: true,
+          },
+        ]);
+        await runWire(
+          upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "fixture-upstream" }),
+        );
+        const manualDetached = await runWire(detachSkillCommand({ name: "fixture-keep" }));
+        expect(manualDetached.persistedSupportingFiles).toBe(1);
+        expect(
+          await fsp.readFile(
+            nodePath.join(exportDir, "fixture-keep/scripts/manual-detach.sh"),
+            "utf8",
+          ),
+        ).toBe("#!/usr/bin/env bash\necho manual-detach-ok\n");
+      });
+    },
+  );
+
+  test.concurrent(
+    "39d. [P0-1 & RB-P1-2] cross-machine asymmetric local_upstreams edit, offline ENOENT edit without 'to', and remote baseline drift guardrail",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, configPath, exportDir, fakeNotion, fakeUpstream, runWithFake } = __sb;
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        // 1) Host A creates and binds `cross-host-tool` via local_upstreams
+        const hostAVendorDir = nodePath.join(tmpRoot, "host-a-vendor");
+        await fsp.mkdir(nodePath.join(hostAVendorDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(hostAVendorDir, "SKILL.md"),
+          '---\nname: "cross-host-tool"\ndescription: "Upstream v1 desc"\n---\n\n# Cross Host Tool v1\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(hostAVendorDir, "scripts/base.sh"),
+          "#!/usr/bin/env bash\necho base-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(hostAVendorDir, "scripts/remove-on-b.sh"),
+          "#!/usr/bin/env bash\necho remove-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        const cfgA = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgA.local_upstreams = [{ dir: hostAVendorDir, to: "cross-host-tool" }];
+        await fsp.writeFile(configPath, JSON.stringify(cfgA, null, 2), "utf8");
+
+        const created = await runWithFake(
+          createNewSkillCommand({
+            dir: hostAVendorDir,
+            visibility: "always",
+            adopt: false,
+          }),
+        );
+        expect(fakeNotion.skills.get(created.skillId)?.sourcePath).toBe(LOCAL_UPSTREAM_SOURCE_PATH);
+        expect(Boolean(fakeNotion.skills.get(created.skillId)?.previewHash)).toBe(true);
+
+        // Verify statusCommand & doctorCommand remain 100% healthy with local-upstream sentinel
+        const stA = await runWithFake(statusCommand({}));
+        expect(stA.drafts.items.some((d) => d.name === "cross-host-tool")).toBe(true);
+        const docA = await runWithFake(doctorCommand({}));
+        expect(docA.checks.find((c) => c.name === "local_upstreams")?.status).toBe("pass");
+
+        // 2) Host B (separate isolated XDG home WITHOUT local_upstreams) edits all 5 dimensions and pushes!
+        const hostBHome = nodePath.join(tmpRoot, "host-b-home");
+        const hostBConfigPath = nodePath.join(hostBHome, "config.json");
+        const hostBExport = nodePath.join(tmpRoot, "host-b-export");
+        await fsp.mkdir(hostBHome, { recursive: true });
+        await fsp.mkdir(hostBExport, { recursive: true });
+        const hostBLayer = makeCoreFakeLayer({
+          homeDir: hostBHome,
+          configPath: hostBConfigPath,
+          fakeNotion,
+          fakeUpstream,
+        });
+        const runOnHostB = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(hostBLayer)));
+
+        await runOnHostB(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [hostBExport],
+          }),
+        );
+
+        const workB = await runOnHostB(editOrPullSkillCommand({ name: "cross-host-tool" }));
+        await fsp.writeFile(
+          nodePath.join(workB.workdir, "SKILL.md"),
+          '---\nname: "cross-host-tool"\ndescription: "Host B customized desc"\n---\n\n# Cross Host Tool Customized On Host B\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(workB.workdir, "scripts/base.sh"),
+          "#!/usr/bin/env bash\necho base-host-b-custom\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(workB.workdir, "scripts/added-on-b.sh"),
+          "#!/usr/bin/env bash\necho added-on-b\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await moveToSystemTrash(nodePath.join(workB.workdir, "scripts/remove-on-b.sh"));
+
+        const diffB = await runOnHostB(diffWorkdirCommand({ workdir: workB.workdir }));
+        expect(diffB.items.find((i) => i.path === "scripts/remove-on-b.sh")?.plannedAction).toBe(
+          "upsert_file_delete_overlay",
+        );
+
+        const pushB = await runOnHostB(pushWorkdirCommand({ workdir: workB.workdir }));
+        expect(pushB.customMainActive).toBe(true);
+        expect(fakeNotion.skills.get(created.skillId)?.customMain).toBe(true);
+        expect(fakeNotion.skills.get(created.skillId)?.customDescription).toBe(true);
+
+        // Running reset-overlay on Host B (without bound local_upstreams) fails closed with ConfigError
+        await expect(
+          runOnHostB(resetOverlayCommand({ name: "cross-host-tool" })),
+        ).rejects.toMatchObject({
+          _tag: "ConfigError",
+        });
+
+        // 3) Back on Host A: run upstream apply BOTH with unchanged directory AND after upstream v2 upgrade!
+        await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+        await fsp.writeFile(
+          nodePath.join(hostAVendorDir, "SKILL.md"),
+          '---\nname: "cross-host-tool"\ndescription: "Upstream v2 desc"\n---\n\n# Cross Host Tool v2\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(hostAVendorDir, "scripts/base.sh"),
+          "#!/usr/bin/env bash\necho base-v2\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(hostAVendorDir, "scripts/new-from-a.sh"),
+          "#!/usr/bin/env bash\necho new-from-a\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const applyV2OnA = await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+        expect(applyV2OnA.applied).toBe(1);
+        expect(applyV2OnA.driftWarningsCount).toBeGreaterThanOrEqual(1);
+
+        const expA = nodePath.join(exportDir, "cross-host-tool");
+        const matMainA = await fsp.readFile(nodePath.join(expA, "SKILL.md"), "utf8");
+        expect(matMainA).toContain('description: "Host B customized desc"');
+        expect(matMainA).toContain("# Cross Host Tool Customized On Host B");
+        expect(await fsp.readFile(nodePath.join(expA, "scripts/base.sh"), "utf8")).toBe(
+          "#!/usr/bin/env bash\necho base-host-b-custom\n",
+        );
+        expect(await fsp.readFile(nodePath.join(expA, "scripts/added-on-b.sh"), "utf8")).toBe(
+          "#!/usr/bin/env bash\necho added-on-b\n",
+        );
+        expect(await fsp.readFile(nodePath.join(expA, "scripts/new-from-a.sh"), "utf8")).toBe(
+          "#!/usr/bin/env bash\necho new-from-a\n",
+        );
+        expect(
+          await fsp
+            .stat(nodePath.join(expA, "scripts/remove-on-b.sh"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+
+        // 4) [RB-P1-2] Offline ENOENT when `to` is omitted in config.local_upstreams
+        const transientDir = nodePath.join(tmpRoot, "offline-mount-tool");
+        const transientParkedDir = nodePath.join(tmpRoot, "offline-mount-tool.unmounted");
+        await fsp.mkdir(nodePath.join(transientDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(transientDir, "SKILL.md"),
+          '---\nname: "offline-mount-tool"\ndescription: "Mount v1"\n---\n\n# Mount Tool v1\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(transientDir, "scripts/mount.sh"),
+          "#!/usr/bin/env bash\necho mount-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        const cfgOmitTo = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgOmitTo.local_upstreams = [{ dir: transientDir }];
+        await fsp.writeFile(configPath, JSON.stringify(cfgOmitTo, null, 2), "utf8");
+
+        const mountCreated = await runWithFake(
+          createNewSkillCommand({ dir: transientDir, visibility: "always", adopt: false }),
+        );
+        // Simulate offline mount (ENOENT)
+        await fsp.rename(transientDir, transientParkedDir);
+        const offlineWork = await runWithFake(
+          editOrPullSkillCommand({ name: "offline-mount-tool" }),
+        );
+        await fsp.writeFile(
+          nodePath.join(offlineWork.workdir, "SKILL.md"),
+          '---\nname: "offline-mount-tool"\ndescription: "Offline edited desc"\n---\n\n# Offline Edited Body\n',
+          "utf8",
+        );
+        await moveToSystemTrash(nodePath.join(offlineWork.workdir, "scripts/mount.sh"));
+        await runWithFake(pushWorkdirCommand({ workdir: offlineWork.workdir }));
+        expect(fakeNotion.skills.get(mountCreated.skillId)?.customMain).toBe(true);
+        expect(fakeNotion.skills.get(mountCreated.skillId)?.customDescription).toBe(true);
+
+        // Remount and run upstream apply -> offline edits & deletion tombstone survive!
+        await fsp.rename(transientParkedDir, transientDir);
+        await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+        const expMount = nodePath.join(exportDir, "offline-mount-tool");
+        expect(await fsp.readFile(nodePath.join(expMount, "SKILL.md"), "utf8")).toContain(
+          "# Offline Edited Body",
+        );
+        expect(
+          await fsp
+            .stat(nodePath.join(expMount, "scripts/mount.sh"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+
+        // 5) [P0-1] Source-host baseline drift guardrail (direct Notion Web UI edit while customMain=false)
+        await runWithFake(resetOverlayCommand({ name: "offline-mount-tool" }));
+        expect(fakeNotion.skills.get(mountCreated.skillId)?.customMain).toBe(false);
+        fakeNotion.skillBodies.set(mountCreated.skillId, {
+          rawMarkdown: "# Direct Web UI Unmarked Edit\n",
+          upstreamPageId: null,
+          lastEditedTime: new Date().toISOString(),
+        });
+        const curMountSk = fakeNotion.skills.get(mountCreated.skillId)!;
+        fakeNotion.skills.set(mountCreated.skillId, {
+          ...curMountSk,
+          revision: "web-direct-rev",
+          lastEditedTime: new Date().toISOString(),
+        });
+        await runWithFake(syncCommand({ full: true }));
+
+        const driftCheck = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: false, strictDrift: true }),
+        );
+        expect(driftCheck.driftWarningsCount).toBe(1);
+        expect(driftCheck.recommendedExitCode).toBe(3);
+
+        const driftApply = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, strictDrift: true }),
+        );
+        expect(driftApply.driftWarningsCount).toBe(1);
+        expect(driftApply.recommendedExitCode).toBe(3);
+        expect(fakeNotion.skillBodies.get(mountCreated.skillId)?.rawMarkdown).toContain(
+          "# Direct Web UI Unmarked Edit",
+        );
+
+        // 6) Legacy un-stamped page (sourcePath="", previewHash="") with pre-existing cache entry
+        // ALSO refuses silent clobber when remote Revision advanced unexpectedly!
+        const legacyDir = nodePath.join(tmpRoot, "legacy-unstamped-tool");
+        await fsp.mkdir(legacyDir, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(legacyDir, "SKILL.md"),
+          '---\nname: "legacy-unstamped-tool"\ndescription: "Legacy v1"\n---\n\n# Legacy v1\n',
+          "utf8",
+        );
+        const legacyCreated = await runWithFake(
+          createNewSkillCommand({ dir: legacyDir, visibility: "always", adopt: false }),
+        );
+        const cfgLegacy = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgLegacy.local_upstreams = [{ dir: legacyDir, to: "legacy-unstamped-tool" }];
+        await fsp.writeFile(configPath, JSON.stringify(cfgLegacy, null, 2), "utf8");
+        // First upstream apply backfills sentinel when content already matches
+        await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+        expect(fakeNotion.skills.get(legacyCreated.skillId)?.sourcePath).toBe(
+          LOCAL_UPSTREAM_SOURCE_PATH,
+        );
+        // Strip sentinel & previewHash to simulate pre-upgrade historical row while cache holds prior revision,
+        // then simulate remote edit advancing revision + body!
+        const curLegacy = fakeNotion.skills.get(legacyCreated.skillId)!;
+        fakeNotion.skills.set(legacyCreated.skillId, {
+          ...curLegacy,
+          sourcePath: "",
+          previewHash: "",
+          revision: "remote-advanced-rev",
+          lastEditedTime: new Date().toISOString(),
+        });
+        fakeNotion.skillBodies.set(legacyCreated.skillId, {
+          rawMarkdown: "# Historical Unstamped Remote Edit\n",
+          upstreamPageId: null,
+          lastEditedTime: new Date().toISOString(),
+        });
+        await runWithFake(syncCommand({ full: true }));
+        const legacyGuardRep = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, strictDrift: true }),
+        );
+        expect(legacyGuardRep.driftWarningsCount).toBe(1);
+        expect(legacyGuardRep.recommendedExitCode).toBe(3);
+        expect(fakeNotion.skillBodies.get(legacyCreated.skillId)?.rawMarkdown).toContain(
+          "# Historical Unstamped Remote Edit",
+        );
+      });
+    },
+  );
+
+  test.concurrent(
+    "39e. [RA-P1-1..4, RB-P1-1 & P2] lock-free check, self-contained External URL absorption, 3-way file base migration, push --overwrite parity, reset-overlay missing SKILL.md guard & workdir/duplicate guards",
+    async () => {
+      await withCoreSandbox(async (__sb) => {
+        const { tmpRoot, homeDir, configPath, exportDir, fakeNotion, runWithFake } = __sb;
+        await runWithFake(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        const vendorDir = nodePath.join(tmpRoot, "edge-vendor-tool");
+        await fsp.mkdir(nodePath.join(vendorDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(vendorDir, "SKILL.md"),
+          '---\nname: "edge-vendor-tool"\ndescription: "Edge v1"\n---\n\n# Edge Vendor v1\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(vendorDir, "scripts/mod-then-del-up.sh"),
+          "#!/usr/bin/env bash\necho v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(vendorDir, "scripts/ext-absorb.sh"),
+          "#!/usr/bin/env bash\necho ext-v1\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+
+        const cfg = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfg.local_upstreams = [{ dir: vendorDir, to: "edge-vendor-tool" }];
+        await fsp.writeFile(configPath, JSON.stringify(cfg, null, 2), "utf8");
+
+        const created = await runWithFake(
+          createNewSkillCommand({ dir: vendorDir, visibility: "always", adopt: false }),
+        );
+
+        // 1) [RA-P1-1] `upstream check` & `upstream apply --dry-run` write ZERO local-upstreams-state.json
+        const cacheFilePath = nodePath.join(homeDir, "local-upstreams-state.json");
+        await runWithFake(upstreamCheckOrApplyCommand({ apply: false }));
+        await runWithFake(upstreamCheckOrApplyCommand({ apply: true, dryRun: true }));
+        expect(
+          await fsp
+            .stat(cacheFilePath)
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+
+        // Customize SKILL.md, modify `mod-then-del-up.sh`, and add user-only `collide-later.sh`
+        const work1 = await runWithFake(editOrPullSkillCommand({ name: "edge-vendor-tool" }));
+        await fsp.writeFile(
+          nodePath.join(work1.workdir, "SKILL.md"),
+          '---\nname: "edge-vendor-tool"\ndescription: "Edge v1"\n---\n\n# Custom Main Active\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(work1.workdir, "scripts/mod-then-del-up.sh"),
+          "#!/usr/bin/env bash\necho user-mod\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(work1.workdir, "scripts/collide-later.sh"),
+          "#!/usr/bin/env bash\necho user-added\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await runWithFake(pushWorkdirCommand({ workdir: work1.workdir }));
+
+        // Seed an External URL overlay row with empty body blocks for `scripts/ext-absorb.sh` ([RA-P1-3])
+        const absorbedContent = "#!/usr/bin/env bash\necho absorbed-from-ext-url\n";
+        const absorbedSha = sha256Hex(new TextEncoder().encode(absorbedContent));
+        const extFileRow = [...fakeNotion.files.values()].find(
+          (f) => f.skillId === created.skillId && f.path === "scripts/ext-absorb.sh",
+        )!;
+        fakeNotion.files.set(extFileRow.id, {
+          ...extFileRow,
+          externalUrl: "https://example.invalid/ext-absorb.sh",
+          sha256: absorbedSha,
+          baseSha256: sha256Hex(new TextEncoder().encode("#!/usr/bin/env bash\necho ext-v1\n")),
+          executable: true,
+          lastEditedTime: new Date().toISOString(),
+        });
+        fakeNotion.fileBodies.delete(extFileRow.id);
+
+        // Also seed an older duplicate FileRecord for deterministic normalizeOverlayFiles tie-breaking (P2)
+        const dupOldId = "00000000-0000-4000-8000-000000000099";
+        fakeNotion.files.set(dupOldId, {
+          ...extFileRow,
+          id: dupOldId,
+          externalUrl: "",
+          sha256: sha256Hex(new TextEncoder().encode("stale-dup")),
+          lastEditedTime: "2020-01-01T00:00:00.000Z",
+        });
+        expect(
+          normalizeOverlayFiles([
+            fakeNotion.files.get(extFileRow.id)!,
+            fakeNotion.files.get(dupOldId)!,
+          ]).map((f) => f.id),
+        ).toEqual([dupOldId, extFileRow.id]);
+
+        // 2) Upstream changes:
+        // - `ext-absorb.sh` absorbs exact `absorbedContent` ([RA-P1-3])
+        // - `mod-then-del-up.sh` is deleted upstream ([RA-P1-4] base -> ZERO_BASE_SHA256)
+        // - `collide-later.sh` is added upstream with different bytes ([RA-P1-4] ZERO_BASE_SHA256 -> newUpSha)
+        await moveToSystemTrash(nodePath.join(vendorDir, "scripts/mod-then-del-up.sh"));
+        await fsp.writeFile(nodePath.join(vendorDir, "scripts/ext-absorb.sh"), absorbedContent, {
+          encoding: "utf8",
+          mode: 0o755,
+        });
+        const upCollideContent = "#!/usr/bin/env bash\necho upstream-colliding-version\n";
+        const upCollideSha = sha256Hex(new TextEncoder().encode(upCollideContent));
+        await fsp.writeFile(
+          nodePath.join(vendorDir, "scripts/collide-later.sh"),
+          upCollideContent,
+          {
+            encoding: "utf8",
+            mode: 0o755,
+          },
+        );
+
+        // [RA-P1-1] check, dry-run, and apply ALL surface the 2 drift warnings & strictDrift exit code 3!
+        const checkDrift = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: false, strictDrift: true }),
+        );
+        expect(checkDrift.driftWarningsCount).toBe(2);
+        expect(checkDrift.recommendedExitCode).toBe(3);
+
+        const dryDrift = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, dryRun: true, strictDrift: true }),
+        );
+        expect(dryDrift.driftWarningsCount).toBe(2);
+        expect(dryDrift.recommendedExitCode).toBe(3);
+
+        const applyDrift = await runWithFake(
+          upstreamCheckOrApplyCommand({ apply: true, strictDrift: true }),
+        );
+        expect(applyDrift.driftWarningsCount).toBe(2);
+        expect(applyDrift.recommendedExitCode).toBe(3);
+
+        // Verify stale duplicate was archived, External URL absorbed into self-contained body ([RA-P1-3]),
+        // and 3-way baseSha256 migrations landed ([RA-P1-4])!
+        expect(fakeNotion.files.has(dupOldId)).toBe(false);
+        const absorbedRow = fakeNotion.files.get(extFileRow.id)!;
+        expect(absorbedRow.externalUrl).toBe("");
+        expect(absorbedRow.baseSha256).toBeUndefined();
+        expect(Boolean(fakeNotion.fileBodies.get(extFileRow.id))).toBe(true);
+        expect(
+          await fsp.readFile(
+            nodePath.join(exportDir, "edge-vendor-tool/scripts/ext-absorb.sh"),
+            "utf8",
+          ),
+        ).toBe(absorbedContent);
+
+        const migratedDelUpRow = [...fakeNotion.files.values()].find(
+          (f) => f.skillId === created.skillId && f.path === "scripts/mod-then-del-up.sh",
+        )!;
+        expect(migratedDelUpRow.baseSha256).toBe(ZERO_BASE_SHA256);
+
+        const migratedCollideRow = [...fakeNotion.files.values()].find(
+          (f) => f.skillId === created.skillId && f.path === "scripts/collide-later.sh",
+        )!;
+        expect(migratedCollideRow.baseSha256).toBe(upCollideSha);
+
+        // Now if user deletes BOTH `mod-then-del-up.sh` and `collide-later.sh`:
+        // `mod-then-del-up.sh` archives cleanly (no orphan tombstone), while `collide-later.sh` writes a delete tombstone!
+        const work2 = await runWithFake(editOrPullSkillCommand({ name: "edge-vendor-tool" }));
+        await moveToSystemTrash(nodePath.join(work2.workdir, "scripts/mod-then-del-up.sh"));
+        await moveToSystemTrash(nodePath.join(work2.workdir, "scripts/collide-later.sh"));
+        const diff2 = await runWithFake(diffWorkdirCommand({ workdir: work2.workdir }));
+        expect(
+          diff2.items.find((i) => i.path === "scripts/mod-then-del-up.sh")?.plannedAction,
+        ).toBe("archive_native_file");
+        expect(diff2.items.find((i) => i.path === "scripts/collide-later.sh")?.plannedAction).toBe(
+          "upsert_file_delete_overlay",
+        );
+        await runWithFake(pushWorkdirCommand({ workdir: work2.workdir }));
+
+        // 3) [RA-P1-4] Manual pushOverwriteDirectoryCommand on local_upstreams skill preserves overlay invariants across upstream apply
+        const manualDir = nodePath.join(tmpRoot, "manual-ow-edge");
+        await fsp.mkdir(nodePath.join(manualDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(manualDir, "SKILL.md"),
+          '---\nname: "edge-vendor-tool"\ndescription: "Manual OW Desc"\n---\n\n# Manual OW Body\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(manualDir, "scripts/manual-only.sh"),
+          "#!/usr/bin/env bash\necho manual-only\n",
+          { encoding: "utf8", mode: 0o755 },
+        );
+        await runWithFake(
+          pushOverwriteDirectoryCommand({
+            dir: manualDir,
+            toSkillName: "edge-vendor-tool",
+            forceDescription: true,
+          }),
+        );
+        await runWithFake(upstreamCheckOrApplyCommand({ apply: true }));
+        const expEdge = nodePath.join(exportDir, "edge-vendor-tool");
+        expect(await fsp.readFile(nodePath.join(expEdge, "SKILL.md"), "utf8")).toContain(
+          "# Manual OW Body",
+        );
+        expect(await fsp.readFile(nodePath.join(expEdge, "scripts/manual-only.sh"), "utf8")).toBe(
+          "#!/usr/bin/env bash\necho manual-only\n",
+        );
+        expect(
+          await fsp
+            .stat(nodePath.join(expEdge, "scripts/ext-absorb.sh"))
+            .then(() => true)
+            .catch(() => false),
+        ).toBe(false);
+
+        // 4) [RB-P1-1] resetOverlayCommand refuses empty / missing-SKILL.md mountpoint BEFORE wiping remote files
+        await moveToSystemTrash(nodePath.join(vendorDir, "SKILL.md"));
+        await expect(
+          runWithFake(resetOverlayCommand({ name: "edge-vendor-tool" })),
+        ).rejects.toMatchObject({
+          _tag: "StoreError",
+        });
+        expect(fakeNotion.skillBodies.get(created.skillId)?.rawMarkdown).toContain(
+          "# Manual OW Body",
+        );
+        await fsp.writeFile(
+          nodePath.join(vendorDir, "SKILL.md"),
+          '---\nname: "edge-vendor-tool"\ndescription: "Edge v1"\n---\n\n# Edge Vendor v1\n',
+          "utf8",
+        );
+
+        // [RB-P1-1] Pre-encoding quota check fails closed BEFORE archiving alphabetically-earlier `scripts/manual-only.sh`
+        const oversizedBin = nodePath.join(vendorDir, "scripts/zzz-oversized.bin");
+        await fsp.writeFile(oversizedBin, new Uint8Array(210_000));
+        await expect(
+          runWithFake(resetOverlayCommand({ name: "edge-vendor-tool" })),
+        ).rejects.toMatchObject({
+          _tag: "StoreError",
+        });
+        expect(
+          [...fakeNotion.files.values()].some(
+            (f) => f.skillId === created.skillId && f.path === "scripts/manual-only.sh",
+          ),
+        ).toBe(true);
+        await moveToSystemTrash(oversizedBin);
+
+        // 5) [P2] Guard against pointing local_upstreams at an active edit workdir + raw 32-hex libraryId normalization
+        const openEdit = await runWithFake(editOrPullSkillCommand({ name: "edge-vendor-tool" }));
+        const catNow = JSON.parse(
+          await fsp.readFile(nodePath.join(homeDir, "catalog.json"), "utf8"),
+        );
+        const rawHexLibId = TEST_LIBRARY_ID.replace(/-/g, "");
+        const p2Items = await runWithFake(
+          reconcileLocalUpstreamsCommand({
+            libraryId: rawHexLibId,
+            libState: catNow.libraries[TEST_LIBRARY_ID],
+            candidates: [
+              { dir: openEdit.workdir, to: "edge-vendor-tool" },
+              { dir: vendorDir, to: "edge-vendor-tool" },
+            ],
+            apply: true,
+            initialProcessedUpdates: 0,
+          }),
+        );
+        expect(p2Items[0]?.status).toBe("failed");
+        expect(p2Items[0]?.error).toContain("active 'ntn-skills edit' workspace");
+        expect(["up_to_date", "applied"]).toContain(p2Items[1]?.status ?? "");
       });
     },
   );
