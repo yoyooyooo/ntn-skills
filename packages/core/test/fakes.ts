@@ -409,6 +409,28 @@ export class FakeUpstreamBackend {
       Effect.gen(function* () {
         const store = yield* StorePort;
         return UpstreamPort.of({
+          resolveDefaultBranchAndCommit: (repoUrl) =>
+            Effect.suspend(() => {
+              const mainSha = self.commits.get(`${repoUrl}@main`);
+              if (mainSha) return Effect.succeed({ ref: "main", commitSha: mainSha });
+              const masterSha = self.commits.get(`${repoUrl}@master`);
+              if (masterSha) return Effect.succeed({ ref: "master", commitSha: masterSha });
+              const prefix = `${repoUrl}@`;
+              for (const [k, sha] of self.commits.entries()) {
+                if (!k.startsWith(prefix)) continue;
+                const branch = k.slice(prefix.length);
+                if (branch && !/^[0-9a-f]{40}$/i.test(branch)) {
+                  return Effect.succeed({ ref: branch, commitSha: sha });
+                }
+              }
+              return Effect.fail(
+                new UpstreamError({
+                  url: repoUrl,
+                  message: `Cannot resolve default branch on ${repoUrl}: Could not read from remote repository`,
+                }),
+              );
+            }),
+
           resolveHeadCommit: (repoUrl, ref) =>
             Effect.suspend(() => {
               const cleanRef = ref.trim() || "HEAD";

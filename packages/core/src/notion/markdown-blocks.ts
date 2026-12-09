@@ -643,12 +643,23 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-export async function renderBlocksToMarkdown(
+const RECURSIVE_CHILD_BLOCK_TYPES = new Set([
+  "heading_1",
+  "heading_2",
+  "heading_3",
+  "bulleted_list_item",
+  "numbered_list_item",
+  "to_do",
+  "quote",
+  "callout",
+  "toggle",
+]);
+
+async function hydrateRemoteBlockChildren(
   blocks: ReadonlyArray<NotionBlock>,
   fetchChildren: (blockId: string) => Promise<ReadonlyArray<NotionBlock>>,
-  indent = "",
-): Promise<string> {
-  // Prefetch sibling blocks with `has_children` in bounded parallel batches, then render in strict order
+  childrenByBlock: WeakMap<NotionBlock, ReadonlyArray<NotionBlock>>,
+): Promise<void> {
   const siblingIds: string[] = [];
   const seenSiblingIds = new Set<string>();
   for (const b of blocks) {
@@ -673,11 +684,33 @@ export async function renderBlocksToMarkdown(
     for (const item of fetched) {
       prefetchedChildren.set(item.id, item.kids);
     }
+    for (const b of blocks) {
+      if (b.has_children && typeof b.id === "string" && prefetchedChildren.has(b.id)) {
+        childrenByBlock.set(b, prefetchedChildren.get(b.id)!);
+      }
+    }
   }
+  for (const b of blocks) {
+    const t: string = b.type;
+    if (!RECURSIVE_CHILD_BLOCK_TYPES.has(t)) continue;
+    const kids =
+      childrenByBlock.get(b) ??
+      (Array.isArray(b[t]?.children) ? (b[t].children as ReadonlyArray<NotionBlock>) : []);
+    if (kids.length > 0) {
+      await hydrateRemoteBlockChildren(kids, fetchChildren, childrenByBlock);
+    }
+  }
+}
 
+function renderBlocksSync(
+  blocks: ReadonlyArray<NotionBlock>,
+  indent = "",
+  childrenByBlock?: WeakMap<NotionBlock, ReadonlyArray<NotionBlock>>,
+): string {
   const getDirectChildren = (b: NotionBlock, blockType: string): ReadonlyArray<NotionBlock> => {
-    if (b.has_children && typeof b.id === "string" && prefetchedChildren.has(b.id)) {
-      return prefetchedChildren.get(b.id)!;
+    const hydrated = childrenByBlock?.get(b);
+    if (hydrated !== undefined) {
+      return hydrated;
     }
     const inlineKids = b[blockType]?.children;
     return Array.isArray(inlineKids) ? (inlineKids as ReadonlyArray<NotionBlock>) : [];
@@ -711,7 +744,7 @@ export async function renderBlocksToMarkdown(
       let text = `${indent}${depth} ${richTextToInlineMarkdown(b[t]?.rich_text)}`;
       const kids = getDirectChildren(b, t);
       if (kids.length > 0) {
-        const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, indent);
+        const kidMd = renderBlocksSync(kids, indent, childrenByBlock);
         if (kidMd) text += `\n\n${kidMd}`;
       }
       sections.push(text);
@@ -719,7 +752,7 @@ export async function renderBlocksToMarkdown(
       let text = `${indent}- ${richTextToInlineMarkdown(b.bulleted_list_item?.rich_text)}`;
       const kids = getDirectChildren(b, t);
       if (kids.length > 0) {
-        const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}  `);
+        const kidMd = renderBlocksSync(kids, `${indent}  `, childrenByBlock);
         if (kidMd) text += `\n${kidMd}`;
       }
       sections.push(text);
@@ -728,7 +761,7 @@ export async function renderBlocksToMarkdown(
       let text = `${indent}${numberedIndex}. ${richTextToInlineMarkdown(b.numbered_list_item?.rich_text)}`;
       const kids = getDirectChildren(b, t);
       if (kids.length > 0) {
-        const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}   `);
+        const kidMd = renderBlocksSync(kids, `${indent}   `, childrenByBlock);
         if (kidMd) text += `\n${kidMd}`;
       }
       sections.push(text);
@@ -737,7 +770,7 @@ export async function renderBlocksToMarkdown(
       let text = `${indent}- [${mark}] ${richTextToInlineMarkdown(b.to_do?.rich_text)}`;
       const kids = getDirectChildren(b, t);
       if (kids.length > 0) {
-        const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}  `);
+        const kidMd = renderBlocksSync(kids, `${indent}  `, childrenByBlock);
         if (kidMd) text += `\n${kidMd}`;
       }
       sections.push(text);
@@ -750,7 +783,7 @@ export async function renderBlocksToMarkdown(
         .join("\n");
       const kids = getDirectChildren(b, t);
       if (kids.length > 0) {
-        const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, "");
+        const kidMd = renderBlocksSync(kids, "", childrenByBlock);
         if (kidMd) {
           quoted += `\n${kidMd
             .split("\n")
@@ -784,7 +817,7 @@ export async function renderBlocksToMarkdown(
       let text = `${indent}- ${richTextToInlineMarkdown(b.toggle?.rich_text)}`;
       const kids = getDirectChildren(b, t);
       if (kids.length > 0) {
-        const kidMd = await renderBlocksToMarkdown(kids, fetchChildren, `${indent}  `);
+        const kidMd = renderBlocksSync(kids, `${indent}  `, childrenByBlock);
         if (kidMd) text += `\n${kidMd}`;
       }
       sections.push(text);
@@ -807,6 +840,37 @@ export async function renderBlocksToMarkdown(
   }
   const joined = out.join("\n").replace(/\n+$/, "");
   return indent === "" ? joined.trim() : joined.replace(/^\n+/, "");
+}
+
+export async function renderBlocksToMarkdown(
+  blocks: ReadonlyArray<NotionBlock>,
+  fetchChildren: (blockId: string) => Promise<ReadonlyArray<NotionBlock>>,
+  indent = "",
+): Promise<string> {
+  const childrenByBlock = new WeakMap<NotionBlock, ReadonlyArray<NotionBlock>>();
+  await hydrateRemoteBlockChildren(blocks, fetchChildren, childrenByBlock);
+  return renderBlocksSync(blocks, indent, childrenByBlock);
+}
+
+/**
+ * Dual-track Notion Markdown equivalence check:
+ * compares `liveRenderedBodyMd` (clean Notion body without authoritative `name`/`description` frontmatter)
+ * against `rawOrPreparedCandidateMd` (either full `SKILL.md` with frontmatter or pre-stripped clean Notion Markdown),
+ * accepting both direct prepared text equality (fast path / FakeNotionBackend) and Notion block-roundtrip equality
+ * (`markdownToBlocks -> renderBlocksToMarkdown`, handling code fence aliases like `sh` -> `shell`, table padding, and blank lines).
+ */
+export function isNotionMarkdownEquivalent(
+  liveRenderedBodyMd: string,
+  rawOrPreparedCandidateMd: string,
+): boolean {
+  const trimmedLive = liveRenderedBodyMd.replace(/\r\n/g, "\n").trim();
+  const trimmedPrepared =
+    prepareSkillMarkdownForNotionBody(rawOrPreparedCandidateMd).cleanNotionMarkdown.trim();
+  if (trimmedLive === trimmedPrepared) {
+    return true;
+  }
+  const renderedPrepared = renderBlocksSync(markdownToBlocks(trimmedPrepared)).trim();
+  return trimmedLive === renderedPrepared;
 }
 
 export async function extractSkillPageContent(

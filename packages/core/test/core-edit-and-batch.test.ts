@@ -17,7 +17,6 @@ import {
   addSourceCommand,
   applyAuthoritativeFrontmatter,
   applyLocalPatch,
-  attachSkillCommand,
   attachSkillsBatchCommand,
   binaryBase64ToBlocks,
   classifySensitiveFile,
@@ -25,7 +24,6 @@ import {
   createNewSkillCommand,
   createNewSkillsBatchCommand,
   decodeSupportingFilePayload,
-  detachSkillCommand,
   detachSkillsBatchCommand,
   diffWorkdirCommand,
   doctorCommand,
@@ -51,7 +49,7 @@ import {
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
   removeInternalCachePath,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   renderBlocksToMarkdown,
   repoGitCacheKey,
   resetOverlayCommand,
@@ -270,8 +268,10 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
           ).toContain("# Upstream Guide v2");
 
           // Detach -> converts upstream skill into pure native skill and archives Upstream Files child page!
-          const detached = await runWithFake(detachSkillCommand({ name: "web-tool" }));
-          expect(detached.skillName).toBe("web-tool");
+          const detachedBatch = await runWithFake(
+            detachSkillsBatchCommand({ names: ["web-tool"] }),
+          );
+          expect(detachedBatch.detached[0]?.skillName).toBe("web-tool");
           const postDetachSkill = fakeNotion.skills.get(workA.meta.skillId)!;
           expect(postDetachSkill.originSourceId).toBeNull();
           expect(fakeNotion.skillBodies.get(workA.meta.skillId)!.upstreamPageId).toBeNull();
@@ -341,7 +341,7 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
         );
         expect(dupDir).toBe(refreshed.storeDir);
 
-        await runWithFake(removeSkillCommand({ name: "ephemeral-skill" }));
+        await runWithFake(removeSkillsBatchCommand({ names: ["ephemeral-skill"] }));
         expect(await fsp.readdir(exportDir)).not.toContain("ephemeral-skill");
 
         // Regression guard: recreating a same-name skill after `rm` (retired row still in libState.skills)
@@ -620,9 +620,10 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
             },
           ]);
 
-          const attached = await runWithFake(
-            attachSkillCommand({ name: "flow-guard", sourceQuery: "my-skills" }),
+          const attachedBatch = await runWithFake(
+            attachSkillsBatchCommand({ names: ["flow-guard"], sourceQuery: "my-skills" }),
           );
+          const attached = attachedBatch.attached[0]!;
           expect(attached.skillId).toBe(draftCreated.skillId); // Preserved exact Skill ID!
           expect(attached.sourcePath).toBe("skills/flow-guard");
           expect(attached.archivedFiles).toBe(1);

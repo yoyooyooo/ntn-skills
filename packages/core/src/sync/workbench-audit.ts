@@ -23,6 +23,7 @@ import {
   filterCatalogSkills,
   filterEffectiveSkills,
   matchesAnySimpleGlob,
+  normalizeRepoIdentity,
   normalizeSkillSlug,
   normalizeUuid,
   parseExportDirSpec,
@@ -36,7 +37,6 @@ import {
 import { scanLocalSkillDirectory } from "../edit/skill-dir-scan.ts";
 import { prepareSkillMarkdownForNotionBody } from "../notion/markdown-blocks.ts";
 import { currentHomeDir, resolveHomePath } from "../store/store.ts";
-import { parseGitHubRepo } from "../upstream/upstream.ts";
 
 export const STANDARD_HOST_SKILL_DIRS: ReadonlyArray<string> = [
   "~/.codex/skills",
@@ -1528,30 +1528,6 @@ export async function auditExportRootsOffline(args: {
   };
 }
 
-function normalizeRepoKeySimple(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return "";
-  const gh = parseGitHubRepo(trimmed);
-  if (gh) return `github.com/${gh.owner.toLowerCase()}/${gh.repo.toLowerCase()}`;
-  if (/^file:\/\//i.test(trimmed)) {
-    try {
-      return `file:${nodePath.resolve(new URL(trimmed).pathname).replace(/\.git$/i, "")}`;
-    } catch {
-      return trimmed.toLowerCase();
-    }
-  }
-  if (trimmed.startsWith("/")) {
-    return `file:${nodePath.resolve(trimmed).replace(/\.git$/i, "")}`;
-  }
-  return trimmed
-    .replace(/^ssh:\/\/(?:[^@\s]+@)?/i, "")
-    .replace(/^(?:[^@\s]+@)([^:/\s]+):/, "$1/")
-    .replace(/^https?:\/\//i, "")
-    .replace(/\/+$/, "")
-    .replace(/\.git$/i, "")
-    .toLowerCase();
-}
-
 function runOfflineGitCmd(
   args: ReadonlyArray<string>,
   cwd: string,
@@ -1705,7 +1681,7 @@ export async function auditLocalUpstreamsOffline(args: {
         }
       }
 
-      const repoKey = normalizeRepoKeySimple(originUrl);
+      const repoKey = normalizeRepoIdentity(originUrl);
       const configuredQuery = lu.source?.trim().toLowerCase() ?? "";
       const configuredSlug = configuredQuery ? normalizeSkillSlug(configuredQuery) : "";
       const matchedSource =
@@ -1719,7 +1695,7 @@ export async function auditLocalUpstreamsOffline(args: {
               return true;
             }
           }
-          return Boolean(repoKey && normalizeRepoKeySimple(s.repoUrl) === repoKey);
+          return Boolean(repoKey && normalizeRepoIdentity(s.repoUrl) === repoKey);
         }) ?? null;
 
       const pinnedCommit = matchedSource?.pinnedCommit || null;

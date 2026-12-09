@@ -18,7 +18,7 @@ import {
   UpstreamPort,
   addSourceCommand,
   appendBoundedJobLog,
-  attachSkillCommand,
+  attachSkillsBatchCommand,
   classifyErrorExitCode,
   createNewSkillCommand,
   editOrPullSkillCommand,
@@ -38,7 +38,7 @@ import {
   pushWorkdirCommand,
   readStoredCredentials,
   removeInternalCachePath,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   repoGitCacheKey,
   runScheduledJobCommand,
   setSkillMetaCommand,
@@ -957,7 +957,7 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
         addSourceCommand({ repoUrl: pinnedRepo, name: "PinnedHistory", policy: "pinned" }),
       );
 
-      await runWithFake(removeSkillCommand({ name: "retired-tomb" }));
+      await runWithFake(removeSkillsBatchCommand({ names: ["retired-tomb"] }));
       await runWithFake(
         setSkillMetaCommand({
           name: "custom-guarded",
@@ -1492,7 +1492,7 @@ describe("ntn-skills v2 unattended upstream & native schedule contracts", () => 
           }),
         );
         const attachRep = await runWithFake(
-          attachSkillCommand({ name: "newly-attached", sourceQuery: "conc-sk-a" }),
+          attachSkillsBatchCommand({ names: ["newly-attached"], sourceQuery: "conc-sk-a" }),
         );
         expect(attachRep.commitSha).toBe(c3);
         expect(

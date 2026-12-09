@@ -8,7 +8,12 @@ import type { MaterializedFile } from "../domain/models.ts";
 import {
   IGNORED_MANAGED_COPY_BASENAMES,
   computeSubtreeDigest,
+  extractFileUrlPath,
+  normalizeGitRemoteUrl,
+  normalizeRepoIdentity,
   normalizeSkillSlug,
+  parseGitHubRepoUrl,
+  parseGitRemoteUrl,
   parseRootPrefixes,
   parseSkillFrontmatter,
   resolveCanonicalSkillName,
@@ -194,14 +199,17 @@ export function selectCanonicalRepoSkills(args: {
   readonly skillMarkdownByPath: ReadonlyMap<string, string>;
   readonly rootPrefix?: string;
 }): ReadonlyArray<DiscoveredRepoSkill> {
+  const parsedRemote = parseGitRemoteUrl(args.repoUrl);
   const repoTail =
+    parsedRemote?.pathSegments[parsedRemote.pathSegments.length - 1] ||
     args.repoUrl
       .trim()
       .replace(/\/+$/, "")
       .replace(/\.git$/i, "")
       .split(/[/:]/)
       .filter(Boolean)
-      .pop() || "root-skill";
+      .pop() ||
+    "root-skill";
   const bestByKey = new Map<string, DiscoveredRepoSkill>();
   const sortedMdPaths = [...args.skillMarkdownByPath.keys()].sort((a, b) => a.localeCompare(b));
 
@@ -245,6 +253,12 @@ export interface UpstreamService {
     repoUrl: string,
     ref: string,
   ) => Effect.Effect<string, UpstreamError | AuthError>;
+  readonly resolveDefaultBranchAndCommit?: (
+    repoUrl: string,
+  ) => Effect.Effect<
+    { readonly ref: string; readonly commitSha: string },
+    UpstreamError | AuthError
+  >;
   readonly fetchSubtree: (args: {
     readonly repoUrl: string;
     readonly commitSha: string;
@@ -274,26 +288,30 @@ export class UpstreamPort extends Context.Service<UpstreamPort, UpstreamService>
 export function parseGitHubRepo(
   repoUrl: string,
 ): { readonly owner: string; readonly repo: string } | null {
-  const cleaned = repoUrl
-    .trim()
-    .replace(/\/+$/, "")
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "");
-  const httpsMatch = cleaned.match(/^https?:\/\/github\.com\/([^/]+)\/([^/]+)$/i);
-  if (httpsMatch) {
-    return { owner: httpsMatch[1]!, repo: httpsMatch[2]! };
+  return parseGitHubRepoUrl(repoUrl);
+}
+
+export function parseLsRemoteSymrefHead(lsRemoteStdout: string): {
+  readonly ref: string | null;
+  readonly commitSha: string | null;
+} {
+  let detectedRef: string | null = null;
+  let commitSha: string | null = null;
+  for (const rawLine of lsRemoteStdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const symMatch = line.match(/^ref:\s+(\S+)\s+HEAD$/);
+    if (symMatch?.[1]) {
+      const target = symMatch[1];
+      detectedRef = target.startsWith("refs/heads/") ? target.slice("refs/heads/".length) : target;
+      continue;
+    }
+    const shaMatch = line.match(/^([0-9a-f]{40})\s+HEAD$/i);
+    if (shaMatch?.[1]) {
+      commitSha = shaMatch[1].toLowerCase();
+    }
   }
-  const sshMatch = cleaned.match(/^(?:[^@\s]+@)?github\.com:([^/]+)\/([^/]+)$/i);
-  if (sshMatch) {
-    return { owner: sshMatch[1]!, repo: sshMatch[2]! };
-  }
-  const sshUrlMatch = cleaned.match(
-    /^ssh:\/\/(?:[^@\s]+@)?github\.com(?::\d+)?\/([^/]+)\/([^/]+)$/i,
-  );
-  if (sshUrlMatch) {
-    return { owner: sshUrlMatch[1]!, repo: sshUrlMatch[2]! };
-  }
-  return null;
+  return { ref: detectedRef, commitSha };
 }
 
 export function pickCanonicalLsRemoteSha(lsRemoteStdout: string, ref: string): string | null {
@@ -325,38 +343,104 @@ export function pickCanonicalLsRemoteSha(lsRemoteStdout: string, ref: string): s
 
 const TAILSCALE_DOMAIN_SUFFIX = [".ts", ".net"].join("");
 const DEFAULT_INTERNAL_NO_PROXY = `${TAILSCALE_DOMAIN_SUFFIX},.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1`;
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+] as const;
 
-function extractHostForProxyCheck(rawUrl: string): string | null {
+function extractHostAndPortForProxyCheck(rawUrl: string): {
+  readonly host: string;
+  readonly effectivePort: string | null;
+} | null {
   const trimmed = rawUrl.trim();
   if (!trimmed) return null;
+  const parsed = parseGitRemoteUrl(trimmed);
+  if (parsed?.host) {
+    const effectivePort =
+      parsed.port ||
+      (parsed.scheme === "https"
+        ? "443"
+        : parsed.scheme === "http"
+          ? "80"
+          : parsed.scheme === "ssh"
+            ? "22"
+            : null);
+    return { host: parsed.host, effectivePort };
+  }
   try {
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
       const u = new URL(trimmed);
-      return u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+      const proto = u.protocol.replace(/:$/, "").toLowerCase();
+      const effectivePort = u.port || (proto === "https" ? "443" : proto === "http" ? "80" : null);
+      return { host: u.hostname.replace(/^\[|\]$/g, "").toLowerCase(), effectivePort };
     }
   } catch {
-    // try scp-like git@host:path below
-  }
-  const scpMatch = trimmed.match(/^(?:[^@\s]+@)?([^:/\s]+):/);
-  if (scpMatch?.[1]) {
-    return scpMatch[1].replace(/^\[|\]$/g, "").toLowerCase();
+    // ignore malformed URL
   }
   return null;
 }
 
-export function shouldBypassProxyForUrl(rawUrl: string): boolean {
+function matchesNoProxySpec(
+  host: string,
+  effectivePort: string | null,
+  rawNoProxySpec: string,
+): boolean {
+  if (!rawNoProxySpec.trim()) return false;
+  for (const rawEntry of rawNoProxySpec.split(",")) {
+    const entry = rawEntry.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === "*") return true;
+
+    let ruleHost = entry;
+    let rulePort: string | null = null;
+    const ipv6BracketMatch = entry.match(/^\[([0-9a-f:]+)\](?::(\d+))?$/i);
+    if (ipv6BracketMatch?.[1]) {
+      ruleHost = ipv6BracketMatch[1].toLowerCase();
+      rulePort = ipv6BracketMatch[2] ?? null;
+    } else {
+      const hostPortMatch = entry.match(/^([^:]+):(\d+)$/);
+      if (hostPortMatch?.[1] && hostPortMatch[2]) {
+        ruleHost = hostPortMatch[1];
+        rulePort = hostPortMatch[2];
+      }
+    }
+
+    if (rulePort !== null && effectivePort !== rulePort) {
+      continue;
+    }
+    if (ruleHost === "*") return true;
+
+    const normRule = ruleHost.startsWith("*.") ? ruleHost.slice(1) : ruleHost;
+    if (normRule.startsWith(".")) {
+      const bare = normRule.slice(1);
+      if (bare && (host === bare || host.endsWith(normRule))) {
+        return true;
+      }
+    } else if (host === normRule || host.endsWith(`.${normRule}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function shouldBypassProxyForUrl(rawUrl: string, noProxyEnv?: string): boolean {
   const trimmed = rawUrl.trim();
   if (trimmed.startsWith("/") || /^file:\/\//i.test(trimmed)) {
     return true;
   }
-  const host = extractHostForProxyCheck(rawUrl);
-  if (!host) return false;
+  const extracted = extractHostAndPortForProxyCheck(rawUrl);
+  if (!extracted) return false;
+  const { host, effectivePort } = extracted;
   if (
     host === "localhost" ||
     host === "127.0.0.1" ||
     host === "::1" ||
     host === "0.0.0.0" ||
-    !host.includes(".")
+    (!host.includes(".") && !host.includes(":"))
   ) {
     return true;
   }
@@ -379,10 +463,42 @@ export function shouldBypassProxyForUrl(rawUrl: string): boolean {
     // Tailscale CGNAT 100.64.0.0/10
     if (a === 100 && b >= 64 && b <= 127) return true;
   }
+  const effectiveNoProxy = noProxyEnv ?? (process.env.NO_PROXY || process.env.no_proxy || "");
+  if (effectiveNoProxy && matchesNoProxySpec(host, effectivePort, effectiveNoProxy)) {
+    return true;
+  }
   return false;
 }
 
-function buildSubprocessEnv(bypassProxy: boolean): NodeJS.ProcessEnv {
+export function hasActiveProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  return PROXY_ENV_KEYS.some((k) => Boolean(env[k]?.trim()));
+}
+
+export function isProxyOrGatewayInterceptionError(errText: string): boolean {
+  if (!errText) return false;
+  return /received http code \d+ from proxy|proxy connect|connect tunnel failed|could not resolve proxy|proxy authentication|407 |returned error: (?:403|502|503|504)\b|http\/[12](?:\.[01])?\s+(?:403|502|503|504)\b|\bhttp (?:403|502|503|504)\b|status code (?:403|502|503|504)\b|failed to connect to .* port|couldn't connect to server|connection refused|econnrefused|connection reset|econnreset|timed out|etimedout|empty reply from server|recv failure|ssl_error_syscall|unexpected eof|tls handshake/i.test(
+    errText,
+  );
+}
+
+function isSparseProtocolFallbackCandidate(errText: string): boolean {
+  if (!errText) return false;
+  return /filter[^\n]*not (?:supported|recognized)|invalid filter-spec|unknown option[^\n]*filter|does not support[^\n]*filter|unadvertised object|not our ref|dumb http transport/i.test(
+    errText,
+  );
+}
+
+function isNonGitHubHttpRemote(rawUrl: string): boolean {
+  const norm = normalizeGitRemoteUrl(rawUrl);
+  if (!/^https?:\/\//i.test(norm)) return false;
+  if (parseGitHubRepo(norm)) return false;
+  return !/^https?:\/\/([^/]+\.)?github(usercontent)?\.com(?:\/|$)/i.test(norm);
+}
+
+export function buildGitSubprocessEnv(
+  bypassProxy: boolean,
+  extraEnv?: Readonly<Record<string, string>>,
+): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, GIT_TERMINAL_PROMPT: "0" };
   const existingNoProxy = env.NO_PROXY || env.no_proxy || "";
   const mergedNoProxy = Array.from(
@@ -396,15 +512,13 @@ function buildSubprocessEnv(bypassProxy: boolean): NodeJS.ProcessEnv {
   env.NO_PROXY = mergedNoProxy;
   env.no_proxy = mergedNoProxy;
   if (bypassProxy) {
-    for (const k of [
-      "HTTP_PROXY",
-      "HTTPS_PROXY",
-      "ALL_PROXY",
-      "http_proxy",
-      "https_proxy",
-      "all_proxy",
-    ]) {
+    for (const k of PROXY_ENV_KEYS) {
       Reflect.deleteProperty(env, k);
+    }
+  }
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      env[k] = v;
     }
   }
   return env;
@@ -471,9 +585,7 @@ async function runCmd(
     const child = spawn(bin, finalArgs, {
       cwd: opts?.cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: opts?.extraEnv
-        ? { ...buildSubprocessEnv(bypassProxy), ...opts.extraEnv }
-        : buildSubprocessEnv(bypassProxy),
+      env: buildGitSubprocessEnv(bypassProxy, opts?.extraEnv),
     });
     let stdout = "";
     let stderr = "";
@@ -666,13 +778,127 @@ async function fetchWithSafeAuthRedirect(
 
 export function makeUpstreamLiveLayer(options?: {
   readonly fetchImpl?: typeof fetch;
+  readonly gitTimeoutMs?: {
+    readonly lsRemote?: number;
+    readonly sparseFetch?: number;
+    readonly fullFetch?: number;
+  };
 }): Layer.Layer<UpstreamPort, never, StorePort> {
   const doFetch: typeof fetch =
     options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const lsRemoteTimeoutMs = options?.gitTimeoutMs?.lsRemote ?? 30_000;
+  const sparseFetchTimeoutMs = options?.gitTimeoutMs?.sparseFetch ?? 60_000;
+  const fullFetchTimeoutMs = options?.gitTimeoutMs?.fullFetch ?? 120_000;
+  const NEGATIVE_REPO_CACHE_TTL_MS = 30_000;
+  const negativeRepoCache = new Map<
+    string,
+    { readonly expiresAtMs: number; readonly message: string }
+  >();
+  const verifiedDirectBypassRepos = new Set<string>();
   return Layer.effect(
     UpstreamPort,
     Effect.gen(function* () {
       const store = yield* StorePort;
+
+      const getRepoCacheKey = (rawUrl: string): string =>
+        normalizeRepoIdentity(rawUrl) || normalizeGitRemoteUrl(rawUrl).toLowerCase();
+
+      const checkNegativeRepoCache = (repoUrl: string): void => {
+        const key = getRepoCacheKey(repoUrl);
+        if (!key) return;
+        const hit = negativeRepoCache.get(key);
+        if (!hit) return;
+        if (Date.now() > hit.expiresAtMs) {
+          negativeRepoCache.delete(key);
+          return;
+        }
+        throw new UpstreamError({ url: repoUrl, message: hit.message });
+      };
+
+      const recordNegativeRepoFailure = (repoUrl: string, message: string): void => {
+        const key = getRepoCacheKey(repoUrl);
+        if (!key) return;
+        negativeRepoCache.set(key, {
+          expiresAtMs: Date.now() + NEGATIVE_REPO_CACHE_TTL_MS,
+          message,
+        });
+      };
+
+      const runGitRemoteWithProxyFallback = async (
+        repoUrl: string,
+        gitArgs: ReadonlyArray<string>,
+        opts?: {
+          readonly cwd?: string;
+          readonly timeoutMs?: number;
+          readonly extraEnv?: Readonly<Record<string, string>>;
+        },
+      ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> => {
+        const normUrl = normalizeGitRemoteUrl(repoUrl);
+        const key = getRepoCacheKey(normUrl);
+        const initialBypass =
+          shouldBypassProxyForUrl(normUrl) ||
+          (key.length > 0 && verifiedDirectBypassRepos.has(key));
+        const canRetryDirect =
+          !initialBypass && isNonGitHubHttpRemote(normUrl) && hasActiveProxyEnv();
+
+        let firstErr: unknown = null;
+        let firstRes: {
+          readonly code: number;
+          readonly stdout: string;
+          readonly stderr: string;
+        } | null = null;
+        try {
+          firstRes = await runCmd("git", gitArgs, { ...opts, bypassProxy: initialBypass });
+          if (firstRes.code === 0) {
+            return firstRes;
+          }
+        } catch (err) {
+          firstErr = err;
+        }
+
+        const errText = firstErr
+          ? String(firstErr)
+          : `${firstRes?.stderr ?? ""}\n${firstRes?.stdout ?? ""}`;
+        if (canRetryDirect && isProxyOrGatewayInterceptionError(errText)) {
+          const retryRes = await runCmd("git", gitArgs, { ...opts, bypassProxy: true });
+          if (retryRes.code === 0 && key.length > 0) {
+            verifiedDirectBypassRepos.add(key);
+          }
+          return retryRes;
+        }
+
+        if (firstErr) {
+          throw firstErr;
+        }
+        return firstRes!;
+      };
+
+      const runGitRemoteOrRecordFailure = async (args: {
+        readonly repoUrl: string;
+        readonly normUrl: string;
+        readonly gitArgs: ReadonlyArray<string>;
+        readonly errPrefix: string;
+        readonly cwd?: string;
+        readonly timeoutMs?: number;
+      }): Promise<string> => {
+        let res: { readonly code: number; readonly stdout: string; readonly stderr: string };
+        try {
+          res = await runGitRemoteWithProxyFallback(args.normUrl, args.gitArgs, {
+            ...(args.cwd ? { cwd: args.cwd } : {}),
+            ...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+          });
+        } catch (err) {
+          const msg = `${args.errPrefix}: ${String(err)}`;
+          recordNegativeRepoFailure(args.normUrl, msg);
+          throw new UpstreamError({ url: args.repoUrl, message: msg });
+        }
+        if (res.code !== 0) {
+          const msg = `${args.errPrefix}: ${res.stderr.trim() || `git exited ${res.code}`}`;
+          recordNegativeRepoFailure(args.normUrl, msg);
+          throw new UpstreamError({ url: args.repoUrl, message: msg });
+        }
+        return res.stdout;
+      };
 
       let sweptDeadTmpOnce = false;
       const ensureDeadTmpSwept = async (): Promise<void> => {
@@ -745,10 +971,9 @@ export function makeUpstreamLiveLayer(options?: {
       const fetchedRepoCommits = new Set<string>();
 
       const resolveLocalFileGitDir = async (repoUrl: string): Promise<string | null> => {
-        const trimmed = repoUrl.trim();
-        if (!/^file:\/\//i.test(trimmed)) return null;
+        const abs = extractFileUrlPath(repoUrl);
+        if (!abs) return null;
         try {
-          const abs = nodePath.resolve(new URL(trimmed).pathname);
           const dotGitObjects = await fsp
             .stat(nodePath.join(abs, ".git", "objects"))
             .catch(() => null);
@@ -757,6 +982,18 @@ export function makeUpstreamLiveLayer(options?: {
           if (bareObjects?.isDirectory()) return abs;
         } catch {
           // fall through
+        }
+        return null;
+      };
+
+      const readLocalGitDefaultBranch = async (gitDir: string): Promise<string | null> => {
+        const sym = await runCmd("git", ["--git-dir", gitDir, "symbolic-ref", "--quiet", "HEAD"], {
+          cwd: gitDir,
+          timeoutMs: 5_000,
+        }).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+        const raw = sym.stdout.trim();
+        if (sym.code === 0 && raw) {
+          return raw.startsWith("refs/heads/") ? raw.slice("refs/heads/".length) : raw;
         }
         return null;
       };
@@ -815,6 +1052,8 @@ export function makeUpstreamLiveLayer(options?: {
         ) {
           return cachedTreeDir;
         }
+        const normRepoUrl = normalizeGitRemoteUrl(repoUrl);
+        checkNegativeRepoCache(normRepoUrl);
 
         const tmpBase = nodePath.join(
           store.paths.reposRoot,
@@ -870,14 +1109,13 @@ export function makeUpstreamLiveLayer(options?: {
 
           // 2) Fallback to shallow git fetch + archive (supports self-hosted Forgejo/Gitea/GitLab/GHE & SSH)
           if (!extractedRoot) {
-            const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-            const repoLockKey = repoGitCacheKey(repoUrl);
+            const repoLockKey = repoGitCacheKey(normRepoUrl);
             const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
             extractedRoot = await withCrossProcessRepoGitLock(
               repoLockKey,
               gitCacheDir,
               async () => {
-                const localGitDir = await resolveLocalFileGitDir(repoUrl);
+                const localGitDir = await resolveLocalFileGitDir(normRepoUrl);
                 if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
                   const subOut = nodePath.join(unpackDir, "git-tree");
                   await fsp.mkdir(subOut, { recursive: true });
@@ -902,27 +1140,29 @@ export function makeUpstreamLiveLayer(options?: {
                   );
                   if (directCo.code === 0) return subOut;
                 }
-                await ensureBareGitCacheConfig(gitCacheDir, repoUrl, false);
+                await ensureBareGitCacheConfig(gitCacheDir, normRepoUrl, false);
                 const commitKey = `full:${gitCacheDir}@${commitSha}`;
                 let refSpec = "FETCH_HEAD";
                 if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
                   refSpec = commitSha;
                 } else {
-                  const fetchRes = await runCmd(
-                    "git",
-                    ["-c", "gc.auto=0", "fetch", "-q", "--depth", "1", "origin", commitSha],
-                    {
-                      cwd: gitCacheDir,
-                      timeoutMs: 120_000,
-                      bypassProxy,
-                    },
-                  );
-                  if (fetchRes.code !== 0) {
-                    throw new UpstreamError({
-                      url: repoUrl,
-                      message: `Failed fetching ${repoUrl}@${commitSha}: ${fetchRes.stderr.trim()}`,
-                    });
-                  }
+                  await runGitRemoteOrRecordFailure({
+                    repoUrl,
+                    normUrl: normRepoUrl,
+                    gitArgs: [
+                      "-c",
+                      "gc.auto=0",
+                      "fetch",
+                      "-q",
+                      "--depth",
+                      "1",
+                      "origin",
+                      commitSha,
+                    ],
+                    errPrefix: `Failed fetching ${repoUrl}@${commitSha}`,
+                    cwd: gitCacheDir,
+                    timeoutMs: fullFetchTimeoutMs,
+                  });
                   if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
                 }
                 const subOut = nodePath.join(unpackDir, "git-tree");
@@ -975,14 +1215,127 @@ export function makeUpstreamLiveLayer(options?: {
       };
 
       return UpstreamPort.of({
+        resolveDefaultBranchAndCommit: (repoUrl) =>
+          Effect.tryPromise({
+            try: async () => {
+              const normUrl = normalizeGitRemoteUrl(repoUrl);
+              const localGitDir = await resolveLocalFileGitDir(normUrl);
+              if (localGitDir) {
+                const localBranch = await readLocalGitDefaultBranch(localGitDir);
+                if (localBranch) {
+                  const localSha = await readLocalGitRefSha(localGitDir, localBranch);
+                  if (localSha) return { ref: localBranch, commitSha: localSha };
+                }
+                for (const candidate of ["HEAD", "main", "master"]) {
+                  const fallbackSha = await readLocalGitRefSha(localGitDir, candidate);
+                  if (fallbackSha) {
+                    return { ref: localBranch ?? candidate, commitSha: fallbackSha };
+                  }
+                }
+                throw new UpstreamError({
+                  url: repoUrl,
+                  message: `Could not resolve default branch or HEAD commit in ${repoUrl}`,
+                });
+              }
+
+              checkNegativeRepoCache(normUrl);
+
+              let ghApiDefaultBranch: string | null = null;
+              const gh = parseGitHubRepo(normUrl);
+              if (gh) {
+                try {
+                  const token = await resolveGitHubToken(store.paths.configPath);
+                  const headers: Record<string, string> = {
+                    Accept: "application/vnd.github+json",
+                    "User-Agent": "ntn-skills-v2",
+                  };
+                  if (token) headers.Authorization = `Bearer ${token}`;
+                  const repoRes = await fetchWithSafeAuthRedirect(
+                    doFetch,
+                    `https://api.github.com/repos/${gh.owner}/${gh.repo}`,
+                    { headers, signal: AbortSignal.timeout(15_000) },
+                  ).catch(() => null);
+                  if (repoRes?.ok) {
+                    const repoJson = (await repoRes.json().catch(() => null)) as {
+                      default_branch?: string;
+                    } | null;
+                    const branch = repoJson?.default_branch?.trim();
+                    if (branch) {
+                      ghApiDefaultBranch = branch;
+                      const commitRes = await fetchWithSafeAuthRedirect(
+                        doFetch,
+                        `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(branch)}`,
+                        { headers, signal: AbortSignal.timeout(15_000) },
+                      ).catch(() => null);
+                      if (commitRes?.ok) {
+                        const commitJson = (await commitRes.json().catch(() => null)) as {
+                          sha?: string;
+                        } | null;
+                        if (commitJson?.sha && /^[0-9a-f]{40}$/i.test(commitJson.sha)) {
+                          return { ref: branch, commitSha: commitJson.sha.toLowerCase() };
+                        }
+                      }
+                    }
+                  }
+                } catch {
+                  // Fall back to single-RTT git ls-remote --symref below
+                }
+              }
+
+              const lsStdout = await runGitRemoteOrRecordFailure({
+                repoUrl,
+                normUrl,
+                gitArgs: ["ls-remote", "--symref", normUrl, "HEAD"],
+                errPrefix: `Cannot resolve default branch on ${repoUrl}`,
+                timeoutMs: lsRemoteTimeoutMs,
+              });
+
+              const sym = parseLsRemoteSymrefHead(lsStdout);
+              if (sym.commitSha) {
+                return {
+                  ref: sym.ref || ghApiDefaultBranch || "HEAD",
+                  commitSha: sym.commitSha,
+                };
+              }
+
+              const fallbackRef = sym.ref || ghApiDefaultBranch || "main";
+              const fallbackLs = await runGitRemoteWithProxyFallback(
+                normUrl,
+                [
+                  "ls-remote",
+                  normUrl,
+                  fallbackRef,
+                  `refs/heads/${fallbackRef}`,
+                  "refs/heads/master",
+                ],
+                { timeoutMs: lsRemoteTimeoutMs },
+              );
+              if (fallbackLs.code === 0 && fallbackLs.stdout.trim()) {
+                const fbSha = pickCanonicalLsRemoteSha(fallbackLs.stdout, fallbackRef);
+                if (fbSha) return { ref: fallbackRef, commitSha: fbSha };
+                const masterSha = pickCanonicalLsRemoteSha(fallbackLs.stdout, "master");
+                if (masterSha) return { ref: "master", commitSha: masterSha };
+              }
+              throw new UpstreamError({
+                url: repoUrl,
+                message: `HEAD or default branch not found in remote ${repoUrl}`,
+              });
+            },
+            catch: (err) =>
+              err instanceof UpstreamError || err instanceof AuthError
+                ? err
+                : new UpstreamError({ url: repoUrl, message: String(err) }),
+          }),
+
         resolveHeadCommit: (repoUrl, ref) =>
           Effect.tryPromise({
             try: async () => {
+              const normUrl = normalizeGitRemoteUrl(repoUrl);
               const cleanRef = ref.trim() || "HEAD";
               if (/^[0-9a-f]{40}$/i.test(cleanRef)) {
                 return cleanRef.toLowerCase();
               }
-              const localGitDir = await resolveLocalFileGitDir(repoUrl);
+              const localGitDir = await resolveLocalFileGitDir(normUrl);
               if (localGitDir) {
                 const localSha = await readLocalGitRefSha(localGitDir, cleanRef);
                 if (localSha) return localSha;
@@ -991,7 +1344,8 @@ export function makeUpstreamLiveLayer(options?: {
                   message: `Ref '${cleanRef}' not found in ${repoUrl}`,
                 });
               }
-              const gh = parseGitHubRepo(repoUrl);
+              checkNegativeRepoCache(normUrl);
+              const gh = parseGitHubRepo(normUrl);
               if (gh) {
                 try {
                   const token = await resolveGitHubToken(store.paths.configPath);
@@ -1029,18 +1383,15 @@ export function makeUpstreamLiveLayer(options?: {
                         `refs/tags/${cleanRef}`,
                         `refs/tags/${cleanRef}^{}`,
                       ];
-              const ls = await runCmd("git", ["ls-remote", repoUrl, ...lsRemoteRefs], {
-                timeoutMs: 30_000,
-                bypassProxy: shouldBypassProxyForUrl(repoUrl),
+              const lsStdout = await runGitRemoteOrRecordFailure({
+                repoUrl,
+                normUrl,
+                gitArgs: ["ls-remote", normUrl, ...lsRemoteRefs],
+                errPrefix: `Cannot resolve ref '${cleanRef}' on ${repoUrl}`,
+                timeoutMs: lsRemoteTimeoutMs,
               });
-              if (ls.code !== 0) {
-                throw new UpstreamError({
-                  url: repoUrl,
-                  message: `Cannot resolve ref '${cleanRef}' on ${repoUrl}: ${ls.stderr.trim() || `ls-remote exited ${ls.code}`}`,
-                });
-              }
-              const resolvedSha = ls.stdout.trim()
-                ? pickCanonicalLsRemoteSha(ls.stdout, cleanRef)
+              const resolvedSha = lsStdout.trim()
+                ? pickCanonicalLsRemoteSha(lsStdout, cleanRef)
                 : null;
               if (!resolvedSha) {
                 throw new UpstreamError({
@@ -1211,14 +1562,15 @@ export function makeUpstreamLiveLayer(options?: {
                 // For non-GitHub remotes (file://, local bare repos, Forgejo/Gitea/GHE), use sparse subpath git checkout first;
                 // for GitHub remotes with >24 files (e.g. Archify, last30days), skip slow blob:none promisor roundtrips and use 1-shot codeload tarball in ensureFullCommitTree below!
                 if (!gh) {
-                  const bypassProxy = shouldBypassProxyForUrl(repoUrl);
-                  const repoLockKey = repoGitCacheKey(repoUrl);
+                  const normRepoUrl = normalizeGitRemoteUrl(repoUrl);
+                  checkNegativeRepoCache(normRepoUrl);
+                  const repoLockKey = repoGitCacheKey(normRepoUrl);
                   const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
                   const sparseArchive = await withCrossProcessRepoGitLock(
                     repoLockKey,
                     gitCacheDir,
                     async () => {
-                      const localGitDir = await resolveLocalFileGitDir(repoUrl);
+                      const localGitDir = await resolveLocalFileGitDir(normRepoUrl);
                       if (localGitDir && /^[0-9a-f]{40}$/i.test(commitSha)) {
                         const tmpSub = nodePath.join(
                           store.paths.reposRoot,
@@ -1251,28 +1603,50 @@ export function makeUpstreamLiveLayer(options?: {
                         }
                         await removeInternalCachePath(tmpSub).catch(() => undefined);
                       }
-                      await ensureBareGitCacheConfig(gitCacheDir, repoUrl, true);
+                      await ensureBareGitCacheConfig(gitCacheDir, normRepoUrl, true);
                       const commitKey = `sparse:${gitCacheDir}@${commitSha}`;
                       let refSpec = "FETCH_HEAD";
                       if (fetchedRepoCommits.has(commitKey) && /^[0-9a-f]{40}$/i.test(commitSha)) {
                         refSpec = commitSha;
                       } else {
-                        const fetchRes = await runCmd(
-                          "git",
-                          [
-                            "-c",
-                            "gc.auto=0",
-                            "fetch",
-                            "-q",
-                            "--depth",
-                            "1",
-                            "--filter=blob:none",
-                            "origin",
-                            commitSha,
-                          ],
-                          { cwd: gitCacheDir, timeoutMs: 60_000, bypassProxy },
-                        ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-                        if (fetchRes.code !== 0) return null;
+                        let fetchRes: {
+                          readonly code: number;
+                          readonly stdout: string;
+                          readonly stderr: string;
+                        } | null = null;
+                        let fetchThrown: unknown = null;
+                        try {
+                          fetchRes = await runGitRemoteWithProxyFallback(
+                            normRepoUrl,
+                            [
+                              "-c",
+                              "gc.auto=0",
+                              "fetch",
+                              "-q",
+                              "--depth",
+                              "1",
+                              "--filter=blob:none",
+                              "origin",
+                              commitSha,
+                            ],
+                            { cwd: gitCacheDir, timeoutMs: sparseFetchTimeoutMs },
+                          );
+                        } catch (err) {
+                          fetchThrown = err;
+                        }
+                        if (fetchThrown || !fetchRes || fetchRes.code !== 0) {
+                          const errDetail = fetchThrown
+                            ? String(fetchThrown)
+                            : fetchRes?.stderr.trim() ||
+                              fetchRes?.stdout.trim() ||
+                              `git fetch exited ${fetchRes?.code ?? 1}`;
+                          if (!fetchThrown && isSparseProtocolFallbackCandidate(errDetail)) {
+                            return null;
+                          }
+                          const msg = `Failed fetching ${repoUrl}@${commitSha}: ${errDetail}`;
+                          recordNegativeRepoFailure(normRepoUrl, msg);
+                          throw new UpstreamError({ url: repoUrl, message: msg });
+                        }
                         if (/^[0-9a-f]{40}$/i.test(commitSha)) fetchedRepoCommits.add(commitKey);
                       }
                       const tmpSub = nodePath.join(
@@ -1283,32 +1657,62 @@ export function makeUpstreamLiveLayer(options?: {
                       const unpackSub = nodePath.join(tmpSub, "unpack");
                       await fsp.mkdir(unpackSub, { recursive: true });
                       const tmpIndex = nodePath.join(tmpSub, "checkout.idx");
-                      const coRes = await runCmd(
-                        "git",
-                        [
-                          `--git-dir=${gitCacheDir}`,
-                          `--work-tree=${unpackSub}`,
-                          "checkout",
-                          "-q",
-                          "-f",
-                          refSpec,
-                          "--",
-                          cleanSub,
-                        ],
-                        {
-                          cwd: gitCacheDir,
-                          timeoutMs: 45_000,
-                          bypassProxy,
-                          extraEnv: { GIT_INDEX_FILE: tmpIndex },
-                        },
-                      ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
-                      if (coRes.code !== 0) {
+                      let coRes: {
+                        readonly code: number;
+                        readonly stdout: string;
+                        readonly stderr: string;
+                      } | null = null;
+                      let coThrown: unknown = null;
+                      try {
+                        coRes = await runGitRemoteWithProxyFallback(
+                          normRepoUrl,
+                          [
+                            `--git-dir=${gitCacheDir}`,
+                            `--work-tree=${unpackSub}`,
+                            "checkout",
+                            "-q",
+                            "-f",
+                            refSpec,
+                            "--",
+                            cleanSub,
+                          ],
+                          {
+                            cwd: gitCacheDir,
+                            timeoutMs: 45_000,
+                            extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                          },
+                        );
+                      } catch (err) {
+                        coThrown = err;
+                      }
+                      if (coThrown || !coRes || coRes.code !== 0) {
                         await removeInternalCachePath(tmpSub).catch(() => undefined);
+                        const coDetail = coThrown
+                          ? String(coThrown)
+                          : coRes?.stderr.trim() ||
+                            coRes?.stdout.trim() ||
+                            `git checkout exited ${coRes?.code ?? 1}`;
+                        if (/did not match any file\(s\) known to git/i.test(coDetail)) {
+                          throw new UpstreamError({
+                            url: repoUrl,
+                            message: `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
+                          });
+                        }
+                        if (coThrown || !isSparseProtocolFallbackCandidate(coDetail)) {
+                          const msg = `Failed checking out '${cleanSub}' for ${repoUrl}@${commitSha}: ${coDetail}`;
+                          recordNegativeRepoFailure(normRepoUrl, msg);
+                          throw new UpstreamError({ url: repoUrl, message: msg });
+                        }
                         return null;
                       }
                       return { tmpSub, unpackSub, coCode: coRes.code };
                     },
-                  ).catch(() => null);
+                  ).catch((err) => {
+                    if (err instanceof UpstreamError || err instanceof AuthError) {
+                      throw err;
+                    }
+                    return null;
+                  });
                   if (sparseArchive) {
                     const { tmpSub, unpackSub, coCode } = sparseArchive;
                     try {

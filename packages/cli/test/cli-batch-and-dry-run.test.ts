@@ -467,14 +467,29 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
             "https://git.example.com/acme/team-docs.git",
             "--name",
             "team-docs",
-            "--ref",
-            "master",
             "--profiles",
             "company",
           ],
           layer,
         );
         expect(rAddCompany.status).toBe(0);
+        // Omitting --ref auto-detected `master`, and omitting --visibility emitted the manual visibility Tip!
+        expect(rAddCompany.stdout).toContain("(ref=master)");
+        expect(rAddCompany.stdout).toContain("Tip: Skills default to visibility=manual");
+
+        // Make off-profile `team-docs` (profiles=["company"]) unreachable on this host (profiles=["default","pro"]):
+        // `sync --upstream --all` soft-skips with exit 0 instead of failing with exit 75!
+        fakeUpstream.commits.delete("https://git.example.com/acme/team-docs.git@master");
+        const rSyncUpOffProf = await invokeCli(["sync", "--upstream", "--all"], layer);
+        expect(rSyncUpOffProf.status).toBe(0);
+        expect(rSyncUpOffProf.stdout).toContain("skippedOffProfile=1");
+        expect(rSyncUpOffProf.stdout).toContain("[skipped_unreachable_off_profile_source]");
+        // Restore `team-docs` commit map for downstream assertions
+        fakeUpstream.commits.set(
+          "https://git.example.com/acme/team-docs.git@master",
+          "4444444444444444444444444444444444444444",
+        );
+
         expect((await invokeCli(["find", "infra-deploy"], layer)).stdout).toContain(
           "No matching skills",
         );

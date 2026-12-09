@@ -20,7 +20,6 @@ import {
   addSourceCommand,
   applyAuthoritativeFrontmatter,
   applyLocalPatch,
-  attachSkillCommand,
   attachSkillsBatchCommand,
   binaryBase64ToBlocks,
   classifySensitiveFile,
@@ -28,7 +27,6 @@ import {
   createNewSkillCommand,
   createNewSkillsBatchCommand,
   decodeSupportingFilePayload,
-  detachSkillCommand,
   detachSkillsBatchCommand,
   diffWorkdirCommand,
   doctorCommand,
@@ -59,7 +57,7 @@ import {
   pushWorkdirsBatchCommand,
   reconcileLocalUpstreamsCommand,
   removeInternalCachePath,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   renderBlocksToMarkdown,
   repoGitCacheKey,
   resetOverlayCommand,
@@ -533,7 +531,7 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
           expect(origAnalyzer.enabled).toBe(true);
 
           // Soft-retire storage-analyzer via `rm` -> leaves Origin tombstone intact
-          await runWithFake(removeSkillCommand({ name: "storage-analyzer" }));
+          await runWithFake(removeSkillsBatchCommand({ names: ["storage-analyzer"] }));
           expect(fakeNotion.skills.get(origAnalyzer.id)?.enabled).toBe(false);
           expect(fakeNotion.skills.get(origAnalyzer.id)?.originSourceId).toBe(added.source.id);
 
@@ -1640,7 +1638,7 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
           "scripts/standalone-lagged.sh",
         ]);
 
-        // 5) [RB-P2-1] Manual detachSkillCommand ALSO forwards readYourWrites.fileIds under files_ds/query lag!
+        // 5) [RB-P2-1] Manual detachSkillsBatchCommand ALSO forwards readYourWrites.fileIds under files_ds/query lag!
         const sha3 = "3333333333333333333333333333333333333333";
         fakeUpstream.setRepo(repoUrl, "main", sha3, [
           {
@@ -1657,8 +1655,10 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
         await runWire(
           upstreamCheckOrApplyCommand({ apply: true, sourceQuery: "fixture-upstream" }),
         );
-        const manualDetached = await runWire(detachSkillCommand({ name: "fixture-keep" }));
-        expect(manualDetached.persistedSupportingFiles).toBe(1);
+        const manualDetached = await runWire(
+          detachSkillsBatchCommand({ names: ["fixture-keep"] }),
+        );
+        expect(manualDetached.detached[0]?.persistedSupportingFiles).toBe(1);
         expect(
           await fsp.readFile(
             nodePath.join(exportDir, "fixture-keep/scripts/manual-detach.sh"),

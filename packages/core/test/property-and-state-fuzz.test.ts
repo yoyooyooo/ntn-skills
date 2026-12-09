@@ -17,7 +17,7 @@ import {
   pushWorkdirCommand,
   reconcileLocalUpstreamsCommand,
   removeInternalCachePath,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   renderBlocksToMarkdown,
   resetOverlayCommand,
   setSkillMetaCommand,
@@ -530,7 +530,7 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
                 .map(([n]) => n);
               if (activeNames.length > 1) {
                 const target = rng.pick(activeNames);
-                await run(removeSkillCommand({ name: target }));
+                await run(removeSkillsBatchCommand({ names: [target] }));
                 const m = model.get(target)!;
                 m.enabled = false;
                 m.retired = true;

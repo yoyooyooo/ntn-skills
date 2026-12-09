@@ -2811,7 +2811,12 @@ const sourceAddCmd = Command.make(
   {
     repoUrl: Argument.String("repo-url"),
     name: Flag.String("name").pipe(Flag.optional),
-    ref: Flag.String("ref").pipe(Flag.withDefault("main")),
+    ref: Flag.String("ref").pipe(
+      Flag.withDescription(
+        "Branch, tag, or commit ref to track (auto-detected from remote HEAD symref when omitted)",
+      ),
+      Flag.optional,
+    ),
     policy: Flag.Literals("policy", ["track", "pinned", "manual"]).pipe(Flag.withDefault("track")),
     root: Flag.String("root").pipe(Flag.optional),
     visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
@@ -2844,6 +2849,7 @@ const sourceAddCmd = Command.make(
   (cfg) =>
     Effect.gen(function* () {
       const nm = Option.getOrUndefined(cfg.name);
+      const refVal = Option.getOrUndefined(cfg.ref);
       const rt = Option.getOrUndefined(cfg.root);
       const lib = Option.getOrUndefined(cfg.library);
       const visOpt = Option.getOrUndefined(cfg.visibility);
@@ -2854,7 +2860,7 @@ const sourceAddCmd = Command.make(
       const res = yield* addSourceCommand({
         repoUrl: cfg.repoUrl,
         ...(nm ? { name: nm } : {}),
-        ref: cfg.ref,
+        ...(refVal ? { ref: refVal } : {}),
         policy: cfg.policy,
         ...(rt ? { rootPrefix: rt } : {}),
         ...(vis ? { visibility: vis } : {}),
@@ -2862,10 +2868,14 @@ const sourceAddCmd = Command.make(
         ...(scList.length > 0 ? { scenes: scList } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
+      const manualHint =
+        vis === undefined
+          ? "\n  Tip: Skills default to visibility=manual. Pass --always / --discoverable (or run 'ntn-skills set <skill> --visibility always') to export, and run 'ntn-skills sync --upstream' to update."
+          : "";
       yield* printOut(
         cfg.json,
         res,
-        `Added source '${res.source.name}' @ ${res.source.pinnedCommit.slice(0, 12)}, registered ${res.registeredSkills.length} skill(s): ${res.registeredSkills.join(", ")}`,
+        `Added source '${res.source.name}' (ref=${res.source.ref}) @ ${res.source.pinnedCommit.slice(0, 12)}, registered ${res.registeredSkills.length} skill(s): ${res.registeredSkills.join(", ")}${manualHint}`,
       );
     }),
 );
@@ -3000,6 +3010,10 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport, includeLocalSync = 
     (rep.skippedUnreachableLocal ?? 0) > 0
       ? `, skippedUnreachableLocal=${rep.skippedUnreachableLocal}`
       : "";
+  const unreachableOffProfileTag =
+    (rep.skippedUnreachableOffProfile ?? 0) > 0
+      ? `, skippedOffProfile=${rep.skippedUnreachableOffProfile}`
+      : "";
   const skillCounters: string[] = [];
   if (rep.addedSkillsCount > 0) skillCounters.push(`+${rep.addedSkillsCount} added`);
   if (rep.updatedSkillsCount > 0) skillCounters.push(`~${rep.updatedSkillsCount} updated`);
@@ -3009,7 +3023,7 @@ function formatUpstreamReportHuman(rep: UpstreamBatchReport, includeLocalSync = 
     skillCounters.push(`${rep.skippedExistingCount} skippedExisting`);
   if (rep.skippedRetiredCount > 0) skillCounters.push(`${rep.skippedRetiredCount} skippedRetired`);
   const skillsTag = skillCounters.length > 0 ? ` [${skillCounters.join(", ")}]` : "";
-  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}${pinnedTag}${unreachableLocalTag}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)${skillsTag}`;
+  const header = `Upstream ${rep.mode} (${rep.libraryId}): candidates=${rep.totalCandidates}${pinnedTag}${unreachableLocalTag}${unreachableOffProfileTag}, checked=${rep.checked}, upToDate=${rep.upToDate}, applied=${rep.applied}, skippedLimit=${rep.skippedLimit}, failed=${rep.failed}, exit=${rep.recommendedExitCode} (${rep.durationMs}ms)${skillsTag}`;
   if (rep.sources.length === 0) {
     const emptyBlock = `${header}\n  (no matching tracked sources)`;
     return includeLocalSync && rep.localSync

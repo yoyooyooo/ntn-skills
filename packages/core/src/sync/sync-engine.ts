@@ -4239,6 +4239,7 @@ export function syncCommand(
       const resolvedCommits = new Map<string, string>();
       const failedSourceHeadErrors = new Map<string, string>();
       const unreachableFileSourceIds = new Set<string>();
+      const catalogSkillIds = new Set(catalogSkills.map((s) => s.id));
       for (const src of sourcesById.values()) {
         const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
         if (probe.isFileUrl && !probe.exists) {
@@ -4261,11 +4262,13 @@ export function syncCommand(
         } else if (cachedSourceCommits.has(src.id)) {
           resolvedCommits.set(src.id, cachedSourceCommits.get(src.id)!);
         } else if (!resolvedCommits.has(src.id) && !failedSourceHeadErrors.has(src.id)) {
+          const isRelevantToHost = catalogSkillIds.has(sk.id) || closureIds.has(sk.id);
           if (
-            closureIds.has(sk.id) ||
-            sk.visibility === "always" ||
-            (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
-            config.prefetch === "all-profiles"
+            isRelevantToHost &&
+            (closureIds.has(sk.id) ||
+              sk.visibility === "always" ||
+              (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
+              config.prefetch === "all-profiles")
           ) {
             const shaOrErr = yield* upstream
               .resolveHeadCommit(src.repoUrl, src.ref)
@@ -4276,8 +4279,6 @@ export function syncCommand(
               failedSourceHeadErrors.set(src.id, shaOrErr.failure.message);
               resolvedCommits.set(src.id, `ref:${src.ref}`);
             }
-          } else {
-            resolvedCommits.set(src.id, `ref:${src.ref}`);
           }
         }
       }
