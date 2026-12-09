@@ -3754,7 +3754,26 @@ export function syncCommand(
       const mergedFiles: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
       for (const f of delta.files) mergedFiles[f.id] = f;
 
+      // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
+      // reconcile its exact active Files set so trashed File rows are evicted immediately across machines!
+      if (!isFull) {
+        for (const sk of delta.skills) {
+          const prevSk = prevLib.skills[sk.id];
+          if (prevSk && prevSk.revision !== sk.revision) {
+            const liveSkillFiles = yield* notion.getSkillFiles({
+              filesDs: binding.files_ds,
+              skillId: sk.id,
+            });
+            for (const [fid, fRec] of Object.entries(mergedFiles)) {
+              if (fRec.skillId === sk.id) delete mergedFiles[fid];
+            }
+            for (const lf of liveSkillFiles) mergedFiles[lf.id] = lf;
+          }
+        }
+      }
+
       // Primary-key strong readback (`GET /v1/pages/{id}`) for Read-Your-Own-Writes immunity against Notion query index lag!
+      // Runs AFTER data_sources/query reconciliation so primary-key strong reads always override lagging query indexes.
       const ryw = options.readYourWrites;
       const rywSkillSet = new Set<string>();
       const rywFileSet = new Set<string>();
@@ -3792,24 +3811,6 @@ export function syncCommand(
         }
         for (const afId of ryw.archivedFileIds ?? []) {
           delete mergedFiles[normalizeUuid(afId)];
-        }
-      }
-
-      // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
-      // reconcile its exact active Files set so trashed File rows are evicted immediately across machines!
-      if (!isFull) {
-        for (const sk of delta.skills) {
-          const prevSk = prevLib.skills[sk.id];
-          if (prevSk && prevSk.revision !== sk.revision) {
-            const liveSkillFiles = yield* notion.getSkillFiles({
-              filesDs: binding.files_ds,
-              skillId: sk.id,
-            });
-            for (const [fid, fRec] of Object.entries(mergedFiles)) {
-              if (fRec.skillId === sk.id) delete mergedFiles[fid];
-            }
-            for (const lf of liveSkillFiles) mergedFiles[lf.id] = lf;
-          }
         }
       }
 

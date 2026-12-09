@@ -226,6 +226,7 @@ export {
   isGitSourceBoundLocalUpstream,
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
+  resolveBoundLocalUpstreamDirectory,
 } from "./edit/local-upstreams.ts";
 export {
   type AttachSkillItemResult,

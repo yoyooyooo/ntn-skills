@@ -87,9 +87,11 @@ import {
 import { detectExternalManagedFingerprint } from "../sync/workbench-audit.ts";
 import { type DiscoveredRepoSkill, UpstreamPort } from "../upstream/upstream.ts";
 import {
+  ZERO_BASE_SHA256,
   isGitSourceBoundLocalUpstream,
   matchesLocalUpstreamQuery,
   reconcileLocalUpstreamsCommand,
+  resolveBoundLocalUpstreamDirectory,
 } from "./local-upstreams.ts";
 import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
 import {
@@ -98,7 +100,10 @@ import {
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
-function bakeLocalPatchPreservingFrontmatter(rawMarkdown: string, patchSpec: string): string {
+export function bakeLocalPatchPreservingFrontmatter(
+  rawMarkdown: string,
+  patchSpec: string,
+): string {
   const parsed = parseSkillFrontmatter(rawMarkdown);
   const patchedBody = applyLocalPatchWithDiagnostics(parsed.body, patchSpec).body;
   if (!parsed.hasFrontmatter) {
@@ -884,7 +889,7 @@ export function editOrPullSkillCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
-    const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
 
     const resolvedSkillId = yield* findSkillOrFail(libState, args.name).pipe(
       Effect.map((sk) => sk.id),
@@ -921,6 +926,11 @@ export function editOrPullSkillCommand(args: {
     const src = liveSkill.originSourceId
       ? (libState.sources[liveSkill.originSourceId] ?? null)
       : null;
+    const boundLocalUpstream = !src
+      ? yield* Effect.promise(() =>
+          resolveBoundLocalUpstreamDirectory({ config, libState, skill: liveSkill }),
+        )
+      : null;
     let pinnedCommit: string | null = null;
     const baseFiles: Record<string, WorkBaselineFile> = {};
     const treeToWrite = new Map<string, MaterializedFile>();
@@ -952,6 +962,17 @@ export function editOrPullSkillCommand(args: {
           };
         }
       }
+    } else if (boundLocalUpstream) {
+      const luScan = yield* Effect.promise(() =>
+        scanLocalSkillDirectory(boundLocalUpstream.absDir).catch(() => null),
+      );
+      if (luScan && luScan.blockedFiles.length === 0) {
+        for (const [relPath, f] of luScan.files) {
+          if (relPath !== "SKILL.md") {
+            upstreamShaByPath.set(relPath, sha256Hex(f.bytes));
+          }
+        }
+      }
     }
 
     const deletedUpstreamShaByPath: Record<string, string> = {};
@@ -964,15 +985,16 @@ export function editOrPullSkillCommand(args: {
         continue;
       }
       const bytes = yield* resolveOverlayBytes(ov);
+      const curSha = sha256Hex(bytes);
       const exec = ov.executable || ov.path.toLowerCase().endsWith(".sh");
-      const upSha = ov.baseSha256 ?? upstreamShaByPath.get(ov.path);
+      const upSha = ov.baseSha256 ?? (boundLocalUpstream ? curSha : upstreamShaByPath.get(ov.path));
       treeToWrite.set(ov.path, { path: ov.path, bytes, executable: exec });
       baseFiles[ov.path] = {
         pageId: ov.id,
-        sha256: sha256Hex(bytes),
+        sha256: curSha,
         ...(upSha ? { upstreamSha256: upSha } : {}),
         executable: exec,
-        origin: src ? "override" : "native",
+        origin: src || boundLocalUpstream ? "override" : "native",
         externalUrl: ov.externalUrl,
       };
     }
@@ -1024,7 +1046,9 @@ export function editOrPullSkillCommand(args: {
             let isDirty = false;
             let changedPaths: string[] = [];
             try {
-              const diff = await computeLocalDiff(w.workdir, w.meta);
+              const diff = await computeLocalDiff(w.workdir, w.meta, {
+                hasLocalUpstream: Boolean(boundLocalUpstream),
+              });
               changedPaths = diff.items.map((it) => it.path);
               if (diff.descriptionChanged && !changedPaths.includes("SKILL.md")) {
                 changedPaths.push("SKILL.md (description)");
@@ -1265,12 +1289,17 @@ export function readWorkMeta(workdir: string): Effect.Effect<WorkMeta, NotFoundE
   });
 }
 
-export async function computeLocalDiff(workdir: string, meta: WorkMeta) {
+export async function computeLocalDiff(
+  workdir: string,
+  meta: WorkMeta,
+  options?: { readonly hasLocalUpstream?: boolean },
+) {
   const scanned = await scanLocalSkillDirectory(workdir);
   const currentFiles = new Map(scanned.files);
   const blockedFiles = scanned.blockedFiles;
   const items: LocalWorkDiffItem[] = [];
   let descriptionChanged: { readonly from: string; readonly to: string } | null = null;
+  const isUpstreamBacked = meta.originSourceId !== null || Boolean(options?.hasLocalUpstream);
 
   const mainFile = currentFiles.get("SKILL.md");
   if (!mainFile) throw new Error(`SKILL.md is required in ${workdir}`);
@@ -1284,7 +1313,7 @@ export async function computeLocalDiff(workdir: string, meta: WorkMeta) {
   if (
     mainContentChanged &&
     descriptionChanged !== null &&
-    meta.originSourceId !== null &&
+    isUpstreamBacked &&
     !meta.baseCustomMain
   ) {
     const cleanCur = prepareSkillMarkdownForNotionBody(mainText).cleanNotionMarkdown;
@@ -1320,10 +1349,13 @@ export async function computeLocalDiff(workdir: string, meta: WorkMeta) {
         sha256: sha256Hex(cur.bytes),
       });
     } else if (base && !cur) {
+      const needsDeleteTombstone =
+        meta.originSourceId !== null ||
+        (Boolean(options?.hasLocalUpstream) && base.upstreamSha256 !== ZERO_BASE_SHA256);
       items.push({
         path: relPath,
         change: "deleted",
-        plannedAction: meta.originSourceId ? "upsert_file_delete_overlay" : "archive_native_file",
+        plannedAction: needsDeleteTombstone ? "upsert_file_delete_overlay" : "archive_native_file",
         executable: false,
       });
     } else if (base && cur) {
@@ -1673,6 +1705,7 @@ export function diffWorkdirCommand(args: {
   NotionPort | StorePort
 > {
   return Effect.gen(function* () {
+    const store = yield* StorePort;
     const resolved = yield* resolveWorkdirTarget({
       target: args.workdir,
       mode: "diff",
@@ -1680,8 +1713,26 @@ export function diffWorkdirCommand(args: {
     });
     const absWork = resolved.workdir;
     const meta = resolved.meta;
+    const [cfg, cat] = yield* Effect.all([
+      store.readConfig().pipe(Effect.catch(() => Effect.succeed(null))),
+      store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null))),
+    ]);
+    const boundLu =
+      !meta.originSourceId && cfg
+        ? yield* Effect.promise(() =>
+            resolveBoundLocalUpstreamDirectory({
+              config: cfg,
+              libState: cat?.libraries[normalizeUuid(meta.libraryId)] ?? null,
+              skill: {
+                id: meta.skillId,
+                name: meta.skillName,
+                originSourceId: meta.originSourceId,
+              },
+            }),
+          )
+        : null;
     const local = yield* Effect.tryPromise({
-      try: () => computeLocalDiff(absWork, meta),
+      try: () => computeLocalDiff(absWork, meta, { hasLocalUpstream: Boolean(boundLu) }),
       catch: (e) => new StoreError({ path: absWork, message: String(e) }),
     });
     const baseReport = {
@@ -1738,6 +1789,21 @@ export function pushSingleWorkdirInternal(args: {
     const absWork = resolvedTarget.workdir;
     const meta = resolvedTarget.meta;
     const { config, libraryId, binding } = yield* loadResolvedLibrary(meta.libraryId);
+    const catBeforePush = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+    const boundLocalUpstream = !meta.originSourceId
+      ? yield* Effect.promise(() =>
+          resolveBoundLocalUpstreamDirectory({
+            config,
+            libState: catBeforePush?.libraries[libraryId] ?? null,
+            skill: {
+              id: meta.skillId,
+              name: meta.skillName,
+              originSourceId: meta.originSourceId,
+            },
+          }),
+        )
+      : null;
+    const isUpstreamBacked = Boolean(meta.originSourceId || boundLocalUpstream);
     const inManagedWorkRoot = yield* Effect.promise(() =>
       isDirectChildOfWorkRoot(absWork, store.paths.workRoot),
     );
@@ -1750,7 +1816,8 @@ export function pushSingleWorkdirInternal(args: {
       yield* assertNoBlockedSkillFiles(scan);
 
       const local = yield* Effect.tryPromise({
-        try: () => computeLocalDiff(absWork, meta),
+        try: () =>
+          computeLocalDiff(absWork, meta, { hasLocalUpstream: Boolean(boundLocalUpstream) }),
         catch: (e) => new StoreError({ path: absWork, message: String(e) }),
       });
 
@@ -1766,7 +1833,7 @@ export function pushSingleWorkdirInternal(args: {
             newRevision: null,
             workdirCleaned: false,
             customMainActive: Boolean(
-              meta.originSourceId &&
+              isUpstreamBacked &&
                 (meta.baseCustomMain || local.items.some((i) => i.path === "SKILL.md")),
             ),
             originSourceId: meta.originSourceId,
@@ -1794,7 +1861,7 @@ export function pushSingleWorkdirInternal(args: {
             updatedMain: false,
             newRevision: null,
             workdirCleaned: Boolean(!args.deferSyncAndTrash && inManagedWorkRoot),
-            customMainActive: Boolean(meta.originSourceId && meta.baseCustomMain),
+            customMainActive: Boolean(isUpstreamBacked && meta.baseCustomMain),
             originSourceId: meta.originSourceId,
           },
           libraryId,
@@ -1903,7 +1970,8 @@ export function pushSingleWorkdirInternal(args: {
         const baseSha256 =
           baseEntry?.upstreamSha256 ??
           (baseEntry?.origin === "upstream" ? baseEntry.sha256 : undefined) ??
-          meta.deletedUpstreamShaByPath?.[item.path];
+          meta.deletedUpstreamShaByPath?.[item.path] ??
+          (boundLocalUpstream ? (baseEntry?.sha256 ?? ZERO_BASE_SHA256) : undefined);
 
         const ovRes = yield* withRetryableReadback(
           notion.upsertFilePage({
@@ -1984,10 +2052,10 @@ export function pushSingleWorkdirInternal(args: {
         ...(local.descriptionChanged
           ? {
               description: local.descriptionChanged.to,
-              ...(meta.originSourceId ? { customDescription: true } : {}),
+              ...(isUpstreamBacked ? { customDescription: true } : {}),
             }
           : {}),
-        ...(meta.originSourceId && updatedMain ? { customMain: true } : {}),
+        ...(isUpstreamBacked && updatedMain ? { customMain: true } : {}),
         revision: newRevision,
       });
 
@@ -2004,7 +2072,7 @@ export function pushSingleWorkdirInternal(args: {
         }
       }
 
-      const customMainActive = Boolean(meta.originSourceId && (updatedMain || meta.baseCustomMain));
+      const customMainActive = Boolean(isUpstreamBacked && (updatedMain || meta.baseCustomMain));
       let originSourceName: string | null = null;
       let qualifiedName = meta.skillName;
       let ownedRepoDir: string | null = null;
@@ -2740,7 +2808,7 @@ export function setSkillMetaCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
-    const { libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const { config, libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
 
     if (args.description !== undefined && args.resetDescription) {
       return yield* Effect.fail(
@@ -2853,6 +2921,21 @@ export function setSkillMetaCommand(args: {
                 const parsedUp = parseSkillFrontmatter(new TextDecoder().decode(upMain.bytes));
                 if (parsedUp.description !== undefined) {
                   restoredDesc = parsedUp.description;
+                }
+              }
+            } else if (!src && !targetSkill.customMain) {
+              const boundLu = yield* Effect.promise(() =>
+                resolveBoundLocalUpstreamDirectory({ config, libState, skill: targetSkill }),
+              );
+              if (boundLu) {
+                const rawUp = yield* Effect.promise(() =>
+                  fsp.readFile(nodePath.join(boundLu.absDir, "SKILL.md"), "utf8").catch(() => null),
+                );
+                if (rawUp !== null) {
+                  const parsedUp = parseSkillFrontmatter(rawUp);
+                  if (parsedUp.description !== undefined) {
+                    restoredDesc = parsedUp.description;
+                  }
                 }
               }
             }
@@ -3270,16 +3353,141 @@ export function resetOverlayCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
-    const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
+    const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
     const sk = yield* findSkillOrFail(libState, args.name);
     if (!sk.originSourceId) {
-      return yield* Effect.fail(
-        new NotFoundError({
-          entity: "skill",
-          target: args.name,
-          message: `Skill '${args.name}' is not an upstream Git skill.`,
-        }),
+      const boundLu = yield* Effect.promise(() =>
+        resolveBoundLocalUpstreamDirectory({ config, libState, skill: sk }),
       );
+      if (!boundLu) {
+        return yield* Effect.fail(
+          new NotFoundError({
+            entity: "skill",
+            target: args.name,
+            message: `Skill '${args.name}' is not an upstream Git skill.`,
+          }),
+        );
+      }
+
+      const luScan = yield* Effect.tryPromise({
+        try: () => scanLocalSkillDirectory(boundLu.absDir),
+        catch: (e) =>
+          new StoreError({
+            path: boundLu.absDir,
+            message: `Cannot read local upstream directory ${boundLu.absDir}: ${String(e)}`,
+          }),
+      });
+      yield* assertNoBlockedSkillFiles(luScan);
+
+      const resetMain = !args.path || args.path === "SKILL.md";
+      const touchedFileIds: string[] = [];
+      const archivedOverlayIds: string[] = [];
+      let resetCount = 0;
+
+      if (!args.path || args.path !== "SKILL.md") {
+        const remoteFiles = yield* notion.getSkillFiles({
+          filesDs: binding.files_ds,
+          skillId: sk.id,
+        });
+        const rowsByPath = new Map<string, FileRecord[]>();
+        for (const rf of remoteFiles) {
+          const bucket = rowsByPath.get(rf.path) ?? [];
+          bucket.push(rf);
+          rowsByPath.set(rf.path, bucket);
+        }
+        const candidatePaths = args.path
+          ? [args.path]
+          : [...new Set([...rowsByPath.keys(), ...luScan.files.keys()])].filter(
+              (p) => p !== "SKILL.md",
+            );
+
+        for (const relPath of candidatePaths.sort()) {
+          const bucket = rowsByPath.get(relPath) ?? [];
+          const primary = bucket[0];
+          const extras = bucket.slice(1);
+          const upFile = luScan.files.get(relPath);
+
+          if (!upFile) {
+            for (const rf of bucket) {
+              yield* notion.archivePage({ libraryId, pageId: rf.id });
+              archivedOverlayIds.push(rf.id);
+              resetCount++;
+            }
+            continue;
+          }
+
+          const upSha = sha256Hex(upFile.bytes);
+          const needsRestore =
+            !primary ||
+            primary.status === "delete" ||
+            Boolean(primary.baseSha256) ||
+            primary.sha256 !== upSha ||
+            primary.executable !== upFile.executable;
+          if (needsRestore) {
+            const textContent = yield* encodeSupportingFileEffect(upFile.bytes, relPath);
+            const up = yield* notion.upsertFilePage({
+              libraryId,
+              filesDs: binding.files_ds,
+              existingPageId: primary?.id ?? null,
+              skillId: sk.id,
+              path: relPath,
+              status: "override",
+              externalUrl: "",
+              sha256: upSha,
+              executable: upFile.executable,
+              textContent,
+            });
+            touchedFileIds.push(up.pageId);
+            if (primary && (primary.status === "delete" || Boolean(primary.baseSha256))) {
+              resetCount++;
+            }
+          }
+          for (const dup of extras) {
+            yield* notion.archivePage({ libraryId, pageId: dup.id });
+            archivedOverlayIds.push(dup.id);
+          }
+        }
+      }
+
+      let nextDesc: string | undefined;
+      if (resetMain) {
+        const upstreamMain = luScan.files.get("SKILL.md");
+        const rawUpText = upstreamMain ? new TextDecoder().decode(upstreamMain.bytes) : "";
+        if (!sk.customDescription && rawUpText) {
+          const parsedUp = parseSkillFrontmatter(rawUpText);
+          if (parsedUp.description !== undefined && parsedUp.description !== sk.description) {
+            nextDesc = parsedUp.description;
+          }
+        }
+        yield* notion.writeSkillBody({
+          libraryId,
+          skillId: sk.id,
+          markdownBody: rawUpText,
+          preserveUpstreamChild: false,
+        });
+      }
+
+      yield* notion.updateSkillProps({
+        libraryId,
+        skillId: sk.id,
+        ...(resetMain
+          ? {
+              customMain: false,
+              ...(nextDesc !== undefined ? { description: nextDesc } : {}),
+            }
+          : {}),
+        revision: makeRevisionStamp(),
+      });
+      yield* syncCommand({
+        libraryId,
+        dedupeWindowMs: 0,
+        readYourWrites: {
+          skillIds: [sk.id],
+          fileIds: touchedFileIds,
+          archivedFileIds: archivedOverlayIds,
+        },
+      });
+      return { skillName: sk.name, resetMain, archivedOverlays: resetCount };
     }
 
     const src = libState.sources[sk.originSourceId]!;
@@ -4596,6 +4804,7 @@ export function upstreamCheckOrApplyCommand(
       const allLibSkills = Object.values(libState.skills);
       const rywSourceIds: string[] = [];
       const rywSkillIds: string[] = [];
+      const rywFileIds: string[] = [];
       const rywArchivedFileIds: string[] = [];
       const sourceSlugMap = buildDisambiguatedSourceSlugMap(libState.sources);
       const includeManual = Boolean(args.includeManual);
@@ -5366,6 +5575,7 @@ export function upstreamCheckOrApplyCommand(
           const prunedSkills: string[] = [];
           const previewDriftWarnings: string[] = [];
           const localTouchedSkillIds: string[] = [];
+          const localTouchedFileIds: string[] = [];
           const localArchivedFileIds: string[] = [];
 
           // 1a) Retire unprotected invalid active skills (empty sourcePath, outside rootPrefix, or missing/filtered in HEAD)
@@ -5461,7 +5671,7 @@ export function upstreamCheckOrApplyCommand(
                     (bf) =>
                       Effect.gen(function* () {
                         const encoded = yield* encodeSupportingFileEffect(bf.bytes, bf.path);
-                        yield* notion.upsertFilePage({
+                        const up = yield* notion.upsertFilePage({
                           libraryId,
                           filesDs: binding.files_ds,
                           existingPageId: null,
@@ -5473,6 +5683,7 @@ export function upstreamCheckOrApplyCommand(
                           executable: bf.executable,
                           textContent: encoded,
                         });
+                        localTouchedFileIds.push(up.pageId);
                       }),
                     { concurrency: UPSTREAM_SKILL_CONCURRENCY },
                   );
@@ -5660,6 +5871,7 @@ export function upstreamCheckOrApplyCommand(
 
           rywSourceIds.push(src.id);
           rywSkillIds.push(...localTouchedSkillIds);
+          rywFileIds.push(...localTouchedFileIds);
           rywArchivedFileIds.push(...localArchivedFileIds);
 
           return {
@@ -5794,6 +6006,12 @@ export function upstreamCheckOrApplyCommand(
           initialProcessedUpdates: processedUpdates,
           ...(deadlineMs !== undefined ? { deadlineMs } : {}),
           ...(args.timeoutSec !== undefined ? { timeoutSec: args.timeoutSec } : {}),
+          deferSync: true,
+          rywCollector: {
+            skillIds: rywSkillIds,
+            fileIds: rywFileIds,
+            archivedFileIds: rywArchivedFileIds,
+          },
         });
         for (const item of localItems) {
           sourcesOut.push(item);
@@ -5846,11 +6064,15 @@ export function upstreamCheckOrApplyCommand(
           full: Boolean(args.fullSync),
           dedupeWindowMs: 0,
           ...(remainingSyncLockMs !== undefined ? { lockTimeoutMs: remainingSyncLockMs } : {}),
-          ...(rywSourceIds.length > 0 || rywSkillIds.length > 0 || rywArchivedFileIds.length > 0
+          ...(rywSourceIds.length > 0 ||
+          rywSkillIds.length > 0 ||
+          rywFileIds.length > 0 ||
+          rywArchivedFileIds.length > 0
             ? {
                 readYourWrites: {
                   sourceIds: rywSourceIds,
                   skillIds: rywSkillIds,
+                  fileIds: rywFileIds,
                   archivedFileIds: rywArchivedFileIds,
                 },
               }
