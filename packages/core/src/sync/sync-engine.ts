@@ -1822,7 +1822,8 @@ export function materializeOneSkill(args: {
         if (
           cachedBody &&
           !args.forceRefreshBodies &&
-          cachedBody.lastEditedTime === ov.lastEditedTime
+          cachedBody.lastEditedTime === ov.lastEditedTime &&
+          (!ov.sha256 || cachedBody.sha256 === ov.sha256)
         ) {
           bytes = new Uint8Array(Buffer.from(cachedBody.contentBase64, "base64"));
         } else {
@@ -3754,17 +3755,93 @@ export function syncCommand(
       const mergedFiles: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
       for (const f of delta.files) mergedFiles[f.id] = f;
 
+      // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
+      // reconcile its exact active Files set so trashed File rows are evicted immediately across machines!
+      const explicitRywFileSet = new Set(
+        (options.readYourWrites?.fileIds ?? []).map(normalizeUuid),
+      );
+      const explicitArchivedFileSet = new Set(
+        (options.readYourWrites?.archivedFileIds ?? []).map(normalizeUuid),
+      );
+      const verifiedUpdatedFileSet = new Set<string>();
+      if (!isFull) {
+        for (const sk of delta.skills) {
+          const prevSk = prevLib.skills[sk.id];
+          if (prevSk && prevSk.revision !== sk.revision) {
+            const liveSkillFiles = yield* notion.getSkillFiles({
+              filesDs: binding.files_ds,
+              skillId: sk.id,
+            });
+            const liveFileIdSet = new Set(liveSkillFiles.map((lf) => normalizeUuid(lf.id)));
+            const preservedPrevFiles: FileRecord[] = [];
+            for (const [fid, fRec] of Object.entries(mergedFiles)) {
+              if (fRec.skillId !== sk.id) continue;
+              delete mergedFiles[fid];
+              const normFid = normalizeUuid(fid);
+              if (
+                !liveFileIdSet.has(normFid) &&
+                !explicitArchivedFileSet.has(normFid) &&
+                !explicitRywFileSet.has(normFid)
+              ) {
+                const verifiedLive = yield* notion
+                  .getFileRecord(normFid)
+                  .pipe(
+                    Effect.catchTag("NotionApiError", (err) =>
+                      err.status === 404 || err.code === "object_not_found"
+                        ? Effect.succeed(null)
+                        : Effect.fail(err),
+                    ),
+                  );
+                if (verifiedLive && verifiedLive.skillId === sk.id) {
+                  preservedPrevFiles.push(verifiedLive);
+                  if (
+                    verifiedLive.lastEditedTime !== fRec.lastEditedTime ||
+                    verifiedLive.sha256 !== fRec.sha256
+                  ) {
+                    verifiedUpdatedFileSet.add(verifiedLive.id);
+                  }
+                }
+              }
+            }
+            for (const pf of preservedPrevFiles) mergedFiles[pf.id] = pf;
+            for (const lf of liveSkillFiles) mergedFiles[lf.id] = lf;
+          }
+        }
+      }
+
       // Primary-key strong readback (`GET /v1/pages/{id}`) for Read-Your-Own-Writes immunity against Notion query index lag!
+      // Runs AFTER data_sources/query reconciliation so primary-key strong reads always override lagging query indexes.
       const ryw = options.readYourWrites;
       const rywSkillSet = new Set<string>();
       const rywFileSet = new Set<string>();
+      for (const fId of verifiedUpdatedFileSet) rywFileSet.add(fId);
       if (ryw) {
         for (const srcId of ryw.sourceIds ?? []) {
-          const liveSrc = yield* notion.getSourceRecord(srcId);
-          if (liveSrc) mergedSources[liveSrc.id] = liveSrc;
+          const liveSrc = yield* notion
+            .getSourceRecord(srcId)
+            .pipe(
+              Effect.catchTag("NotionApiError", (err) =>
+                err.status === 404 || err.code === "object_not_found"
+                  ? Effect.succeed(null)
+                  : Effect.fail(err),
+              ),
+            );
+          if (liveSrc) {
+            mergedSources[liveSrc.id] = liveSrc;
+          } else {
+            delete mergedSources[normalizeUuid(srcId)];
+          }
         }
         for (const skId of ryw.skillIds ?? []) {
-          const liveSk = yield* notion.getSkillRecord(skId);
+          const liveSk = yield* notion
+            .getSkillRecord(skId)
+            .pipe(
+              Effect.catchTag("NotionApiError", (err) =>
+                err.status === 404 || err.code === "object_not_found"
+                  ? Effect.succeed(null)
+                  : Effect.fail(err),
+              ),
+            );
           if (liveSk) {
             mergedSkills[liveSk.id] = liveSk;
             rywSkillSet.add(liveSk.id);
@@ -3784,32 +3861,24 @@ export function syncCommand(
           }
         }
         for (const fId of ryw.fileIds ?? []) {
-          const liveFile = yield* notion.getFileRecord(fId);
+          const liveFile = yield* notion
+            .getFileRecord(fId)
+            .pipe(
+              Effect.catchTag("NotionApiError", (err) =>
+                err.status === 404 || err.code === "object_not_found"
+                  ? Effect.succeed(null)
+                  : Effect.fail(err),
+              ),
+            );
           if (liveFile) {
             mergedFiles[liveFile.id] = liveFile;
             rywFileSet.add(liveFile.id);
+          } else {
+            delete mergedFiles[normalizeUuid(fId)];
           }
         }
         for (const afId of ryw.archivedFileIds ?? []) {
           delete mergedFiles[normalizeUuid(afId)];
-        }
-      }
-
-      // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
-      // reconcile its exact active Files set so trashed File rows are evicted immediately across machines!
-      if (!isFull) {
-        for (const sk of delta.skills) {
-          const prevSk = prevLib.skills[sk.id];
-          if (prevSk && prevSk.revision !== sk.revision) {
-            const liveSkillFiles = yield* notion.getSkillFiles({
-              filesDs: binding.files_ds,
-              skillId: sk.id,
-            });
-            for (const [fid, fRec] of Object.entries(mergedFiles)) {
-              if (fRec.skillId === sk.id) delete mergedFiles[fid];
-            }
-            for (const lf of liveSkillFiles) mergedFiles[lf.id] = lf;
-          }
         }
       }
 
@@ -3828,8 +3897,28 @@ export function syncCommand(
 
       const nextFileBodyCache = { ...prevLib.fileBodyCache };
       for (const fId of rywFileSet) delete nextFileBodyCache[fId];
+      for (const [fId, fRec] of Object.entries(mergedFiles)) {
+        const cachedFile = nextFileBodyCache[fId];
+        if (
+          cachedFile &&
+          (cachedFile.lastEditedTime !== fRec.lastEditedTime ||
+            (Boolean(fRec.sha256) && cachedFile.sha256 !== fRec.sha256))
+        ) {
+          delete nextFileBodyCache[fId];
+        }
+      }
       const nextMainHashCache = { ...prevLib.mainHashCache };
       for (const skId of rywSkillSet) delete nextMainHashCache[skId];
+      for (const [skId, skRec] of Object.entries(mergedSkills)) {
+        const prevSk = prevLib.skills[skId];
+        if (
+          prevSk &&
+          prevSk.revision !== skRec.revision &&
+          (!skRec.originSourceId || skRec.customMain)
+        ) {
+          delete nextMainHashCache[skId];
+        }
+      }
 
       let workingLibState: LibrarySnapshotState = {
         watermark: nextWatermark,

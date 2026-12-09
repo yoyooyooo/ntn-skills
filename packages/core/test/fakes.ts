@@ -177,6 +177,7 @@ export class FakeNotionBackend {
             (input.existingPageId ? normalizeUuid(input.existingPageId) : null) ??
             [...self.files.values()].find((f) => f.skillId === sid && f.path === input.path)?.id ??
             self.nextId();
+          const prevRow = self.files.get(id);
           const ts = self.minuteTruncatedIso();
           self.files.set(id, {
             id,
@@ -191,7 +192,10 @@ export class FakeNotionBackend {
                 : ""),
             ...(input.baseSha256 ? { baseSha256: input.baseSha256 } : {}),
             executable: input.executable,
-            attachmentUrls: [],
+            attachmentUrls:
+              (input.textContent !== null || input.status === "delete") && !input.externalUrl
+                ? []
+                : (prevRow?.attachmentUrls ?? []),
             lastEditedTime: ts,
           });
           if (input.textContent !== null) self.fileBodies.set(id, input.textContent);

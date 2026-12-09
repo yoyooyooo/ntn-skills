@@ -251,6 +251,40 @@ interface FiberClockBridge {
 
 const activeFiberClockStorage = new AsyncLocalStorage<FiberClockBridge>();
 
+function parseNtnCliFailureDetails(rawOutput: string): {
+  readonly status?: number;
+  readonly code?: string;
+} {
+  const codeMatch = rawOutput.match(
+    /\b(object_not_found|validation_error|rate_limited|unauthorized|restricted_resource|conflict_error|internal_server_error|service_unavailable|gateway_timeout|invalid_json|invalid_request_url|invalid_request|database_connection_unavailable|missing_version)\b/i,
+  );
+  const parsedCode = codeMatch?.[1]?.toLowerCase();
+  const statusMatch =
+    rawOutput.match(
+      /(?:\(\s*|"status"\s*:\s*|\bHTTP(?:\/[\d.]+)?\s+|\bstatus(?:\s+code)?[:=\s]+)(400|401|403|404|409|429|5\d\d)\b/i,
+    ) ??
+    rawOutput.match(
+      /\b(400|401|403|404|409|429|500|502|503|504)\s+(?:Bad Request|Unauthorized|Forbidden|Not Found|Conflict|Too Many Requests|Internal Server Error|Bad Gateway|Service Unavailable|Gateway Timeout)\b/i,
+    );
+  const parsedStatus = statusMatch?.[1]
+    ? Number.parseInt(statusMatch[1], 10)
+    : parsedCode === "object_not_found"
+      ? 404
+      : parsedCode === "unauthorized"
+        ? 401
+        : parsedCode === "rate_limited"
+          ? 429
+          : undefined;
+  return {
+    ...(parsedStatus !== undefined ? { status: parsedStatus } : {}),
+    ...(parsedCode !== undefined ? { code: parsedCode } : {}),
+  };
+}
+
+function isNotFoundNotionError(err: NotionApiError): boolean {
+  return err.status === 404 || err.code === "object_not_found";
+}
+
 export function makeHttpOrNtnTransport(options?: {
   readonly notionToken?: string;
   readonly ntnBin?: string;
@@ -478,7 +512,13 @@ export function makeHttpOrNtnTransport(options?: {
             return;
           }
           if (code !== 0) {
-            if (/not logged in|unauthorized|authentication/i.test(stderr + stdout)) {
+            const combinedOutput = `${stderr}\n${stdout}`;
+            const parsedFailure = parseNtnCliFailureDetails(combinedOutput);
+            if (
+              parsedFailure.status === 401 ||
+              parsedFailure.code === "unauthorized" ||
+              /not logged in|unauthorized|authentication/i.test(combinedOutput)
+            ) {
               reject(
                 new AuthError({
                   provider: "notion",
@@ -487,10 +527,19 @@ export function makeHttpOrNtnTransport(options?: {
               );
               return;
             }
+            const isRetryable =
+              parsedFailure.status === 429 ||
+              (parsedFailure.status !== undefined && parsedFailure.status >= 500) ||
+              parsedFailure.code === "rate_limited" ||
+              parsedFailure.code === "service_unavailable" ||
+              parsedFailure.code === "gateway_timeout" ||
+              /502|503|504|429|timeout/i.test(combinedOutput);
             reject(
               new NotionApiError({
                 message: `ntn api exited ${code} on ${method} ${normalizedPath}: ${(stderr || stdout).trim().slice(0, 300)}`,
-                retryable: /502|503|504|429|timeout/i.test(stderr + stdout),
+                ...(parsedFailure.status !== undefined ? { status: parsedFailure.status } : {}),
+                ...(parsedFailure.code !== undefined ? { code: parsedFailure.code } : {}),
+                retryable: isRetryable,
               }),
             );
             return;
@@ -1126,20 +1175,32 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
         const page = await transport.requestJson("GET", `/v1/pages/${normalizeUuid(sourcePageId)}`);
         if (page.in_trash || page.archived) return null;
         return decodeSourcePage(page);
-      }),
+      }).pipe(
+        Effect.catchTag("NotionApiError", (err) =>
+          isNotFoundNotionError(err) ? Effect.succeed(null) : Effect.fail(err),
+        ),
+      ),
 
     getSkillRecord: (skillPageId) =>
       wrap(async () => {
         const page = await transport.requestJson("GET", `/v1/pages/${normalizeUuid(skillPageId)}`);
         if (page.in_trash || page.archived) return null;
         return decodeSkillPage(page);
-      }),
+      }).pipe(
+        Effect.catchTag("NotionApiError", (err) =>
+          isNotFoundNotionError(err) ? Effect.succeed(null) : Effect.fail(err),
+        ),
+      ),
 
     getFileRecord: (filePageId) =>
       wrap(async () => {
         const page = await transport.requestJson("GET", `/v1/pages/${normalizeUuid(filePageId)}`);
         return decodeFilePage(page);
-      }),
+      }).pipe(
+        Effect.catchTag("NotionApiError", (err) =>
+          isNotFoundNotionError(err) ? Effect.succeed(null) : Effect.fail(err),
+        ),
+      ),
 
     getSkillFiles: ({ filesDs, skillId }) =>
       wrap(async () => {

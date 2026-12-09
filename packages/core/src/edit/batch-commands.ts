@@ -64,6 +64,7 @@ import {
   type PushSingleWorkdirInternalResult,
   assertSafeAdoptTargetEffect,
   encodeSupportingFileEffect,
+  getSkillFilesHydrated,
   inspectAdoptTargetSafety,
   isDirectChildOfWorkRoot,
   loadTableMetadataLibrary,
@@ -74,6 +75,12 @@ import {
   trashPathEffect,
   withRetryableReadback,
 } from "./edit-engine.ts";
+import {
+  LOCAL_UPSTREAM_SOURCE_PATH,
+  ZERO_BASE_SHA256,
+  isLocalUpstreamSentinelSkill,
+  resolveBoundLocalUpstreamDirectory,
+} from "./local-upstreams.ts";
 import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
 import {
   type BlockedSkillFile,
@@ -280,7 +287,7 @@ export function createNewSkillsBatchCommand(
         ...resolvedExports.targets.map((r) => r.target.dir),
       ],
       readonlyDirs: getConfiguredLocalUpstreams(config)
-        .filter((u) => u.enabled !== false && u.readonly === true)
+        .filter((u) => u.enabled !== false)
         .map((u) => u.dir),
     };
     if (args.adopt === true && explicitDirs.length > 0) {
@@ -824,6 +831,17 @@ export function createNewSkillsBatchCommand(
       }
 
       // 4. Upload to Notion (isolated per item)
+      const preboundLu = yield* Effect.promise(() =>
+        resolveBoundLocalUpstreamDirectory({
+          config,
+          libState,
+          skill: {
+            id: "00000000-0000-0000-0000-000000000000",
+            name: skillName,
+            originSourceId: null,
+          },
+        }),
+      );
       const uploadRes = yield* Effect.gen(function* () {
         const createdPage = yield* notion.createSkillPage({
           libraryId,
@@ -836,12 +854,20 @@ export function createNewSkillsBatchCommand(
           scenes,
           requiresIds: [],
           originSourceId: null,
-          sourcePath: "",
+          sourcePath: preboundLu ? LOCAL_UPSTREAM_SOURCE_PATH : "",
           customMain: false,
           revision: makeRevisionStamp(),
           previewHash: "",
           markdownBody: rawMain,
         });
+        if (preboundLu) {
+          const createdBody = yield* notion.readSkillBody(createdPage.id);
+          yield* notion.updateSkillProps({
+            libraryId,
+            skillId: createdPage.id,
+            previewHash: sha256Hex(createdBody.rawMarkdown),
+          });
+        }
         const uploadedIds = yield* Effect.forEach(
           preparedSupporting,
           (sf) =>
@@ -1224,6 +1250,8 @@ export interface PushOverwriteReport {
   readonly originSourceName?: string | null;
   readonly qualifiedName?: string;
   readonly ownedRepoDir?: string | null;
+  readonly touchedFileIds?: ReadonlyArray<string>;
+  readonly archivedFileIds?: ReadonlyArray<string>;
   readonly warnings: ReadonlyArray<string>;
   readonly blocked: boolean;
   readonly blockedFiles: ReadonlyArray<BlockedSkillFile>;
@@ -1232,8 +1260,10 @@ export interface PushOverwriteReport {
 export interface PushOverwriteDirectoryOptions {
   readonly dir: string;
   readonly toSkillName?: string;
+  readonly targetSkillId?: string;
   readonly adopt?: boolean;
   readonly dryRun?: boolean;
+  readonly deferSync?: boolean;
   readonly forceDescription?: boolean;
   readonly libraryId?: string;
 }
@@ -1340,6 +1370,7 @@ export function pushOverwriteDirectoryCommand(
     const { config, libraryId, binding, libState } = yield* loadTableMetadataLibrary(
       args.libraryId,
     );
+    const catBeforeOw = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
     const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
     const adoptSafetyCtx: AdoptTargetSafetyContext = {
       storePaths: store.paths,
@@ -1348,7 +1379,7 @@ export function pushOverwriteDirectoryCommand(
         ...resolvedExports.targets.map((r) => r.target.dir),
       ],
       readonlyDirs: getConfiguredLocalUpstreams(config)
-        .filter((u) => u.enabled !== false && u.readonly === true)
+        .filter((u) => u.enabled !== false)
         .map((u) => u.dir),
     };
 
@@ -1467,23 +1498,33 @@ export function pushOverwriteDirectoryCommand(
         }),
       );
     }
-    let targetSkill: SkillRecord | undefined = exactMatches[0];
-    if (!targetSkill && querySlug) {
-      const slugMatches = activeSkills.filter((s) => normalizeSkillSlug(s.name) === querySlug);
-      if (slugMatches.length > 1) {
-        const labels = slugMatches
-          .map((s) => formatQualifiedSkillCandidate(s, libState.sources))
-          .sort();
-        return yield* Effect.fail(
-          new ConflictError({
-            kind: "duplicate_name",
-            message: `Multiple active skills match slug '${querySlug}' (${labels.join(", ")}); specify --to '<source>/<skill>'.`,
-            details: labels,
-            hints: labels.map((c) => `ntn-skills push "${absDir}" --to "${c}" --overwrite`),
-          }),
-        );
+    let targetSkill: SkillRecord | undefined;
+    if (args.targetSkillId?.trim()) {
+      const normTargetId = normalizeUuid(args.targetSkillId.trim());
+      targetSkill =
+        libState.skills[normTargetId] ?? (yield* notion.getSkillRecord(normTargetId)) ?? undefined;
+      if (targetSkill && !targetSkill.enabled) {
+        targetSkill = undefined;
       }
-      targetSkill = slugMatches[0];
+    } else {
+      targetSkill = exactMatches[0];
+      if (!targetSkill && querySlug) {
+        const slugMatches = activeSkills.filter((s) => normalizeSkillSlug(s.name) === querySlug);
+        if (slugMatches.length > 1) {
+          const labels = slugMatches
+            .map((s) => formatQualifiedSkillCandidate(s, libState.sources))
+            .sort();
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "duplicate_name",
+              message: `Multiple active skills match slug '${querySlug}' (${labels.join(", ")}); specify --to '<source>/<skill>'.`,
+              details: labels,
+              hints: labels.map((c) => `ntn-skills push "${absDir}" --to "${c}" --overwrite`),
+            }),
+          );
+        }
+        targetSkill = slugMatches[0];
+      }
     }
 
     if (!targetSkill) {
@@ -1538,15 +1579,37 @@ export function pushOverwriteDirectoryCommand(
       }
 
       const [liveFiles, liveBody] = yield* Effect.all([
-        notion.getSkillFiles({ filesDs: binding.files_ds, skillId: liveSkill.id }),
+        getSkillFilesHydrated({
+          filesDs: binding.files_ds,
+          skillId: liveSkill.id,
+          knownFiles: {
+            ...(catBeforeOw?.libraries[libraryId]?.files ?? {}),
+            ...libState.files,
+          },
+        }),
         notion.readSkillBody(liveSkill.id),
       ]);
 
       const src = liveSkill.originSourceId
-        ? (libState.sources[liveSkill.originSourceId] ?? null)
+        ? ((yield* notion.getSourceRecord(liveSkill.originSourceId)) ??
+          libState.sources[liveSkill.originSourceId] ??
+          null)
         : null;
+      const effectiveSources =
+        liveSkill.originSourceId && src
+          ? { ...libState.sources, [liveSkill.originSourceId]: src }
+          : libState.sources;
+      const boundLocalUpstream = !src
+        ? yield* Effect.promise(() =>
+            resolveBoundLocalUpstreamDirectory({ config, libState, skill: liveSkill }),
+          )
+        : null;
+      const isLocalUpstreamBacked = Boolean(
+        !src && (boundLocalUpstream || isLocalUpstreamSentinelSkill(liveSkill)),
+      );
+      const isUpstreamBacked = Boolean(src || isLocalUpstreamBacked);
       const qualifiedName = src
-        ? formatQualifiedSkillCandidate(liveSkill, libState.sources)
+        ? formatQualifiedSkillCandidate(liveSkill, effectiveSources)
         : liveSkill.name;
       let ownedRepoDir: string | null = null;
       if (src) {
@@ -1565,8 +1628,10 @@ export function pushOverwriteDirectoryCommand(
       // Synthesize live effective remote file tree (upstream + Files overlays + Custom Main)
       const remoteEffectiveFiles = new Map<string, WorkBaselineFile>();
       const upstreamShaByPath = new Map<string, string>();
+      const luFilesByPath = new Map<string, MaterializedFile>();
       const existingOverlayByPath = new Map<string, FileRecord>();
       let upstreamMainMd = "";
+      let hasAuthoritativeLuBaseline = false;
 
       if (src) {
         const pinnedCommit =
@@ -1592,6 +1657,21 @@ export function pushOverwriteDirectoryCommand(
             });
           }
         }
+      } else if (boundLocalUpstream) {
+        const luScan = yield* Effect.promise(() =>
+          scanLocalSkillDirectory(boundLocalUpstream.absDir).catch(() => null),
+        );
+        if (luScan && luScan.blockedFiles.length === 0 && luScan.files.has("SKILL.md")) {
+          hasAuthoritativeLuBaseline = true;
+          for (const [relPath, f] of luScan.files) {
+            if (relPath === "SKILL.md") {
+              upstreamMainMd = new TextDecoder().decode(f.bytes);
+            } else {
+              upstreamShaByPath.set(relPath, sha256Hex(f.bytes));
+              luFilesByPath.set(relPath, f);
+            }
+          }
+        }
       }
 
       for (const ov of normalizeOverlayFiles(liveFiles)) {
@@ -1601,14 +1681,19 @@ export function pushOverwriteDirectoryCommand(
           continue;
         }
         const bytes = yield* resolveOverlayBytes(ov);
+        const curSha = sha256Hex(bytes);
         const exec = ov.executable || ov.path.toLowerCase().endsWith(".sh");
-        const upSha = ov.baseSha256 ?? upstreamShaByPath.get(ov.path);
+        const upSha =
+          ov.baseSha256 ??
+          (isLocalUpstreamBacked
+            ? (upstreamShaByPath.get(ov.path) ?? curSha)
+            : upstreamShaByPath.get(ov.path));
         remoteEffectiveFiles.set(ov.path, {
           pageId: ov.id,
-          sha256: sha256Hex(bytes),
+          sha256: curSha,
           ...(upSha ? { upstreamSha256: upSha } : {}),
           executable: exec,
-          origin: src ? "override" : "native",
+          origin: isUpstreamBacked ? "override" : "native",
           externalUrl: ov.externalUrl,
         });
       }
@@ -1645,8 +1730,32 @@ export function pushOverwriteDirectoryCommand(
       const localMainSha = sha256Hex(localAuthoritativeMain);
       const remoteMainSha = sha256Hex(remoteAuthoritativeMain);
       const updatedMain = localMainSha !== remoteMainSha;
+      let localMatchesLuMain = false;
+      if (isLocalUpstreamBacked && hasAuthoritativeLuBaseline) {
+        const prepLocal = prepareSkillMarkdownForNotionBody(localRawMain).cleanNotionMarkdown;
+        const prepUp = prepareSkillMarkdownForNotionBody(upstreamMainMd).cleanNotionMarkdown;
+        localMatchesLuMain =
+          applyAuthoritativeFrontmatter(prepLocal, liveSkill.name, nextDescription) ===
+          applyAuthoritativeFrontmatter(prepUp, liveSkill.name, nextDescription);
+      }
+      const nextLuCustomMain: boolean | undefined = isLocalUpstreamBacked
+        ? updatedMain
+          ? !localMatchesLuMain
+          : hasAuthoritativeLuBaseline && localMatchesLuMain && liveSkill.customMain
+            ? false
+            : undefined
+        : undefined;
+      const nextLuCustomDesc: boolean | undefined =
+        isLocalUpstreamBacked && descriptionChanged
+          ? !(
+              hasAuthoritativeLuBaseline &&
+              parseSkillFrontmatter(upstreamMainMd).description !== undefined &&
+              descriptionChanged.to === parseSkillFrontmatter(upstreamMainMd).description
+            )
+          : undefined;
       const willSetCustomMain = Boolean(
-        liveSkill.originSourceId && updatedMain && !liveSkill.customMain,
+        (liveSkill.originSourceId && updatedMain && !liveSkill.customMain) ||
+          (isLocalUpstreamBacked && nextLuCustomMain === true && !liveSkill.customMain),
       );
 
       const items: LocalWorkDiffItem[] = [];
@@ -1675,9 +1784,13 @@ export function pushOverwriteDirectoryCommand(
             sha256: sha256Hex(local.bytes),
           });
         } else if (remote && !local) {
+          const isKnownLuUpstreamFile =
+            upstreamShaByPath.has(relPath) ||
+            (remote.upstreamSha256 !== undefined && remote.upstreamSha256 !== ZERO_BASE_SHA256);
           const needsDeleteTombstone = Boolean(
-            liveSkill.originSourceId &&
-              (upstreamShaByPath.has(relPath) || remote.origin === "upstream"),
+            liveSkill.originSourceId
+              ? upstreamShaByPath.has(relPath) || remote.origin === "upstream"
+              : isLocalUpstreamBacked && isKnownLuUpstreamFile,
           );
           items.push({
             path: relPath,
@@ -1702,6 +1815,8 @@ export function pushOverwriteDirectoryCommand(
       }
 
       const fileItemCount = items.filter((i) => i.path !== "SKILL.md").length;
+      const customMainResetOnly = Boolean(nextLuCustomMain === false && liveSkill.customMain);
+      const hasAnyMutation = items.length > 0 || descriptionChanged !== null || customMainResetOnly;
 
       if (isDryRun) {
         return {
@@ -1710,7 +1825,7 @@ export function pushOverwriteDirectoryCommand(
           targetSkillName: liveSkill.name,
           overwrite: true as const,
           dryRun: true,
-          noChanges: items.length === 0 && !descriptionChanged,
+          noChanges: !hasAnyMutation,
           descriptionChanged,
           ...(descriptionSkippedLocked ? { descriptionSkippedLocked: true } : {}),
           willSetCustomMain,
@@ -1725,7 +1840,11 @@ export function pushOverwriteDirectoryCommand(
           exportedAtSourcePath: false,
           willAdopt: shouldAdopt,
           customMainActive: Boolean(
-            liveSkill.originSourceId && (updatedMain || liveSkill.customMain),
+            liveSkill.originSourceId
+              ? updatedMain || liveSkill.customMain
+              : isLocalUpstreamBacked
+                ? (nextLuCustomMain ?? liveSkill.customMain)
+                : false,
           ),
           originSourceId: liveSkill.originSourceId,
           originSourceName: src?.name ?? null,
@@ -1737,7 +1856,7 @@ export function pushOverwriteDirectoryCommand(
         };
       }
 
-      if (items.length === 0 && !descriptionChanged) {
+      if (!hasAnyMutation) {
         let adoptedSourceDir = false;
         let exportedAtSourcePath = false;
         let syncWarnings: ReadonlyArray<string> = [];
@@ -1750,13 +1869,15 @@ export function pushOverwriteDirectoryCommand(
           }
           yield* trashPathEffect(absDir);
           adoptedSourceDir = true;
-          const syncRep = yield* syncCommand({
-            libraryId,
-            dedupeWindowMs: 0,
-            readYourWrites: { skillIds: [liveSkill.id] },
-          });
-          syncWarnings = syncRep.warnings;
-          if (isInExportRoot) {
+          if (!args.deferSync) {
+            const syncRep = yield* syncCommand({
+              libraryId,
+              dedupeWindowMs: 0,
+              readYourWrites: { skillIds: [liveSkill.id] },
+            });
+            syncWarnings = syncRep.warnings;
+          }
+          if (!args.deferSync && isInExportRoot) {
             exportedAtSourcePath = yield* Effect.promise(() => isManagedExportAtPath(absDir));
           }
         }
@@ -1780,11 +1901,13 @@ export function pushOverwriteDirectoryCommand(
           adoptedFromExportRoot: adoptedSourceDir && isInExportRoot,
           exportedAtSourcePath,
           willAdopt: shouldAdopt,
-          customMainActive: Boolean(liveSkill.originSourceId && liveSkill.customMain),
+          customMainActive: Boolean(isUpstreamBacked && liveSkill.customMain),
           originSourceId: liveSkill.originSourceId,
           originSourceName: src?.name ?? null,
           qualifiedName,
           ownedRepoDir,
+          touchedFileIds: [],
+          archivedFileIds: [],
           warnings: syncWarnings,
           blocked: false,
           blockedFiles: [],
@@ -1855,7 +1978,24 @@ export function pushOverwriteDirectoryCommand(
         }
 
         const prepared = encodedSupporting.get(item.path)!;
-        const baseSha256 = upstreamShaByPath.get(item.path) ?? remoteEntry?.upstreamSha256;
+        const luUpFile = luFilesByPath.get(item.path);
+        const matchesLuUpFile = Boolean(
+          luUpFile &&
+            sha256Hex(luUpFile.bytes) === prepared.sha256 &&
+            (luUpFile.executable || item.path.toLowerCase().endsWith(".sh")) ===
+              (prepared.file.executable || item.path.toLowerCase().endsWith(".sh")),
+        );
+        const baseSha256 = liveSkill.originSourceId
+          ? (upstreamShaByPath.get(item.path) ?? remoteEntry?.upstreamSha256)
+          : isLocalUpstreamBacked
+            ? matchesLuUpFile
+              ? undefined
+              : (upstreamShaByPath.get(item.path) ??
+                remoteEntry?.upstreamSha256 ??
+                (hasAuthoritativeLuBaseline
+                  ? ZERO_BASE_SHA256
+                  : (remoteEntry?.sha256 ?? ZERO_BASE_SHA256)))
+            : undefined;
         const ovRes = yield* withRetryableReadback(
           notion.upsertFilePage({
             libraryId,
@@ -1918,9 +2058,21 @@ export function pushOverwriteDirectoryCommand(
                 ),
               ),
         );
-        if (liveSkill.originSourceId) {
+        if (
+          liveSkill.originSourceId ||
+          (isLocalUpstreamBacked &&
+            (nextLuCustomMain === false || (!liveSkill.customMain && localMatchesLuMain)))
+        ) {
           const afterBody = yield* notion.readSkillBody(liveSkill.id);
           nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
+        }
+      } else if (
+        isLocalUpstreamBacked &&
+        (nextLuCustomMain === false || (!liveSkill.customMain && localMatchesLuMain))
+      ) {
+        const liveRawMainSha = sha256Hex(liveBody.rawMarkdown);
+        if (liveSkill.previewHash !== liveRawMainSha) {
+          nextPreviewHash = liveRawMainSha;
         }
       }
 
@@ -1932,8 +2084,18 @@ export function pushOverwriteDirectoryCommand(
       yield* notion.updateSkillProps({
         libraryId,
         skillId: liveSkill.id,
-        ...(descriptionChanged ? { description: descriptionChanged.to } : {}),
-        ...(liveSkill.originSourceId && updatedMain ? { customMain: true } : {}),
+        ...(isLocalUpstreamBacked ? { sourcePath: LOCAL_UPSTREAM_SOURCE_PATH } : {}),
+        ...(descriptionChanged
+          ? {
+              description: descriptionChanged.to,
+              ...(nextLuCustomDesc !== undefined ? { customDescription: nextLuCustomDesc } : {}),
+            }
+          : {}),
+        ...(liveSkill.originSourceId && updatedMain
+          ? { customMain: true }
+          : nextLuCustomMain !== undefined
+            ? { customMain: nextLuCustomMain }
+            : {}),
         ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
         revision: newRevision,
       });
@@ -1950,13 +2112,17 @@ export function pushOverwriteDirectoryCommand(
         yield* trashPathEffect(absDir);
         adoptedSourceDir = true;
       }
-      const syncRep = yield* syncCommand({
-        libraryId,
-        dedupeWindowMs: 0,
-        readYourWrites: { skillIds: [liveSkill.id], fileIds: touchedFileIds, archivedFileIds },
-      });
+      let syncWarnings: ReadonlyArray<string> = [];
+      if (!args.deferSync) {
+        const syncRep = yield* syncCommand({
+          libraryId,
+          dedupeWindowMs: 0,
+          readYourWrites: { skillIds: [liveSkill.id], fileIds: touchedFileIds, archivedFileIds },
+        });
+        syncWarnings = syncRep.warnings;
+      }
       const exportedAtSourcePath =
-        adoptedSourceDir && isInExportRoot
+        !args.deferSync && adoptedSourceDir && isInExportRoot
           ? yield* Effect.promise(() => isManagedExportAtPath(absDir))
           : false;
 
@@ -1981,13 +2147,19 @@ export function pushOverwriteDirectoryCommand(
         exportedAtSourcePath,
         willAdopt: shouldAdopt,
         customMainActive: Boolean(
-          liveSkill.originSourceId && (updatedMain || liveSkill.customMain),
+          liveSkill.originSourceId
+            ? updatedMain || liveSkill.customMain
+            : isLocalUpstreamBacked
+              ? (nextLuCustomMain ?? liveSkill.customMain)
+              : false,
         ),
         originSourceId: liveSkill.originSourceId,
         originSourceName: src?.name ?? null,
         qualifiedName,
         ownedRepoDir,
-        warnings: syncRep.warnings,
+        touchedFileIds,
+        archivedFileIds,
+        warnings: syncWarnings,
         blocked: false,
         blockedFiles: [],
       };

@@ -50,10 +50,12 @@ import {
   findSkillOrFail,
   findSourceOrFail,
   formatQualifiedSkillCandidate,
+  getSkillFilesHydrated,
   loadSyncedLibrary,
   makeRevisionStamp,
   normalizeSourcePathKey,
 } from "./edit-engine.ts";
+import { isLocalUpstreamSentinelSkill } from "./local-upstreams.ts";
 import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
@@ -411,6 +413,7 @@ function synthesizeCleanSkillTree(args: {
   readonly source: SourceRecord | null;
   readonly bakePatch: boolean;
   readonly filesDs: string;
+  readonly knownFiles?: Readonly<Record<string, FileRecord>> | null;
 }): Effect.Effect<
   Map<string, MaterializedFile>,
   NotionApiError | AuthError | UpstreamError | StoreError,
@@ -442,7 +445,11 @@ function synthesizeCleanSkillTree(args: {
     }
 
     const [liveFiles, liveBody] = yield* Effect.all([
-      notion.getSkillFiles({ filesDs: args.filesDs, skillId: args.skill.id }),
+      getSkillFilesHydrated({
+        filesDs: args.filesDs,
+        skillId: args.skill.id,
+        ...(args.knownFiles !== undefined ? { knownFiles: args.knownFiles } : {}),
+      }),
       !args.source || args.skill.customMain
         ? notion.readSkillBody(args.skill.id)
         : Effect.succeed({
@@ -848,13 +855,18 @@ export function attachSkillsBatchCommand(args: {
               subtreeFiles.filter((f) => f.path !== "SKILL.md").map((f) => [f.path, f]),
             );
             const [liveFiles, liveBody] = yield* Effect.all([
-              notion.getSkillFiles({ filesDs: binding.files_ds, skillId: sk.id }),
+              getSkillFilesHydrated({
+                filesDs: binding.files_ds,
+                skillId: sk.id,
+                knownFiles: libState.files,
+              }),
               notion.readSkillBody(sk.id),
             ]);
 
             const isCrossRepoRebind = Boolean(oldSourceId && oldSourceId !== src.id);
             let archivedCount = 0;
             let remainingOverrides = 0;
+            const itemRemainingFileIds: string[] = [];
             for (const rf of liveFiles) {
               const upf = upByPath.get(rf.path);
               if (args.clearPatches) {
@@ -874,6 +886,7 @@ export function attachSkillsBatchCommand(args: {
                   archivedCount++;
                 } else {
                   remainingOverrides++;
+                  itemRemainingFileIds.push(rf.id);
                 }
                 continue;
               }
@@ -890,6 +903,7 @@ export function attachSkillsBatchCommand(args: {
                 archivedCount++;
               } else {
                 remainingOverrides++;
+                itemRemainingFileIds.push(rf.id);
               }
             }
 
@@ -936,6 +950,7 @@ export function attachSkillsBatchCommand(args: {
                 candidateOldRemoveDir,
                 oldSourceId,
                 oldSourcePath,
+                remainingFileIds: itemRemainingFileIds,
               };
             }
 
@@ -995,6 +1010,7 @@ export function attachSkillsBatchCommand(args: {
               candidateOldRemoveDir,
               oldSourceId,
               oldSourcePath,
+              remainingFileIds: itemRemainingFileIds,
             };
           }),
         { concurrency: MIGRATE_CONCURRENCY },
@@ -1057,9 +1073,9 @@ export function attachSkillsBatchCommand(args: {
       // Step (c): Optionally commit & push removal in old repository and advance old Source pinnedCommit
       let pushedOldRepoCommit: string | null = null;
       const touchedSourceIds: string[] = [src.id];
-      if (args.push && resolvedOldRepo && removedOldRelPaths.length > 0) {
+      if (args.push && oldRepoGitMeta && removedOldRelPaths.length > 0) {
         pushedOldRepoCommit = yield* commitAndPushPathsInRepo({
-          repoDir: resolvedOldRepo,
+          repoDir: oldRepoGitMeta.gitRoot,
           relPaths: removedOldRelPaths,
           message:
             args.commitMessage ??
@@ -1086,12 +1102,14 @@ export function attachSkillsBatchCommand(args: {
       }
 
       // Step (d): Single coalesced local sync
+      const allRemainingFileIds = rebindResults.flatMap((r) => r.remainingFileIds);
       yield* syncCommand({
         libraryId,
         dedupeWindowMs: 0,
         readYourWrites: {
           sourceIds: touchedSourceIds,
           skillIds: [...attachedResults.map((r) => r.skillId), ...siblingTouchedSkillIds],
+          ...(allRemainingFileIds.length > 0 ? { fileIds: allRemainingFileIds } : {}),
           archivedFileIds: allArchivedFileIds,
         },
       });
@@ -1190,9 +1208,8 @@ export function detachSkillsBatchCommand(args: {
       if (!targetSkills.some((t) => t.id === sk.id)) targetSkills.push(sk);
     }
 
+    let detachBaseRoot: string | null = null;
     if (resolvedOldRepo) {
-      const detachRepoInspect = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
-      const detachBaseRoot = detachRepoInspect?.gitRoot ?? resolvedOldRepo;
       for (const sk of targetSkills) {
         const oldSrc = sk.originSourceId ? (libState.sources[sk.originSourceId] ?? null) : null;
         const oldQual = sk.originSourceId
@@ -1209,15 +1226,62 @@ export function detachSkillsBatchCommand(args: {
             }),
           );
         }
-        if (sk.sourcePath) {
-          const candSub = (() => {
-            try {
-              return assertSafeSubpath(detachBaseRoot, sk.sourcePath);
-            } catch {
-              return null;
-            }
-          })();
-          if (candSub) {
+      }
+
+      const detachRepoInspect = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
+      if (!detachRepoInspect) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: resolvedOldRepo,
+            message: `'--rm-from-repo ${resolvedOldRepo}' is not a valid Git repository checkout.`,
+          }),
+        );
+      }
+      detachBaseRoot = detachRepoInspect.gitRoot;
+      yield* assertNotReadonlyUpstreamPathEffect(
+        preflightConfig,
+        detachBaseRoot,
+        "--rm-from-repo",
+        true,
+      );
+      if (args.push && !detachRepoInspect.originUrl) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: detachBaseRoot,
+            message: `Git repository '${detachBaseRoot}' has no 'origin' remote configured; cannot --push.`,
+          }),
+        );
+      }
+      const repoIdentity = normalizeRepoIdentity(
+        detachRepoInspect.originUrl || `file:${detachBaseRoot}`,
+      );
+
+      for (const sk of targetSkills) {
+        if (sk.originSourceId && sk.sourcePath.trim() && !isLocalUpstreamSentinelSkill(sk)) {
+          const oldSrc =
+            libState.sources[sk.originSourceId] ??
+            (yield* notion.getSourceRecord(sk.originSourceId));
+          const expectedOriginIdentity = oldSrc ? normalizeRepoIdentity(oldSrc.repoUrl) : "";
+          if (
+            !oldSrc ||
+            !repoIdentity ||
+            !expectedOriginIdentity ||
+            repoIdentity !== expectedOriginIdentity
+          ) {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: detachBaseRoot,
+                message: `--rm-from-repo '${detachBaseRoot}' (origin '${detachRepoInspect.originUrl || `file:${detachBaseRoot}`}') does not match skill '${sk.name}' current Origin '${oldSrc?.repoUrl ?? sk.originSourceId}'.`,
+              }),
+            );
+          }
+          const cleanRel = normalizeSourcePathKey(sk.sourcePath);
+          if (cleanRel && cleanRel !== ".") {
+            const candSub = yield* Effect.try({
+              try: () => assertSafeSubpath(detachBaseRoot!, cleanRel),
+              catch: (e) =>
+                e instanceof ConfigError ? e : new ConfigError({ message: String(e) }),
+            });
             yield* assertNotReadonlyUpstreamPathEffect(preflightConfig, candSub, "--rm-from-repo");
           }
         }
@@ -1225,31 +1289,16 @@ export function detachSkillsBatchCommand(args: {
     }
 
     const runDetach = Effect.gen(function* () {
-      if (resolvedOldRepo && (args.push || !isDryRun)) {
-        const oldGitInfo = yield* Effect.promise(() => inspectGitRepoFast(resolvedOldRepo));
-        if (!oldGitInfo) {
-          return yield* Effect.fail(
-            new ConfigError({
-              path: resolvedOldRepo,
-              message: `'--rm-from-repo ${resolvedOldRepo}' is not a valid Git repository checkout.`,
-            }),
-          );
-        }
-        if (args.push && !oldGitInfo.originUrl) {
-          return yield* Effect.fail(
-            new ConfigError({
-              path: resolvedOldRepo,
-              message: `Git repository '${resolvedOldRepo}' has no 'origin' remote configured; cannot --push.`,
-            }),
-          );
-        }
+      if (detachBaseRoot && (args.push || !isDryRun)) {
         const detachRelPaths: string[] = [];
         for (const sk of targetSkills) {
-          if (!sk.sourcePath) continue;
+          if (!sk.originSourceId || !sk.sourcePath.trim() || isLocalUpstreamSentinelSkill(sk)) {
+            continue;
+          }
           const cleanRel = normalizeSourcePathKey(sk.sourcePath);
           if (!cleanRel || cleanRel === ".") continue;
           const cand = yield* Effect.try({
-            try: () => assertSafeSubpath(oldGitInfo.gitRoot, cleanRel),
+            try: () => assertSafeSubpath(detachBaseRoot, cleanRel),
             catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
           });
           const nested = yield* Effect.promise(() => findNestedSiblingSkillMarkdown(cand));
@@ -1264,10 +1313,10 @@ export function detachSkillsBatchCommand(args: {
           detachRelPaths.push(cleanRel);
         }
         if (detachRelPaths.length > 0) {
-          yield* assertGitPathsCleanEffect(oldGitInfo.gitRoot, detachRelPaths, true);
+          yield* assertGitPathsCleanEffect(detachBaseRoot, detachRelPaths, true);
         }
         if (!isDryRun && args.push) {
-          yield* preflightFastForwardPullIfClean(oldGitInfo.gitRoot);
+          yield* preflightFastForwardPullIfClean(detachBaseRoot);
         }
       }
 
@@ -1284,14 +1333,21 @@ export function detachSkillsBatchCommand(args: {
           source: src,
           bakePatch,
           filesDs: binding.files_ds,
+          knownFiles: libState.files,
         });
         const supporting = [...tree.entries()].filter(([relPath]) => relPath !== "SKILL.md");
         const hadPatch = Boolean(bakePatch && sk.localPatch?.trim());
         const candidateRemoveDir =
-          resolvedOldRepo && sk.sourcePath
+          detachBaseRoot &&
+          sk.originSourceId &&
+          sk.sourcePath.trim() &&
+          !isLocalUpstreamSentinelSkill(sk)
             ? (() => {
                 try {
-                  return assertSafeSubpath(resolvedOldRepo, sk.sourcePath);
+                  const cleanRel = normalizeSourcePathKey(sk.sourcePath);
+                  return cleanRel && cleanRel !== "."
+                    ? assertSafeSubpath(detachBaseRoot, cleanRel)
+                    : null;
                 } catch {
                   return null;
                 }
@@ -1311,16 +1367,22 @@ export function detachSkillsBatchCommand(args: {
           continue;
         }
 
-        const existingRemoteFiles = yield* notion.getSkillFiles({
+        const existingRemoteFiles = yield* getSkillFilesHydrated({
           filesDs: binding.files_ds,
           skillId: sk.id,
+          knownFiles: libState.files,
         });
         const existingByPath = new Map<string, FileRecord>();
-        for (const rf of existingRemoteFiles) {
+        for (const rf of normalizeOverlayFiles(existingRemoteFiles)) {
           if (rf.status === "delete") {
             yield* notion.archivePage({ libraryId, pageId: rf.id });
             archivedFileIds.push(rf.id);
           } else {
+            const prev = existingByPath.get(rf.path);
+            if (prev) {
+              yield* notion.archivePage({ libraryId, pageId: prev.id });
+              archivedFileIds.push(prev.id);
+            }
             existingByPath.set(rf.path, rf);
           }
         }
@@ -1373,9 +1435,14 @@ export function detachSkillsBatchCommand(args: {
 
         // Only AFTER Notion holds 100% of the native skill do we remove the clean Git-tracked old repo folder (TCC-safe, zero ~/.Trash)!
         let actualRemovedRepoDir: string | null = null;
-        if (candidateRemoveDir && resolvedOldRepo) {
+        if (
+          candidateRemoveDir &&
+          detachBaseRoot &&
+          sk.originSourceId &&
+          !isLocalUpstreamSentinelSkill(sk)
+        ) {
           const removedPath = yield* Effect.tryPromise({
-            try: () => removeGitTrackedSubdirSafely(resolvedOldRepo, sk.sourcePath),
+            try: () => removeGitTrackedSubdirSafely(detachBaseRoot, sk.sourcePath),
             catch: (e) =>
               e instanceof ConfigError
                 ? e
@@ -1406,9 +1473,9 @@ export function detachSkillsBatchCommand(args: {
       let pushedOldRepoCommit: string | null = null;
       const touchedSourceIds: string[] = [];
       const siblingTouchedSkillIds: string[] = [];
-      if (args.push && resolvedOldRepo && removedRelPaths.length > 0) {
+      if (args.push && detachBaseRoot && removedRelPaths.length > 0) {
         pushedOldRepoCommit = yield* commitAndPushPathsInRepo({
-          repoDir: resolvedOldRepo,
+          repoDir: detachBaseRoot,
           relPaths: removedRelPaths,
           message:
             args.commitMessage ??
@@ -2182,6 +2249,7 @@ export function migrateSkillsCommand(args: {
           source: currentSrc,
           bakePatch,
           filesDs: binding.files_ds,
+          knownFiles: libState.files,
         });
         const blockedFiles: BlockedSkillFile[] = [];
         let totalBytes = 0;
@@ -2864,9 +2932,10 @@ export function migrateSkillsCommand(args: {
             });
             const subDigest = computeSubtreeDigest(subtreeFiles);
 
-            const liveFiles = yield* notion.getSkillFiles({
+            const liveFiles = yield* getSkillFilesHydrated({
               filesDs: binding.files_ds,
               skillId: p.skill.id,
+              knownFiles: libState.files,
             });
             for (const rf of liveFiles) {
               yield* notion.archivePage({ libraryId, pageId: rf.id });
@@ -3781,9 +3850,10 @@ export function removeSkillsBatchCommand(args: {
 
         let archivedFilesCount = 0;
         if (shouldArchive) {
-          const liveFiles = yield* notion.getSkillFiles({
+          const liveFiles = yield* getSkillFilesHydrated({
             filesDs: binding.files_ds,
             skillId: p.skill.id,
+            knownFiles: libState.files,
           });
           for (const rf of liveFiles) {
             yield* notion.archivePage({ libraryId, pageId: rf.id });
