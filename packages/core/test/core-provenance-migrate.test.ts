@@ -22,7 +22,6 @@ import {
   parseGitRemoteForPr,
   pushWorkdirCommand,
   removeGitTrackedSubdirSafely,
-  removeSkillCommand,
   removeSkillsBatchCommand,
   resolveInheritedSourceProfiles,
   setSkillMetaCommand,
@@ -1003,7 +1002,7 @@ console.log(${JSON.stringify(`http://${tsHost}:3000/acme/team-docs/pull/42`)});
         ).toBe("Failure");
 
         // Retired tombstone cannot be resurrected by migrate or edit
-        await runLiveGit(removeSkillCommand({ name: "helper-dep" }));
+        await runLiveGit(removeSkillsBatchCommand({ names: ["helper-dep"] }));
         expect(
           (
             await runLiveGit(

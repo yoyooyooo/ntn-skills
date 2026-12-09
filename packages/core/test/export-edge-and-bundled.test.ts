@@ -27,7 +27,7 @@ import {
   publishExportTarget,
   pushWorkdirCommand,
   removeInternalCachePath,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   resolveRealHostHomeDir,
   scanLocalSkillDirectory,
   setSkillMetaCommand,
@@ -1308,8 +1308,8 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
         ).toBe(false);
         expect((await fsp.stat(adhocSkillDir)).mode & 0o777).toBe(0o555);
 
-        //    d) Retirement / withdrawal (`removeSkillCommand`): clean writableDir is withdrawn to Trash, while dirty sealedDir is preserved untouched with rescue warning!
-        await run(removeSkillCommand({ name: "ops-kit/deploy-guard" }));
+        //    d) Retirement / withdrawal (`removeSkillsBatchCommand`): clean writableDir is withdrawn to Trash, while dirty sealedDir is preserved untouched with rescue warning!
+        await run(removeSkillsBatchCommand({ names: ["ops-kit/deploy-guard"] }));
         const afterRetireSync = await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
         expect(
           afterRetireSync.warnings.some(

@@ -1,7 +1,6 @@
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
-import { fileURLToPath } from "node:url";
 import { Clock, Duration, Effect, Option, Schema } from "effect";
 import {
   type AuthError,
@@ -33,16 +32,22 @@ import {
   applyLocalPatchWithDiagnostics,
   buildDisambiguatedSourceSlugMap,
   computeSubtreeDigest,
+  deriveDefaultSourceNameFromUrl,
+  expandActiveRepoCommitVariants,
+  extractFileUrlPath,
   extractSubtreeDigestFromRevision,
   findSkillOrFail,
   formatQualifiedSkillCandidate,
+  hasEmbeddedHttpCredentials,
   hasInvalidRootPrefixTraversal,
   hydrateCatalogEntrySource,
   isPathWithinRootPrefixes,
   isSkillAndSourceEnabled,
   isValidSkillSlug,
   libShortHash,
+  matchesProfiles,
   matchesSourceFilter,
+  normalizeGitRemoteUrl,
   normalizeOverlayFiles,
   normalizeRootPrefixSpec,
   normalizeSkillSlug,
@@ -51,6 +56,7 @@ import {
   parseExportDirSpec,
   parseLocalPatch,
   parseSkillFrontmatter,
+  redactUrlCredentials,
   resolveCanonicalSkillName,
   resolveEntrySourceInfo,
   sha256Hex,
@@ -60,9 +66,8 @@ import {
 import {
   decodeSupportingFilePayload,
   encodeSupportingFilePayload,
-  markdownToBlocks,
+  isNotionMarkdownEquivalent,
   prepareSkillMarkdownForNotionBody,
-  renderBlocksToMarkdown,
 } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import {
@@ -254,6 +259,7 @@ export type UpstreamSourceStatus =
   | "skipped_limit"
   | "skipped_deadline"
   | "skipped_unreachable_local_source"
+  | "skipped_unreachable_off_profile_source"
   | "failed";
 
 export interface UpstreamSourceCheckItem {
@@ -298,6 +304,7 @@ export interface UpstreamBatchReport {
   readonly skippedLimit: number;
   readonly skippedDeadline: number;
   readonly skippedUnreachableLocal?: number;
+  readonly skippedUnreachableOffProfile?: number;
   readonly addedSkillsCount: number;
   readonly updatedSkillsCount: number;
   readonly retiredSkillsCount: number;
@@ -1487,18 +1494,7 @@ export function inspectRemoteDrift(args: {
       const localMainFile = args.localDiff?.currentFiles.get("SKILL.md");
       if (canRecognizeSelfReplay && localItemByPath.has("SKILL.md") && localMainFile) {
         const localMainText = new TextDecoder().decode(localMainFile.bytes);
-        const expectedPrepared =
-          prepareSkillMarkdownForNotionBody(localMainText).cleanNotionMarkdown;
-        const renderedPrepared = yield* Effect.tryPromise(() =>
-          renderBlocksToMarkdown(markdownToBlocks(expectedPrepared), async () => []),
-        ).pipe(Effect.catch(() => Effect.succeed("")));
-        const trimmedLive = liveBody.rawMarkdown.trim();
-        if (
-          trimmedLive === expectedPrepared.trim() ||
-          (renderedPrepared.length > 0 && trimmedLive === renderedPrepared.trim())
-        ) {
-          isSelfMainReplay = true;
-        }
+        isSelfMainReplay = isNotionMarkdownEquivalent(liveBody.rawMarkdown, localMainText);
       }
       if (!isSelfMainReplay) {
         drifts.push(
@@ -2136,7 +2132,6 @@ export function pushSingleWorkdirInternal(args: {
       const updatedMain = local.items.some((i) => i.path === "SKILL.md");
       if (updatedMain) {
         const mainText = new TextDecoder().decode(local.currentFiles.get("SKILL.md")!.bytes);
-        const expectedPrepared = prepareSkillMarkdownForNotionBody(mainText).cleanNotionMarkdown;
         yield* withRetryableReadback(
           notion.writeSkillBody({
             libraryId,
@@ -2149,7 +2144,7 @@ export function pushSingleWorkdirInternal(args: {
               .readSkillBody(meta.skillId)
               .pipe(
                 Effect.map((rb) =>
-                  rb.rawMarkdown.trim() === expectedPrepared.trim()
+                  isNotionMarkdownEquivalent(rb.rawMarkdown, mainText)
                     ? { upstreamFilesPageId: rb.upstreamFilesPageId }
                     : null,
                 ),
@@ -3181,321 +3176,6 @@ export function setSkillMetaCommand(args: {
   });
 }
 
-export function detachSkillCommand(args: {
-  readonly name: string;
-  readonly libraryId?: string;
-}): Effect.Effect<
-  { readonly skillName: string; readonly persistedSupportingFiles: number },
-  | ConfigError
-  | NotFoundError
-  | ConflictError
-  | NotionApiError
-  | AuthError
-  | UpstreamError
-  | StoreError,
-  NotionPort | StorePort | UpstreamPort
-> {
-  return Effect.gen(function* () {
-    const notion = yield* NotionPort;
-    const store = yield* StorePort;
-    const { libraryId, binding } = yield* loadResolvedLibrary(args.libraryId);
-    const catBeforeDetach = yield* store
-      .readCatalog()
-      .pipe(Effect.catch(() => Effect.succeed(null)));
-    const pulled = yield* editOrPullSkillCommand({
-      name: args.name,
-      libraryId,
-      forceNewWorkdir: true,
-    });
-    const touchedFileIds: string[] = [];
-    const archivedFileIds: string[] = [];
-
-    try {
-      const files = yield* Effect.tryPromise({
-        try: () => scanWorkdirFiles(pulled.workdir),
-        catch: (e) => new StoreError({ path: pulled.workdir, message: String(e) }),
-      });
-
-      const supportingEntries = [...files.entries()].filter(([relPath]) => relPath !== "SKILL.md");
-      const persistedPageIds = yield* Effect.forEach(
-        supportingEntries,
-        ([relPath, f]) =>
-          Effect.gen(function* () {
-            const base = pulled.meta.baseFiles[relPath];
-            const encoded = base?.externalUrl
-              ? null
-              : yield* encodeSupportingFileEffect(f.bytes, relPath);
-            const up = yield* notion.upsertFilePage({
-              libraryId,
-              filesDs: binding.files_ds,
-              existingPageId: base?.pageId ?? null,
-              skillId: pulled.meta.skillId,
-              path: relPath,
-              status: "override",
-              externalUrl: base?.externalUrl ?? "",
-              sha256: sha256Hex(f.bytes),
-              executable: f.executable,
-              textContent: encoded,
-            });
-            return up.pageId;
-          }),
-        { concurrency: UPSTREAM_SKILL_CONCURRENCY },
-      );
-      touchedFileIds.push(...persistedPageIds);
-
-      const existingRemoteFiles = yield* getSkillFilesHydrated({
-        filesDs: binding.files_ds,
-        skillId: pulled.meta.skillId,
-        knownFiles: catBeforeDetach?.libraries[libraryId]?.files ?? null,
-      });
-      for (const rf of existingRemoteFiles) {
-        if (rf.status === "delete") {
-          yield* notion.archivePage({ libraryId, pageId: rf.id });
-          archivedFileIds.push(rf.id);
-        }
-      }
-
-      const mainMd = new TextDecoder().decode(files.get("SKILL.md")!.bytes);
-      yield* notion.writeSkillBody({
-        libraryId,
-        skillId: pulled.meta.skillId,
-        markdownBody: mainMd,
-        preserveUpstreamChild: false,
-      });
-
-      yield* notion.updateSkillProps({
-        libraryId,
-        skillId: pulled.meta.skillId,
-        originSourceId: null,
-        sourcePath: "",
-        customMain: false,
-        customDescription: false,
-        previewHash: "",
-        revision: makeRevisionStamp(),
-      });
-    } finally {
-      yield* trashPathEffect(pulled.workdir).pipe(Effect.ignore);
-    }
-
-    yield* syncCommand({
-      libraryId,
-      dedupeWindowMs: 0,
-      readYourWrites: {
-        skillIds: [pulled.meta.skillId],
-        fileIds: touchedFileIds,
-        archivedFileIds,
-      },
-    });
-    return {
-      skillName: pulled.meta.skillName,
-      persistedSupportingFiles: Object.keys(pulled.meta.baseFiles).length,
-    };
-  });
-}
-
-export function attachSkillCommand(args: {
-  readonly name: string;
-  readonly sourceQuery: string;
-  readonly sourcePath?: string;
-  readonly libraryId?: string;
-}): Effect.Effect<
-  {
-    readonly skillId: string;
-    readonly skillName: string;
-    readonly sourceId: string;
-    readonly sourceName: string;
-    readonly sourcePath: string;
-    readonly commitSha: string;
-    readonly archivedFiles: number;
-    readonly remainingOverrides: number;
-    readonly customMain: boolean;
-  },
-  | ConfigError
-  | NotFoundError
-  | ConflictError
-  | NotionApiError
-  | AuthError
-  | UpstreamError
-  | StoreError,
-  NotionPort | StorePort | UpstreamPort
-> {
-  return Effect.gen(function* () {
-    const notion = yield* NotionPort;
-    const upstream = yield* UpstreamPort;
-    const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
-    const sk = yield* findSkillOrFail(libState, args.name);
-    const src = yield* findSourceOrFail(libState, args.sourceQuery);
-    if (!src.enabled) {
-      return yield* Effect.fail(
-        new NotFoundError({
-          entity: "source",
-          target: src.name,
-          message: `Source '${src.name}' is disabled. Enable it with 'ntn-skills source set "${src.name}" --enable' first.`,
-        }),
-      );
-    }
-
-    const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
-    const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
-    let resolvedPath = args.sourcePath ? normalizeSourcePathKey(args.sourcePath) : "";
-    if (!resolvedPath) {
-      const discovered = yield* upstream.scanRepoSkills({
-        repoUrl: src.repoUrl,
-        commitSha,
-        ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
-      });
-      const skLower = sk.name.toLowerCase();
-      const skSlug = normalizeSkillSlug(sk.name);
-      const match = discovered.find((d) => {
-        if (d.name.toLowerCase() === skLower) return true;
-        const dSlug = normalizeSkillSlug(d.name);
-        return Boolean(skSlug && dSlug === skSlug);
-      });
-      if (!match) {
-        return yield* Effect.fail(
-          new NotFoundError({
-            entity: "skill",
-            target: sk.name,
-            message: `Could not auto-discover '${sk.name}' in source '${src.name}'@${commitSha.slice(0, 12)}. Commit and push it to the Git repo first, or pass --path <subdir>.`,
-          }),
-        );
-      }
-      resolvedPath = normalizeSourcePathKey(match.sourcePath);
-    }
-
-    const subtreeFiles = yield* upstream.fetchSubtree({
-      repoUrl: src.repoUrl,
-      commitSha,
-      sourcePath: resolvedPath,
-    });
-    const upstreamMain = subtreeFiles.find((f) => f.path === "SKILL.md");
-    if (!upstreamMain) {
-      return yield* Effect.fail(
-        new StoreError({
-          path: resolvedPath,
-          message: `No SKILL.md found at '${resolvedPath}' in ${src.repoUrl}@${commitSha.slice(0, 12)}.`,
-        }),
-      );
-    }
-
-    const subDigest = computeSubtreeDigest(subtreeFiles);
-    const upByPath = new Map(
-      subtreeFiles.filter((f) => f.path !== "SKILL.md").map((f) => [f.path, f]),
-    );
-
-    const [liveFiles, liveBody] = yield* Effect.all([
-      getSkillFilesHydrated({
-        filesDs: binding.files_ds,
-        skillId: sk.id,
-        knownFiles: libState.files,
-      }),
-      notion.readSkillBody(sk.id),
-    ]);
-
-    const archivedFileIds: string[] = [];
-    const remainingFileIds: string[] = [];
-    let remainingOverrides = 0;
-    for (const rf of liveFiles) {
-      const upf = upByPath.get(rf.path);
-      if (rf.status === "delete") {
-        if (!upf) {
-          yield* notion.archivePage({ libraryId, pageId: rf.id });
-          archivedFileIds.push(rf.id);
-        } else {
-          remainingOverrides++;
-          remainingFileIds.push(rf.id);
-        }
-        continue;
-      }
-      if (
-        upf &&
-        rf.sha256 &&
-        rf.sha256 === sha256Hex(upf.bytes) &&
-        rf.executable === upf.executable
-      ) {
-        yield* notion.archivePage({ libraryId, pageId: rf.id });
-        archivedFileIds.push(rf.id);
-      } else {
-        remainingOverrides++;
-        remainingFileIds.push(rf.id);
-      }
-    }
-
-    const rawUpMain = new TextDecoder().decode(upstreamMain.bytes);
-    const preparedUpMain = prepareSkillMarkdownForNotionBody(rawUpMain).cleanNotionMarkdown.trim();
-    const mainMatchesUpstream = liveBody.rawMarkdown.trim() === preparedUpMain;
-    const nextCustomMain = !mainMatchesUpstream;
-
-    yield* notion.syncUpstreamFilesChildPage({
-      libraryId,
-      skillId: sk.id,
-      markdown: upstream.renderUpstreamFilesIndex({
-        repoUrl: src.repoUrl,
-        commitSha,
-        sourcePath: resolvedPath,
-        files: subtreeFiles,
-      }),
-    });
-
-    let nextPreviewHash = sk.previewHash;
-    if (!nextCustomMain) {
-      yield* notion.writeSkillBody({
-        libraryId,
-        skillId: sk.id,
-        markdownBody: rawUpMain,
-        preserveUpstreamChild: true,
-      });
-      const afterBody = yield* notion.readSkillBody(sk.id);
-      nextPreviewHash = sha256Hex(afterBody.rawMarkdown);
-    }
-
-    yield* notion.updateSkillProps({
-      libraryId,
-      skillId: sk.id,
-      originSourceId: src.id,
-      sourcePath: resolvedPath,
-      customMain: nextCustomMain,
-      previewHash: nextPreviewHash,
-      revision: makeRevisionStamp(subDigest),
-    });
-
-    const siblingPinRes =
-      commitSha !== src.pinnedCommit
-        ? yield* advanceSourcePinWithSiblingReconcile({
-            libraryId,
-            sourcesDs: binding.sources_ds,
-            source: src,
-            newCommitSha: commitSha,
-            libState,
-            excludedSkillIds: new Set([sk.id]),
-          })
-        : { touchedSkillIds: [] as string[], archivedFileIds: [] as string[] };
-
-    yield* syncCommand({
-      libraryId,
-      dedupeWindowMs: 0,
-      readYourWrites: {
-        sourceIds: [src.id],
-        skillIds: [sk.id, ...siblingPinRes.touchedSkillIds],
-        ...(remainingFileIds.length > 0 ? { fileIds: remainingFileIds } : {}),
-        archivedFileIds: [...archivedFileIds, ...siblingPinRes.archivedFileIds],
-      },
-    });
-
-    return {
-      skillId: sk.id,
-      skillName: sk.name,
-      sourceId: src.id,
-      sourceName: src.name,
-      sourcePath: resolvedPath,
-      commitSha,
-      archivedFiles: archivedFileIds.length,
-      remainingOverrides,
-      customMain: nextCustomMain,
-    };
-  });
-}
-
 export function resetOverlayCommand(args: {
   readonly name: string;
   readonly path?: string;
@@ -3753,36 +3433,6 @@ export function resetOverlayCommand(args: {
   });
 }
 
-export function removeSkillCommand(args: {
-  readonly name: string;
-  readonly libraryId?: string;
-}): Effect.Effect<
-  void,
-  | ConfigError
-  | NotFoundError
-  | ConflictError
-  | NotionApiError
-  | AuthError
-  | UpstreamError
-  | StoreError,
-  NotionPort | StorePort | UpstreamPort
-> {
-  return Effect.gen(function* () {
-    const notion = yield* NotionPort;
-    const { libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
-    const sk = yield* findSkillOrFail(libState, args.name, { includeDisabled: true });
-    yield* notion.updateSkillProps({
-      libraryId,
-      skillId: sk.id,
-      enabled: false,
-      visibility: "manual",
-      status: "retired",
-      revision: makeRevisionStamp(),
-    });
-    yield* syncCommand({ libraryId, dedupeWindowMs: 0, readYourWrites: { skillIds: [sk.id] } });
-  });
-}
-
 export function listSourcesCommand(args?: {
   readonly libraryId?: string;
 }): Effect.Effect<
@@ -3827,14 +3477,33 @@ export function addSourceCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
+    if (hasEmbeddedHttpCredentials(args.repoUrl)) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Refusing HTTP(S) repository URL with embedded plaintext credentials (${redactUrlCredentials(args.repoUrl.trim())}). Configure a local Git credential helper / ~/.netrc or use SSH instead so secrets are never stored in Notion Sources.`,
+        }),
+      );
+    }
     const normRootPrefix = yield* validateRootPrefixOrFail(args.rootPrefix);
     const { libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
-    const ref = args.ref ?? "main";
     const policy: SourcePolicy = args.policy ?? "track";
-    const cleanUrl = args.repoUrl.trim();
+    const cleanUrl = normalizeGitRemoteUrl(args.repoUrl);
     const explicitProfiles = normalizeProfileList(args.profiles);
     const initialProfiles = explicitProfiles.length > 0 ? explicitProfiles : ["default"];
-    const commitSha = yield* upstream.resolveHeadCommit(cleanUrl, ref);
+    const explicitRef = args.ref?.trim();
+    let ref: string;
+    let commitSha: string;
+    if (explicitRef) {
+      ref = explicitRef;
+      commitSha = yield* upstream.resolveHeadCommit(cleanUrl, ref);
+    } else if (upstream.resolveDefaultBranchAndCommit) {
+      const probed = yield* upstream.resolveDefaultBranchAndCommit(cleanUrl);
+      ref = probed.ref;
+      commitSha = probed.commitSha;
+    } else {
+      ref = "main";
+      commitSha = yield* upstream.resolveHeadCommit(cleanUrl, ref);
+    }
     const discovered = yield* upstream.scanRepoSkills({
       repoUrl: cleanUrl,
       commitSha,
@@ -3845,7 +3514,7 @@ export function addSourceCommand(args: {
     const createdSource = yield* notion.createSourcePage({
       libraryId,
       sourcesDs: binding.sources_ds,
-      name: args.name ?? cleanUrl.replace(/\.git$/i, "").replace(/^https?:\/\/[^/]+\//i, ""),
+      name: args.name ?? deriveDefaultSourceNameFromUrl(cleanUrl),
       repoUrl: cleanUrl,
       ref,
       ...(normRootPrefix ? { rootPrefix: normRootPrefix } : {}),
@@ -4617,26 +4286,16 @@ export function reconcileTrackedUpstreamSkill(
     const upstreamMainForCheck = subtreeFiles.find((f) => f.path === "SKILL.md");
     if (upstreamMainForCheck && (sk.customMain || activeLocalPatchText.length > 0)) {
       const rawUpText = new TextDecoder().decode(upstreamMainForCheck.bytes);
-      const preparedUp = prepareSkillMarkdownForNotionBody(rawUpText).cleanNotionMarkdown;
-      const renderedUp = yield* Effect.tryPromise(() =>
-        renderBlocksToMarkdown(markdownToBlocks(preparedUp), async () => []),
-      ).pipe(Effect.catch(() => Effect.succeed("")));
-      const matchesPreparedOrRendered = (candidateCleanMd: string): boolean => {
-        const trimmed = candidateCleanMd.trim();
-        return (
-          trimmed === preparedUp.trim() || (renderedUp.length > 0 && trimmed === renderedUp.trim())
-        );
-      };
 
       if (sk.customMain) {
         const currentBody = yield* notion.readSkillBody(sk.id);
-        const rawMatches = matchesPreparedOrRendered(currentBody.rawMarkdown);
+        const rawMatches = isNotionMarkdownEquivalent(currentBody.rawMarkdown, rawUpText);
         let bakedMatches = false;
         if (activeLocalPatchText.length > 0) {
           const bakedFromCurrent = prepareSkillMarkdownForNotionBody(
             bakeLocalPatchPreservingFrontmatter(currentBody.rawMarkdown, activeLocalPatchText),
           ).cleanNotionMarkdown;
-          bakedMatches = matchesPreparedOrRendered(bakedFromCurrent);
+          bakedMatches = isNotionMarkdownEquivalent(bakedFromCurrent, rawUpText);
         }
         if (rawMatches || bakedMatches) {
           autoResetCustomMain = true;
@@ -4687,7 +4346,10 @@ export function reconcileTrackedUpstreamSkill(
           const bakedClean = prepareSkillMarkdownForNotionBody(
             bakeLocalPatchPreservingFrontmatter(baseMd, activeLocalPatchText),
           ).cleanNotionMarkdown;
-          if (bakedClean.trim() !== unbakedClean.trim() && matchesPreparedOrRendered(bakedClean)) {
+          if (
+            bakedClean.trim() !== unbakedClean.trim() &&
+            isNotionMarkdownEquivalent(bakedClean, rawUpText)
+          ) {
             autoClearLocalPatch = true;
             break;
           }
@@ -4732,18 +4394,10 @@ export function reconcileTrackedUpstreamSkill(
         if (sk.previewHash && sha256Hex(currentBody.rawMarkdown) !== sk.previewHash) {
           let matchesTargetUpstream = false;
           if (rawMainText !== null) {
-            const preparedTarget =
-              prepareSkillMarkdownForNotionBody(rawMainText).cleanNotionMarkdown;
-            const renderedTarget = yield* Effect.tryPromise(() =>
-              renderBlocksToMarkdown(markdownToBlocks(preparedTarget), async () => []),
-            ).pipe(Effect.catch(() => Effect.succeed("")));
-            const trimmedLive = currentBody.rawMarkdown.trim();
-            if (
-              trimmedLive === preparedTarget.trim() ||
-              (renderedTarget.length > 0 && trimmedLive === renderedTarget.trim())
-            ) {
-              matchesTargetUpstream = true;
-            }
+            matchesTargetUpstream = isNotionMarkdownEquivalent(
+              currentBody.rawMarkdown,
+              rawMainText,
+            );
           }
           if (matchesTargetUpstream && rawMainText !== null) {
             const parsedMain = parseSkillFrontmatter(rawMainText);
@@ -4911,19 +4565,10 @@ export async function inspectLocalFileSourceUrl(repoUrl: string): Promise<{
   readonly exists: boolean;
 }> {
   const trimmed = repoUrl.trim();
-  if (!/^file:\/\//i.test(trimmed)) {
+  if (!/^file:(?:\/\/|\/)/i.test(trimmed)) {
     return { isFileUrl: false, localPath: null, exists: true };
   }
-  let localPath: string | null = null;
-  try {
-    localPath = fileURLToPath(trimmed);
-  } catch {
-    try {
-      localPath = decodeURIComponent(new URL(trimmed).pathname);
-    } catch {
-      localPath = trimmed.replace(/^file:\/\//i, "");
-    }
-  }
+  const localPath = extractFileUrlPath(trimmed);
   if (!localPath) {
     return { isFileUrl: true, localPath: null, exists: false };
   }
@@ -4995,6 +4640,7 @@ export function upstreamCheckOrApplyCommand(
       skippedLimit: 0,
       skippedDeadline: 0,
       skippedUnreachableLocal: 0,
+      skippedUnreachableOffProfile: 0,
       driftWarningsCount: 0,
       failed: 0,
       retryableFailures: 0,
@@ -5079,6 +4725,7 @@ export function upstreamCheckOrApplyCommand(
       let skippedLimit = 0;
       let skippedDeadline = 0;
       let skippedUnreachableLocal = 0;
+      let skippedUnreachableOffProfile = 0;
       let driftWarningsCount = 0;
       let failed = 0;
       let retryableFailures = 0;
@@ -5091,9 +4738,84 @@ export function upstreamCheckOrApplyCommand(
         progressState.skippedLimit = skippedLimit;
         progressState.skippedDeadline = skippedDeadline;
         progressState.skippedUnreachableLocal = skippedUnreachableLocal;
+        progressState.skippedUnreachableOffProfile = skippedUnreachableOffProfile;
         progressState.driftWarningsCount = driftWarningsCount;
         progressState.failed = failed;
         progressState.retryableFailures = retryableFailures;
+      };
+
+      const getOffProfileActiveSkillCount = (sourceId: string): number | null => {
+        const activeChildren = allLibSkills.filter(
+          (sk) => sk.originSourceId === sourceId && sk.enabled,
+        );
+        if (activeChildren.length === 0) return null;
+        return activeChildren.every((sk) => !matchesProfiles(sk.profiles, config.profiles))
+          ? activeChildren.length
+          : null;
+      };
+
+      const isUnreachableOrAuthSourceError = (err: {
+        readonly _tag: string;
+        readonly message: string;
+        readonly provider?: string;
+      }): boolean => {
+        if (err._tag === "AuthError") {
+          return err.provider !== "notion";
+        }
+        if (err._tag !== "UpstreamError") return false;
+        if (
+          /unsafe |refusing symlink|escapes tree root|sha256 mismatch|^subpath '.*' not found in|^ref '.*' not found in /i.test(
+            err.message,
+          )
+        ) {
+          return false;
+        }
+        return /^unknown (?:ref|tree) |cannot resolve (?:ref|default branch)|failed fetching|failed checking out|timed out|timeout|could not resolve|couldn't connect|connection refused|connection reset|network is unreachable|no route to host|econnrefused|econnreset|etimedout|enotfound|ehostunreach|enetunreach|permission denied|publickey|authentication failed|unauthorized|forbidden|http (?:401|403|404|502|503|504)|returned error: (?:401|403|404|502|503|504)|proxy connect|empty reply|unexpected eof|ssl_error|tls|could not read from remote repository|repository .* not found|does not appear to be a git repository/i.test(
+          err.message,
+        );
+      };
+
+      const formatOffProfileSkipNote = (offProfileCount: number, detail: string): string =>
+        `Off-profile source (${offProfileCount} active skill(s), none matching host profiles [${(config.profiles ?? []).join(", ") || "all"}]) is unreachable; soft-skipped (${detail}).`;
+
+      const makeSourceCheckFailureOrOffProfileSkip = (
+        src: SourceRecord,
+        detail: string,
+        retryable: boolean,
+        eligibleForOffProfileSkip: boolean,
+      ): UpstreamSourceCheckItem => {
+        const offCount = eligibleForOffProfileSkip ? getOffProfileActiveSkillCount(src.id) : null;
+        if (offCount !== null) {
+          return {
+            sourceId: src.id,
+            sourceName: src.name,
+            policy: src.policy,
+            repoUrl: src.repoUrl,
+            ref: src.ref,
+            status: "skipped_unreachable_off_profile_source",
+            currentCommit: src.pinnedCommit,
+            latestCommit: src.pinnedCommit,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            note: formatOffProfileSkipNote(offCount, detail),
+          };
+        }
+        return {
+          sourceId: src.id,
+          sourceName: src.name,
+          policy: src.policy,
+          repoUrl: src.repoUrl,
+          ref: src.ref,
+          status: "failed",
+          currentCommit: src.pinnedCommit,
+          latestCommit: src.pinnedCommit,
+          hasUpdate: false,
+          updatedSkills: [],
+          previewDriftWarnings: [],
+          error: detail,
+          retryable,
+        };
       };
 
       const batchActiveByKey = new Map<string, SkillRecord>();
@@ -5127,6 +4849,10 @@ export function upstreamCheckOrApplyCommand(
       type PreflightOutcome =
         | { readonly kind: "skipped_deadline" }
         | { readonly kind: "skipped_unreachable_local_source"; readonly localPath: string }
+        | {
+            readonly kind: "skipped_unreachable_off_profile_source";
+            readonly note: string;
+          }
         | { readonly kind: "timed_out" }
         | {
             readonly kind: "failed";
@@ -5139,6 +4865,57 @@ export function upstreamCheckOrApplyCommand(
             readonly preScannedDiscovered: ReadonlyArray<DiscoveredRepoSkill> | null;
             readonly preOldSkillPaths: Set<string> | null | undefined;
           };
+
+      const runBoundedPreflight = <
+        E extends { readonly _tag: string; readonly message: string; readonly provider?: string },
+      >(
+        sourceId: string,
+        nowMs: number,
+        inner: Effect.Effect<PreflightOutcome, E, UpstreamPort>,
+      ): Effect.Effect<PreflightOutcome, AuthError, UpstreamPort> => {
+        const timed =
+          deadlineMs !== undefined
+            ? inner.pipe(
+                Effect.timeoutOption(Duration.millis(Math.max(500, deadlineMs - nowMs))),
+                Effect.map((opt): PreflightOutcome => {
+                  if (Option.isSome(opt)) return opt.value;
+                  const offCount = getOffProfileActiveSkillCount(sourceId);
+                  return offCount !== null
+                    ? {
+                        kind: "skipped_unreachable_off_profile_source",
+                        note: formatOffProfileSkipNote(
+                          offCount,
+                          `timed out before batch deadline (${args.timeoutSec}s)`,
+                        ),
+                      }
+                    : { kind: "timed_out" };
+                }),
+              )
+            : inner;
+        return timed.pipe(
+          Effect.catch((err): Effect.Effect<PreflightOutcome, AuthError> => {
+            if (err._tag === "AuthError" && err.provider === "notion") {
+              return Effect.fail(err as unknown as AuthError);
+            }
+            if (isUnreachableOrAuthSourceError(err)) {
+              const offCount = getOffProfileActiveSkillCount(sourceId);
+              if (offCount !== null) {
+                return Effect.succeed({
+                  kind: "skipped_unreachable_off_profile_source",
+                  note: formatOffProfileSkipNote(offCount, err.message),
+                });
+              }
+            }
+            return Effect.succeed({
+              kind: "failed",
+              message: err.message,
+              retryable:
+                err._tag === "UpstreamError" &&
+                !/not found in|unexpected commit sha|http 404/i.test(err.message),
+            });
+          }),
+        );
+      };
 
       const preflightOutcomes: PreflightOutcome[] = [
         ...(yield* Effect.forEach(
@@ -5199,32 +4976,7 @@ export function upstreamCheckOrApplyCommand(
                   preOldSkillPaths,
                 } satisfies PreflightOutcome;
               });
-              const timed =
-                deadlineMs !== undefined
-                  ? preflightInner.pipe(
-                      Effect.timeoutOption(Duration.millis(Math.max(500, deadlineMs - pNowMs))),
-                      Effect.map(
-                        (opt): PreflightOutcome =>
-                          Option.isSome(opt) ? opt.value : { kind: "timed_out" },
-                      ),
-                    )
-                  : preflightInner;
-              return yield* timed.pipe(
-                Effect.catch((err): Effect.Effect<PreflightOutcome, AuthError> => {
-                  if (err._tag === "AuthError" && err.provider === "notion") {
-                    return Effect.fail(err);
-                  }
-                  const isRetryable =
-                    err._tag === "UpstreamError"
-                      ? !/not found in|unexpected commit sha|http 404/i.test(err.message)
-                      : false;
-                  return Effect.succeed({
-                    kind: "failed",
-                    message: err.message,
-                    retryable: isRetryable,
-                  });
-                }),
-              );
+              return yield* runBoundedPreflight(src.id, pNowMs, preflightInner);
             }),
           { concurrency: preflightConcurrency },
         )),
@@ -5302,33 +5054,7 @@ export function upstreamCheckOrApplyCommand(
                     preOldSkillPaths,
                   } satisfies PreflightOutcome;
                 });
-                const timed =
-                  deadlineMs !== undefined
-                    ? scanInner.pipe(
-                        Effect.timeoutOption(Duration.millis(Math.max(500, deadlineMs - pNowMs))),
-                        Effect.map(
-                          (opt): PreflightOutcome =>
-                            Option.isSome(opt) ? opt.value : { kind: "timed_out" },
-                        ),
-                      )
-                    : scanInner;
-                const updatedOut = yield* timed.pipe(
-                  Effect.catch((err): Effect.Effect<PreflightOutcome, AuthError> => {
-                    if (err._tag === "AuthError" && err.provider === "notion") {
-                      return Effect.fail(err);
-                    }
-                    const isRetryable =
-                      err._tag === "UpstreamError"
-                        ? !/not found in|unexpected commit sha|http 404/i.test(err.message)
-                        : false;
-                    return Effect.succeed({
-                      kind: "failed",
-                      message: err.message,
-                      retryable: isRetryable,
-                    });
-                  }),
-                );
-                preflightOutcomes[idx] = updatedOut;
+                preflightOutcomes[idx] = yield* runBoundedPreflight(src.id, pNowMs, scanInner);
               }),
             { concurrency: preflightConcurrency },
           );
@@ -5353,6 +5079,25 @@ export function upstreamCheckOrApplyCommand(
             updatedSkills: [],
             previewDriftWarnings: [],
             note: `Local file:// source path '${preflight.localPath}' is not present on this host; soft-skipped.`,
+          });
+          syncProgressCounters();
+          continue;
+        }
+        if (preflight.kind === "skipped_unreachable_off_profile_source") {
+          skippedUnreachableOffProfile++;
+          sourcesOut.push({
+            sourceId: src.id,
+            sourceName: src.name,
+            policy: src.policy,
+            repoUrl: src.repoUrl,
+            ref: src.ref,
+            status: "skipped_unreachable_off_profile_source",
+            currentCommit: src.pinnedCommit,
+            latestCommit: src.pinnedCommit,
+            hasUpdate: false,
+            updatedSkills: [],
+            previewDriftWarnings: [],
+            note: preflight.note,
           });
           syncProgressCounters();
           continue;
@@ -6118,21 +5863,12 @@ export function upstreamCheckOrApplyCommand(
                   (opt): UpstreamSourceCheckItem =>
                     Option.isSome(opt)
                       ? opt.value
-                      : {
-                          sourceId: src.id,
-                          sourceName: src.name,
-                          policy: src.policy,
-                          repoUrl: src.repoUrl,
-                          ref: src.ref,
-                          status: "failed",
-                          currentCommit: src.pinnedCommit,
-                          latestCommit: src.pinnedCommit,
-                          hasUpdate: false,
-                          updatedSkills: [],
-                          previewDriftWarnings: [],
-                          error: `Source timed out before batch deadline (${args.timeoutSec}s).`,
-                          retryable: true,
-                        },
+                      : makeSourceCheckFailureOrOffProfileSkip(
+                          src,
+                          `Source timed out before batch deadline (${args.timeoutSec}s).`,
+                          true,
+                          true,
+                        ),
                 ),
               )
             : singleEffect
@@ -6150,21 +5886,14 @@ export function upstreamCheckOrApplyCommand(
                 : err._tag === "UpstreamError"
                   ? !/not found in|unexpected commit sha|http 404/i.test(err.message)
                   : false;
-            return Effect.succeed({
-              sourceId: src.id,
-              sourceName: src.name,
-              policy: src.policy,
-              repoUrl: src.repoUrl,
-              ref: src.ref,
-              status: "failed",
-              currentCommit: src.pinnedCommit,
-              latestCommit: src.pinnedCommit,
-              hasUpdate: false,
-              updatedSkills: [],
-              previewDriftWarnings: [],
-              error: err.message,
-              retryable: isRetryable,
-            });
+            return Effect.succeed(
+              makeSourceCheckFailureOrOffProfileSkip(
+                src,
+                err.message,
+                isRetryable,
+                isUnreachableOrAuthSourceError(err),
+              ),
+            );
           }),
         );
 
@@ -6196,6 +5925,9 @@ export function upstreamCheckOrApplyCommand(
             checked++;
             updateAvailable++;
             skippedLimit++;
+            break;
+          case "skipped_unreachable_off_profile_source":
+            skippedUnreachableOffProfile++;
             break;
           case "failed":
             failed++;
@@ -6305,7 +6037,7 @@ export function upstreamCheckOrApplyCommand(
         const sweepMs = yield* Clock.currentTimeMillis;
         const activeRepoCommits = Object.values(libState.sources)
           .filter((s) => s.enabled && Boolean(s.repoUrl.trim()) && Boolean(s.pinnedCommit.trim()))
-          .map((s) => ({ repoUrl: s.repoUrl, commitSha: s.pinnedCommit }));
+          .flatMap((s) => expandActiveRepoCommitVariants(s.repoUrl, s.pinnedCommit));
         yield* Effect.promise(() =>
           pruneExpiredRepoTrees({
             reposRoot: store.paths.reposRoot,
@@ -6361,6 +6093,7 @@ export function upstreamCheckOrApplyCommand(
         skippedLimit,
         skippedDeadline,
         skippedUnreachableLocal,
+        skippedUnreachableOffProfile,
         addedSkillsCount,
         updatedSkillsCount,
         retiredSkillsCount,
@@ -6453,6 +6186,7 @@ export function upstreamCheckOrApplyCommand(
                 skippedLimit: progressState.skippedLimit,
                 skippedDeadline: progressState.skippedDeadline,
                 skippedUnreachableLocal: progressState.skippedUnreachableLocal,
+                skippedUnreachableOffProfile: progressState.skippedUnreachableOffProfile,
                 addedSkillsCount,
                 updatedSkillsCount,
                 retiredSkillsCount,

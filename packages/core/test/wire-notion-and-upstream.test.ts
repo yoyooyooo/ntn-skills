@@ -19,7 +19,7 @@ import {
   addSourceCommand,
   appendBoundedTelemetry,
   appendSkillUsageEvent,
-  attachSkillCommand,
+  attachSkillsBatchCommand,
   classifyErrorExitCode,
   compareCanonicalSkillSourcePaths,
   createNewSkillCommand,
@@ -39,7 +39,7 @@ import {
   pushWorkdirCommand,
   reconcileLocalUpstreamsCommand,
   removeInternalCachePath,
-  removeSkillCommand,
+  removeSkillsBatchCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
   sha256Hex,
@@ -246,7 +246,7 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
         expect(pushed.skillName).toBe("wire-disc-1");
 
         // Retire wire-disc-2 and verify getSkillRecord / getFileRecord archived behavior
-        await runWire(removeSkillCommand({ name: "wire-disc-2" }));
+        await runWire(removeSkillsBatchCommand({ names: ["wire-disc-2"] }));
         const doc = await runWire(doctorCommand({}));
         expect(doc.ok).toBe(true);
       });
@@ -889,7 +889,7 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             "second-brain@.claude/skills/second-brain",
           ]);
 
-          // Verify attachSkillCommand forwards src.rootPrefix so explicit .agents/skills/* sources attach without DEFAULT_FILTERED_REPO_DIRS false negatives
+          // Verify attachSkillsBatchCommand forwards src.rootPrefix so explicit .agents/skills/* sources attach without DEFAULT_FILTERED_REPO_DIRS false negatives
           const repoDotAgents = "https://github.com/acme/dot-agents-attach";
           const sha2 = "b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3";
           fakeUpstream.setRepo(repoDotAgents, "main", sha, [
@@ -935,12 +935,13 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
               executable: false,
             },
           ]);
-          const attachedDotAgents = await runWire(
-            attachSkillCommand({
-              name: "impeccable",
+          const attachedDotAgentsBatch = await runWire(
+            attachSkillsBatchCommand({
+              names: ["impeccable"],
               sourceQuery: "ImpeccableSrc",
             }),
           );
+          const attachedDotAgents = attachedDotAgentsBatch.attached[0]!;
           expect(attachedDotAgents.skillId).toBe(draftCreated.skillId);
           expect(attachedDotAgents.sourcePath).toBe(".agents/skills/impeccable");
         },

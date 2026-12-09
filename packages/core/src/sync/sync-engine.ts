@@ -41,6 +41,7 @@ import {
   applyAuthoritativeFrontmatterWithDiagnostics,
   computeEffectiveRev,
   computeRequiresClosure,
+  expandActiveRepoCommitVariants,
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
@@ -1325,7 +1326,7 @@ export function doctorCommand(args: {
     // 4c. local_upstreams local Git repo & directory offline health
     if (libState) {
       const enabledFileSources = Object.values(libState.sources).filter(
-        (s) => s.enabled && /^file:\/\//i.test(s.repoUrl.trim()),
+        (s) => s.enabled && /^file:(?:\/\/|\/)/i.test(s.repoUrl.trim()),
       );
       if (enabledFileSources.length > 0) {
         const unreachableFileSources: Array<{ name: string; localPath: string }> = [];
@@ -4239,6 +4240,7 @@ export function syncCommand(
       const resolvedCommits = new Map<string, string>();
       const failedSourceHeadErrors = new Map<string, string>();
       const unreachableFileSourceIds = new Set<string>();
+      const catalogSkillIds = new Set(catalogSkills.map((s) => s.id));
       for (const src of sourcesById.values()) {
         const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
         if (probe.isFileUrl && !probe.exists) {
@@ -4261,11 +4263,13 @@ export function syncCommand(
         } else if (cachedSourceCommits.has(src.id)) {
           resolvedCommits.set(src.id, cachedSourceCommits.get(src.id)!);
         } else if (!resolvedCommits.has(src.id) && !failedSourceHeadErrors.has(src.id)) {
+          const isRelevantToHost = catalogSkillIds.has(sk.id) || closureIds.has(sk.id);
           if (
-            closureIds.has(sk.id) ||
-            sk.visibility === "always" ||
-            (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
-            config.prefetch === "all-profiles"
+            isRelevantToHost &&
+            (closureIds.has(sk.id) ||
+              sk.visibility === "always" ||
+              (config.prefetch === "discoverable" && sk.visibility === "discoverable") ||
+              config.prefetch === "all-profiles")
           ) {
             const shaOrErr = yield* upstream
               .resolveHeadCommit(src.repoUrl, src.ref)
@@ -4276,8 +4280,6 @@ export function syncCommand(
               failedSourceHeadErrors.set(src.id, shaOrErr.failure.message);
               resolvedCommits.set(src.id, `ref:${src.ref}`);
             }
-          } else {
-            resolvedCommits.set(src.id, `ref:${src.ref}`);
           }
         }
       }
@@ -4900,19 +4902,17 @@ export function syncCommand(
       for (const libSnapshot of Object.values(nextCatalog.libraries)) {
         for (const src of Object.values(libSnapshot.sources)) {
           if (src.enabled && src.repoUrl) {
-            activeRepoCommits.push({
-              repoUrl: src.repoUrl,
-              commitSha: src.pinnedCommit || "",
-            });
+            activeRepoCommits.push(
+              ...expandActiveRepoCommitVariants(src.repoUrl, src.pinnedCommit || ""),
+            );
           }
         }
       }
       for (const ce of nextCatalog.entries) {
         if (ce.originRepoUrl && ce.originPinnedCommit) {
-          activeRepoCommits.push({
-            repoUrl: ce.originRepoUrl,
-            commitSha: ce.originPinnedCommit,
-          });
+          activeRepoCommits.push(
+            ...expandActiveRepoCommitVariants(ce.originRepoUrl, ce.originPinnedCommit),
+          );
         }
       }
 

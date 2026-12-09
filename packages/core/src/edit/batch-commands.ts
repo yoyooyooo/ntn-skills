@@ -41,6 +41,7 @@ import {
 } from "../domain/policy.ts";
 import {
   decodeSupportingFilePayload,
+  isNotionMarkdownEquivalent,
   prepareSkillMarkdownForNotionBody,
 } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
@@ -1698,12 +1699,10 @@ export function pushOverwriteDirectoryCommand(
         });
       }
 
-      const rawRemoteMain = !src || liveSkill.customMain ? liveBody.rawMarkdown : upstreamMainMd;
-      const remoteAuthoritativeMain = applyAuthoritativeFrontmatter(
-        rawRemoteMain,
-        liveSkill.name,
-        liveSkill.description,
-      );
+      const remoteComparableMain =
+        !src || liveSkill.customMain
+          ? liveBody.rawMarkdown
+          : prepareSkillMarkdownForNotionBody(upstreamMainMd).cleanNotionMarkdown;
 
       const descriptionLocked = Boolean(liveSkill.customDescription) && !args.forceDescription;
       const descriptionSkippedLocked =
@@ -1728,15 +1727,10 @@ export function pushOverwriteDirectoryCommand(
         nextDescription,
       );
       const localMainSha = sha256Hex(localAuthoritativeMain);
-      const remoteMainSha = sha256Hex(remoteAuthoritativeMain);
-      const updatedMain = localMainSha !== remoteMainSha;
+      const updatedMain = !isNotionMarkdownEquivalent(remoteComparableMain, localRawMain);
       let localMatchesLuMain = false;
       if (isLocalUpstreamBacked && hasAuthoritativeLuBaseline) {
-        const prepLocal = prepareSkillMarkdownForNotionBody(localRawMain).cleanNotionMarkdown;
-        const prepUp = prepareSkillMarkdownForNotionBody(upstreamMainMd).cleanNotionMarkdown;
-        localMatchesLuMain =
-          applyAuthoritativeFrontmatter(prepLocal, liveSkill.name, nextDescription) ===
-          applyAuthoritativeFrontmatter(prepUp, liveSkill.name, nextDescription);
+        localMatchesLuMain = isNotionMarkdownEquivalent(localRawMain, upstreamMainMd);
       }
       const nextLuCustomMain: boolean | undefined = isLocalUpstreamBacked
         ? updatedMain
@@ -2038,8 +2032,6 @@ export function pushOverwriteDirectoryCommand(
       // 2. Write SKILL.md if changed
       let nextPreviewHash: string | undefined;
       if (updatedMain) {
-        const expectedPrepared =
-          prepareSkillMarkdownForNotionBody(localRawMain).cleanNotionMarkdown;
         yield* withRetryableReadback(
           notion.writeSkillBody({
             libraryId,
@@ -2052,7 +2044,7 @@ export function pushOverwriteDirectoryCommand(
               .readSkillBody(liveSkill.id)
               .pipe(
                 Effect.map((rb) =>
-                  rb.rawMarkdown.trim() === expectedPrepared.trim()
+                  isNotionMarkdownEquivalent(rb.rawMarkdown, localRawMain)
                     ? { upstreamFilesPageId: rb.upstreamFilesPageId }
                     : null,
                 ),
@@ -2088,7 +2080,11 @@ export function pushOverwriteDirectoryCommand(
         ...(descriptionChanged
           ? {
               description: descriptionChanged.to,
-              ...(nextLuCustomDesc !== undefined ? { customDescription: nextLuCustomDesc } : {}),
+              ...(liveSkill.originSourceId
+                ? { customDescription: true }
+                : nextLuCustomDesc !== undefined
+                  ? { customDescription: nextLuCustomDesc }
+                  : {}),
             }
           : {}),
         ...(liveSkill.originSourceId && updatedMain

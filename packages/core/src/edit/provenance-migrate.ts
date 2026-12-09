@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
+import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
 import {
   type AuthError,
@@ -23,25 +24,31 @@ import {
   getConfiguredLocalUpstreams,
 } from "../domain/models.ts";
 import {
+  type ParsedGitPrRemote,
   applyAuthoritativeFrontmatter,
   computeSubtreeDigest,
+  expandRootPrefixForPaths,
+  extractFileUrlPath,
   libShortHash,
+  normalizeGitRemoteUrl,
   normalizeOverlayFiles,
+  normalizeRepoIdentity,
   normalizeRootPrefixSpec,
   normalizeSkillSlug,
   normalizeUuid,
+  parseGitRemoteForPr,
   parseSkillFrontmatter,
   sha256Hex,
 } from "../domain/policy.ts";
-import { prepareSkillMarkdownForNotionBody } from "../notion/markdown-blocks.ts";
+import { isNotionMarkdownEquivalent } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, removeInternalCachePath, resolveHomePath } from "../store/store.ts";
 import { resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
 import {
   type DiscoveredRepoSkill,
   UpstreamPort,
+  buildGitSubprocessEnv,
   isRepoSkillMarkdownPathAllowed,
-  parseGitHubRepo,
   shouldBypassProxyForUrl,
 } from "../upstream/upstream.ts";
 import {
@@ -63,9 +70,9 @@ import {
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
+export { type ParsedGitPrRemote, normalizeRepoIdentity, parseGitRemoteForPr };
+
 const MIGRATE_CONCURRENCY = 3;
-const TAILSCALE_DOMAIN_SUFFIX = [".ts", ".net"].join("");
-const DEFAULT_INTERNAL_NO_PROXY = `${TAILSCALE_DOMAIN_SUFFIX},.local,.lan,.internal,.home.arpa,localhost,127.0.0.1,::1`;
 
 function isInsideAppBundlePath(targetPath: string): boolean {
   const normalized = targetPath.replace(/\\/g, "/");
@@ -139,44 +146,6 @@ function assertNotReadonlyUpstreamPathEffect(
   });
 }
 
-function buildSubprocessEnvForRemote(
-  bypassProxy: boolean,
-  extraEnv?: Readonly<Record<string, string>>,
-): NodeJS.ProcessEnv {
-  const proxyKeys = new Set([
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-  ]);
-  const baseEntries = bypassProxy
-    ? Object.entries(process.env).filter(([k]) => !proxyKeys.has(k))
-    : Object.entries(process.env);
-  const env: NodeJS.ProcessEnv = {
-    ...Object.fromEntries(baseEntries),
-    GIT_TERMINAL_PROMPT: "0",
-  };
-  const existingNoProxy = env.NO_PROXY || env.no_proxy || "";
-  const mergedNoProxy = [
-    ...new Set(
-      `${existingNoProxy},${DEFAULT_INTERNAL_NO_PROXY}`
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean),
-    ),
-  ].join(",");
-  env.NO_PROXY = mergedNoProxy;
-  env.no_proxy = mergedNoProxy;
-  if (extraEnv) {
-    for (const [k, v] of Object.entries(extraEnv)) {
-      env[k] = v;
-    }
-  }
-  return env;
-}
-
 function runSubprocessCmd(
   bin: string,
   args: ReadonlyArray<string>,
@@ -185,7 +154,7 @@ function runSubprocessCmd(
   extraEnv?: Readonly<Record<string, string>>,
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   return new Promise((resolve, reject) => {
-    const env = buildSubprocessEnvForRemote(bypassProxy, extraEnv);
+    const env = buildGitSubprocessEnv(bypassProxy, extraEnv);
     const child = spawn(bin, [...args], {
       cwd,
       env,
@@ -217,78 +186,6 @@ function runGitCmd(
   return runSubprocessCmd("git", [...gitPrefix, ...args], cwd, bypassProxy);
 }
 
-export interface ParsedGitPrRemote {
-  readonly scheme: "https" | "http" | "ssh" | "file";
-  readonly host: string;
-  readonly originOrigin: string | null;
-  readonly ownerRepo: string;
-}
-
-export function parseGitRemoteForPr(rawUrl: string): ParsedGitPrRemote | null {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return null;
-  if (/^https?:\/\//i.test(trimmed)) {
-    try {
-      const u = new URL(trimmed);
-      const scheme = u.protocol.toLowerCase() === "https:" ? "https" : "http";
-      const hostOnly = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-      const host = u.port ? `${hostOnly}:${u.port}` : hostOnly;
-      const segs = u.pathname
-        .replace(/\/+$/, "")
-        .replace(/\.git$/i, "")
-        .split("/")
-        .filter(Boolean);
-      if (!hostOnly || segs.length < 2) return null;
-      return { scheme, host, originOrigin: u.origin, ownerRepo: segs.join("/") };
-    } catch {
-      return null;
-    }
-  }
-  if (/^ssh:\/\//i.test(trimmed)) {
-    try {
-      const u = new URL(trimmed);
-      const host = u.hostname.replace(/^\[|\]$/g, "").toLowerCase();
-      const segs = u.pathname
-        .replace(/\/+$/, "")
-        .replace(/\.git$/i, "")
-        .split("/")
-        .filter(Boolean);
-      if (!host || segs.length < 2) return null;
-      return { scheme: "ssh", host, originOrigin: `https://${host}`, ownerRepo: segs.join("/") };
-    } catch {
-      return null;
-    }
-  }
-  if (/^file:\/\//i.test(trimmed) || trimmed.startsWith("/")) {
-    try {
-      const fsPath = /^file:\/\//i.test(trimmed) ? new URL(trimmed).pathname : trimmed;
-      const segs = fsPath
-        .replace(/\/+$/, "")
-        .replace(/\.git$/i, "")
-        .split("/")
-        .filter(Boolean);
-      if (segs.length === 0) return null;
-      const ownerRepo =
-        segs.length >= 2 ? `${segs[segs.length - 2]}/${segs[segs.length - 1]}` : `local/${segs[0]}`;
-      return { scheme: "file", host: "", originOrigin: null, ownerRepo };
-    } catch {
-      return null;
-    }
-  }
-  const scpMatch = trimmed.match(/^(?:[^@\s]+@)?([^:/\s]+):(.+)$/);
-  if (scpMatch?.[1] && scpMatch[2]) {
-    const host = scpMatch[1].replace(/^\[|\]$/g, "").toLowerCase();
-    const segs = scpMatch[2]
-      .replace(/\/+$/, "")
-      .replace(/\.git$/i, "")
-      .split("/")
-      .filter(Boolean);
-    if (!host || segs.length < 2) return null;
-    return { scheme: "ssh", host, originOrigin: `https://${host}`, ownerRepo: segs.join("/") };
-  }
-  return null;
-}
-
 export function normalizePrUrlForOrigin(rawGhOutput: string, originUrl: string): string {
   const matches = [...rawGhOutput.matchAll(/https?:\/\/\S+/gi)].map((m) => m[0]!);
   const extracted = (matches.length > 0 ? matches[matches.length - 1]! : rawGhOutput).trim();
@@ -316,33 +213,6 @@ export function normalizePrUrlForOrigin(rawGhOutput: string, originUrl: string):
 function formatCompactUtcTimestamp(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`;
-}
-
-export function normalizeRepoIdentity(rawUrl: string): string {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) return "";
-  const gh = parseGitHubRepo(trimmed);
-  if (gh) return `github.com/${gh.owner.toLowerCase()}/${gh.repo.toLowerCase()}`;
-  if (/^file:\/\//i.test(trimmed)) {
-    try {
-      const p = nodePath.resolve(new URL(trimmed).pathname).replace(/\.git$/i, "");
-      return `file:${p}`;
-    } catch {
-      return trimmed.toLowerCase();
-    }
-  }
-  if (trimmed.startsWith("/")) {
-    return `file:${nodePath.resolve(trimmed).replace(/\.git$/i, "")}`;
-  }
-  const parsed = parseGitRemoteForPr(trimmed);
-  if (parsed?.host && parsed.ownerRepo) {
-    return `${parsed.host.toLowerCase().replace(/:\d+$/, "")}/${parsed.ownerRepo.toLowerCase()}`;
-  }
-  return trimmed
-    .replace(/\/+$/, "")
-    .replace(/\.git$/i, "")
-    .replace(/\/+$/, "")
-    .toLowerCase();
 }
 
 function assertSafeSubpath(repoRoot: string, relSubpath: string): string {
@@ -662,12 +532,24 @@ export function attachSkillsBatchCommand(args: {
     }
 
     const commitSha = yield* upstream.resolveHeadCommit(src.repoUrl, src.ref);
+    const effectiveRootPrefix = normalizeRootPrefixSpec(src.rootPrefix);
+    if (
+      effectiveRootPrefix &&
+      args.sourcePath !== undefined &&
+      normalizeSourcePathKey(args.sourcePath) === "."
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot attach repository-root skill (--path '.') to source '${src.name}' while Root Prefix '${effectiveRootPrefix}' is non-empty. Clear the source Root Prefix first with 'ntn-skills source set "${src.name}" --root ""'.`,
+        }),
+      );
+    }
     const discovered: ReadonlyArray<DiscoveredRepoSkill> = args.sourcePath
       ? []
       : yield* upstream.scanRepoSkills({
           repoUrl: src.repoUrl,
           commitSha,
-          ...(src.rootPrefix ? { rootPrefix: src.rootPrefix } : {}),
+          ...(effectiveRootPrefix ? { rootPrefix: effectiveRootPrefix } : {}),
         });
 
     const discoveredByNameOrSlug = new Map<string, DiscoveredRepoSkill>();
@@ -675,6 +557,36 @@ export function attachSkillsBatchCommand(args: {
       discoveredByNameOrSlug.set(d.name.toLowerCase(), d);
       const slug = normalizeSkillSlug(d.name);
       if (slug) discoveredByNameOrSlug.set(slug, d);
+    }
+
+    const requestedSkills: SkillRecord[] = [];
+    for (const nm of requestedNames) {
+      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
+      if (!requestedSkills.some((existing) => existing.id === sk.id)) {
+        requestedSkills.push(sk);
+      }
+    }
+
+    let fallbackByNameOrSlug: Map<string, DiscoveredRepoSkill> | null = null;
+    if (!args.sourcePath && effectiveRootPrefix && requestedSkills.length > 0) {
+      const hasOutOfScopeMiss = requestedSkills.some(
+        (sk) =>
+          !discoveredByNameOrSlug.has(sk.name.toLowerCase()) &&
+          !discoveredByNameOrSlug.has(normalizeSkillSlug(sk.name)),
+      );
+      if (hasOutOfScopeMiss) {
+        const fallbackDiscovered = yield* upstream.scanRepoSkills({
+          repoUrl: src.repoUrl,
+          commitSha,
+          rootPrefix: "",
+        });
+        fallbackByNameOrSlug = new Map<string, DiscoveredRepoSkill>();
+        for (const d of fallbackDiscovered) {
+          fallbackByNameOrSlug.set(d.name.toLowerCase(), d);
+          const slug = normalizeSkillSlug(d.name);
+          if (slug) fallbackByNameOrSlug.set(slug, d);
+        }
+      }
     }
 
     const targets: Array<{
@@ -733,15 +645,16 @@ export function attachSkillsBatchCommand(args: {
         }
       }
     }
-    for (const nm of requestedNames) {
-      const sk = yield* findSkillOrFail(libState, nm, { includeDisabled: true });
+    for (const sk of requestedSkills) {
       if (targets.some((t) => t.skill.id === sk.id)) continue;
       if (args.sourcePath) {
         targets.push(yield* buildTarget(sk, normalizeSourcePathKey(args.sourcePath)));
       } else {
         const match =
           discoveredByNameOrSlug.get(sk.name.toLowerCase()) ??
-          discoveredByNameOrSlug.get(normalizeSkillSlug(sk.name));
+          discoveredByNameOrSlug.get(normalizeSkillSlug(sk.name)) ??
+          fallbackByNameOrSlug?.get(sk.name.toLowerCase()) ??
+          fallbackByNameOrSlug?.get(normalizeSkillSlug(sk.name));
         if (!match) {
           return yield* Effect.fail(
             new NotFoundError({
@@ -751,7 +664,15 @@ export function attachSkillsBatchCommand(args: {
             }),
           );
         }
-        targets.push(yield* buildTarget(sk, normalizeSourcePathKey(match.sourcePath)));
+        const normMatchedPath = normalizeSourcePathKey(match.sourcePath);
+        if (effectiveRootPrefix && normMatchedPath === ".") {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: `Cannot attach repository-root skill '${sk.name}' (at '.') to source '${src.name}' while Root Prefix '${effectiveRootPrefix}' is non-empty. Clear the source Root Prefix first with 'ntn-skills source set "${src.name}" --root ""'.`,
+            }),
+          );
+        }
+        targets.push(yield* buildTarget(sk, normMatchedPath));
       }
     }
 
@@ -909,10 +830,9 @@ export function attachSkillsBatchCommand(args: {
 
             const rawUpMain = new TextDecoder().decode(upstreamMain.bytes);
             const parsedUpMain = parseSkillFrontmatter(rawUpMain);
-            const preparedUpMain =
-              prepareSkillMarkdownForNotionBody(rawUpMain).cleanNotionMarkdown.trim();
             const mainMatchesUpstream =
-              Boolean(args.clearPatches) || liveBody.rawMarkdown.trim() === preparedUpMain;
+              Boolean(args.clearPatches) ||
+              isNotionMarkdownEquivalent(liveBody.rawMarkdown, rawUpMain);
             const nextCustomMain = !mainMatchesUpstream;
 
             const descMatchesUp =
@@ -1027,14 +947,34 @@ export function attachSkillsBatchCommand(args: {
         };
       }
 
+      let activeSource = src;
+      let workingLibState = libState;
+      const expandedRootPrefix = expandRootPrefixForPaths(
+        src.rootPrefix,
+        rebindResults.map((r) => r.item.sourcePath),
+      );
+      if (expandedRootPrefix !== null) {
+        yield* notion.updateSourceProps({
+          libraryId,
+          sourcesDs: binding.sources_ds,
+          sourceId: src.id,
+          rootPrefix: expandedRootPrefix,
+        });
+        activeSource = { ...src, rootPrefix: expandedRootPrefix };
+        workingLibState = {
+          ...libState,
+          sources: { ...libState.sources, [src.id]: activeSource },
+        };
+      }
+
       const siblingTouchedSkillIds: string[] = [];
-      if (commitSha !== src.pinnedCommit) {
+      if (commitSha !== activeSource.pinnedCommit) {
         const sibRes = yield* advanceSourcePinWithSiblingReconcile({
           libraryId,
           sourcesDs: binding.sources_ds,
-          source: src,
+          source: activeSource,
           newCommitSha: commitSha,
-          libState,
+          libState: workingLibState,
           excludedSkillIds: new Set(rebindResults.map((r) => r.item.skillId)),
         });
         siblingTouchedSkillIds.push(...sibRes.touchedSkillIds);
@@ -1083,14 +1023,14 @@ export function attachSkillsBatchCommand(args: {
         });
         if (pushedOldRepoCommit) {
           for (const oldSrcId of affectedOldSourceIds) {
-            const oldSrc = libState.sources[oldSrcId];
+            const oldSrc = workingLibState.sources[oldSrcId];
             if (oldSrc?.enabled && oldSrcId !== src.id) {
               const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
                 sourcesDs: binding.sources_ds,
                 source: oldSrc,
                 newCommitSha: pushedOldRepoCommit,
-                libState,
+                libState: workingLibState,
                 excludedSkillIds: new Set(rebindResults.map((r) => r.item.skillId)),
               });
               siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
@@ -1657,10 +1597,10 @@ async function readGitHeadShaFast(gitDir: string, cwd: string): Promise<string |
 }
 
 async function readLocalOriginHeadSha(originUrl: string, branch: string): Promise<string | null> {
-  const trimmed = originUrl.trim();
-  if (!/^file:\/\//i.test(trimmed) || !branch || branch === "HEAD") return null;
+  if (!branch || branch === "HEAD") return null;
+  const remotePath = extractFileUrlPath(originUrl);
+  if (!remotePath) return null;
   try {
-    const remotePath = nodePath.resolve(new URL(trimmed).pathname);
     const loose = (
       await fsp.readFile(nodePath.join(remotePath, "refs", "heads", branch), "utf8").catch(() => "")
     ).trim();
@@ -1771,7 +1711,7 @@ function preflightFastForwardPullIfClean(
       }
 
       // Fast-path for local file:// bare remotes when local HEAD SHA already equals remote branch SHA
-      if (/^file:\/\//i.test(originUrl) && info.branch && info.branch !== "HEAD") {
+      if (/^file:(?:\/\/|\/)/i.test(originUrl) && info.branch && info.branch !== "HEAD") {
         const [localSha, remoteSha] = await Promise.all([
           readGitHeadShaFast(info.gitDir, repoDir),
           readLocalOriginHeadSha(originUrl, info.branch),
@@ -2904,19 +2844,38 @@ export function migrateSkillsCommand(args: {
       // Ensure target Source row exists in Notion (auto-register without creating duplicate skill rows!)
       let createdSource = false;
       let activeTargetSource = matchedSource;
+      let workingLibState = libState;
       if (!activeTargetSource) {
         const newSourceName = args.sourceQuery?.trim() || nodePath.basename(repoGitMeta.gitRoot);
         activeTargetSource = yield* notion.createSourcePage({
           libraryId,
           sourcesDs: binding.sources_ds,
           name: newSourceName,
-          repoUrl: repoGitMeta.originUrl,
+          repoUrl: normalizeGitRemoteUrl(repoGitMeta.originUrl),
           ref: repoGitMeta.branch,
           pinnedCommit: commitSha,
           policy: "track",
           enabled: true,
         });
         createdSource = true;
+      } else {
+        const expandedRootPrefix = expandRootPrefixForPaths(
+          activeTargetSource.rootPrefix,
+          prepared.map((p) => p.destRelPath),
+        );
+        if (expandedRootPrefix !== null) {
+          yield* notion.updateSourceProps({
+            libraryId,
+            sourcesDs: binding.sources_ds,
+            sourceId: activeTargetSource.id,
+            rootPrefix: expandedRootPrefix,
+          });
+          activeTargetSource = { ...activeTargetSource, rootPrefix: expandedRootPrefix };
+          workingLibState = {
+            ...libState,
+            sources: { ...libState.sources, [activeTargetSource.id]: activeTargetSource },
+          };
+        }
       }
 
       // Step 3: Atomically rebind Notion Skills -> activeTargetSource BEFORE touching old repo!
@@ -2986,7 +2945,7 @@ export function migrateSkillsCommand(args: {
           sourcesDs: binding.sources_ds,
           source: activeTargetSource,
           newCommitSha: commitSha,
-          libState,
+          libState: workingLibState,
           excludedSkillIds: new Set(prepared.map((p) => p.skill.id)),
         });
         siblingTouchedSkillIds.push(...targetSibRes.touchedSkillIds);
@@ -3029,14 +2988,14 @@ export function migrateSkillsCommand(args: {
         });
         if (pushedOldRepoCommit) {
           for (const oldSrcId of affectedOldSourceIds) {
-            const oldSrc = libState.sources[oldSrcId];
+            const oldSrc = workingLibState.sources[oldSrcId];
             if (oldSrc?.enabled && oldSrcId !== activeTargetSource.id) {
               const oldSibRes = yield* advanceSourcePinWithSiblingReconcile({
                 libraryId,
                 sourcesDs: binding.sources_ds,
                 source: oldSrc,
                 newCommitSha: pushedOldRepoCommit,
-                libState,
+                libState: workingLibState,
                 excludedSkillIds: new Set(prepared.map((p) => p.skill.id)),
               });
               siblingTouchedSkillIds.push(...oldSibRes.touchedSkillIds);
@@ -3151,7 +3110,9 @@ async function findReadonlyLocalUpstreamForRepoOrSource(
     const realDir = await fsp.realpath(absDir).catch(() => absDir);
     const gitInfo = await inspectGitRepoFast(absDir);
     if (gitInfo && (gitInfo.gitRoot === absDir || gitInfo.gitRoot === realDir)) {
-      const luIdentity = normalizeRepoIdentity(gitInfo.originUrl || `file:${gitInfo.gitRoot}`);
+      const luIdentity = normalizeRepoIdentity(
+        gitInfo.originUrl || pathToFileURL(gitInfo.gitRoot).toString(),
+      );
       if (targetIdentity && luIdentity && luIdentity === targetIdentity) {
         return lu.dir;
       }
@@ -3195,7 +3156,9 @@ async function findReadonlyLocalUpstreamBindingForSkillAsync(
       const realDir = await fsp.realpath(absDir).catch(() => absDir);
       const gitInfo = await inspectGitRepoFast(absDir);
       if (gitInfo && source) {
-        const luIdentity = normalizeRepoIdentity(gitInfo.originUrl || `file:${gitInfo.gitRoot}`);
+        const luIdentity = normalizeRepoIdentity(
+          gitInfo.originUrl || pathToFileURL(gitInfo.gitRoot).toString(),
+        );
         if (srcIdentity && luIdentity === srcIdentity) {
           if (gitInfo.gitRoot === absDir || gitInfo.gitRoot === realDir) {
             return lu.dir;
