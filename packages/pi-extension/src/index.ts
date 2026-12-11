@@ -1811,14 +1811,19 @@ export function registerNtnSkillsExtension(
 
   pi.on("before_agent_start", async (event, ctx) => {
     activeStreamInjections = [];
-    const rawSystemPrompt = event.systemPrompt;
-    const stripped = stripCatalogSkillFromSystemPrompt(rawSystemPrompt);
-    const systemPromptChanged = stripped !== undefined && stripped !== rawSystemPrompt;
+    const sysOpts = event.systemPromptOptions;
+    let legacyStripped: string | string[] | undefined;
+    let systemPromptChanged = false;
 
-    const sysOpts = (event as { systemPromptOptions?: { skills?: Array<{ name?: string }> } })
-      .systemPromptOptions;
-    if (Array.isArray(sysOpts?.skills)) {
+    if (sysOpts && Array.isArray(sysOpts.skills)) {
       sysOpts.skills = sysOpts.skills.filter((s) => s?.name !== "skill-catalog");
+      if (typeof sysOpts.forceSystemPrompt === "string") {
+        sysOpts.forceSystemPrompt = stripCatalogSkillFromSystemPrompt(sysOpts.forceSystemPrompt);
+      }
+    } else {
+      const rawSystemPrompt = event.systemPrompt;
+      legacyStripped = stripCatalogSkillFromSystemPrompt(rawSystemPrompt);
+      systemPromptChanged = legacyStripped !== undefined && legacyStripped !== rawSystemPrompt;
     }
 
     const promptText = typeof event.prompt === "string" ? event.prompt : "";
@@ -1841,7 +1846,7 @@ export function registerNtnSkillsExtension(
 
     if (!systemPromptChanged && !message) return undefined;
     return {
-      ...(systemPromptChanged ? { systemPrompt: stripped } : {}),
+      ...(systemPromptChanged ? { systemPrompt: legacyStripped } : {}),
       ...(message ? { message } : {}),
     };
   });

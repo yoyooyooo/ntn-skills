@@ -102,6 +102,12 @@ declare module "@earendil-works/pi-coding-agent" {
     prompt?: string;
     messageType?: "user" | "custom";
     systemPrompt?: string | string[];
+    systemPromptOptions?: {
+      skills?: Array<{ name?: string; [k: string]: unknown }>;
+      forceSystemPrompt?: string;
+      sections?: Record<string, string>;
+      [k: string]: unknown;
+    };
   }
 
   export interface BeforeAgentStartResult {
