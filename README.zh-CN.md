@@ -217,7 +217,7 @@ flowchart LR
 | **`Skills`** | 技能总目录、三档可见性路由、本地无分叉定制与 `SKILL.md` 正文 | `Name`（规范小写 `a-b-c` slug）、`Description`、`Enabled`、`Visibility` (`always \| discoverable \| manual`)、`Profiles`、`Scenes`、`Requires`、`Origin`、`Source Path`、`Custom Main`、`Custom Description`、`Local Patch`、`Status` (`active \| draft \| retired`)、`Revision`、`Preview Hash`、`Supporting Files` |
 | **`Files`** | 自有技能附属文件与上游技能差异补丁 | `Name`、`Skill`、`Path`、`Status` (`override \| delete`)、`Executable`、`SHA256`、`External URL`、`Attachment` |
 
-> **子树哈希剪枝与零冗余**：未改动的上游技能在 `Files` 表占 **0 行**（上游文件清单挂载在技能页第 1 行的只读子页 `Upstream Files`）。`Sources.Root Prefix` 持久化子目录前缀并自动过滤 `test/fixtures/dist` 等镜像目录；多技能仓库有新提交时，未改动兄弟技能触发 **0 次 Notion 写入**。
+> **子树哈希剪枝与零冗余**：未改动的上游技能在 `Files` 表占 **0 行**（上游文件清单挂载在技能页第 1 行的只读子页 `Upstream Files`）。`Sources.Root Prefix` 持久化子目录前缀，也支持嵌套的 `*/skill` 与 `tasks/*/skill`（技能名默认取父目录，只打包 `skill/` 内文件；同一 Source 的两个 root 发现同名技能会报错），并自动过滤 `test/fixtures/dist` 等镜像目录；多技能仓库有新提交时，未改动兄弟技能触发 **0 次 Notion 写入**。
 
 <p align="center">
   <img src="./docs/assets/02-sources-and-files.png" alt="ntn-skills Sources 与 Files 上下游联动及零冗余差异表" width="100%" />

@@ -119,6 +119,46 @@ export function normalizeRootPrefixSpec(raw?: string | null): string {
   return parseRootPrefixes(raw).join(",");
 }
 
+export function parseNestedSkillRootPattern(segment: string): { readonly prefix: string } | null {
+  const segs = segment.split("/");
+  if (segs.length < 2) return null;
+  if (segs[segs.length - 1] !== "skill" || segs[segs.length - 2] !== "*") return null;
+  const base = segs.slice(0, -2);
+  if (base.some((s) => s.length === 0 || s.includes("*"))) return null;
+  return { prefix: base.join("/") };
+}
+
+export function describeInvalidRootPrefix(raw?: string | null): string | null {
+  if (!raw) return null;
+  if (hasInvalidRootPrefixTraversal(raw)) {
+    return `Invalid --root prefix '${raw}': parent traversal ('..') is not allowed.`;
+  }
+  for (const prefix of parseRootPrefixes(raw)) {
+    if (!prefix.includes("*")) continue;
+    if (!parseNestedSkillRootPattern(prefix)) {
+      return `Invalid --root prefix '${raw}': '*' is only allowed as the single wildcard segment in '*/skill' or '<prefix>/*/skill' (rejected '${prefix}').`;
+    }
+  }
+  return null;
+}
+
+function sourcePathWithinOneRootPrefix(cleanDir: string, prefix: string): boolean {
+  const nested = parseNestedSkillRootPattern(prefix);
+  if (nested) {
+    const base = nested.prefix ? nested.prefix.split("/") : [];
+    const dirSegs = cleanDir.split("/");
+    if (dirSegs.length < base.length + 2) return false;
+    for (let i = 0; i < base.length; i++) {
+      if (dirSegs[i] !== base[i]) return false;
+    }
+    const parent = dirSegs[base.length] ?? "";
+    if (!parent || parent === "." || parent === ".." || parent.includes("*")) return false;
+    return dirSegs[base.length + 1] === "skill";
+  }
+  if (prefix.includes("*")) return false;
+  return cleanDir === prefix || cleanDir.startsWith(`${prefix}/`);
+}
+
 export function isPathWithinRootPrefixes(
   sourcePath: string,
   rootPrefixSpec?: string | null,
@@ -133,7 +173,7 @@ export function isPathWithinRootPrefixes(
       .replace(/\/{2,}/g, "/")
       .replace(/^\.\/+|^\/+|\/+$/g, "") || ".";
   if (cleanDir === ".") return false;
-  return prefixes.some((p) => cleanDir === p || cleanDir.startsWith(`${p}/`));
+  return prefixes.some((p) => sourcePathWithinOneRootPrefix(cleanDir, p));
 }
 
 export function expandRootPrefixForPaths(

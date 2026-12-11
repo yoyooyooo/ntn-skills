@@ -33,13 +33,13 @@ import {
   buildDisambiguatedSourceSlugMap,
   computeSubtreeDigest,
   deriveDefaultSourceNameFromUrl,
+  describeInvalidRootPrefix,
   expandActiveRepoCommitVariants,
   extractFileUrlPath,
   extractSubtreeDigestFromRevision,
   findSkillOrFail,
   formatQualifiedSkillCandidate,
   hasEmbeddedHttpCredentials,
-  hasInvalidRootPrefixTraversal,
   hydrateCatalogEntrySource,
   isPathWithinRootPrefixes,
   isSkillAndSourceEnabled,
@@ -676,11 +676,12 @@ export function validateRootPrefixOrFail(raw?: string | null): Effect.Effect<str
   if (raw === undefined || raw === null) {
     return Effect.succeed("");
   }
-  if (hasInvalidRootPrefixTraversal(raw)) {
+  const invalid = describeInvalidRootPrefix(raw);
+  if (invalid) {
     return Effect.fail(
       new ConfigError({
         path: raw,
-        message: `Invalid --root prefix '${raw}': parent traversal ('..') is not allowed.`,
+        message: invalid,
       }),
     );
   }

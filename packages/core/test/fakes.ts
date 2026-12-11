@@ -473,20 +473,27 @@ export class FakeUpstreamBackend {
             }),
 
           scanRepoSkills: ({ repoUrl, commitSha, rootPrefix }) =>
-            Effect.sync(() => {
-              const all = self.trees.get(`${repoUrl}@${commitSha}`) ?? [];
-              const mdByPath = new Map<string, string>();
-              for (const smd of all) {
-                if (isRepoSkillMarkdownPathAllowed(smd.path, rootPrefix)) {
-                  mdByPath.set(smd.path, new TextDecoder().decode(smd.bytes));
+            Effect.try({
+              try: () => {
+                const all = self.trees.get(`${repoUrl}@${commitSha}`) ?? [];
+                const mdByPath = new Map<string, string>();
+                for (const smd of all) {
+                  if (isRepoSkillMarkdownPathAllowed(smd.path, rootPrefix)) {
+                    mdByPath.set(smd.path, new TextDecoder().decode(smd.bytes));
+                  }
                 }
-              }
-              return selectCanonicalRepoSkills({
-                repoUrl,
-                allFilePaths: all.map((f) => f.path),
-                skillMarkdownByPath: mdByPath,
-                ...(rootPrefix !== undefined ? { rootPrefix } : {}),
-              });
+                return selectCanonicalRepoSkills({
+                  repoUrl,
+                  allFilePaths: all.map((f) => f.path),
+                  skillMarkdownByPath: mdByPath,
+                  ...(rootPrefix !== undefined ? { rootPrefix } : {}),
+                });
+              },
+              catch: (err) => {
+                if (err instanceof ConflictError) return err;
+                const message = err instanceof Error ? err.message : String(err);
+                return new UpstreamError({ url: repoUrl, message });
+              },
             }),
 
           renderUpstreamFilesIndex: ({ commitSha, sourcePath, files }) =>
