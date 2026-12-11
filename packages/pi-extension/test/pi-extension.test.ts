@@ -2000,4 +2000,196 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       await cleanupSandboxTrashBucket(tmpRoot);
     }
   });
+  test("15. structured systemPromptOptions preserves mcp_servers and codemode sections across extension orders without forcing flat systemPrompt", async () => {
+    const entry = makeSampleEntry({
+      name: "alpha-helper",
+      description: "Generic helper skill",
+    });
+    const runner: PrefetchRunner = {
+      load: async (name) => ({
+        entry: { ...entry, name },
+        storeDir: "/store/alpha-helper",
+        skillMarkdownPath: "/store/alpha-helper/SKILL.md",
+        skillMarkdown: "# Alpha Helper Guide",
+        requiresPaths: {},
+      }),
+      syncIncremental: async () => undefined,
+      readCatalogEntries: async () => ({
+        updatedAt: "2026-12-10T00:00:00.000Z",
+        catalogEntries: [entry],
+        localSkillDirs: new Map(),
+      }),
+    };
+
+    const harness = makeMockPiHarness();
+    registerNtnSkillsExtension(harness.pi, runner);
+    const inputFn = harness.handlers.get("input")![0]!;
+    const ntnBeforeStart = harness.handlers.get("before_agent_start")![0]!;
+
+    const ctx: any = {
+      mode: "rpc",
+      hasUI: false,
+      cwd: "/tmp/generic-workspace",
+      ui: {
+        addAutocompleteProvider: () => undefined,
+        onTerminalInput: () => () => undefined,
+        setStatus: () => undefined,
+        notify: () => undefined,
+      },
+      sessionManager: { buildSessionContext: () => ({ messages: [] }) },
+    };
+
+    type SimOptions = {
+      skills: Array<{ name?: string; description?: string; filePath?: string }>;
+      sections: Record<string, string>;
+      forceSystemPrompt?: string;
+    };
+
+    function renderSimulatedPrompt(opts: SimOptions): string {
+      if (opts.forceSystemPrompt !== undefined) {
+        return opts.forceSystemPrompt;
+      }
+      const parts = ["You are a coding assistant."];
+      if (opts.skills.length > 0) {
+        const items = opts.skills.map((s) => `  <skill><name>${s.name}</name></skill>`).join("\n");
+        parts.push(`<skills>\n<available_skills>\n${items}\n</available_skills>\n</skills>`);
+      }
+      for (const [secName, secContent] of Object.entries(opts.sections)) {
+        parts.push(`<${secName}>\n${secContent}\n</${secName}>`);
+      }
+      return parts.join("\n\n");
+    }
+
+    async function runPipeline(
+      order: ReadonlyArray<(ev: any, c: any) => Promise<any> | any>,
+      initialOpts: SimOptions,
+      prompt = "Inspect repository status",
+    ) {
+      let getterReads = 0;
+      const messages: any[] = [];
+      for (const handler of order) {
+        const ev: any = {
+          prompt,
+          systemPromptOptions: initialOpts,
+          get systemPrompt() {
+            getterReads++;
+            return renderSimulatedPrompt(initialOpts);
+          },
+        };
+        const res = await handler(ev, ctx);
+        if (res?.message) messages.push(res.message);
+        if (res?.systemPrompt !== undefined) {
+          initialOpts.forceSystemPrompt = res.systemPrompt;
+        }
+      }
+      return {
+        getterReads,
+        messages,
+        finalOptions: initialOpts,
+        finalPrompt: renderSimulatedPrompt(initialOpts),
+      };
+    }
+
+    const codemodeBeforeStart = (ev: any) => {
+      ev.systemPromptOptions.sections.codemode =
+        "Namespaces: mcp__hub (remote router), mcp__docs (documentation index)";
+      return undefined;
+    };
+    const mcpBeforeStart = (ev: any) => {
+      ev.systemPromptOptions.sections.mcp_servers =
+        "- mcp__hub: issue tracker and workspace tools (codemode)\n- mcp__docs: reference search (codemode)";
+      return undefined;
+    };
+
+    // 1) Registration order A: ntn-skills -> codemode -> mcp
+    const orderA = await runPipeline([ntnBeforeStart, codemodeBeforeStart, mcpBeforeStart], {
+      skills: [
+        { name: "skill-catalog", description: "Generated router" },
+        { name: "alpha-helper", description: "Helper" },
+      ],
+      sections: {},
+    });
+    expect(orderA.getterReads).toBe(0);
+    expect(orderA.finalOptions.forceSystemPrompt).toBeUndefined();
+    expect(orderA.finalOptions.skills.map((s) => s.name)).toEqual(["alpha-helper"]);
+    expect(orderA.finalPrompt).not.toContain("skill-catalog");
+    expect(orderA.finalPrompt).toContain("<name>alpha-helper</name>");
+    expect(orderA.finalPrompt).toContain("<mcp_servers>");
+    expect(orderA.finalPrompt).toContain("mcp__hub");
+    expect(orderA.finalPrompt).toContain("<codemode>");
+    expect(orderA.finalPrompt).toContain("mcp__docs");
+
+    // 2) Registration order B: codemode -> mcp -> ntn-skills
+    const orderB = await runPipeline([codemodeBeforeStart, mcpBeforeStart, ntnBeforeStart], {
+      skills: [
+        { name: "alpha-helper", description: "Helper" },
+        { name: "skill-catalog", description: "Generated router" },
+      ],
+      sections: {},
+    });
+    expect(orderB.getterReads).toBe(0);
+    expect(orderB.finalOptions.forceSystemPrompt).toBeUndefined();
+    expect(orderB.finalOptions.skills.map((s) => s.name)).toEqual(["alpha-helper"]);
+    expect(orderB.finalPrompt).toContain("<mcp_servers>");
+    expect(orderB.finalPrompt).toContain("<codemode>");
+    expect(orderB.finalPrompt).not.toContain("skill-catalog");
+
+    // 3) Coexistence with $skill custom message injection without overwriting systemPrompt
+    const dollarPrompt = "Run $alpha-helper check";
+    await inputFn({ type: "input", text: dollarPrompt, source: "rpc" }, ctx);
+    const withInjection = await runPipeline(
+      [codemodeBeforeStart, mcpBeforeStart, ntnBeforeStart],
+      {
+        skills: [
+          { name: "skill-catalog", description: "Generated router" },
+          { name: "alpha-helper", description: "Helper" },
+        ],
+        sections: {},
+      },
+      dollarPrompt,
+    );
+    expect(withInjection.getterReads).toBe(0);
+    expect(withInjection.finalOptions.forceSystemPrompt).toBeUndefined();
+    expect(withInjection.messages.length).toBe(1);
+    expect(String(withInjection.messages[0]?.content ?? "")).toContain("# Alpha Helper Guide");
+    expect(withInjection.finalPrompt).toContain("<mcp_servers>");
+    expect(withInjection.finalPrompt).toContain("<codemode>");
+
+    // 4) Sole skill-catalog entry filters skills in place to empty array and omits <skills>
+    const soleCatalog = await runPipeline([ntnBeforeStart, codemodeBeforeStart, mcpBeforeStart], {
+      skills: [{ name: "skill-catalog", description: "Generated router" }],
+      sections: {},
+    });
+    expect(soleCatalog.getterReads).toBe(0);
+    expect(soleCatalog.finalOptions.skills).toEqual([]);
+    expect(soleCatalog.finalPrompt).not.toContain("<skills>");
+    expect(soleCatalog.finalPrompt).toContain("<mcp_servers>");
+    expect(soleCatalog.finalPrompt).toContain("<codemode>");
+
+    // 5) Preceding extension set forceSystemPrompt explicitly -> stripped in place without reading getter
+    const forcedPromptInput = [
+      "Custom forced header",
+      "<skills>",
+      "<available_skills>",
+      "  <skill>",
+      "    <name>skill-catalog</name>",
+      "    <description>Index</description>",
+      "  </skill>",
+      "  <skill>",
+      "    <name>alpha-helper</name>",
+      "    <description>Helper</description>",
+      "  </skill>",
+      "</available_skills>",
+      "</skills>",
+    ].join("\n");
+    const forcedRun = await runPipeline([ntnBeforeStart], {
+      skills: [{ name: "skill-catalog" }, { name: "alpha-helper" }],
+      sections: {},
+      forceSystemPrompt: forcedPromptInput,
+    });
+    expect(forcedRun.getterReads).toBe(0);
+    expect(forcedRun.finalOptions.skills.map((s) => s.name)).toEqual(["alpha-helper"]);
+    expect(forcedRun.finalOptions.forceSystemPrompt).not.toContain("skill-catalog");
+    expect(forcedRun.finalOptions.forceSystemPrompt).toContain("<name>alpha-helper</name>");
+  });
 });
