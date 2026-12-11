@@ -2818,7 +2818,12 @@ const sourceAddCmd = Command.make(
       Flag.optional,
     ),
     policy: Flag.Literals("policy", ["track", "pinned", "manual"]).pipe(Flag.withDefault("track")),
-    root: Flag.String("root").pipe(Flag.optional),
+    root: Flag.String("root").pipe(
+      Flag.withDescription(
+        "Comma-separated skill roots. Literal prefixes (skills, packages/foo/skills) or nested */skill and tasks/*/skill. The nested skill name is the parent directory, and only files inside skill/ are packaged. '*' is rejected anywhere else.",
+      ),
+      Flag.optional,
+    ),
     visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
       Flag.withDescription("Initial Visibility for discovered skills (default: manual)"),
       Flag.optional,
@@ -2888,7 +2893,7 @@ const sourceSetCmd = Command.make(
     ref: Flag.String("ref").pipe(Flag.optional),
     root: Flag.String("root").pipe(
       Flag.withDescription(
-        'Set or clear persisted Root Prefix subpath(s) on Notion Source (comma-separated; pass "" to clear)',
+        "Set or clear persisted Root Prefix subpath(s). Comma-separated literals, */skill, or tasks/*/skill. Pass an empty string to clear. A wildcard is only allowed in that nested form.",
       ),
       Flag.optional,
     ),
@@ -2926,7 +2931,12 @@ const sourceSyncCmd = Command.make(
   "sync",
   {
     source: Argument.String("source"),
-    root: Flag.String("root").pipe(Flag.optional),
+    root: Flag.String("root").pipe(
+      Flag.withDescription(
+        "Override Root Prefix for this scan (comma-separated literals, */skill, or tasks/*/skill).",
+      ),
+      Flag.optional,
+    ),
     prune: Flag.Boolean("prune").pipe(
       Flag.withDescription(
         "Soft-retire active child skills whose paths are empty, outside Root Prefix, or absent in scanned tree (protects customized skills)",

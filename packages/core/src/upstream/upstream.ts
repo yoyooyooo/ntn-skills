@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Context, Effect, Layer } from "effect";
-import { AuthError, type StoreError, UpstreamError } from "../domain/errors.ts";
+import { AuthError, ConflictError, type StoreError, UpstreamError } from "../domain/errors.ts";
 import type { MaterializedFile } from "../domain/models.ts";
 import {
   IGNORED_MANAGED_COPY_BASENAMES,
@@ -14,6 +14,7 @@ import {
   normalizeSkillSlug,
   parseGitHubRepoUrl,
   parseGitRemoteUrl,
+  parseNestedSkillRootPattern,
   parseRootPrefixes,
   parseSkillFrontmatter,
   redactUrlCredentials,
@@ -125,6 +126,79 @@ export const MIRROR_SKILL_PATH_SEGMENTS: ReadonlySet<string> = new Set([
   "automations",
 ]);
 
+interface RepoSkillDirMatch {
+  readonly segment: string;
+  readonly kind: "literal" | "nested-skill";
+  readonly fallbackName: string;
+}
+
+function directoryHasFilteredSegment(segs: ReadonlyArray<string>): boolean {
+  return segs.some(
+    (seg) =>
+      DEFAULT_FILTERED_REPO_DIRS.has(seg.toLowerCase()) ||
+      ALWAYS_IGNORED_REPO_DIRS.has(seg.toLowerCase()),
+  );
+}
+
+function matchRepoSkillDirectory(
+  dir: string,
+  prefixes: ReadonlyArray<string>,
+): RepoSkillDirMatch | null {
+  if (dir === "." || prefixes.length === 0) return null;
+  const dirSegs = dir.split("/");
+  let best: (RepoSkillDirMatch & { readonly rank: number }) | null = null;
+  for (const segment of prefixes) {
+    const nested = parseNestedSkillRootPattern(segment);
+    if (nested) {
+      const prefixSegs = nested.prefix ? nested.prefix.split("/") : [];
+      if (dirSegs.length !== prefixSegs.length + 2) continue;
+      let aligned = true;
+      for (let i = 0; i < prefixSegs.length; i++) {
+        if (dirSegs[i] !== prefixSegs[i]) {
+          aligned = false;
+          break;
+        }
+      }
+      if (!aligned) continue;
+      const parent = dirSegs[prefixSegs.length] ?? "";
+      if (dirSegs[prefixSegs.length + 1] !== "skill") continue;
+      if (
+        !parent ||
+        parent === "." ||
+        parent === ".." ||
+        parent.includes("*") ||
+        DEFAULT_FILTERED_REPO_DIRS.has(parent.toLowerCase()) ||
+        ALWAYS_IGNORED_REPO_DIRS.has(parent.toLowerCase())
+      ) {
+        continue;
+      }
+      const cand = {
+        segment,
+        kind: "nested-skill" as const,
+        fallbackName: parent,
+        rank: 10_000 + segment.length,
+      };
+      if (!best || cand.rank > best.rank) best = cand;
+      continue;
+    }
+    if (segment.includes("*")) continue;
+    if (!(dir === segment || dir.startsWith(`${segment}/`))) continue;
+    const tailSegs = dirSegs.slice(segment.split("/").length);
+    if (directoryHasFilteredSegment(tailSegs)) continue;
+    const fallbackName = dirSegs[dirSegs.length - 1];
+    if (!fallbackName) continue;
+    const cand = {
+      segment,
+      kind: "literal" as const,
+      fallbackName,
+      rank: segment.length,
+    };
+    if (!best || cand.rank > best.rank) best = cand;
+  }
+  if (!best) return null;
+  return { segment: best.segment, kind: best.kind, fallbackName: best.fallbackName };
+}
+
 export function isRepoSkillMarkdownPathAllowed(mdPath: string, rootPrefix?: string): boolean {
   if (mdPath !== "SKILL.md" && !mdPath.endsWith("/SKILL.md")) return false;
   const dir = mdPath === "SKILL.md" ? "." : mdPath.slice(0, -"/SKILL.md".length);
@@ -136,13 +210,7 @@ export function isRepoSkillMarkdownPathAllowed(mdPath: string, rootPrefix?: stri
   if (prefixes.length === 0) {
     return !dirSegs.some((seg) => DEFAULT_FILTERED_REPO_DIRS.has(seg.toLowerCase()));
   }
-  if (dir === ".") return false;
-  const matched = prefixes.filter((p) => dir === p || dir.startsWith(`${p}/`));
-  if (matched.length === 0) return false;
-  const bestPrefix = matched.reduce((a, b) => (b.length > a.length ? b : a));
-  const prefixSegCount = bestPrefix.split("/").length;
-  const tailSegs = dirSegs.slice(prefixSegCount);
-  return !tailSegs.some((seg) => DEFAULT_FILTERED_REPO_DIRS.has(seg.toLowerCase()));
+  return matchRepoSkillDirectory(dir, prefixes) !== null;
 }
 
 export function compareCanonicalSkillSourcePaths(
@@ -211,20 +279,23 @@ export function selectCanonicalRepoSkills(args: {
       .filter(Boolean)
       .pop() ||
     "root-skill";
+  const prefixes = parseRootPrefixes(args.rootPrefix);
   const bestByKey = new Map<string, DiscoveredRepoSkill>();
+  const segmentHits = new Map<string, Map<string, string>>();
   const sortedMdPaths = [...args.skillMarkdownByPath.keys()].sort((a, b) => a.localeCompare(b));
 
   for (const mdPath of sortedMdPaths) {
     if (!isRepoSkillMarkdownPathAllowed(mdPath, args.rootPrefix)) continue;
     const dir = mdPath === "SKILL.md" ? "." : mdPath.slice(0, -"/SKILL.md".length);
+    const matched = prefixes.length > 0 ? matchRepoSkillDirectory(dir, prefixes) : null;
     const prefix = dir === "." ? "" : `${dir}/`;
     const relFiles = args.allFilePaths
-      .filter((p) => (prefix === "" ? true : p.startsWith(prefix)))
+      .filter((p) => (prefix === "" ? true : p.startsWith(prefix)) && !p.split("/").includes(".."))
       .map((p) => (prefix === "" ? p : p.slice(prefix.length)))
       .sort((a, b) => a.localeCompare(b));
     const rawText = args.skillMarkdownByPath.get(mdPath) ?? "";
     const parsed = parseSkillFrontmatter(rawText);
-    const fallbackName = dir === "." ? repoTail : dir.split("/").pop()!;
+    const fallbackName = dir === "." ? repoTail : (matched?.fallbackName ?? dir.split("/").pop()!);
     const finalName = resolveCanonicalSkillName(parsed.name, fallbackName);
     if (!finalName) continue;
 
@@ -237,6 +308,20 @@ export function selectCanonicalRepoSkills(args: {
       relativeFiles: relFiles,
     };
     const dedupKey = normalizeSkillSlug(finalName) || finalName.toLowerCase();
+    if (matched) {
+      let bySegment = segmentHits.get(dedupKey);
+      if (!bySegment) {
+        bySegment = new Map();
+        segmentHits.set(dedupKey, bySegment);
+      }
+      const prevPath = bySegment.get(matched.segment);
+      if (
+        !prevPath ||
+        compareCanonicalSkillSourcePaths(candidate.sourcePath, prevPath, finalName) < 0
+      ) {
+        bySegment.set(matched.segment, candidate.sourcePath);
+      }
+    }
     const prev = bestByKey.get(dedupKey);
     if (
       !prev ||
@@ -244,6 +329,24 @@ export function selectCanonicalRepoSkills(args: {
     ) {
       bestByKey.set(dedupKey, candidate);
     }
+  }
+
+  const collisions: string[] = [];
+  for (const dedupKey of [...segmentHits.keys()].sort((a, b) => a.localeCompare(b))) {
+    const bySegment = segmentHits.get(dedupKey)!;
+    if (bySegment.size < 2) continue;
+    const displayName = bestByKey.get(dedupKey)?.name ?? dedupKey;
+    const parts = [...bySegment.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]) || a[1].localeCompare(b[1]))
+      .map(([segment, sourcePath]) => `'${sourcePath}' (root '${segment}')`);
+    collisions.push(`'${displayName}' from ${parts.join(" and ")}`);
+  }
+  if (collisions.length > 0) {
+    throw new ConflictError({
+      kind: "duplicate_name",
+      message: `Duplicate skill name ${collisions.join("; ")} discovered from multiple root prefixes in the same source. Narrow --root or rename one of the skills.`,
+      details: collisions,
+    });
   }
 
   return [...bestByKey.values()].sort((a, b) => a.sourcePath.localeCompare(b.sourcePath));
@@ -269,7 +372,10 @@ export interface UpstreamService {
     readonly repoUrl: string;
     readonly commitSha: string;
     readonly rootPrefix?: string;
-  }) => Effect.Effect<ReadonlyArray<DiscoveredRepoSkill>, UpstreamError | AuthError | StoreError>;
+  }) => Effect.Effect<
+    ReadonlyArray<DiscoveredRepoSkill>,
+    UpstreamError | AuthError | StoreError | ConflictError
+  >;
   readonly renderUpstreamFilesIndex: (args: {
     readonly repoUrl: string;
     readonly commitSha: string;
@@ -1972,7 +2078,8 @@ export function makeUpstreamLiveLayer(options?: {
                 ...(rootPrefix !== undefined ? { rootPrefix } : {}),
               });
             },
-            catch: (err) => coerceSafeUpstreamError(err, repoUrl),
+            catch: (err) =>
+              err instanceof ConflictError ? err : coerceSafeUpstreamError(err, repoUrl),
           }),
 
         renderUpstreamFilesIndex: ({ repoUrl, commitSha, sourcePath, files }) => {
