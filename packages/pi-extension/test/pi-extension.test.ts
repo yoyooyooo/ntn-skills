@@ -2357,18 +2357,22 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       {
         content: "ok",
         details: {
-          entries: [{ name: "osc8-skill", filePath: `${longStoreDir}/SKILL.md` }],
+          entries: [{ name: "very-long-osc8-hyperlink-skill-name", filePath: "" }],
         },
       },
       { expanded: false, outputPad: 1 },
       {
-        fg: (_tok: string, s: string) =>
-          `\x1b]8;;https://example.com/very-long\x07\x1b[36m${s}\x1b[39m\x1b]8;;\x07`,
+        fg: (tok: string, s: string) =>
+          tok === "customMessageText"
+            ? `\x1b]8;;https://example.com/very-long\x07\x1b[36m${s}\x1b[39m\x1b]8;;\x07`
+            : `\x1b[36m${s}\x1b[39m`,
         bg: (_tok: string, s: string) => `\x1b[48;5;22m${s}\x1b[49m`,
         bold: (s: string) => `\x1b[1m${s}\x1b[22m`,
       } as any,
     ).render(20);
-    expect(osc8BoxLines[1]!).toContain("\x1b]8;;\x07");
+    expect(osc8BoxLines[1]!).toContain(
+      "\x1b]8;;\x07\x1b[22m\x1b[23m\x1b[24m\x1b[27m\x1b[29m\x1b[39m…",
+    );
     expect(visibleCellWidth(osc8BoxLines[1]!)).toBe(20);
   });
 });

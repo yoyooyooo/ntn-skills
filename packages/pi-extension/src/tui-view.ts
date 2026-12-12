@@ -41,14 +41,31 @@ const EAST_ASIAN_WIDE_RANGES = new Uint32Array([
 ]);
 
 const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-const ZERO_WIDTH_RE = /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Mark}|\p{Surrogate})+$/u;
+const ZERO_WIDTH_RE = /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Mark}\p{Surrogate}]+$/u;
 const LEADING_NON_PRINTING_RE =
   /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]+/u;
 const NON_PRINTING_CHAR_RE =
-  /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Format}|\p{Mark}|\p{Surrogate})$/u;
+  /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]$/u;
 const MARK_CHAR_RE = /^\p{Mark}$/u;
-const TERMINAL_SPACING_MARK_RE =
-  /^(?:(?![\u1734\u302E\u302F])\p{Spacing_Mark}|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/u;
+const SPACING_MARK_CHAR_RE = /^\p{Spacing_Mark}$/u;
+const LEGACY_SPACING_EXCEPTIONS = new Set([
+  0x065f, 0x0f7f, 0x102b, 0x102c, 0x1031, 0x1033, 0x1034, 0x1035, 0x1038, 0x103a, 0x103b, 0x103c,
+  0x103d, 0x103e,
+]);
+
+function isTerminalSpacingMarkChar(ch: string): boolean {
+  const cp = ch.codePointAt(0) ?? 0;
+  if (cp === 0x1734 || cp === 0x302e || cp === 0x302f) return false;
+  return LEGACY_SPACING_EXCEPTIONS.has(cp) || SPACING_MARK_CHAR_RE.test(ch);
+}
+
+function isAllTerminalSpacingMarks(segment: string): boolean {
+  if (segment.length === 0) return false;
+  for (const ch of segment) {
+    if (!isTerminalSpacingMarkChar(ch)) return false;
+  }
+  return true;
+}
 const RGI_EMOJI_RE: RegExp = (() => {
   try {
     const unicodeSetsFlag = "v";
@@ -106,7 +123,7 @@ function graphemeCellWidth(segment: string): number {
     if (code === 0x09) return 3;
     if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return 0;
   }
-  if (TERMINAL_SPACING_MARK_RE.test(segment)) {
+  if (isAllTerminalSpacingMarks(segment)) {
     return [...segment].length;
   }
   if (ZERO_WIDTH_RE.test(segment)) {
@@ -124,7 +141,7 @@ function graphemeCellWidth(segment: string): number {
   let followsMark = false;
   const chars = [...base];
   for (const ch of chars.slice(1)) {
-    if (TERMINAL_SPACING_MARK_RE.test(ch)) {
+    if (isTerminalSpacingMarkChar(ch)) {
       width += 1;
       followsMark = false;
     } else if (MARK_CHAR_RE.test(ch)) {
@@ -404,6 +421,12 @@ function clipAnsiLine(ansiLine: string, maxCols: number): string {
     if (stopped) break;
     i = end;
   }
+  // Guard rare styled-mid-grapheme splits (e.g. base char + SGR + VS16) so full stripped width never exceeds `maxCols - 1`
+  while (out.length > 0 && visibleCellWidth(out) + 1 > maxCols) {
+    const cps = [...out];
+    cps.pop();
+    out = cps.join("");
+  }
   // Reset foreground/intensity only (never `\x1b[0m`, which would clear outer Box background fills).
   const osc8Close = sawAnsi ? getActiveOsc8Close(out) : "";
   const safeReset = sawAnsi ? "\x1b[22m\x1b[23m\x1b[24m\x1b[27m\x1b[29m\x1b[39m" : "";
@@ -575,15 +598,23 @@ export const skillLoadToolRenderers = {
       };
     }
 
+    let cachedWidth = -1;
+    let cachedRows: string[] | null = null;
     return {
-      invalidate() {},
+      invalidate() {
+        cachedWidth = -1;
+        cachedRows = null;
+      },
       render(width: number): string[] {
         if (width <= 0) return [];
         if (!raw) return [];
-        return raw
+        if (cachedRows && cachedWidth === width) return cachedRows;
+        cachedWidth = width;
+        cachedRows = raw
           .split("\n")
           .flatMap((l) => wrapPlainLine(l, width))
           .map((l) => theme.fg(colorToken, l));
+        return cachedRows;
       },
     };
   },
