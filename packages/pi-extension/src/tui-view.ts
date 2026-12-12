@@ -57,6 +57,9 @@ const RGI_EMOJI_RE: RegExp = (() => {
     return /\p{Extended_Pictographic}/u;
   }
 })();
+const C0_C1_CONTROL_RE = /\p{Control}+/gu;
+const WIDTH_CACHE_MAX = 512;
+const widthCache = new Map<string, number>();
 
 export function shortenHomePath(rawPath: string): string {
   const home = process.env.HOME?.trim() || os.homedir();
@@ -139,41 +142,56 @@ function graphemeCellWidth(segment: string): number {
   return width;
 }
 
+// Exact lexical match with `@earendil-works/pi-tui@1.9.0` `ansiCodeLength()`:
+// only CSI `m/G/K/H/J` and terminated OSC `]` / APC `_` count as zero-width sequences;
+// unterminated or other ESC sequences return 0 so visible-width counting never under-estimates.
 function ansiSequenceLength(str: string, pos: number): number {
   if (str.charCodeAt(pos) !== 0x1b || pos + 1 >= str.length) return 0;
   const next = str.charCodeAt(pos + 1);
-  // CSI: ESC [ ... final byte 0x40..0x7E
+  // CSI: ESC [ ... m (0x6d), G (0x47), K (0x4b), H (0x48), J (0x4a)
   if (next === 0x5b) {
-    let i = pos + 2;
-    while (i < str.length) {
-      const c = str.charCodeAt(i);
-      if (c >= 0x40 && c <= 0x7e) return i - pos + 1;
-      i++;
-    }
-    return str.length - pos;
-  }
-  // OSC / DCS / SOS / PM / APC: ESC ]|P|X|^|_ ... BEL or ST (ESC \)
-  if (next === 0x5d || next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
-    let i = pos + 2;
-    while (i < str.length) {
-      const c = str.charCodeAt(i);
-      if (c === 0x07) return i - pos + 1;
-      if (c === 0x1b && i + 1 < str.length && str.charCodeAt(i + 1) === 0x5c) {
-        return i - pos + 2;
+    for (let j = pos + 2; j < str.length; j++) {
+      const c = str.charCodeAt(j);
+      if (c === 0x6d || c === 0x47 || c === 0x4b || c === 0x48 || c === 0x4a) {
+        return j + 1 - pos;
       }
-      i++;
     }
-    return str.length - pos;
+    return 0;
   }
-  // Intermediate two/three-byte ESC sequences (e.g. ESC ( B, ESC 7, ESC c)
-  let i = pos + 1;
-  while (i < str.length && str.charCodeAt(i) >= 0x20 && str.charCodeAt(i) <= 0x2f) {
-    i++;
-  }
-  if (i < str.length && str.charCodeAt(i) >= 0x30 && str.charCodeAt(i) <= 0x7e) {
-    return i - pos + 1;
+  // OSC (`]`) or APC (`_`): terminated by BEL (0x07) or ST (`ESC \`)
+  if (next === 0x5d || next === 0x5f) {
+    for (let j = pos + 2; j < str.length; j++) {
+      const c = str.charCodeAt(j);
+      if (c === 0x07) return j + 1 - pos;
+      if (c === 0x1b && j + 1 < str.length && str.charCodeAt(j + 1) === 0x5c) {
+        return j + 2 - pos;
+      }
+    }
+    return 0;
   }
   return 0;
+}
+
+function asciiVisibleWidth(str: string): number {
+  let width = 0;
+  let i = 0;
+  while (i < str.length) {
+    const code = str.charCodeAt(i);
+    if (code >= 0x20 && code <= 0x7e) {
+      width++;
+      i++;
+    } else if (code === 0x09) {
+      width += 3;
+      i++;
+    } else if (code === 0x1b) {
+      const len = ansiSequenceLength(str, i);
+      if (len === 0) return -1;
+      i += len;
+    } else {
+      return -1;
+    }
+  }
+  return width;
 }
 
 function stripTerminalSequences(str: string): string {
@@ -194,22 +212,81 @@ function stripTerminalSequences(str: string): string {
   return out;
 }
 
+function sanitizePlainInlineText(str: string): string {
+  if (!str) return "";
+  return stripTerminalSequences(str).replace(/\t/g, "   ").replace(C0_C1_CONTROL_RE, " ");
+}
+
+function expandTabsOutsideAnsi(str: string): string {
+  if (!str.includes("\t")) return str;
+  if (!str.includes("\x1b")) return str.replace(/\t/g, "   ");
+  let out = "";
+  let i = 0;
+  while (i < str.length) {
+    if (str.charCodeAt(i) === 0x1b) {
+      const len = ansiSequenceLength(str, i);
+      if (len > 0) {
+        out += str.slice(i, i + len);
+        i += len;
+        continue;
+      }
+    }
+    out += str.charCodeAt(i) === 0x09 ? "   " : str[i];
+    i++;
+  }
+  return out;
+}
+
+function getActiveOsc8Close(prefix: string): string {
+  if (!prefix.includes("\x1b]8;")) return "";
+  let activeTerminator: string | null = null;
+  let i = 0;
+  while (i < prefix.length) {
+    if (prefix.charCodeAt(i) === 0x1b) {
+      const len = ansiSequenceLength(prefix, i);
+      if (len > 0) {
+        const seq = prefix.slice(i, i + len);
+        if (seq.startsWith("\x1b]8;")) {
+          const term = seq.endsWith("\x07") ? "\x07" : "\x1b\\";
+          const body = seq.slice(4, term === "\x07" ? -1 : -2);
+          const sep = body.indexOf(";");
+          if (sep !== -1) {
+            const url = body.slice(sep + 1);
+            activeTerminator = url.length > 0 ? term : null;
+          }
+        }
+        i += len;
+        continue;
+      }
+    }
+    i++;
+  }
+  return activeTerminator ? `\x1b]8;;${activeTerminator}` : "";
+}
+
 export function visibleCellWidth(str: string): number {
   if (str.length === 0) return 0;
-  const normalized = str.includes("\t") ? str.replace(/\t/g, "   ") : str;
+  const asciiW = asciiVisibleWidth(str);
+  if (asciiW !== -1) return asciiW;
+  const cached = widthCache.get(str);
+  if (cached !== undefined) return cached;
+  const normalized = expandTabsOutsideAnsi(str);
   const clean = stripTerminalSequences(normalized);
   let w = 0;
   for (const { segment } of graphemeSegmenter.segment(clean)) {
     w += graphemeCellWidth(segment);
   }
+  if (widthCache.size >= WIDTH_CACHE_MAX) {
+    const first = widthCache.keys().next().value;
+    if (first !== undefined) widthCache.delete(first);
+  }
+  widthCache.set(str, w);
   return w;
 }
 
 export function middleEllipsisPath(shortPath: string, maxCols: number, minCols = 12): string {
   if (maxCols <= 0) return "";
-  const clean = stripTerminalSequences(shortPath)
-    .replace(/\t/g, "   ")
-    .replace(/[\r\n]+/g, " ");
+  const clean = sanitizePlainInlineText(shortPath);
   if (visibleCellWidth(clean) <= maxCols) return clean;
   if (maxCols < minCols) return "";
   if (maxCols === 1) return "…";
@@ -251,7 +328,7 @@ export function middleEllipsisPath(shortPath: string, maxCols: number, minCols =
 
 function wrapPlainLine(line: string, maxCols: number): string[] {
   if (maxCols <= 0) return [];
-  const clean = stripTerminalSequences(line.replace(/\r/g, "")).replace(/\t/g, "  ");
+  const clean = sanitizePlainInlineText(line.replace(/\r/g, ""));
   if (clean.length === 0) return [""];
   if (visibleCellWidth(clean) <= maxCols) return [clean];
   const out: string[] = [];
@@ -283,7 +360,7 @@ function wrapPlainLine(line: string, maxCols: number): string[] {
 
 function clipAnsiLine(ansiLine: string, maxCols: number): string {
   if (maxCols <= 0) return "";
-  const normalized = ansiLine.includes("\t") ? ansiLine.replace(/\t/g, "   ") : ansiLine;
+  const normalized = expandTabsOutsideAnsi(ansiLine);
   if (visibleCellWidth(normalized) <= maxCols) return normalized;
   if (maxCols === 1) return "…";
 
@@ -328,8 +405,9 @@ function clipAnsiLine(ansiLine: string, maxCols: number): string {
     i = end;
   }
   // Reset foreground/intensity only (never `\x1b[0m`, which would clear outer Box background fills).
-  const safeReset = sawAnsi ? "\x1b[22m\x1b[39m" : "";
-  return `${out}${safeReset}…`;
+  const osc8Close = sawAnsi ? getActiveOsc8Close(out) : "";
+  const safeReset = sawAnsi ? "\x1b[22m\x1b[23m\x1b[24m\x1b[27m\x1b[29m\x1b[39m" : "";
+  return `${out}${osc8Close}${safeReset}…`;
 }
 
 export function makeShadedBox(
@@ -365,11 +443,13 @@ export function renderPendingSkillBox(
   kind: "skill" | "source" = "skill",
 ): PiComponent {
   const tag = kind === "source" ? "[source]" : "[skill]";
+  const safeName = sanitizePlainInlineText(name);
+  const safeStage = sanitizePlainInlineText(stage);
   return makeShadedBox(
     "toolPendingBg",
     1,
     () => [
-      `${theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m `)}${theme.fg("customMessageText", name)}${theme.fg("dim", ` · ${stage} (Esc to cancel)`)}`,
+      `${theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m `)}${theme.fg("customMessageText", safeName)}${theme.fg("dim", ` · ${safeStage} (Esc to cancel)`)}`,
     ],
     theme,
   );
@@ -397,18 +477,19 @@ export function renderLoadedSkillBox(
       if (!options.expanded) {
         return entries.map((e, idx) => {
           const tag = e.kind === "source" ? "[source]" : "[skill]";
-          const headPlain = `${tag} ${e.name}`;
+          const safeName = sanitizePlainInlineText(e.name);
+          const headPlain = `${tag} ${safeName}`;
           const hintPlain = idx === 0 ? ` (${expandKey} to expand)` : "";
           const budget = contentW - visibleCellWidth(headPlain) - visibleCellWidth(hintPlain) - 1;
           const fitPath = e.filePath ? middleEllipsisPath(shortenHomePath(e.filePath), budget) : "";
-          const head = `${theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m `)}${theme.fg("customMessageText", e.name)}`;
+          const head = `${theme.fg("customMessageLabel", `\x1b[1m${tag}\x1b[22m `)}${theme.fg("customMessageText", safeName)}`;
           const loc = fitPath ? theme.fg("dim", ` ${fitPath}`) : "";
           const hint = hintPlain ? theme.fg("dim", hintPlain) : "";
           return `${head}${loc}${hint}`;
         });
       }
       const headerRows = entries.map((e) => {
-        const target = shortenHomePath(e.filePath || e.name);
+        const target = sanitizePlainInlineText(shortenHomePath(e.filePath || e.name));
         const verb = e.kind === "source" ? "index" : "read";
         return `${theme.fg("toolTitle", theme.bold(verb))} ${theme.fg("accent", target)}`;
       });
@@ -429,10 +510,8 @@ export const skillLoadToolRenderers = {
     theme: PiTheme,
     context?: ToolRenderContext,
   ): PiComponent {
-    const rawName =
-      typeof args?.name === "string" && args.name.trim().length > 0
-        ? args.name.replace(/[\r\n]+/g, " ")
-        : "…";
+    const cleanedName = typeof args?.name === "string" ? sanitizePlainInlineText(args.name) : "";
+    const rawName = cleanedName.trim().length > 0 ? cleanedName : "…";
     const expandKey = context?.keyText ? context.keyText("app.tools.expand") : "ctrl+o";
     const line = context?.expanded
       ? `${theme.fg("toolTitle", theme.bold("read skill"))} ${theme.fg("accent", rawName)}`
