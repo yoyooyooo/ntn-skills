@@ -126,6 +126,14 @@ declare module "@earendil-works/pi-coding-agent" {
     keyText?: (action: string) => string;
   }
 
+  export interface ToolRenderContext {
+    expanded?: boolean;
+    isPartial?: boolean;
+    isError?: boolean;
+    outputPad?: number;
+    keyText?: (action: string) => string;
+  }
+
   export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = unknown> {
     name: string;
     label: string;
@@ -140,15 +148,12 @@ declare module "@earendil-works/pi-coding-agent" {
       onUpdate: unknown,
       ctx: ExtensionContext,
     ): Promise<{ content: Array<{ type: "text"; text: string }>; details?: TDetails }>;
-    renderCall?: (
-      args: Static<TParams>,
-      theme: PiTheme,
-      context: { expanded?: boolean },
-    ) => PiComponent;
+    renderCall?: (args: Static<TParams>, theme: PiTheme, context: ToolRenderContext) => PiComponent;
     renderResult?: (
       result: { content: Array<{ type: string; text?: string }>; details?: TDetails },
       options: { expanded: boolean; isPartial?: boolean },
       theme: PiTheme,
+      context?: ToolRenderContext,
     ) => PiComponent;
   }
 

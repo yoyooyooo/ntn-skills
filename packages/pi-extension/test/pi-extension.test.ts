@@ -28,7 +28,13 @@ import {
   registerNtnSkillsExtension,
   stripCatalogSkillFromSystemPrompt,
 } from "../src/index.ts";
-import { renderLoadedSkillBox, visibleCellWidth } from "../src/tui-view.ts";
+import {
+  middleEllipsisPath,
+  renderLoadedSkillBox,
+  renderPendingSkillBox,
+  skillLoadToolRenderers,
+  visibleCellWidth,
+} from "../src/tui-view.ts";
 
 function makeSampleEntry(overrides: Partial<CatalogEntry> = {}): CatalogEntry {
   return {
@@ -2191,5 +2197,154 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     expect(forcedRun.finalOptions.skills.map((s) => s.name)).toEqual(["alpha-helper"]);
     expect(forcedRun.finalOptions.forceSystemPrompt).not.toContain("skill-catalog");
     expect(forcedRun.finalOptions.forceSystemPrompt).toContain("<name>alpha-helper</name>");
+  });
+
+  test("23. skill_load tool renderers & shaded boxes enforce strict terminal width bounds across 151-col store paths, expanded Markdown, RGI emojis, streaming args, and ultra-narrow widths", () => {
+    const theme = makePureAnsiTheme();
+    const home = process.env.HOME?.trim() || os.homedir();
+    // Content-addressed store path whose `~/...` display form is 151 columns (152 with outer Box padX=1),
+    // reproducing the exact overflow geometry on a 144-column terminal.
+    const longStoreDir = nodePath.join(
+      home,
+      ".local/share/ntn-skills/store/00000000/11111111-2222-3333-4444-555555555555/285066f26eb996a072d20af9db385cced45a12824190769ff453525d36379936",
+    );
+    const rawShortPath =
+      "~/.local/share/ntn-skills/store/00000000/11111111-2222-3333-4444-555555555555/285066f26eb996a072d20af9db385cced45a12824190769ff453525d36379936/SKILL.md";
+    expect(visibleCellWidth(rawShortPath)).toBe(151);
+
+    const richMarkdown = [
+      "# Browser Automation Guide ✅",
+      `- ⚡ Long reference line: ${"https://example.com/documentation/segment/".repeat(6)}`,
+      `- 👨‍💻 CJK & RGI emoji mixed line: ${"终端宽度硬边界校验通过✅⚡⚠️⭐".repeat(10)}`,
+      "Plain\tTabbed\tRow\x1b]8;;https://example.com\x07OSC8Link\x1b]8;;\x07",
+    ].join("\n");
+
+    // Verify RGI emojis (U+2705 ✅, U+26A1 ⚡, ZWJ 👨‍💻, regional flags) and tabs match pi-tui cell width rules
+    expect(visibleCellWidth("✅")).toBe(2);
+    expect(visibleCellWidth("⚡")).toBe(2);
+    expect(visibleCellWidth("⭐")).toBe(2);
+    expect(visibleCellWidth("👨‍💻")).toBe(2);
+    expect(visibleCellWidth("🇺🇸")).toBe(2);
+    expect(visibleCellWidth("\t")).toBe(3);
+    expect(visibleCellWidth("\x1b]8;;https://example.com\x07link\x1b]8;;\x07")).toBe(4);
+
+    // Simulate Pi's outer ToolExecutionComponent `Box(paddingX=1)`: terminalWidth -> contentWidth = terminalWidth - 2
+    for (const termWidth of [4, 10, 12, 24, 60, 80, 120, 144, 151, 152, 160]) {
+      const contentWidth = Math.max(1, termWidth - 2);
+
+      // 1) Collapsed & expanded `renderCall` (including streaming undefined args & custom keyText)
+      for (const callArgs of [
+        undefined,
+        {},
+        { name: "ego-browser" },
+        { name: "long-upstream-source-namespace/very-long-skill-identifier-for-narrow-pane-check" },
+      ]) {
+        for (const expanded of [false, true]) {
+          const callLines = skillLoadToolRenderers
+            .renderCall(callArgs as { name: string }, theme as any, {
+              expanded,
+              keyText: () => "alt+o",
+            })
+            .render(contentWidth);
+          expect(callLines.length).toBe(1);
+          for (const l of callLines) {
+            expect(visibleCellWidth(l)).toBeLessThanOrEqual(contentWidth);
+            // Outer Box adds 1-col leftPad; total must never exceed termWidth
+            expect(1 + visibleCellWidth(l)).toBeLessThanOrEqual(termWidth);
+            // Never emit full SGR reset `\x1b[0m` inside Box children (preserves outer Box background)
+            expect(l).not.toContain("\x1b[0m");
+          }
+        }
+      }
+
+      // 2) Collapsed `renderResult` with 151-col storeDir
+      const collapsedResLines = skillLoadToolRenderers
+        .renderResult(
+          { content: [{ type: "text", text: richMarkdown }], details: { storeDir: longStoreDir } },
+          { expanded: false },
+          theme as any,
+        )
+        .render(contentWidth);
+      expect(collapsedResLines.length).toBe(1);
+      expect(visibleCellWidth(collapsedResLines[0]!)).toBeLessThanOrEqual(contentWidth);
+      expect(1 + visibleCellWidth(collapsedResLines[0]!)).toBeLessThanOrEqual(termWidth);
+      if (contentWidth >= 24) {
+        expect(collapsedResLines[0]!).toContain("SKILL.md");
+      }
+
+      // 3) Expanded `renderResult` with long URLs, CJK, tabs, OSC-8, and RGI emojis
+      const expandedResLines = skillLoadToolRenderers
+        .renderResult(
+          { content: [{ type: "text", text: richMarkdown }], details: { storeDir: longStoreDir } },
+          { expanded: true },
+          theme as any,
+        )
+        .render(contentWidth);
+      expect(expandedResLines.length).toBeGreaterThan(3);
+      for (const l of expandedResLines) {
+        expect(visibleCellWidth(l)).toBeLessThanOrEqual(contentWidth);
+        expect(1 + visibleCellWidth(l)).toBeLessThanOrEqual(termWidth);
+      }
+
+      // 4) Error `renderResult` (no storeDir) renders bounded preview instead of swallowing error text
+      const errText = [
+        "Skill 'missing-skill' not found in active catalog or inactive profiles.",
+        "Hint line 2 with extra detail that wraps cleanly on narrow terminals.",
+        "Hint line 3",
+        "Hint line 4",
+        "Hint line 5",
+      ].join("\n");
+      const errCollapsed = skillLoadToolRenderers
+        .renderResult(
+          { content: [{ type: "text", text: errText }] },
+          { expanded: false },
+          theme as any,
+          { isError: true },
+        )
+        .render(contentWidth);
+      expect(errCollapsed.length).toBeGreaterThan(0);
+      expect(errCollapsed.length).toBeLessThanOrEqual(4);
+      for (const l of errCollapsed) {
+        expect(visibleCellWidth(l)).toBeLessThanOrEqual(contentWidth);
+      }
+    }
+
+    // 5) `renderLoadedSkillBox` & `renderPendingSkillBox` respect exact `width` even for `width < 12` and RGI emojis
+    for (const w of [1, 2, 5, 8, 10, 12, 40, 60, 80, 144]) {
+      for (const expanded of [false, true]) {
+        const boxLines = renderLoadedSkillBox(
+          {
+            content: richMarkdown,
+            details: {
+              entries: [{ name: "ego-browser", filePath: `${longStoreDir}/SKILL.md` }],
+            },
+          },
+          { expanded, outputPad: 1 },
+          theme as any,
+        ).render(w);
+        for (const row of boxLines) {
+          expect(visibleCellWidth(row)).toBe(w);
+        }
+      }
+      const pendingLines = renderPendingSkillBox("ego-browser", "fetching…", theme as any).render(
+        w,
+      );
+      for (const row of pendingLines) {
+        expect(visibleCellWidth(row)).toBe(w);
+      }
+    }
+
+    // 6) Edge bounds: width <= 0 returns empty array cleanly
+    expect(skillLoadToolRenderers.renderCall({ name: "x" }, theme as any).render(0)).toEqual([]);
+    expect(
+      skillLoadToolRenderers
+        .renderResult(
+          { content: [], details: { storeDir: longStoreDir } },
+          { expanded: false },
+          theme as any,
+        )
+        .render(0),
+    ).toEqual([]);
+    expect(middleEllipsisPath(rawShortPath, 0)).toBe("");
   });
 });
