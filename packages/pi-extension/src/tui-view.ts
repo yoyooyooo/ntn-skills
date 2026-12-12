@@ -1,7 +1,11 @@
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { stripVTControlCharacters } from "node:util";
-import type { MessageRenderOptions, PiComponent, PiTheme } from "@earendil-works/pi-coding-agent";
+import type {
+  MessageRenderOptions,
+  PiComponent,
+  PiTheme,
+  ToolRenderContext,
+} from "@earendil-works/pi-coding-agent";
 
 export interface LoadedSkillDisplayEntry {
   readonly name: string;
@@ -9,60 +13,267 @@ export interface LoadedSkillDisplayEntry {
   readonly kind?: "skill" | "source";
 }
 
+// Merged sorted [start, end] pairs of Unicode East Asian Wide (W) and Fullwidth (F) ranges,
+// aligned with `get-east-asian-width` / `@earendil-works/pi-tui` `visibleWidth()`.
+const EAST_ASIAN_WIDE_RANGES = new Uint32Array([
+  0x1100, 0x115f, 0x231a, 0x231b, 0x2329, 0x232a, 0x23e9, 0x23ec, 0x23f0, 0x23f0, 0x23f3, 0x23f3,
+  0x25fd, 0x25fe, 0x2614, 0x2615, 0x2630, 0x2637, 0x2648, 0x2653, 0x267f, 0x267f, 0x268a, 0x268f,
+  0x2693, 0x2693, 0x26a1, 0x26a1, 0x26aa, 0x26ab, 0x26bd, 0x26be, 0x26c4, 0x26c5, 0x26ce, 0x26ce,
+  0x26d4, 0x26d4, 0x26ea, 0x26ea, 0x26f2, 0x26f3, 0x26f5, 0x26f5, 0x26fa, 0x26fa, 0x26fd, 0x26fd,
+  0x2705, 0x2705, 0x270a, 0x270b, 0x2728, 0x2728, 0x274c, 0x274c, 0x274e, 0x274e, 0x2753, 0x2755,
+  0x2757, 0x2757, 0x2795, 0x2797, 0x27b0, 0x27b0, 0x27bf, 0x27bf, 0x2b1b, 0x2b1c, 0x2b50, 0x2b50,
+  0x2b55, 0x2b55, 0x2e80, 0x2e99, 0x2e9b, 0x2ef3, 0x2f00, 0x2fd5, 0x2ff0, 0x303e, 0x3041, 0x3096,
+  0x3099, 0x30ff, 0x3105, 0x312f, 0x3131, 0x318e, 0x3190, 0x31e5, 0x31ef, 0x321e, 0x3220, 0x3247,
+  0x3250, 0xa48c, 0xa490, 0xa4c6, 0xa960, 0xa97c, 0xac00, 0xd7a3, 0xf900, 0xfaff, 0xfe10, 0xfe19,
+  0xfe30, 0xfe52, 0xfe54, 0xfe66, 0xfe68, 0xfe6b, 0xff01, 0xff60, 0xffe0, 0xffe6, 0x16fe0, 0x16fe4,
+  0x16ff0, 0x16ff6, 0x17000, 0x18cd5, 0x18cff, 0x18d1e, 0x18d80, 0x18df2, 0x1aff0, 0x1aff3, 0x1aff5,
+  0x1affb, 0x1affd, 0x1affe, 0x1b000, 0x1b122, 0x1b132, 0x1b132, 0x1b150, 0x1b152, 0x1b155, 0x1b155,
+  0x1b164, 0x1b167, 0x1b170, 0x1b2fb, 0x1d300, 0x1d356, 0x1d360, 0x1d376, 0x1f004, 0x1f004, 0x1f0cf,
+  0x1f0cf, 0x1f18e, 0x1f18e, 0x1f191, 0x1f19a, 0x1f200, 0x1f202, 0x1f210, 0x1f23b, 0x1f240, 0x1f248,
+  0x1f250, 0x1f251, 0x1f260, 0x1f265, 0x1f300, 0x1f320, 0x1f32d, 0x1f335, 0x1f337, 0x1f37c, 0x1f37e,
+  0x1f393, 0x1f3a0, 0x1f3ca, 0x1f3cf, 0x1f3d3, 0x1f3e0, 0x1f3f0, 0x1f3f4, 0x1f3f4, 0x1f3f8, 0x1f43e,
+  0x1f440, 0x1f440, 0x1f442, 0x1f4fc, 0x1f4ff, 0x1f53d, 0x1f54b, 0x1f54e, 0x1f550, 0x1f567, 0x1f57a,
+  0x1f57a, 0x1f595, 0x1f596, 0x1f5a4, 0x1f5a4, 0x1f5fb, 0x1f64f, 0x1f680, 0x1f6c5, 0x1f6cc, 0x1f6cc,
+  0x1f6d0, 0x1f6d2, 0x1f6d5, 0x1f6d8, 0x1f6dc, 0x1f6df, 0x1f6eb, 0x1f6ec, 0x1f6f4, 0x1f6fc, 0x1f7e0,
+  0x1f7eb, 0x1f7f0, 0x1f7f0, 0x1f90c, 0x1f93a, 0x1f93c, 0x1f945, 0x1f947, 0x1f9ff, 0x1fa70, 0x1fa7c,
+  0x1fa80, 0x1fa8a, 0x1fa8e, 0x1fac6, 0x1fac8, 0x1fac8, 0x1facd, 0x1fadc, 0x1fadf, 0x1faea, 0x1faef,
+  0x1faf8, 0x20000, 0x2fffd, 0x30000, 0x3fffd,
+]);
+
+const graphemeSegmenter = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+const ZERO_WIDTH_RE = /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Mark}|\p{Surrogate})+$/u;
+const LEADING_NON_PRINTING_RE =
+  /^[\p{Default_Ignorable_Code_Point}\p{Control}\p{Format}\p{Mark}\p{Surrogate}]+/u;
+const NON_PRINTING_CHAR_RE =
+  /^(?:\p{Default_Ignorable_Code_Point}|\p{Control}|\p{Format}|\p{Mark}|\p{Surrogate})$/u;
+const MARK_CHAR_RE = /^\p{Mark}$/u;
+const TERMINAL_SPACING_MARK_RE =
+  /^(?:(?![\u1734\u302E\u302F])\p{Spacing_Mark}|[\u065F\u0F7F\u102B\u102C\u1031\u1033-\u1035\u1038\u103A-\u103E])+$/u;
+const RGI_EMOJI_RE: RegExp = (() => {
+  try {
+    const unicodeSetsFlag = "v";
+    return new RegExp("^\\p{RGI_Emoji}$", unicodeSetsFlag);
+  } catch {
+    return /\p{Extended_Pictographic}/u;
+  }
+})();
+
 export function shortenHomePath(rawPath: string): string {
   const home = process.env.HOME?.trim() || os.homedir();
   if (rawPath === home) return "~";
   return rawPath.startsWith(`${home}/`) ? `~/${rawPath.slice(home.length + 1)}` : rawPath;
 }
 
-function codePointWidth(cp: number): number {
-  if (cp < 0x20 || (cp >= 0x7f && cp < 0xa0)) return 0;
-  if (
-    (cp >= 0x1100 && cp <= 0x115f) ||
-    (cp >= 0x2e80 && cp <= 0xa4cf && cp !== 0x303f) ||
-    (cp >= 0xac00 && cp <= 0xd7a3) ||
-    (cp >= 0xf900 && cp <= 0xfaff) ||
-    (cp >= 0xfe10 && cp <= 0xfe6f) ||
-    (cp >= 0xff01 && cp <= 0xff60) ||
-    (cp >= 0xffe0 && cp <= 0xffe6) ||
-    (cp >= 0x1f300 && cp <= 0x1faff)
-  ) {
-    return 2;
+function eastAsianCodePointWidth(cp: number): number {
+  if (cp >= 0x3250 && cp <= 0xa48c) return 2;
+  if (cp < 0x1100 || cp > 0x3fffd) return 1;
+  let lo = 0;
+  let hi = (EAST_ASIAN_WIDE_RANGES.length >> 1) - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const start = EAST_ASIAN_WIDE_RANGES[mid * 2]!;
+    const end = EAST_ASIAN_WIDE_RANGES[mid * 2 + 1]!;
+    if (cp < start) {
+      hi = mid - 1;
+    } else if (cp > end) {
+      lo = mid + 1;
+    } else {
+      return 2;
+    }
   }
   return 1;
 }
 
+function couldBeEmoji(segment: string): boolean {
+  const cp = segment.codePointAt(0) ?? 0;
+  return (
+    (cp >= 0x1f000 && cp <= 0x1fbff) ||
+    (cp >= 0x2300 && cp <= 0x23ff) ||
+    (cp >= 0x2600 && cp <= 0x27bf) ||
+    (cp >= 0x2b50 && cp <= 0x2b55) ||
+    segment.includes("\uFE0F") ||
+    segment.length > 2
+  );
+}
+
+function graphemeCellWidth(segment: string): number {
+  if (segment.length === 1) {
+    const code = segment.charCodeAt(0);
+    if (code >= 0x20 && code <= 0x7e) return 1;
+    if (code === 0x09) return 3;
+    if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return 0;
+  }
+  if (TERMINAL_SPACING_MARK_RE.test(segment)) {
+    return [...segment].length;
+  }
+  if (ZERO_WIDTH_RE.test(segment)) {
+    return 0;
+  }
+  if (couldBeEmoji(segment) && RGI_EMOJI_RE.test(segment)) {
+    return 2;
+  }
+  const base = segment.replace(LEADING_NON_PRINTING_RE, "");
+  const cp = base.codePointAt(0);
+  if (cp === undefined) return 0;
+  if (cp >= 0x1f1e6 && cp <= 0x1f1ff) return 2;
+
+  let width = eastAsianCodePointWidth(cp);
+  let followsMark = false;
+  const chars = [...base];
+  for (const ch of chars.slice(1)) {
+    if (TERMINAL_SPACING_MARK_RE.test(ch)) {
+      width += 1;
+      followsMark = false;
+    } else if (MARK_CHAR_RE.test(ch)) {
+      followsMark = true;
+    } else if (!NON_PRINTING_CHAR_RE.test(ch)) {
+      const c = ch.codePointAt(0) ?? 0;
+      if (followsMark || (c >= 0xff00 && c <= 0xffef)) {
+        width += eastAsianCodePointWidth(c);
+      } else if (c === 0x0e33 || c === 0x0eb3) {
+        width += 1;
+      }
+      followsMark = false;
+    }
+  }
+  return width;
+}
+
+function ansiSequenceLength(str: string, pos: number): number {
+  if (str.charCodeAt(pos) !== 0x1b || pos + 1 >= str.length) return 0;
+  const next = str.charCodeAt(pos + 1);
+  // CSI: ESC [ ... final byte 0x40..0x7E
+  if (next === 0x5b) {
+    let i = pos + 2;
+    while (i < str.length) {
+      const c = str.charCodeAt(i);
+      if (c >= 0x40 && c <= 0x7e) return i - pos + 1;
+      i++;
+    }
+    return str.length - pos;
+  }
+  // OSC / DCS / SOS / PM / APC: ESC ]|P|X|^|_ ... BEL or ST (ESC \)
+  if (next === 0x5d || next === 0x50 || next === 0x58 || next === 0x5e || next === 0x5f) {
+    let i = pos + 2;
+    while (i < str.length) {
+      const c = str.charCodeAt(i);
+      if (c === 0x07) return i - pos + 1;
+      if (c === 0x1b && i + 1 < str.length && str.charCodeAt(i + 1) === 0x5c) {
+        return i - pos + 2;
+      }
+      i++;
+    }
+    return str.length - pos;
+  }
+  // Intermediate two/three-byte ESC sequences (e.g. ESC ( B, ESC 7, ESC c)
+  let i = pos + 1;
+  while (i < str.length && str.charCodeAt(i) >= 0x20 && str.charCodeAt(i) <= 0x2f) {
+    i++;
+  }
+  if (i < str.length && str.charCodeAt(i) >= 0x30 && str.charCodeAt(i) <= 0x7e) {
+    return i - pos + 1;
+  }
+  return 0;
+}
+
+function stripTerminalSequences(str: string): string {
+  if (!str.includes("\x1b")) return str;
+  let out = "";
+  let i = 0;
+  while (i < str.length) {
+    if (str.charCodeAt(i) === 0x1b) {
+      const len = ansiSequenceLength(str, i);
+      if (len > 0) {
+        i += len;
+        continue;
+      }
+    }
+    out += str[i];
+    i++;
+  }
+  return out;
+}
+
 export function visibleCellWidth(str: string): number {
+  if (str.length === 0) return 0;
+  const normalized = str.includes("\t") ? str.replace(/\t/g, "   ") : str;
+  const clean = stripTerminalSequences(normalized);
   let w = 0;
-  for (const ch of stripVTControlCharacters(str)) {
-    w += codePointWidth(ch.codePointAt(0) ?? 0);
+  for (const { segment } of graphemeSegmenter.segment(clean)) {
+    w += graphemeCellWidth(segment);
   }
   return w;
 }
 
-function middleEllipsisPath(shortPath: string, maxCols: number): string {
+export function middleEllipsisPath(shortPath: string, maxCols: number, minCols = 12): string {
   if (maxCols <= 0) return "";
-  if (visibleCellWidth(shortPath) <= maxCols) return shortPath;
-  if (maxCols < 12) return "";
-  const tailKeep = Math.min(shortPath.length, Math.max(9, Math.floor((maxCols - 1) * 0.6)));
-  const headKeep = Math.max(2, maxCols - 1 - tailKeep);
-  return `${shortPath.slice(0, headKeep)}…${shortPath.slice(shortPath.length - tailKeep)}`;
+  const clean = stripTerminalSequences(shortPath)
+    .replace(/\t/g, "   ")
+    .replace(/[\r\n]+/g, " ");
+  if (visibleCellWidth(clean) <= maxCols) return clean;
+  if (maxCols < minCols) return "";
+  if (maxCols === 1) return "…";
+
+  const units: Array<{ readonly seg: string; readonly w: number }> = [];
+  for (const { segment } of graphemeSegmenter.segment(clean)) {
+    const w = graphemeCellWidth(segment);
+    if (w > 0 || units.length > 0) {
+      units.push({ seg: segment, w });
+    }
+  }
+
+  const budget = maxCols - 1; // reserve 1 cell for `…`
+  const minTail = budget >= 11 ? 9 : Math.max(1, Math.floor(budget / 2));
+  const targetTail = Math.min(budget, Math.max(minTail, Math.floor(budget * 0.6)));
+
+  const tailSegs: string[] = [];
+  let tailW = 0;
+  for (let i = units.length - 1; i >= 0; i--) {
+    const u = units[i]!;
+    if (tailW + u.w > targetTail) break;
+    tailSegs.push(u.seg);
+    tailW += u.w;
+  }
+  tailSegs.reverse();
+
+  const headBudget = Math.max(0, budget - tailW);
+  let head = "";
+  let headW = 0;
+  for (let i = 0; i < units.length - tailSegs.length; i++) {
+    const u = units[i]!;
+    if (headW + u.w > headBudget) break;
+    head += u.seg;
+    headW += u.w;
+  }
+
+  return `${head}…${tailSegs.join("")}`;
 }
 
 function wrapPlainLine(line: string, maxCols: number): string[] {
-  const clean = line.replace(/\t/g, "  ");
+  if (maxCols <= 0) return [];
+  const clean = stripTerminalSequences(line.replace(/\r/g, "")).replace(/\t/g, "  ");
+  if (clean.length === 0) return [""];
   if (visibleCellWidth(clean) <= maxCols) return [clean];
   const out: string[] = [];
   let cur = "";
   let curW = 0;
-  for (const ch of clean) {
-    const cw = codePointWidth(ch.codePointAt(0) ?? 0);
+  for (const { segment } of graphemeSegmenter.segment(clean)) {
+    const cw = graphemeCellWidth(segment);
+    if (cw > maxCols) {
+      if (cur.length > 0) {
+        out.push(cur);
+        cur = "";
+        curW = 0;
+      }
+      out.push("…".slice(0, maxCols));
+      continue;
+    }
     if (curW + cw > maxCols && cur.length > 0) {
       out.push(cur);
-      cur = ch;
+      cur = segment;
       curW = cw;
     } else {
-      cur += ch;
+      cur += segment;
       curW += cw;
     }
   }
@@ -71,17 +282,54 @@ function wrapPlainLine(line: string, maxCols: number): string[] {
 }
 
 function clipAnsiLine(ansiLine: string, maxCols: number): string {
-  if (visibleCellWidth(ansiLine) <= maxCols) return ansiLine;
-  const plain = stripVTControlCharacters(ansiLine);
+  if (maxCols <= 0) return "";
+  const normalized = ansiLine.includes("\t") ? ansiLine.replace(/\t/g, "   ") : ansiLine;
+  if (visibleCellWidth(normalized) <= maxCols) return normalized;
+  if (maxCols === 1) return "…";
+
   let out = "";
   let w = 0;
-  for (const ch of plain) {
-    const cw = codePointWidth(ch.codePointAt(0) ?? 0);
-    if (w + cw + 1 > maxCols) break;
-    out += ch;
-    w += cw;
+  let i = 0;
+  let sawAnsi = false;
+  let pendingAnsi = "";
+
+  while (i < normalized.length) {
+    if (normalized.charCodeAt(i) === 0x1b) {
+      const len = ansiSequenceLength(normalized, i);
+      if (len > 0) {
+        sawAnsi = true;
+        pendingAnsi += normalized.slice(i, i + len);
+        i += len;
+        continue;
+      }
+    }
+    let end = i;
+    while (end < normalized.length) {
+      if (normalized.charCodeAt(end) === 0x1b && ansiSequenceLength(normalized, end) > 0) {
+        break;
+      }
+      end++;
+    }
+    let stopped = false;
+    for (const { segment } of graphemeSegmenter.segment(normalized.slice(i, end))) {
+      const cw = graphemeCellWidth(segment);
+      if (w + cw + 1 > maxCols) {
+        stopped = true;
+        break;
+      }
+      if (pendingAnsi) {
+        out += pendingAnsi;
+        pendingAnsi = "";
+      }
+      out += segment;
+      w += cw;
+    }
+    if (stopped) break;
+    i = end;
   }
-  return `${out}…`;
+  // Reset foreground/intensity only (never `\x1b[0m`, which would clear outer Box background fills).
+  const safeReset = sawAnsi ? "\x1b[22m\x1b[39m" : "";
+  return `${out}${safeReset}…`;
 }
 
 export function makeShadedBox(
@@ -93,9 +341,11 @@ export function makeShadedBox(
   return {
     invalidate() {},
     render(width: number): string[] {
-      const safeW = Math.max(12, width);
-      const contentW = Math.max(4, safeW - padX * 2);
-      const left = " ".repeat(padX);
+      if (width <= 0) return [];
+      const safeW = width;
+      const effPadX = Math.min(padX, Math.max(0, Math.floor((safeW - 1) / 2)));
+      const contentW = Math.max(1, safeW - effPadX * 2);
+      const left = " ".repeat(effPadX);
       const empty = theme.bg(bgToken, " ".repeat(safeW));
       const rows = buildLines(contentW).map((raw) => {
         const clipped = clipAnsiLine(raw, contentW);
@@ -174,23 +424,88 @@ export function renderLoadedSkillBox(
 }
 
 export const skillLoadToolRenderers = {
-  renderCall(args: { name: string }, theme: PiTheme, context: { expanded?: boolean }): PiComponent {
-    const line = context.expanded
-      ? `${theme.fg("toolTitle", theme.bold("read skill"))} ${theme.fg("accent", args.name)}`
-      : `${theme.fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ")}${theme.fg("customMessageText", args.name)}${theme.fg("dim", " (ctrl+o to expand)")}`;
-    return { invalidate() {}, render: () => [line] };
+  renderCall(
+    args: { name?: string } | undefined,
+    theme: PiTheme,
+    context?: ToolRenderContext,
+  ): PiComponent {
+    const rawName =
+      typeof args?.name === "string" && args.name.trim().length > 0
+        ? args.name.replace(/[\r\n]+/g, " ")
+        : "…";
+    const expandKey = context?.keyText ? context.keyText("app.tools.expand") : "ctrl+o";
+    const line = context?.expanded
+      ? `${theme.fg("toolTitle", theme.bold("read skill"))} ${theme.fg("accent", rawName)}`
+      : `${theme.fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ")}${theme.fg("customMessageText", rawName)}${theme.fg("dim", ` (${expandKey} to expand)`)}`;
+    return {
+      invalidate() {},
+      render(width: number): string[] {
+        if (width <= 0) return [];
+        return [clipAnsiLine(line, width)];
+      },
+    };
   },
   renderResult(
     result: { content: Array<{ type: string; text?: string }>; details?: unknown },
-    options: { expanded: boolean },
+    options: { expanded: boolean; isPartial?: boolean },
     theme: PiTheme,
+    context?: ToolRenderContext,
   ): PiComponent {
+    const dir = (result.details as { storeDir?: string } | undefined)?.storeDir;
+    const raw = result.content
+      .filter((c) => c.type === "text" && typeof c.text === "string")
+      .map((c) => c.text!)
+      .join("\n");
+    const colorToken = context?.isError ? "error" : "toolOutput";
+    const expandKey = context?.keyText ? context.keyText("app.tools.expand") : "ctrl+o";
+
     if (!options.expanded) {
-      const dir = (result.details as { storeDir?: string } | undefined)?.storeDir;
-      const line = dir ? [theme.fg("dim", shortenHomePath(nodePath.join(dir, "SKILL.md")))] : [];
-      return { invalidate() {}, render: () => line };
+      if (dir) {
+        const shortFile = shortenHomePath(nodePath.join(dir, "SKILL.md"));
+        return {
+          invalidate() {},
+          render(width: number): string[] {
+            if (width <= 0) return [];
+            return [theme.fg("dim", middleEllipsisPath(shortFile, width, 1))];
+          },
+        };
+      }
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        return { invalidate() {}, render: () => [] };
+      }
+      return {
+        invalidate() {},
+        render(width: number): string[] {
+          if (width <= 0) return [];
+          const wrapped = trimmed.split("\n").flatMap((l) => wrapPlainLine(l, width));
+          const previewLimit = 3;
+          if (wrapped.length <= previewLimit) {
+            return wrapped.map((l) => theme.fg(colorToken, l));
+          }
+          const head = wrapped.slice(0, previewLimit).map((l) => theme.fg(colorToken, l));
+          const moreHint = clipAnsiLine(
+            theme.fg(
+              "dim",
+              `… (${wrapped.length - previewLimit} more lines, ${expandKey} to expand)`,
+            ),
+            width,
+          );
+          return [...head, moreHint];
+        },
+      };
     }
-    const raw = result.content.find((c) => c.type === "text")?.text ?? "";
-    return { invalidate() {}, render: () => raw.split("\n").map((l) => theme.fg("toolOutput", l)) };
+
+    return {
+      invalidate() {},
+      render(width: number): string[] {
+        if (width <= 0) return [];
+        if (!raw) return [];
+        return raw
+          .split("\n")
+          .flatMap((l) => wrapPlainLine(l, width))
+          .map((l) => theme.fg(colorToken, l));
+      },
+    };
   },
 };
