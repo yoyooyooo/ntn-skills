@@ -2227,6 +2227,9 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
     expect(visibleCellWidth("🇺🇸")).toBe(2);
     expect(visibleCellWidth("\t")).toBe(3);
     expect(visibleCellWidth("\x1b]8;;https://example.com\x07link\x1b]8;;\x07")).toBe(4);
+    // Non-SGR / cursor-visibility CSI (`\x1b[?25l`) and unterminated CSI (`\x1b[31`) must match pi-tui lexical rules
+    expect(visibleCellWidth("\x1b[?25l")).toBe(5);
+    expect(visibleCellWidth("prefix \x1b[31 tail")).toBe(15);
 
     // Simulate Pi's outer ToolExecutionComponent `Box(paddingX=1)`: terminalWidth -> contentWidth = terminalWidth - 2
     for (const termWidth of [4, 10, 12, 24, 60, 80, 120, 144, 151, 152, 160]) {
@@ -2237,6 +2240,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         undefined,
         {},
         { name: "ego-browser" },
+        { name: "bad\x1b[?25l\x08name" },
         { name: "long-upstream-source-namespace/very-long-skill-identifier-for-narrow-pane-check" },
       ]) {
         for (const expanded of [false, true]) {
@@ -2253,6 +2257,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
             expect(1 + visibleCellWidth(l)).toBeLessThanOrEqual(termWidth);
             // Never emit full SGR reset `\x1b[0m` inside Box children (preserves outer Box background)
             expect(l).not.toContain("\x1b[0m");
+            expect(l).not.toContain("\x08");
           }
         }
       }
@@ -2346,5 +2351,24 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         .render(0),
     ).toEqual([]);
     expect(middleEllipsisPath(rawShortPath, 0)).toBe("");
+
+    // 7) Truncating an active OSC-8 hyperlink closes `\x1b]8;;\x07` cleanly before ellipsis
+    const osc8BoxLines = renderLoadedSkillBox(
+      {
+        content: "ok",
+        details: {
+          entries: [{ name: "osc8-skill", filePath: `${longStoreDir}/SKILL.md` }],
+        },
+      },
+      { expanded: false, outputPad: 1 },
+      {
+        fg: (_tok: string, s: string) =>
+          `\x1b]8;;https://example.com/very-long\x07\x1b[36m${s}\x1b[39m\x1b]8;;\x07`,
+        bg: (_tok: string, s: string) => `\x1b[48;5;22m${s}\x1b[49m`,
+        bold: (s: string) => `\x1b[1m${s}\x1b[22m`,
+      } as any,
+    ).render(20);
+    expect(osc8BoxLines[1]!).toContain("\x1b]8;;\x07");
+    expect(visibleCellWidth(osc8BoxLines[1]!)).toBe(20);
   });
 });
