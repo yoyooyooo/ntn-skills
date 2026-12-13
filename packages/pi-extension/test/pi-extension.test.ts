@@ -86,6 +86,7 @@ function makeMockPiHarness() {
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
   const messageRenderers = new Map<string, (msg: any, opts: any, theme: any) => any>();
+  const toolRenderers: Array<(toolName: string, next: () => any) => any> = [];
   const sentMessages: Array<{ msg: any; opts: any }> = [];
 
   const pi: any = {
@@ -104,12 +105,15 @@ function makeMockPiHarness() {
     registerMessageRenderer(customType: string, renderer: any) {
       messageRenderers.set(customType, renderer);
     },
+    registerToolRenderer(resolver: (toolName: string, next: () => any) => any) {
+      toolRenderers.push(resolver);
+    },
     sendMessage(msg: any, opts?: any) {
       sentMessages.push({ msg, opts });
     },
   };
 
-  return { pi, handlers, tools, commands, messageRenderers, sentMessages };
+  return { pi, handlers, tools, commands, messageRenderers, toolRenderers, sentMessages };
 }
 
 describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TUI rendering", () => {
@@ -2374,5 +2378,184 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       "\x1b]8;;\x07\x1b[22m\x1b[23m\x1b[24m\x1b[27m\x1b[29m\x1b[39m…",
     );
     expect(visibleCellWidth(osc8BoxLines[1]!)).toBe(20);
+  });
+
+  test("15. Pi read tool renderer resolves store/<lib8>/<skillId>/<effectiveRev>/SKILL.md hashes to skill names while keeping Requires revision-pinned", async () => {
+    await withProcessEnvLock(async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-pi-read-label-"));
+      const homeDir = nodePath.join(tmpRoot, "home");
+      const exportDir = nodePath.join(tmpRoot, "export-agents");
+      const configPath = nodePath.join(tmpRoot, "config.json");
+      const prevHome = process.env.HOME;
+      const prevNtnHome = process.env.NTN_SKILLS_HOME;
+      const prevCfg = process.env.NTN_SKILLS_CONFIG;
+      try {
+        process.env.HOME = tmpRoot;
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_CONFIG = configPath;
+
+        const twin = new WireNotionTransportTwin();
+        twin.seedRootPage(TEST_LIBRARY_ID);
+        const layer = twin.makeCoreWireLayer({
+          homeDir,
+          configPath,
+          fakeUpstream: new FakeUpstreamBackend(),
+        });
+        const run = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(layer)));
+
+        await run(initLibraryCommand({ rootPageId: TEST_LIBRARY_ID, exportDirs: [exportDir] }));
+
+        const depSeed = nodePath.join(tmpRoot, "seed-storage-gateway");
+        const appSeed = nodePath.join(tmpRoot, "seed-cloud-backup");
+        await fsp.mkdir(depSeed, { recursive: true });
+        await fsp.mkdir(appSeed, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(depSeed, "SKILL.md"),
+          '---\nname: "storage-gateway"\ndescription: "Storage gateway primitive"\n---\n# Storage Gateway\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(appSeed, "SKILL.md"),
+          '---\nname: "cloud-backup"\ndescription: "Encrypted archive layer"\n---\n# Cloud Backup\n',
+          "utf8",
+        );
+        await run(
+          createNewSkillCommand({
+            dir: depSeed,
+            visibility: "discoverable",
+            scenes: ["ops"],
+            adopt: false,
+          }),
+        );
+        await run(
+          createNewSkillCommand({
+            dir: appSeed,
+            visibility: "discoverable",
+            scenes: ["ops"],
+            adopt: false,
+          }),
+        );
+        await run(
+          setSkillMetaCommand({
+            names: ["cloud-backup"],
+            requireNames: ["storage-gateway"],
+          }),
+        );
+        await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+        const harness = makeMockPiHarness();
+        registerNtnSkillsExtension(harness.pi, undefined, layer);
+        expect(harness.toolRenderers.length).toBe(1);
+
+        // 1) skill_load keeps <skill path> and Requires pinned to immutable store/<lib8>/<skillId>/<rev>
+        const loadTool = harness.tools.get("skill_load")!;
+        const loadRes = await loadTool.execute("c1", { name: "cloud-backup" });
+        const loadText = loadRes.content[0].text as string;
+        const expectedByNameDep = nodePath.join(homeDir, "by-name", "storage-gateway");
+        expect(loadRes.details.storeDir).toContain(nodePath.join(homeDir, "store"));
+        expect(loadText).toContain(
+          `<skill name="cloud-backup" path="${loadRes.details.storeDir}">`,
+        );
+
+        const depLoaded = await run(loadSkillCommand({ name: "storage-gateway" }));
+        expect(loadText).toContain(`Requires: storage-gateway=${depLoaded.storeDir}`);
+        const rawStoreSkillMd = depLoaded.skillMarkdownPath;
+        expect(nodePath.basename(nodePath.dirname(rawStoreSkillMd))).toMatch(/^[0-9a-f]{64}$/);
+
+        // 2) Simulate Pi 1.9.0 built-in `read` compact renderer (uses parent folder of SKILL.md when collapsed)
+        const plainTheme: any = {
+          fg: (_t: string, s: string) => s,
+          bg: (_t: string, s: string) => s,
+          bold: (s: string) => s,
+        };
+        const piBuiltinReadRenderers = {
+          renderCall(rawArgs: any, _th: any, context: any) {
+            const p = String(rawArgs?.file_path ?? rawArgs?.path ?? "");
+            const resolved = p.startsWith("~/") ? nodePath.join(tmpRoot, p.slice(2)) : p;
+            if (!context?.expanded && nodePath.basename(resolved) === "SKILL.md") {
+              const label = nodePath.basename(nodePath.dirname(resolved));
+              return {
+                invalidate() {},
+                render: () => [`[skill] ${label} (ctrl+o to expand)`],
+              };
+            }
+            return {
+              invalidate() {},
+              render: () => [`read ${resolved}`],
+            };
+          },
+        };
+        const resolver = harness.toolRenderers[0]!;
+        expect(resolver("bash", () => undefined)).toBeUndefined();
+        const readWrapped = resolver("read", () => piBuiltinReadRenderers)!;
+
+        // Live on-disk store/<lib8>/<skillId>/<64-hex-rev>/SKILL.md resolves to `[skill] storage-gateway`
+        const collapsedLive = readWrapped.renderCall!({ path: rawStoreSkillMd }, plainTheme, {
+          expanded: false,
+          cwd: tmpRoot,
+        }).render(120)[0]!;
+        expect(collapsedLive).toBe("[skill] storage-gateway (ctrl+o to expand)");
+
+        // Tilde-prefixed `~/...` and `file_path` parameter variant also resolve cleanly
+        const tildeStorePath = `~/${nodePath.relative(tmpRoot, rawStoreSkillMd)}`;
+        const collapsedTilde = readWrapped.renderCall!({ file_path: tildeStorePath }, plainTheme, {
+          expanded: false,
+          cwd: tmpRoot,
+        }).render(120)[0]!;
+        expect(collapsedTilde).toBe("[skill] storage-gateway (ctrl+o to expand)");
+
+        // Expanded view (`ctrl+o`) preserves the true underlying store snapshot path untouched
+        const expandedLive = readWrapped.renderCall!({ path: rawStoreSkillMd }, plainTheme, {
+          expanded: true,
+          cwd: tmpRoot,
+        }).render(120)[0]!;
+        expect(expandedLive).toBe(`read ${rawStoreSkillMd}`);
+
+        // Historical `--resume` transcript referencing an older pruned effectiveRev not present on disk
+        // still resolves `[skill] storage-gateway` via catalog skillId fallback!
+        const prunedOldRevPath = nodePath.join(
+          nodePath.dirname(nodePath.dirname(rawStoreSkillMd)),
+          "deadbeef".repeat(8),
+          "SKILL.md",
+        );
+        const collapsedPruned = readWrapped.renderCall!({ path: prunedOldRevPath }, plainTheme, {
+          expanded: false,
+          cwd: tmpRoot,
+        }).render(120)[0]!;
+        expect(collapsedPruned).toBe("[skill] storage-gateway (ctrl+o to expand)");
+
+        // Cross-platform Windows backslash transcript resumed on POSIX also resolves cleanly
+        const winStorePath = `C:\\Users\\alice\\AppData\\Local\\ntn-skills\\store\\${TEST_LIBRARY_ID.replace(/-/g, "").slice(0, 8)}\\${depLoaded.entry.skillId}\\${"ab12cd34".repeat(8)}\\SKILL.md`;
+        const collapsedWin = readWrapped.renderCall!({ path: winStorePath }, plainTheme, {
+          expanded: false,
+          cwd: tmpRoot,
+        }).render(120)[0]!;
+        expect(collapsedWin).toBe("[skill] storage-gateway (ctrl+o to expand)");
+
+        // Non-store SKILL.md and regular source files pass through untouched
+        const normalSkillRead = readWrapped.renderCall!(
+          { path: nodePath.join(expectedByNameDep, "SKILL.md") },
+          plainTheme,
+          { expanded: false, cwd: tmpRoot },
+        ).render(120)[0]!;
+        expect(normalSkillRead).toBe("[skill] storage-gateway (ctrl+o to expand)");
+
+        const regularFileRead = readWrapped.renderCall!({ path: "/tmp/README.md" }, plainTheme, {
+          expanded: false,
+          cwd: tmpRoot,
+        }).render(120)[0]!;
+        expect(regularFileRead).toBe("read /tmp/README.md");
+      } finally {
+        if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+        else process.env.HOME = prevHome;
+        if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+        else process.env.NTN_SKILLS_HOME = prevNtnHome;
+        if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+        else process.env.NTN_SKILLS_CONFIG = prevCfg;
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
+        await cleanupSandboxTrashBucket(tmpRoot);
+      }
+    });
   });
 });
