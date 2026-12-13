@@ -2534,6 +2534,14 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         expect(collapsedWin).toBe("[skill] storage-gateway (ctrl+o to expand)");
 
         // Non-store SKILL.md and regular source files pass through untouched
+        const unrelatedRepoStoreAlike = `/tmp/unrelated-project/store/${TEST_LIBRARY_ID.replace(/-/g, "").slice(0, 8)}/${depLoaded.entry.skillId}/${"deadbeef".repeat(8)}/SKILL.md`;
+        const unrelatedStoreRead = readWrapped.renderCall!(
+          { path: unrelatedRepoStoreAlike },
+          plainTheme,
+          { expanded: false, cwd: tmpRoot },
+        ).render(120)[0]!;
+        expect(unrelatedStoreRead).toBe(`[skill] ${"deadbeef".repeat(8)} (ctrl+o to expand)`);
+
         const normalSkillRead = readWrapped.renderCall!(
           { path: nodePath.join(expectedByNameDep, "SKILL.md") },
           plainTheme,

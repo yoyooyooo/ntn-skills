@@ -39,13 +39,15 @@ const STALE_CATALOG_MS = 10 * 60 * 1000;
 const PREFETCH_SETTLED_TTL_MS = 30_000;
 const PREFETCH_SETTLED_MAX = 64;
 const READ_LABEL_CACHE_MAX = 256;
+const READ_LABEL_NEGATIVE_TTL_MS = 2_000;
 const DISK_CATALOG_STAT_TTL_MS = 1_000;
 const PENDING_WIDGET_KEY = "ntn-skills-pending";
 export const SKILL_CONTEXT_CUSTOM_TYPE = "ntn-skills-context";
 const STORE_LIB_SEG_RE = /^[0-9a-f]{8}$/i;
 const STORE_SKILL_UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+const STORE_REV_SEG_RE = /^(?:[0-9a-f]{16,64}|effrev-[A-Za-z0-9._-]+)$/i;
 const CROSS_PLATFORM_STORE_SKILL_RE =
-  /(?:^|[/\\])store[/\\]([0-9a-f]{8})[/\\]([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
+  /(?:^|[/\\])ntn-skills[/\\]store[/\\]([0-9a-f]{8})[/\\]([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})[/\\]([0-9a-f]{16,64}|effrev-[A-Za-z0-9._-]+)[/\\]SKILL\.md$/i;
 
 const AUTOCOMPLETE_DOLLAR_RE =
   /(?:^|[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\$([a-z0-9._/*-]*)$/iu;
@@ -731,7 +733,8 @@ export function registerNtnSkillsExtension(
     message: NonNullable<ReturnType<typeof buildCustomInjectionMessage>>;
   }> = [];
   const knownSkillNamesById = new Map<string, string>();
-  const readLabelCache = new Map<string, string>();
+  const readLabelCache = new Map<string, { label: string | null; expiresAtMs: number }>();
+  let cachedStoreRootPair: { configured: string; real: string | null } | null = null;
   let diskCatalogNameCache: {
     catalogPath: string;
     mtimeMs: number;
@@ -799,6 +802,20 @@ export function registerNtnSkillsExtension(
     }
   };
 
+  const resolveRealStoreRootCached = (configuredStoreRoot: string): string | null => {
+    if (cachedStoreRootPair && cachedStoreRootPair.configured === configuredStoreRoot) {
+      return cachedStoreRootPair.real;
+    }
+    let real: string | null = null;
+    try {
+      real = fs.realpathSync(configuredStoreRoot);
+    } catch {
+      real = null;
+    }
+    cachedStoreRootPair = { configured: configuredStoreRoot, real };
+    return real;
+  };
+
   const rewriteStoreSkillReadArgs = (
     rawArgs: unknown,
     cwd?: string,
@@ -820,12 +837,6 @@ export function registerNtnSkillsExtension(
     let syntheticParentDir = "";
     let diskProbePath: string | null = null;
     const configuredStoreRoot = nodePath.resolve(resolveStorePaths().storeRoot);
-    let realStoreRoot: string | null = null;
-    try {
-      realStoreRoot = fs.realpathSync(configuredStoreRoot);
-    } catch {
-      realStoreRoot = null;
-    }
 
     if (absPath && nodePath.basename(absPath) === "SKILL.md") {
       const revDir = nodePath.dirname(absPath);
@@ -836,13 +847,19 @@ export function registerNtnSkillsExtension(
       const libSeg = nodePath.basename(libDir);
       const maybeStoreDir = nodePath.dirname(libDir);
       const storeSeg = nodePath.basename(maybeStoreDir);
+      const storeParentSeg = nodePath.basename(nodePath.dirname(maybeStoreDir));
+      const matchesConfiguredStore =
+        maybeStoreDir === configuredStoreRoot ||
+        (() => {
+          const realStoreRoot = resolveRealStoreRootCached(configuredStoreRoot);
+          return realStoreRoot !== null && maybeStoreDir === realStoreRoot;
+        })();
+      const matchesNtnStoreAncestry = storeSeg === "store" && storeParentSeg === "ntn-skills";
       if (
-        (storeSeg === "store" ||
-          maybeStoreDir === configuredStoreRoot ||
-          (realStoreRoot !== null && maybeStoreDir === realStoreRoot)) &&
+        (matchesConfiguredStore || matchesNtnStoreAncestry) &&
         STORE_LIB_SEG_RE.test(libSeg) &&
         STORE_SKILL_UUID_RE.test(candSkillId) &&
-        candRev.length > 0
+        STORE_REV_SEG_RE.test(candRev)
       ) {
         skillIdSeg = candSkillId;
         revSeg = candRev;
@@ -860,21 +877,28 @@ export function registerNtnSkillsExtension(
       cacheKey = `xplat:${crossMatch[1]}:${skillIdSeg}:${revSeg}`;
     }
 
-    let resolvedLabel: string | null = readLabelCache.get(cacheKey) ?? null;
-    if (!resolvedLabel) {
+    const nowMs = Date.now();
+    const cachedEntry = readLabelCache.get(cacheKey);
+    let resolvedLabel: string | null;
+    if (cachedEntry && nowMs < cachedEntry.expiresAtMs) {
+      readLabelCache.delete(cacheKey);
+      readLabelCache.set(cacheKey, cachedEntry);
+      resolvedLabel = cachedEntry.label;
+    } else {
       const normSkillId = normalizeUuid(skillIdSeg);
       resolvedLabel =
         (diskProbePath ? readSkillFrontmatterNameSync(diskProbePath) : null) ??
         knownSkillNamesById.get(normSkillId) ??
         readCatalogSkillNamesFromDiskSync().get(normSkillId) ??
         null;
-      if (resolvedLabel) {
-        if (readLabelCache.size >= READ_LABEL_CACHE_MAX) {
-          const oldest = readLabelCache.keys().next().value;
-          if (oldest !== undefined) readLabelCache.delete(oldest);
-        }
-        readLabelCache.set(cacheKey, resolvedLabel);
+      if (readLabelCache.size >= READ_LABEL_CACHE_MAX) {
+        const oldest = readLabelCache.keys().next().value;
+        if (oldest !== undefined) readLabelCache.delete(oldest);
       }
+      readLabelCache.set(cacheKey, {
+        label: resolvedLabel,
+        expiresAtMs: resolvedLabel ? Number.POSITIVE_INFINITY : nowMs + READ_LABEL_NEGATIVE_TTL_MS,
+      });
     }
     if (!resolvedLabel || resolvedLabel === revSeg) return null;
 
