@@ -1,3 +1,4 @@
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
@@ -21,6 +22,7 @@ import {
   matchesSourceFilter,
   normalizeSkillSlug,
   normalizeUuid,
+  parseSkillFrontmatter,
   resolveEntrySourceInfo,
   resolveStorePaths,
   resolveUniqueCatalogEntryOrFail,
@@ -36,8 +38,14 @@ import { renderLoadedSkillBox, renderPendingSkillBox, skillLoadToolRenderers } f
 const STALE_CATALOG_MS = 10 * 60 * 1000;
 const PREFETCH_SETTLED_TTL_MS = 30_000;
 const PREFETCH_SETTLED_MAX = 64;
+const READ_LABEL_CACHE_MAX = 256;
+const DISK_CATALOG_STAT_TTL_MS = 1_000;
 const PENDING_WIDGET_KEY = "ntn-skills-pending";
 export const SKILL_CONTEXT_CUSTOM_TYPE = "ntn-skills-context";
+const STORE_LIB_SEG_RE = /^[0-9a-f]{8}$/i;
+const STORE_SKILL_UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
+const CROSS_PLATFORM_STORE_SKILL_RE =
+  /(?:^|[/\\])store[/\\]([0-9a-f]{8})[/\\]([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})[/\\]([^/\\]+)[/\\]SKILL\.md$/i;
 
 const AUTOCOMPLETE_DOLLAR_RE =
   /(?:^|[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\$([a-z0-9._/*-]*)$/iu;
@@ -615,6 +623,56 @@ function formatLocalPendingStatusLines(pending: {
   return lines;
 }
 
+function sanitizeReadSkillLabel(raw: string): string {
+  return raw
+    .replace(/\p{Control}+/gu, " ")
+    .replace(/[\\/]+/g, "-")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeReadTargetPath(rawPath: string, cwd?: string): string | null {
+  let cleaned = rawPath.replace(/[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g, " ").trim();
+  if (cleaned.startsWith("@")) cleaned = cleaned.slice(1).trim();
+  if (!cleaned) return null;
+  const home = process.env.HOME?.trim() || os.homedir();
+  if (cleaned === "~") {
+    cleaned = home;
+  } else if (cleaned.startsWith("~/") || cleaned.startsWith("~\\")) {
+    cleaned = nodePath.join(home, cleaned.slice(2));
+  }
+  return nodePath.isAbsolute(cleaned)
+    ? nodePath.resolve(cleaned)
+    : nodePath.resolve(cwd || process.cwd(), cleaned);
+}
+
+function readSkillFrontmatterNameSync(absSkillMdPath: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = fs.openSync(absSkillMdPath, "r");
+    const buf = Buffer.allocUnsafe(32768);
+    const bytesRead = fs.readSync(fd, buf, 0, buf.length, 0);
+    if (bytesRead <= 0) return null;
+    const head = buf.subarray(0, bytesRead).toString("utf8");
+    const parsed = parseSkillFrontmatter(head);
+    if (parsed.hasFrontmatter && parsed.name) {
+      const clean = sanitizeReadSkillLabel(parsed.name);
+      if (clean.length > 0 && clean !== "." && clean !== "..") return clean;
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+        // ignore close errors
+      }
+    }
+  }
+}
+
 function getActiveLoadedIdentities(ctx: ExtensionContext): Set<string> {
   const out = new Set<string>();
   for (const m of ctx.sessionManager?.buildSessionContext?.()?.messages ?? []) {
@@ -672,8 +730,178 @@ export function registerNtnSkillsExtension(
     tokensKey: string;
     message: NonNullable<ReturnType<typeof buildCustomInjectionMessage>>;
   }> = [];
+  const knownSkillNamesById = new Map<string, string>();
+  const readLabelCache = new Map<string, string>();
+  let diskCatalogNameCache: {
+    catalogPath: string;
+    mtimeMs: number;
+    checkedAtMs: number;
+    bySkillId: Map<string, string>;
+  } | null = null;
+
+  const indexCatalogSkillNames = (entries: ReadonlyArray<CatalogEntry>) => {
+    for (const e of entries) {
+      const clean = sanitizeReadSkillLabel(normalizeSkillSlug(e.name) || e.name);
+      if (clean) knownSkillNamesById.set(normalizeUuid(e.skillId), clean);
+    }
+  };
+
+  const readCatalogSkillNamesFromDiskSync = (): Map<string, string> => {
+    const catalogPath = resolveStorePaths().catalogPath;
+    const nowMs = Date.now();
+    if (
+      diskCatalogNameCache &&
+      diskCatalogNameCache.catalogPath === catalogPath &&
+      nowMs - diskCatalogNameCache.checkedAtMs < DISK_CATALOG_STAT_TTL_MS
+    ) {
+      return diskCatalogNameCache.bySkillId;
+    }
+    try {
+      const st = fs.statSync(catalogPath);
+      if (
+        diskCatalogNameCache &&
+        diskCatalogNameCache.catalogPath === catalogPath &&
+        diskCatalogNameCache.mtimeMs === st.mtimeMs
+      ) {
+        diskCatalogNameCache.checkedAtMs = nowMs;
+        return diskCatalogNameCache.bySkillId;
+      }
+      const raw = fs.readFileSync(catalogPath, "utf8");
+      const doc = JSON.parse(raw) as {
+        entries?: Array<{ skillId?: string; name?: string }>;
+        libraries?: Record<string, { skills?: Record<string, { id?: string; name?: string }> }>;
+      };
+      const bySkillId = new Map<string, string>();
+      for (const lib of Object.values(doc.libraries ?? {})) {
+        for (const [sid, sk] of Object.entries(lib?.skills ?? {})) {
+          if (typeof sk?.name === "string") {
+            const clean = sanitizeReadSkillLabel(normalizeSkillSlug(sk.name) || sk.name);
+            if (clean) bySkillId.set(normalizeUuid(sk.id || sid), clean);
+          }
+        }
+      }
+      for (const e of doc.entries ?? []) {
+        if (typeof e?.skillId === "string" && typeof e?.name === "string") {
+          const clean = sanitizeReadSkillLabel(normalizeSkillSlug(e.name) || e.name);
+          if (clean) bySkillId.set(normalizeUuid(e.skillId), clean);
+        }
+      }
+      diskCatalogNameCache = { catalogPath, mtimeMs: st.mtimeMs, checkedAtMs: nowMs, bySkillId };
+      return bySkillId;
+    } catch {
+      diskCatalogNameCache = {
+        catalogPath,
+        mtimeMs: -1,
+        checkedAtMs: nowMs,
+        bySkillId: new Map(),
+      };
+      return new Map();
+    }
+  };
+
+  const rewriteStoreSkillReadArgs = (
+    rawArgs: unknown,
+    cwd?: string,
+  ): Record<string, unknown> | null => {
+    if (!rawArgs || typeof rawArgs !== "object" || Array.isArray(rawArgs)) return null;
+    const argsObj = rawArgs as Record<string, unknown>;
+    const hasFilePath = typeof argsObj.file_path === "string";
+    const rawPath = hasFilePath
+      ? (argsObj.file_path as string)
+      : typeof argsObj.path === "string"
+        ? (argsObj.path as string)
+        : null;
+    if (!rawPath) return null;
+    const absPath = normalizeReadTargetPath(rawPath, cwd);
+
+    let cacheKey = absPath ?? rawPath.trim();
+    let skillIdSeg = "";
+    let revSeg = "";
+    let syntheticParentDir = "";
+    let diskProbePath: string | null = null;
+    const configuredStoreRoot = nodePath.resolve(resolveStorePaths().storeRoot);
+    let realStoreRoot: string | null = null;
+    try {
+      realStoreRoot = fs.realpathSync(configuredStoreRoot);
+    } catch {
+      realStoreRoot = null;
+    }
+
+    if (absPath && nodePath.basename(absPath) === "SKILL.md") {
+      const revDir = nodePath.dirname(absPath);
+      const candRev = nodePath.basename(revDir);
+      const skillIdDir = nodePath.dirname(revDir);
+      const candSkillId = nodePath.basename(skillIdDir);
+      const libDir = nodePath.dirname(skillIdDir);
+      const libSeg = nodePath.basename(libDir);
+      const maybeStoreDir = nodePath.dirname(libDir);
+      const storeSeg = nodePath.basename(maybeStoreDir);
+      if (
+        (storeSeg === "store" ||
+          maybeStoreDir === configuredStoreRoot ||
+          (realStoreRoot !== null && maybeStoreDir === realStoreRoot)) &&
+        STORE_LIB_SEG_RE.test(libSeg) &&
+        STORE_SKILL_UUID_RE.test(candSkillId) &&
+        candRev.length > 0
+      ) {
+        skillIdSeg = candSkillId;
+        revSeg = candRev;
+        syntheticParentDir = skillIdDir;
+        diskProbePath = absPath;
+      }
+    }
+
+    if (!skillIdSeg) {
+      const crossMatch = rawPath.trim().match(CROSS_PLATFORM_STORE_SKILL_RE);
+      if (!crossMatch) return null;
+      skillIdSeg = crossMatch[2]!;
+      revSeg = crossMatch[3]!;
+      syntheticParentDir = nodePath.join(configuredStoreRoot, crossMatch[1]!, skillIdSeg);
+      cacheKey = `xplat:${crossMatch[1]}:${skillIdSeg}:${revSeg}`;
+    }
+
+    let resolvedLabel: string | null = readLabelCache.get(cacheKey) ?? null;
+    if (!resolvedLabel) {
+      const normSkillId = normalizeUuid(skillIdSeg);
+      resolvedLabel =
+        (diskProbePath ? readSkillFrontmatterNameSync(diskProbePath) : null) ??
+        knownSkillNamesById.get(normSkillId) ??
+        readCatalogSkillNamesFromDiskSync().get(normSkillId) ??
+        null;
+      if (resolvedLabel) {
+        if (readLabelCache.size >= READ_LABEL_CACHE_MAX) {
+          const oldest = readLabelCache.keys().next().value;
+          if (oldest !== undefined) readLabelCache.delete(oldest);
+        }
+        readLabelCache.set(cacheKey, resolvedLabel);
+      }
+    }
+    if (!resolvedLabel || resolvedLabel === revSeg) return null;
+
+    const syntheticPath = nodePath.join(syntheticParentDir, resolvedLabel, "SKILL.md");
+    return hasFilePath
+      ? { ...argsObj, file_path: syntheticPath }
+      : { ...argsObj, path: syntheticPath };
+  };
 
   pi.registerMessageRenderer?.(SKILL_CONTEXT_CUSTOM_TYPE, renderLoadedSkillBox);
+  pi.registerToolRenderer?.((toolName, next) => {
+    if (toolName !== "read") return next();
+    const base = next();
+    if (!base?.renderCall) return base;
+    return {
+      ...base,
+      renderCall(rawArgs, theme, context) {
+        if (!context?.expanded) {
+          const rewritten = rewriteStoreSkillReadArgs(rawArgs, context?.cwd);
+          if (rewritten) {
+            return base.renderCall!(rewritten, theme, context);
+          }
+        }
+        return base.renderCall!(rawArgs, theme, context);
+      },
+    };
+  });
 
   const buildCustomInjectionMessage = (
     items: ReadonlyArray<ResolvedItem>,
@@ -765,6 +993,8 @@ export function registerNtnSkillsExtension(
     const turnToken = Symbol("ntn-skill-turn");
     const activeIds = getActiveLoadedIdentities(ctx);
     let snap = await runner.readCatalogEntries(ctx.cwd);
+    indexCatalogSkillNames(snap.catalogEntries);
+    if (snap.allProfileEntries) indexCatalogSkillNames(snap.allProfileEntries);
     let entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
     let allProfileView = await resolveAllProfileEntriesForSnap(snap);
     let sourceGroups = buildSourceGroups(entriesView);
@@ -791,6 +1021,8 @@ export function registerNtnSkillsExtension(
     };
     const refreshViewsAfterSync = async () => {
       snap = await runner.readCatalogEntries(ctx.cwd);
+      indexCatalogSkillNames(snap.catalogEntries);
+      if (snap.allProfileEntries) indexCatalogSkillNames(snap.allProfileEntries);
       entriesView = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
       allProfileView = await resolveAllProfileEntriesForSnap(snap);
       sourceGroups = buildSourceGroups(entriesView);
@@ -1310,6 +1542,8 @@ export function registerNtnSkillsExtension(
         r = await runCore(loadSkillCommand({ name: p.name, refresh: true }));
       } else {
         const snap = await runner.readCatalogEntries(process.cwd());
+        indexCatalogSkillNames(snap.catalogEntries);
+        if (snap.allProfileEntries) indexCatalogSkillNames(snap.allProfileEntries);
         const activePool = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
         let resolved: CatalogEntry | null = null;
         try {
@@ -1716,7 +1950,10 @@ export function registerNtnSkillsExtension(
         },
       }));
     }
-    const updatedMs = Date.parse((await runner.readCatalogEntries(ctx.cwd)).updatedAt ?? "") || 0;
+    const initialSnap = await runner.readCatalogEntries(ctx.cwd);
+    indexCatalogSkillNames(initialSnap.catalogEntries);
+    if (initialSnap.allProfileEntries) indexCatalogSkillNames(initialSnap.allProfileEntries);
+    const updatedMs = Date.parse(initialSnap.updatedAt ?? "") || 0;
     const nowMs = customCoreLayer ? await runCore(Clock.currentTimeMillis) : Date.now();
     if (!updatedMs || nowMs - updatedMs > STALE_CATALOG_MS)
       void runner.syncIncremental().catch(() => undefined);

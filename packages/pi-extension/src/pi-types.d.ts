@@ -131,8 +131,27 @@ declare module "@earendil-works/pi-coding-agent" {
     isPartial?: boolean;
     isError?: boolean;
     outputPad?: number;
+    cwd?: string;
+    lastComponent?: unknown;
+    args?: unknown;
     keyText?: (action: string) => string;
   }
+
+  export interface ToolRenderers {
+    renderCall?: (args: any, theme: PiTheme, context: ToolRenderContext) => PiComponent;
+    renderResult?: (
+      result: { content: Array<{ type: string; text?: string }>; details?: any },
+      options: { expanded: boolean; isPartial?: boolean },
+      theme: PiTheme,
+      context: ToolRenderContext,
+    ) => PiComponent;
+    [k: string]: unknown;
+  }
+
+  export type ToolRendererResolver = (
+    toolName: string,
+    next: () => ToolRenderers | undefined,
+  ) => ToolRenderers | undefined;
 
   export interface ToolDefinition<TParams extends TSchema = TSchema, TDetails = unknown> {
     name: string;
@@ -198,6 +217,7 @@ declare module "@earendil-works/pi-coding-agent" {
         theme: PiTheme,
       ) => PiComponent | undefined,
     ): void;
+    registerToolRenderer?(resolver: ToolRendererResolver): void;
     registerTool<TParams extends TSchema = TSchema, TDetails = unknown>(
       tool: ToolDefinition<TParams, TDetails>,
     ): void;
