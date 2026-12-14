@@ -306,6 +306,7 @@ export function runScheduledJobCommand(args: {
           ...(args.libraryId ? { libraryId: args.libraryId } : {}),
           full: false,
           dedupeWindowMs: 5_000,
+          coalesceOnLockContention: true,
         });
         const finishedMs = yield* Clock.currentTimeMillis;
         const finishedAt = new Date(finishedMs).toISOString();

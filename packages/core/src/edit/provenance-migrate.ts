@@ -1068,7 +1068,11 @@ export function attachSkillsBatchCommand(args: {
       ? yield* runAttach
       : yield* store.withExclusiveLock(
           `upstream-${libShortHash(libraryId)}`,
-          store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runAttach, 120_000),
+          store.withExclusiveLock(
+            `push-${libraryId.slice(0, 8)}`,
+            store.withLibrarySyncLock(libraryId, runAttach, 120_000),
+            120_000,
+          ),
           120_000,
         );
   });
@@ -1457,7 +1461,10 @@ export function detachSkillsBatchCommand(args: {
 
     return isDryRun
       ? yield* runDetach
-      : yield* store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runDetach);
+      : yield* store.withExclusiveLock(
+          `push-${libraryId.slice(0, 8)}`,
+          store.withLibrarySyncLock(libraryId, runDetach),
+        );
   });
 }
 
@@ -3048,7 +3055,11 @@ export function migrateSkillsCommand(args: {
       ? yield* runMigrate
       : yield* store.withExclusiveLock(
           `upstream-${libShortHash(libraryId)}`,
-          store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runMigrate, 120_000),
+          store.withExclusiveLock(
+            `push-${libraryId.slice(0, 8)}`,
+            store.withLibrarySyncLock(libraryId, runMigrate, 120_000),
+            120_000,
+          ),
           120_000,
         );
   });
@@ -3865,7 +3876,11 @@ export function removeSkillsBatchCommand(args: {
     if (isDryRun) {
       return yield* runRemove;
     }
-    const pushLocked = store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runRemove, 120_000);
+    const pushLocked = store.withExclusiveLock(
+      `push-${libraryId.slice(0, 8)}`,
+      store.withLibrarySyncLock(libraryId, runRemove, 120_000),
+      120_000,
+    );
     return effectiveRmFromRepo && args.push
       ? yield* store.withExclusiveLock(`upstream-${libShortHash(libraryId)}`, pushLocked, 120_000)
       : yield* pushLocked;

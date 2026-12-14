@@ -23,6 +23,8 @@ import {
   filterCatalogSkills,
   filterEffectiveSkills,
   matchesAnySimpleGlob,
+  matchesSkillExcludeEntry,
+  mergeExportExcludeLists,
   normalizeRepoIdentity,
   normalizeSkillSlug,
   normalizeUuid,
@@ -893,16 +895,12 @@ export async function auditExportRootsOffline(args: {
     ) {
       desired.set(routerSlug, { kind: "router", slotSlug: routerSlug, routerName });
     }
-    const targetExcludeSet = new Set<string>();
-    for (const rawEx of exp.exclude ?? []) {
-      const trimmed = rawEx.trim();
-      if (!trimmed) continue;
-      targetExcludeSet.add(trimmed.toLowerCase());
-      const exSlug = normalizeSkillSlug(trimmed);
-      if (exSlug) targetExcludeSet.add(exSlug);
-    }
+    const targetExcludeList = exp.exclude ?? [];
     for (const bundledSlug of installedBundledSlugs) {
-      if (!desired.has(bundledSlug) && !targetExcludeSet.has(bundledSlug)) {
+      const isBundledExcluded = targetExcludeList.some((ex) =>
+        matchesSkillExcludeEntry(bundledSlug, ex),
+      );
+      if (!desired.has(bundledSlug) && !isBundledExcluded) {
         desired.set(bundledSlug, {
           kind: "bundled",
           slotSlug: bundledSlug,
@@ -1430,8 +1428,16 @@ export async function auditExportRootsOffline(args: {
   for (const exp of args.exports) {
     const parsedExp = parseExportDirSpec(exp.dir, exp.mode, exp.writable);
     const resolvedDir = resolveHomePath(parsedExp.dir);
-    const desiredSlots = buildDesiredSlotsForExport(exp, resolvedDir);
-    const ignorePatterns = [...globalIgnore, ...(exp.ignore ?? [])];
+    const mergedExclude = mergeExportExcludeLists(globalIgnore, exp.exclude);
+    const effectiveExp: ExportTarget =
+      mergedExclude !== exp.exclude
+        ? {
+            ...exp,
+            ...(mergedExclude !== undefined ? { exclude: mergedExclude } : {}),
+          }
+        : exp;
+    const desiredSlots = buildDesiredSlotsForExport(effectiveExp, resolvedDir);
+    const ignorePatterns = mergeExportExcludeLists(globalIgnore, exp.ignore) ?? [];
     targetReports.push(
       await auditOneDirectory({
         rawDir: exp.dir,

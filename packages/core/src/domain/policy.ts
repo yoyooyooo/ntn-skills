@@ -1835,6 +1835,46 @@ export function matchesSkillNameOrSlug(skillName: string, query: string): boolea
   return querySlug.length > 0 && normalizeSkillSlug(skillName) === querySlug;
 }
 
+export function matchesSkillExcludeEntry(skillName: string, excludeEntry: string): boolean {
+  const trimmed = excludeEntry.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("*")) {
+    if (matchesSimpleGlob(skillName, trimmed)) return true;
+    const slug = normalizeSkillSlug(skillName);
+    return slug.length > 0 && matchesSimpleGlob(slug, trimmed);
+  }
+  return matchesSkillNameOrSlug(skillName, trimmed);
+}
+
+export function mergeExportExcludeLists(
+  globalExportIgnore: ReadonlyArray<string> | undefined,
+  targetExclude: ReadonlyArray<string> | undefined,
+  extraExclude?: ReadonlyArray<string> | undefined,
+): ReadonlyArray<string> | undefined {
+  const hasGlobal = Boolean(globalExportIgnore?.some((s) => s.trim().length > 0));
+  const hasExtra = Boolean(extraExclude?.some((s) => s.trim().length > 0));
+  if (!hasGlobal && !hasExtra && targetExclude === undefined) {
+    return undefined;
+  }
+  const merged: string[] = [];
+  const seen = new Set<string>();
+  const appendAll = (items: ReadonlyArray<string> | undefined): void => {
+    if (!items) return;
+    for (const raw of items) {
+      const trimmed = raw.trim();
+      if (!trimmed) continue;
+      const key = trimmed.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      merged.push(trimmed);
+    }
+  };
+  appendAll(globalExportIgnore);
+  appendAll(targetExclude);
+  appendAll(extraExclude);
+  return merged;
+}
+
 export function findSkillByNameOrSlug(
   skills: ReadonlyArray<SkillRecord>,
   query: string,
@@ -1873,7 +1913,7 @@ function isSkillExcluded(
   excludeList: ReadonlyArray<string> | undefined,
 ): boolean {
   if (!excludeList || excludeList.length === 0) return false;
-  return excludeList.some((ex) => matchesSkillNameOrSlug(skill.name, ex));
+  return excludeList.some((ex) => matchesSkillExcludeEntry(skill.name, ex));
 }
 
 export interface ExpandedBundlesAndSkills {
@@ -2001,7 +2041,7 @@ export function resolveExportSelection(
 
     const routerName = (target.router?.name ?? "skill-catalog").trim() || "skill-catalog";
     const routerExcluded = Boolean(
-      target.exclude?.some((ex) => matchesSkillNameOrSlug(routerName, ex)),
+      target.exclude?.some((ex) => matchesSkillExcludeEntry(routerName, ex)),
     );
     const resolvedRouterEnabled =
       !routerExcluded && (target.router ? target.router.enabled : false);
@@ -2047,7 +2087,7 @@ export function resolveExportSelection(
     .sort((a, b) => a.name.localeCompare(b.name));
   const routerName = (target.router?.name ?? "skill-catalog").trim() || "skill-catalog";
   const routerExcluded = Boolean(
-    target.exclude?.some((ex) => matchesSkillNameOrSlug(routerName, ex)),
+    target.exclude?.some((ex) => matchesSkillExcludeEntry(routerName, ex)),
   );
   const resolvedRouterEnabled = !routerExcluded && target.router?.enabled !== false;
   const discoverable = selectDiscoverableSkills(catalogSkills, target).filter(

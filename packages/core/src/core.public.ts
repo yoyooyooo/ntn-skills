@@ -30,6 +30,7 @@ export {
   StoreLiveLayer,
   StorePort,
   type ScopedEnvOverrides,
+  type StorePackageExpectation,
   type StorePaths,
   type StoreService,
   DEAD_PROC_TMP_RE,
