@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import { createRequire } from "node:module";
 import * as nodePath from "node:path";
@@ -20,9 +21,89 @@ import {
 } from "@ntn-skills/core";
 
 export const BUNDLED_SKILL_NAME = "ntn-skills";
+export const MAINLINE_DEV_VERSION = "2.0.0-dev";
 const cliRequire = createRequire(import.meta.url);
 const cliPkg = cliRequire("../package.json") as { readonly version?: string };
-export const BUNDLED_SKILL_VERSION = cliPkg.version ?? "2.0.0";
+
+function readTrimmedIfExists(filePath: string): string | null {
+  try {
+    return fs.readFileSync(filePath, "utf8").trim();
+  } catch {
+    return null;
+  }
+}
+
+function hasNodeModulesSegment(p: string): boolean {
+  return p.split(/[\\/]+/).includes("node_modules");
+}
+
+export function resolveGitShortShaSync(repoRoot: string): string | null {
+  const dotGitPath = nodePath.join(repoRoot, ".git");
+  let gitDir = dotGitPath;
+  let commonDir = dotGitPath;
+  try {
+    const st = fs.statSync(dotGitPath);
+    if (st.isFile()) {
+      const ptr = readTrimmedIfExists(dotGitPath);
+      if (!ptr?.startsWith("gitdir:")) return null;
+      gitDir = nodePath.resolve(repoRoot, ptr.slice("gitdir:".length).trim());
+      const commonRel = readTrimmedIfExists(nodePath.join(gitDir, "commondir"));
+      commonDir = commonRel ? nodePath.resolve(gitDir, commonRel) : gitDir;
+    } else if (!st.isDirectory()) {
+      return null;
+    }
+  } catch {
+    return null;
+  }
+
+  const head = readTrimmedIfExists(nodePath.join(gitDir, "HEAD"));
+  if (!head) return null;
+  if (/^[0-9a-f]{40}$/i.test(head)) {
+    return head.slice(0, 7).toLowerCase();
+  }
+  if (!head.startsWith("ref:")) return null;
+  const refName = head.slice("ref:".length).trim();
+  if (!refName) return null;
+
+  const looseSha =
+    readTrimmedIfExists(nodePath.join(gitDir, refName)) ??
+    readTrimmedIfExists(nodePath.join(commonDir, refName));
+  if (looseSha && /^[0-9a-f]{40}$/i.test(looseSha)) {
+    return looseSha.slice(0, 7).toLowerCase();
+  }
+
+  const packedRefs = readTrimmedIfExists(nodePath.join(commonDir, "packed-refs"));
+  if (packedRefs) {
+    for (const line of packedRefs.split(/\r?\n/)) {
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const spaceIdx = line.indexOf(" ");
+      if (spaceIdx === 40 && line.slice(41).trim() === refName) {
+        const sha = line.slice(0, 40);
+        if (/^[0-9a-f]{40}$/i.test(sha)) return sha.slice(0, 7).toLowerCase();
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveCliDisplayVersion(options?: {
+  readonly pkgVersion?: string;
+  readonly selfFilePath?: string;
+}): string {
+  const pkgVersion = options?.pkgVersion ?? cliPkg.version ?? "2.0.0";
+  if (pkgVersion !== MAINLINE_DEV_VERSION) {
+    return pkgVersion;
+  }
+  const selfPath = options?.selfFilePath ?? fileURLToPath(import.meta.url);
+  if (hasNodeModulesSegment(selfPath)) {
+    return pkgVersion;
+  }
+  const repoRoot = nodePath.resolve(nodePath.dirname(selfPath), "../../..");
+  const sha = resolveGitShortShaSync(repoRoot);
+  return sha ? `${pkgVersion}+${sha}` : pkgVersion;
+}
+
+export const BUNDLED_SKILL_VERSION = resolveCliDisplayVersion();
 
 export interface BundledSkillPayload {
   readonly name: string;
@@ -48,10 +129,6 @@ export interface BundledSkillUninstallResult {
 
 function expandHome(inputPath: string): string {
   return resolveHomePath(inputPath);
-}
-
-function hasNodeModulesSegment(p: string): boolean {
-  return p.split(/[\\/]+/).includes("node_modules");
 }
 
 export async function readBundledSkill(options?: {

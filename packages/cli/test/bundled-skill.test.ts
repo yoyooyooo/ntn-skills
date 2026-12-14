@@ -19,8 +19,11 @@ import {
 } from "../../core/test/fakes.js";
 import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import {
+  MAINLINE_DEV_VERSION,
   installBundledSkill,
   readBundledSkill,
+  resolveCliDisplayVersion,
+  resolveGitShortShaSync,
   uninstallBundledSkill,
 } from "../src/bundled-skill.js";
 
@@ -169,6 +172,66 @@ describe("bundled ntn-skills guide & CLI skill subcommand contracts", () => {
     } finally {
       await removeInternalCachePath(tmpHome).catch(() => undefined);
       await cleanupSandboxTrashBucket(tmpHome);
+    }
+  });
+
+  test("3. resolveCliDisplayVersion returns release semver verbatim and decorates mainline 2.0.0-dev with git short SHA", async () => {
+    const tmpDir = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-cli-ver-"));
+    try {
+      const shaA = "a26ee1e1234567890abcdef1234567890abcdef1";
+      const shaB = "eb52979c4928ff0517aeb34cb6a3d7f492a6f245";
+      const shaC = "8566da1111111111111111111111111111111111";
+
+      // 1) Release tag / published semver bypasses git lookup completely
+      expect(resolveCliDisplayVersion({ pkgVersion: "2.9.2" })).toBe("2.9.2");
+
+      // 2) Plain directory without .git falls back to bare 2.0.0-dev
+      const plainSelf = nodePath.join(tmpDir, "plain/packages/cli/src/bundled-skill.ts");
+      expect(
+        resolveCliDisplayVersion({ pkgVersion: MAINLINE_DEV_VERSION, selfFilePath: plainSelf }),
+      ).toBe(MAINLINE_DEV_VERSION);
+
+      // 3) Detached HEAD in git-backed release/ directory
+      const detachedRepo = nodePath.join(tmpDir, "detached");
+      await fsp.mkdir(nodePath.join(detachedRepo, ".git"), { recursive: true });
+      await fsp.writeFile(nodePath.join(detachedRepo, ".git/HEAD"), `${shaA}\n`, "utf8");
+      expect(
+        resolveCliDisplayVersion({
+          pkgVersion: MAINLINE_DEV_VERSION,
+          selfFilePath: nodePath.join(detachedRepo, "packages/cli/src/bundled-skill.ts"),
+        }),
+      ).toBe("2.0.0-dev+a26ee1e");
+
+      // 4) Loose branch ref + node_modules isolation
+      const branchRepo = nodePath.join(tmpDir, "branch");
+      await fsp.mkdir(nodePath.join(branchRepo, ".git/refs/heads"), { recursive: true });
+      await fsp.writeFile(nodePath.join(branchRepo, ".git/HEAD"), "ref: refs/heads/main\n", "utf8");
+      await fsp.writeFile(nodePath.join(branchRepo, ".git/refs/heads/main"), `${shaB}\n`, "utf8");
+      expect(resolveGitShortShaSync(branchRepo)).toBe("eb52979");
+      expect(
+        resolveCliDisplayVersion({
+          pkgVersion: MAINLINE_DEV_VERSION,
+          selfFilePath: nodePath.join(branchRepo, "node_modules/ntn-skills/dist/bin.js"),
+        }),
+      ).toBe(MAINLINE_DEV_VERSION);
+
+      // 5) Git worktree (.git pointer file + commondir + packed-refs)
+      const commonGit = nodePath.join(tmpDir, "common-git");
+      const wtGit = nodePath.join(commonGit, "worktrees/wt1");
+      const wtRoot = nodePath.join(tmpDir, "wt1");
+      await fsp.mkdir(wtGit, { recursive: true });
+      await fsp.mkdir(wtRoot, { recursive: true });
+      await fsp.writeFile(nodePath.join(wtRoot, ".git"), `gitdir: ${wtGit}\n`, "utf8");
+      await fsp.writeFile(nodePath.join(wtGit, "commondir"), "../..\n", "utf8");
+      await fsp.writeFile(nodePath.join(wtGit, "HEAD"), "ref: refs/heads/fix/ver\n", "utf8");
+      await fsp.writeFile(
+        nodePath.join(commonGit, "packed-refs"),
+        `# pack-refs with: peeled fully-peeled sorted\n${shaC} refs/heads/fix/ver\n`,
+        "utf8",
+      );
+      expect(resolveGitShortShaSync(wtRoot)).toBe("8566da1");
+    } finally {
+      await removeInternalCachePath(tmpDir).catch(() => undefined);
     }
   });
 });

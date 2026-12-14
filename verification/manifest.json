@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "eb52979c4928ff0517aeb34cb6a3d7f492a6f245",
+  "baseCommit": "a26ee1eb8ae54e9ce820fe552bd5db174ed6088b",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -171,7 +171,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/sync/sync-engine.ts": "84dd25ea128445baeae9f103949173cfc54e505af3972d5ba8f64acae24c116e",
-        "packages/cli/src/bundled-skill.ts": "09dc9bb8db39bfd11d518d3adcbf9de06f5ec6e054d4efab3b546550e09ab297",
+        "packages/cli/src/bundled-skill.ts": "3cf3de240c25c07e72ac6bf1d105a04364f006041106089483de72377900ffc9",
         "packages/core/src/store/store.ts": "152e4da0f0989ba628108c113e7ecb7a32a107ac6b2e938956b3d34de0de761c",
         "packages/core/src/edit/batch-commands.ts": "4eb40aaa5d867440ed3daf0c581131d3aec6718ec31a28c166faa64ffe2c4c2d"
       }
