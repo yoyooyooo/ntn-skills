@@ -2163,6 +2163,9 @@ export function pushOverwriteDirectoryCommand(
 
     return isDryRun
       ? yield* runOverwrite
-      : yield* store.withExclusiveLock(`push-${libraryId.slice(0, 8)}`, runOverwrite);
+      : yield* store.withExclusiveLock(
+          `push-${libraryId.slice(0, 8)}`,
+          store.withLibrarySyncLock(libraryId, runOverwrite),
+        );
   });
 }

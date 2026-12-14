@@ -10,7 +10,7 @@ import {
   NotFoundError,
   type NotionApiError,
   StoreError,
-  type UpstreamError,
+  UpstreamError,
 } from "../domain/errors.ts";
 import {
   type CatalogDocument,
@@ -41,6 +41,7 @@ import {
   applyAuthoritativeFrontmatterWithDiagnostics,
   computeEffectiveRev,
   computeRequiresClosure,
+  computeSubtreeDigest,
   expandActiveRepoCommitVariants,
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
@@ -54,6 +55,7 @@ import {
   matchesProfiles,
   matchesSimpleGlob,
   matchesSourceFilter,
+  mergeExportExcludeLists,
   normalizeOverlayFiles,
   normalizeSkillSlug,
   normalizeSourceSlug,
@@ -79,6 +81,7 @@ import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
 import {
+  type StorePackageExpectation,
   StorePort,
   type StoreService,
   assertTestModeSafeTargetPath,
@@ -140,6 +143,8 @@ export interface SyncOptions {
   readonly readYourWrites?: ReadYourWritesHint;
   readonly nowMs?: number;
   readonly lockTimeoutMs?: number;
+  readonly coalesceOnLockContention?: boolean;
+  readonly coalesceLockWaitMs?: number;
 }
 
 export interface SyncPulledSummary {
@@ -675,6 +680,7 @@ export function resolveConfiguredExports(
 ): Effect.Effect<ResolvedConfiguredExports, never> {
   return Effect.gen(function* () {
     const baseBundles: SkillBundles = config.bundles ?? {};
+    const globalExportIgnore = config.export_ignore;
     const targets: ResolvedExportTarget[] = [];
     const warnings: string[] = [];
     const seenDirs = new Map<string, string>();
@@ -685,11 +691,18 @@ export function resolveConfiguredExports(
       sourceFile: string | null,
     ): void => {
       const parsedSpec = parseExportDirSpec(rawTarget.dir, rawTarget.mode, rawTarget.writable);
+      const mergedExclude = mergeExportExcludeLists(globalExportIgnore, rawTarget.exclude);
+      const mergedIgnore =
+        rawTarget.ignore !== undefined
+          ? mergeExportExcludeLists(globalExportIgnore, rawTarget.ignore)
+          : undefined;
       const target: ExportTarget = {
         ...rawTarget,
         dir: parsedSpec.dir,
         mode: parsedSpec.mode,
         ...(parsedSpec.writable !== undefined ? { writable: parsedSpec.writable } : {}),
+        ...(mergedExclude !== undefined ? { exclude: mergedExclude } : {}),
+        ...(mergedIgnore !== undefined ? { ignore: mergedIgnore } : {}),
       };
       const resolvedDir = resolveHomePath(target.dir);
       const prevOwner = seenDirs.get(resolvedDir);
@@ -1698,6 +1711,41 @@ export function doctorCommand(args: {
   });
 }
 
+function buildSkillStoreExpectation(
+  skill: Pick<SkillRecord, "originSourceId" | "revision">,
+  overlayFiles?: ReadonlyArray<Pick<FileRecord, "path" | "status">>,
+  hasActiveSource = Boolean(skill.originSourceId),
+): StorePackageExpectation {
+  const requiredOverlayPaths: string[] = [];
+  const deletedOverlayPaths: string[] = [];
+  for (const ov of overlayFiles ?? []) {
+    if (ov.status === "delete") {
+      if (ov.path !== "SKILL.md") deletedOverlayPaths.push(ov.path);
+    } else {
+      requiredOverlayPaths.push(ov.path);
+    }
+  }
+  const subDigest = hasActiveSource ? extractSubtreeDigestFromRevision(skill.revision) : null;
+  return {
+    requireSkillMd: true,
+    ...(!hasActiveSource
+      ? { expectedSubtreeDigest: null }
+      : subDigest
+        ? { expectedSubtreeDigest: subDigest }
+        : {}),
+    ...(requiredOverlayPaths.length > 0 ? { requiredOverlayPaths } : {}),
+    ...(deletedOverlayPaths.length > 0 ? { deletedOverlayPaths } : {}),
+  };
+}
+
+function buildCatalogEntryStoreExpectation(entry: CatalogEntry): StorePackageExpectation {
+  return buildSkillStoreExpectation(
+    { originSourceId: entry.originSourceId, revision: entry.revision },
+    entry.overlays,
+    Boolean(entry.originSourceId),
+  );
+}
+
 /**
  * Materialize a single skill (Base upstream subtree + Notion Overlays + 3-tier waterfall + authoritative SKILL.md)
  * into immutable `store/<lib8>/<skill-id>/<effectiveRev>/`.
@@ -1725,12 +1773,19 @@ export function materializeOneSkill(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const normalizedOverlays = normalizeOverlayFiles(args.overlayFiles);
+    const storeExpectation = buildSkillStoreExpectation(
+      args.skill,
+      normalizedOverlays,
+      Boolean(args.source),
+    );
 
     if (!args.forceRefreshBodies) {
       const alreadyReady = yield* store.hasVerifiedStorePackage(
         args.libraryId,
         args.skill.id,
         args.effectiveRev,
+        storeExpectation,
       );
       if (alreadyReady) {
         const real = yield* Effect.tryPromise({
@@ -1749,17 +1804,46 @@ export function materializeOneSkill(args: {
 
     const fileMap = new Map<string, MaterializedFile>();
     let upstreamMainMarkdown = "";
+    let actualBaseSubtreeDigest: string | null = null;
 
     // 1. Base tree from upstream Git if Origin is set
     if (args.source) {
-      const commitSha =
+      let commitSha =
         args.source.pinnedCommit ||
         (yield* upstream.resolveHeadCommit(args.source.repoUrl, args.source.ref));
-      const baseTree = yield* upstream.fetchSubtree({
+      let baseTree = yield* upstream.fetchSubtree({
         repoUrl: args.source.repoUrl,
         commitSha,
         sourcePath: args.skill.sourcePath || ".",
       });
+      actualBaseSubtreeDigest = computeSubtreeDigest(baseTree);
+      const expectedSubDigest = extractSubtreeDigestFromRevision(args.skill.revision);
+      if (expectedSubDigest && actualBaseSubtreeDigest !== expectedSubDigest) {
+        const probedHead = yield* upstream
+          .resolveHeadCommit(args.source.repoUrl, args.source.ref)
+          .pipe(Effect.catch(() => Effect.succeed("")));
+        if (probedHead && probedHead !== commitSha) {
+          const retriedTree = yield* upstream.fetchSubtree({
+            repoUrl: args.source.repoUrl,
+            commitSha: probedHead,
+            sourcePath: args.skill.sourcePath || ".",
+          });
+          const retriedDigest = computeSubtreeDigest(retriedTree);
+          if (retriedDigest === expectedSubDigest) {
+            commitSha = probedHead;
+            baseTree = retriedTree;
+            actualBaseSubtreeDigest = retriedDigest;
+          }
+        }
+        if (actualBaseSubtreeDigest !== expectedSubDigest) {
+          return yield* Effect.fail(
+            new UpstreamError({
+              url: args.source.repoUrl,
+              message: `Transient upstream/catalog revision skew for '${args.skill.name}' at '${args.skill.sourcePath || "."}': expected subtree sub:${expectedSubDigest} from skill revision '${args.skill.revision}', but commit ${commitSha.slice(0, 12)} yielded sub:${actualBaseSubtreeDigest}. Refusing to materialize torn store snapshot.`,
+            }),
+          );
+        }
+      }
       for (const bf of baseTree) {
         if (bf.path === "SKILL.md") {
           upstreamMainMarkdown = new TextDecoder().decode(bf.bytes);
@@ -1808,7 +1892,7 @@ export function materializeOneSkill(args: {
     });
 
     // 3. Apply Files table Overlays using the 3-tier deterministic waterfall
-    for (const ov of normalizeOverlayFiles(args.overlayFiles)) {
+    for (const ov of normalizedOverlays) {
       if (ov.status === "delete") {
         fileMap.delete(ov.path);
         continue;
@@ -1850,6 +1934,7 @@ export function materializeOneSkill(args: {
       skillId: args.skill.id,
       effectiveRev: args.effectiveRev,
       files: [...fileMap.values()],
+      baseSubtreeDigest: actualBaseSubtreeDigest,
     });
 
     return {
@@ -4335,14 +4420,68 @@ export function syncCommand(
         currentCatalog.entries.filter((e) => e.libraryId === libraryId).map((e) => [e.skillId, e]),
       );
 
+      // Self-heal any previously materialized active skill whose store/<effectiveRev> snapshot on disk is incomplete/broken
+      const brokenPrevMaterializedSeedIds = new Set<string>();
+      for (const sid of previouslyMaterializedIds) {
+        if (closureIds.has(sid)) continue;
+        const sk = effectiveById.get(sid);
+        const prev = prevEntryById.get(sid);
+        if (!sk || !prev?.materializedPath) continue;
+        const rev = getEffectiveRevFor(sid);
+        if (prev.effectiveRev !== rev) continue;
+        const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+        if (src && (unreachableFileSourceIds.has(src.id) || failedSourceHeadErrors.has(src.id))) {
+          continue;
+        }
+        const verified = yield* store.hasVerifiedStorePackage(
+          libraryId,
+          sid,
+          rev,
+          buildSkillStoreExpectation(
+            sk,
+            normalizeOverlayFiles(filesBySkillId.get(sid) ?? []),
+            Boolean(src),
+          ),
+        );
+        if (!verified) {
+          brokenPrevMaterializedSeedIds.add(sid);
+        }
+      }
+      if (brokenPrevMaterializedSeedIds.size > 0) {
+        const healedClosure = computeRequiresClosure(brokenPrevMaterializedSeedIds, effectiveById);
+        for (const hid of healedClosure.closureIds) {
+          closureIds.add(hid);
+        }
+      }
+
       const materializedPaths = new Map<string, string>();
       let materializedCount = 0;
       const plannedMaterializations: string[] = [];
       const closureList = [...closureIds];
-      const coldCandidates = closureList.filter((sid) => {
+      const coldCandidates: string[] = [];
+      for (const sid of closureList) {
         const prev = prevEntryById.get(sid);
-        return !prev?.materializedPath || prev.effectiveRev !== getEffectiveRevFor(sid);
-      });
+        const rev = getEffectiveRevFor(sid);
+        if (!prev?.materializedPath || prev.effectiveRev !== rev) {
+          coldCandidates.push(sid);
+          continue;
+        }
+        const sk = effectiveById.get(sid);
+        const src = sk?.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+        const ok = sk
+          ? yield* store.hasVerifiedStorePackage(
+              libraryId,
+              sid,
+              rev,
+              buildSkillStoreExpectation(
+                sk,
+                normalizeOverlayFiles(filesBySkillId.get(sid) ?? []),
+                Boolean(src),
+              ),
+            )
+          : false;
+        if (!ok) coldCandidates.push(sid);
+      }
       if (!isDryRun && coldCandidates.length >= 5) {
         emitSyncProgress(`Materializing ${coldCandidates.length} updated skill snapshot(s)...`);
       }
@@ -4361,6 +4500,7 @@ export function syncCommand(
                 libraryId,
                 sid,
                 revCandidate,
+                { requireSkillMd: true },
               );
               if (alreadyInStore) {
                 const expectedDir = store.getStoreSkillDir(libraryId, sid, revCandidate);
@@ -4432,7 +4572,16 @@ export function syncCommand(
               );
             }
             if (isDryRun) {
-              const alreadyReady = yield* store.hasVerifiedStorePackage(libraryId, sid, rev);
+              const alreadyReady = yield* store.hasVerifiedStorePackage(
+                libraryId,
+                sid,
+                rev,
+                buildSkillStoreExpectation(
+                  sk,
+                  normalizeOverlayFiles(filesBySkillId.get(sid) ?? []),
+                  Boolean(src),
+                ),
+              );
               const expectedDir = store.getStoreSkillDir(libraryId, sid, rev);
               if (alreadyReady) {
                 const real = yield* Effect.tryPromise(() =>
@@ -4551,7 +4700,16 @@ export function syncCommand(
           if (!matPath) {
             const prevEntry = prevEntryById.get(sk.id);
             if (prevEntry?.effectiveRev === rev && prevEntry.materializedPath) {
-              const ok = yield* store.hasVerifiedStorePackage(libraryId, sk.id, rev);
+              const ok = yield* store.hasVerifiedStorePackage(
+                libraryId,
+                sk.id,
+                rev,
+                buildSkillStoreExpectation(
+                  sk,
+                  normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []),
+                  Boolean(src),
+                ),
+              );
               if (ok) matPath = prevEntry.materializedPath;
             }
           }
@@ -5013,13 +5171,77 @@ export function syncCommand(
       };
     });
 
-    return isDryRun
-      ? yield* runSync
-      : yield* store.withExclusiveLock(
-          `sync-${libraryId.slice(0, 8)}`,
-          runSync,
-          options.lockTimeoutMs,
-        );
+    if (isDryRun) {
+      return yield* runSync;
+    }
+    if (options.coalesceOnLockContention && !options.full) {
+      const tryLockRes = yield* store.tryWithLibrarySyncLock(
+        libraryId,
+        runSync,
+        options.coalesceLockWaitMs ?? 750,
+      );
+      if (tryLockRes.acquired) {
+        return tryLockRes.value;
+      }
+      const snapshotCatalog = yield* store.readCatalog();
+      const snapLib: LibrarySnapshotState = snapshotCatalog.libraries[libraryId] ?? {
+        watermark: null,
+        lastSyncedAt: null,
+        sources: {},
+        skills: {},
+        files: {},
+        mainHashCache: {},
+        fileBodyCache: {},
+      };
+      const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+      const allExportTargets = resolvedExports.targets.map((r) => r.target);
+      const syncTargetBundlesByDir = new Map(
+        resolvedExports.targets.map((r) => [resolveHomePath(r.target.dir), r.bundles]),
+      );
+      const coalescedWarnings: string[] = [...resolvedExports.warnings];
+      const libEntries = snapshotCatalog.entries.filter((e) => e.libraryId === libraryId);
+      const pending = yield* Effect.tryPromise(() =>
+        inspectLocalPendingState({
+          libraryId,
+          workRoot: store.paths.workRoot,
+          storeRoot: store.paths.storeRoot,
+          exports: allExportTargets,
+          sources: snapLib.sources,
+          skills: snapLib.skills,
+          ...(config.profiles ? { hostProfiles: config.profiles } : {}),
+          ...(config.bundles ? { bundles: config.bundles } : {}),
+          targetBundlesByDir: syncTargetBundlesByDir,
+          ...(config.export_ignore ? { exportIgnore: config.export_ignore } : {}),
+          ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+          ...(config.auto_audit_host_dirs !== undefined
+            ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+            : {}),
+        }),
+      ).pipe(Effect.catch(() => Effect.succeed(makeEmptyLocalPendingSummary())));
+      for (const sh of pending.shadowingExportDirs) {
+        if (!coalescedWarnings.includes(sh.warningMessage)) {
+          coalescedWarnings.push(sh.warningMessage);
+        }
+      }
+      return {
+        libraryId,
+        coalesced: true,
+        full: false,
+        catalogCount: libEntries.length,
+        visibilityCounts: {
+          always: libEntries.filter((e) => e.visibility === "always").length,
+          discoverable: libEntries.filter((e) => e.visibility === "discoverable").length,
+          manual: libEntries.filter((e) => e.visibility === "manual").length,
+        },
+        materializedCount: 0,
+        exportedCount: 0,
+        prunedCount: 0,
+        pulled: { added: [], updated: [], removed: [] },
+        localPending: pending,
+        warnings: coalescedWarnings,
+      };
+    }
+    return yield* store.withLibrarySyncLock(libraryId, runSync, options.lockTimeoutMs);
   });
 }
 
@@ -5227,6 +5449,7 @@ function buildOfflineLibraryEffectiveEntries(args: {
             args.libraryId,
             sk.id,
             existing.effectiveRev,
+            buildCatalogEntryStoreExpectation(existing),
           );
           if (ok) {
             matPath = args.store.getStoreSkillDir(args.libraryId, sk.id, existing.effectiveRev);
@@ -5243,9 +5466,15 @@ function buildOfflineLibraryEffectiveEntries(args: {
       const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
       const pinOrRef = src ? src.pinnedCommit || `ref:${src.ref}` : null;
       const rev = getRevFor(sk.id);
+      const skOverlays = normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []);
       const hasPkg =
         !pinOrRef?.startsWith("ref:") &&
-        (yield* args.store.hasVerifiedStorePackage(args.libraryId, sk.id, rev));
+        (yield* args.store.hasVerifiedStorePackage(
+          args.libraryId,
+          sk.id,
+          rev,
+          buildSkillStoreExpectation(sk, skOverlays, Boolean(src)),
+        ));
       const matPath = hasPkg ? args.store.getStoreSkillDir(args.libraryId, sk.id, rev) : null;
       const srcInfo = src
         ? resolveEntrySourceInfo(
@@ -5558,7 +5787,12 @@ export function loadSkillCommand(args: {
           allHot = false;
           break;
         }
-        const ok = yield* store.hasVerifiedStorePackage(libraryId, cid, ce.effectiveRev);
+        const ok = yield* store.hasVerifiedStorePackage(
+          libraryId,
+          cid,
+          ce.effectiveRev,
+          buildCatalogEntryStoreExpectation(ce),
+        );
         if (!ok) {
           allHot = false;
           break;
@@ -5660,8 +5894,8 @@ export function loadSkillCommand(args: {
     }
 
     // Cold materialize closure into read-only store/ (NEVER into default export dirs!)
-    return yield* store.withExclusiveLock(
-      `load-${libraryId.slice(0, 8)}`,
+    return yield* store.withLibrarySyncLock(
+      libraryId,
       Effect.gen(function* () {
         const notion = yield* NotionPort;
         const freshCat = yield* store.readCatalog();
@@ -5679,7 +5913,7 @@ export function loadSkillCommand(args: {
         const updatedEntries = [...freshCat.entries];
 
         for (const cid of orderedClosureIds) {
-          const sk = effectiveById.get(cid)!;
+          const sk = workingLib.skills[cid] ?? effectiveById.get(cid)!;
           let src = sk.originSourceId ? (workingLib.sources[sk.originSourceId] ?? null) : null;
           let commitSha = src?.pinnedCommit ?? null;
           if (src && !commitSha) {
@@ -5717,6 +5951,7 @@ export function loadSkillCommand(args: {
               : (entryById.get(cid)?.effectiveRev ?? sha256Hex(cid));
           const needsRevRecompute =
             ceIdx < 0 ||
+            sk.revision !== (effectiveById.get(cid)?.revision ?? sk.revision) ||
             Boolean(src && updatedEntries[ceIdx]!.originPinnedCommit?.startsWith("ref:"));
           if (needsRevRecompute) {
             const overlays = normalizeOverlayFiles(filesBySkill.get(cid) ?? []).map((ov) => ({
@@ -5941,8 +6176,8 @@ function materializeSkillOutsideCatalog(args: {
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
 
-    return yield* store.withExclusiveLock(
-      `load-${args.libraryId.slice(0, 8)}`,
+    return yield* store.withLibrarySyncLock(
+      args.libraryId,
       Effect.gen(function* () {
         const freshCat = yield* store.readCatalog();
         let workingLib = freshCat.libraries[args.libraryId]!;
@@ -6232,10 +6467,11 @@ export function exportCommand(
       }
       const cliExcludes = args.exclude ?? [];
       planItems = loadedSpec.targets.map((rawTarget) => {
-        const mergedExclude =
-          cliExcludes.length > 0
-            ? Array.from(new Set([...(rawTarget.exclude ?? []), ...cliExcludes]))
-            : rawTarget.exclude;
+        const mergedExclude = mergeExportExcludeLists(
+          config.export_ignore,
+          rawTarget.exclude,
+          cliExcludes,
+        );
         const target: ExportTarget = {
           ...rawTarget,
           ...(mergedExclude !== undefined ? { exclude: mergedExclude } : {}),
@@ -6420,6 +6656,7 @@ export function exportCommand(
             libraryId,
             sk.id,
             cached.effectiveRev,
+            buildCatalogEntryStoreExpectation(cached),
           );
           if (verified) {
             const exportConflicting = computeConflictingActiveSlugs({
@@ -6518,6 +6755,7 @@ export function exportCommand(
                 libraryId,
                 sk.id,
                 cached.effectiveRev,
+                { requireSkillMd: true },
               );
               if (verified) {
                 selectedEntries.push(cached);

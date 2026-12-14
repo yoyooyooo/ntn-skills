@@ -555,6 +555,77 @@ export async function sealDirectoryTreeReadOnly(dir: string): Promise<void> {
   await fsp.chmod(dir, 0o555);
 }
 
+async function sealStagingChildrenReadOnly(stagingDir: string): Promise<void> {
+  const entries = await fsp.readdir(stagingDir, { withFileTypes: true });
+  for (const e of entries) {
+    const full = nodePath.join(stagingDir, e.name);
+    if (e.isDirectory()) {
+      await sealDirectoryTreeReadOnly(full);
+    } else if (e.isFile()) {
+      const st = await fsp.lstat(full);
+      const exec = (st.mode & 0o111) !== 0;
+      await fsp.chmod(full, exec ? 0o555 : 0o444);
+    }
+  }
+}
+
+const STORE_STAGE_DIR_RE = /\.(?:tmp|broken)-(\d+)-[0-9a-z-]+$/i;
+const STALE_LOCK_MAX_AGE_MS = 2 * 3_600_000;
+const ORPHAN_LOCK_INIT_GRACE_MS = 15_000;
+
+const HeldLibrarySyncLocksRef = Context.Reference<ReadonlySet<string>>(
+  "@ntn-skills/core/HeldLibrarySyncLocks",
+  { defaultValue: () => new Set<string>() },
+);
+
+export interface StorePackageExpectation {
+  readonly requireSkillMd?: boolean;
+  readonly expectedSubtreeDigest?: string | null;
+  readonly requiredOverlayPaths?: ReadonlyArray<string>;
+  readonly deletedOverlayPaths?: ReadonlyArray<string>;
+  readonly exactFiles?: ReadonlyArray<{
+    readonly path: string;
+    readonly sha256: string;
+    readonly size: number;
+    readonly executable: boolean;
+  }>;
+}
+
+interface StoreManifestFileEntry {
+  readonly path: string;
+  readonly size: number;
+  readonly sha256: string;
+  readonly executable: boolean;
+}
+
+function normalizePackageRelPath(rawPath: string): string | null {
+  const normalized = rawPath.replace(/\\/g, "/").replace(/^\/+/, "");
+  if (!normalized || normalized === ".ntn-manifest.json") return null;
+  const parts = normalized.split("/");
+  if (parts.some((seg) => seg.length === 0 || seg === "." || seg === "..")) {
+    return null;
+  }
+  return parts.join("/");
+}
+
+function computePackageTreeSha256(
+  files: ReadonlyArray<{
+    readonly path: string;
+    readonly size?: number;
+    readonly sha256: string;
+    readonly executable?: boolean;
+  }>,
+): string {
+  const canonical = [...files]
+    .sort((a, b) => a.path.localeCompare(b.path))
+    .map(
+      (f) =>
+        `${f.path}\t${f.executable ? "1" : "0"}\t${typeof f.size === "number" ? f.size : -1}\t${f.sha256}`,
+    )
+    .join("\n");
+  return sha256Hex(canonical);
+}
+
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -600,17 +671,33 @@ export interface StoreService {
     effect: Effect.Effect<A, E, R>,
     timeoutMs?: number,
   ) => Effect.Effect<A, E | StoreError, R>;
+  readonly withLibrarySyncLock: <A, E, R>(
+    libraryId: string,
+    effect: Effect.Effect<A, E, R>,
+    timeoutMs?: number,
+  ) => Effect.Effect<A, E | StoreError, R>;
+  readonly tryWithLibrarySyncLock: <A, E, R>(
+    libraryId: string,
+    effect: Effect.Effect<A, E, R>,
+    waitMs?: number,
+  ) => Effect.Effect<
+    { readonly acquired: true; readonly value: A } | { readonly acquired: false },
+    E | StoreError,
+    R
+  >;
   readonly getStoreSkillDir: (libraryId: string, skillId: string, effectiveRev: string) => string;
   readonly hasVerifiedStorePackage: (
     libraryId: string,
     skillId: string,
     effectiveRev: string,
+    expectation?: StorePackageExpectation,
   ) => Effect.Effect<boolean, StoreError>;
   readonly publishImmutablePackage: (args: {
     readonly libraryId: string;
     readonly skillId: string;
     readonly effectiveRev: string;
     readonly files: ReadonlyArray<MaterializedFile>;
+    readonly baseSubtreeDigest?: string | null;
   }) => Effect.Effect<string, StoreError>;
   readonly getCachedAsset: (sha256: string) => Effect.Effect<Uint8Array | null, StoreError>;
   readonly putCachedAsset: (sha256: string, bytes: Uint8Array) => Effect.Effect<string, StoreError>;
@@ -649,6 +736,162 @@ export function makeStoreService(overrides?: {
 
   const getStoreSkillDir = (libraryId: string, skillId: string, effectiveRev: string): string =>
     nodePath.join(paths.storeRoot, libShortHash(libraryId), normalizeUuid(skillId), effectiveRev);
+
+  const librarySyncLockName = (libraryId: string): string =>
+    `sync-${normalizeUuid(libraryId).slice(0, 8)}`;
+
+  interface AcquiredLockHandle {
+    readonly lockDir: string;
+    readonly nonce: string;
+  }
+
+  const tryAcquireDiskLock = (
+    lockName: string,
+    timeoutMs: number,
+  ): Effect.Effect<AcquiredLockHandle | null, StoreError> =>
+    Effect.gen(function* () {
+      yield* Effect.tryPromise({
+        try: async () => {
+          assertTestModeSafeTargetPath(paths.locksRoot, "lock");
+          await fsp.mkdir(paths.locksRoot, { recursive: true });
+        },
+        catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
+      });
+      const lockDir = nodePath.join(paths.locksRoot, `${lockName}.lock`);
+      const ownerFile = nodePath.join(lockDir, "owner.json");
+      const startedMs = yield* Clock.currentTimeMillis;
+      const deadline = startedMs + Math.max(0, timeoutMs);
+      let delay = 25;
+
+      while (true) {
+        const nowMs = yield* Clock.currentTimeMillis;
+        const nonce = randomUUID();
+        const attempt = yield* Effect.tryPromise({
+          try: async (): Promise<"acquired" | "contended" | "recovered_stale"> => {
+            try {
+              await fsp.mkdir(lockDir);
+              try {
+                const tmpOwner = nodePath.join(lockDir, `.owner.${nonce}.tmp`);
+                await fsp.writeFile(
+                  tmpOwner,
+                  JSON.stringify({
+                    pid: process.pid,
+                    nonce,
+                    lockName,
+                    acquiredAt: new Date(nowMs).toISOString(),
+                    acquiredAtMs: nowMs,
+                  }),
+                  "utf8",
+                );
+                await fsp.rename(tmpOwner, ownerFile);
+              } catch (writeErr) {
+                await removeInternalCachePath(lockDir).catch(() => undefined);
+                throw writeErr;
+              }
+              return "acquired";
+            } catch (err: any) {
+              if (err?.code !== "EEXIST") throw err;
+              let isStale = false;
+              try {
+                const raw = await fsp.readFile(ownerFile, "utf8");
+                const owner = JSON.parse(raw) as {
+                  pid?: number;
+                  acquiredAt?: string;
+                  acquiredAtMs?: number;
+                };
+                if (typeof owner.pid === "number" && !isProcessAlive(owner.pid)) {
+                  isStale = true;
+                } else {
+                  const acquiredMs =
+                    typeof owner.acquiredAtMs === "number"
+                      ? owner.acquiredAtMs
+                      : typeof owner.acquiredAt === "string"
+                        ? Date.parse(owner.acquiredAt)
+                        : Number.NaN;
+                  if (Number.isFinite(acquiredMs) && nowMs - acquiredMs > STALE_LOCK_MAX_AGE_MS) {
+                    isStale = true;
+                  }
+                }
+              } catch {
+                const dirSt = await fsp.stat(lockDir).catch(() => null);
+                if (dirSt && Date.now() - dirSt.mtimeMs > ORPHAN_LOCK_INIT_GRACE_MS) {
+                  isStale = true;
+                }
+              }
+              if (isStale) {
+                const staleTmp = `${lockDir}.stale.${process.pid}.${randomUUID().slice(0, 6)}`;
+                const renamed = await fsp
+                  .rename(lockDir, staleTmp)
+                  .then(() => true)
+                  .catch(() => false);
+                if (renamed) {
+                  await removeInternalCachePath(staleTmp).catch(() => undefined);
+                }
+                return "recovered_stale";
+              }
+              return "contended";
+            }
+          },
+          catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
+        });
+
+        if (attempt === "acquired") return { lockDir, nonce };
+        if (attempt === "recovered_stale") continue;
+
+        const afterCheckMs = yield* Clock.currentTimeMillis;
+        if (afterCheckMs >= deadline) {
+          return null;
+        }
+        const remainingMs = Math.max(1, deadline - afterCheckMs);
+        yield* Effect.sleep(Duration.millis(Math.min(delay, remainingMs)));
+        delay = Math.min(250, Math.floor(delay * 1.5));
+      }
+    });
+
+  const releaseDiskLock = (handle: AcquiredLockHandle): Effect.Effect<void, never> =>
+    Effect.promise(async () => {
+      try {
+        const ownerFile = nodePath.join(handle.lockDir, "owner.json");
+        const raw = await fsp.readFile(ownerFile, "utf8").catch(() => null);
+        if (raw !== null) {
+          try {
+            const parsed = JSON.parse(raw) as { nonce?: string };
+            if (parsed.nonce && parsed.nonce !== handle.nonce) {
+              return;
+            }
+          } catch {
+            // proceed with cleanup if unreadable
+          }
+          await fsp.unlink(ownerFile).catch(() => undefined);
+        }
+        await fsp.rmdir(handle.lockDir).catch(() => undefined);
+      } catch {
+        // ignore cleanup error
+      }
+    });
+
+  const withExclusiveLockImpl = <A, E, R>(
+    lockName: string,
+    effect: Effect.Effect<A, E, R>,
+    timeoutMs = 30_000,
+  ): Effect.Effect<A, E | StoreError, R> =>
+    Effect.acquireUseRelease(
+      Effect.gen(function* () {
+        const handle = yield* tryAcquireDiskLock(lockName, timeoutMs);
+        if (!handle) {
+          const lockDir = nodePath.join(paths.locksRoot, `${lockName}.lock`);
+          return yield* Effect.fail(
+            new StoreError({
+              path: paths.locksRoot,
+              message: `Timed out waiting ${timeoutMs}ms for lock '${lockName}' at ${lockDir}`,
+            }),
+          );
+        }
+        return handle;
+      }),
+      () => effect,
+      releaseDiskLock,
+    );
 
   return {
     paths,
@@ -713,136 +956,178 @@ export function makeStoreService(overrides?: {
       }),
 
     withExclusiveLock: (lockName, effect, timeoutMs = 30_000) =>
-      Effect.acquireUseRelease(
-        Effect.gen(function* () {
-          yield* Effect.tryPromise({
-            try: async () => {
-              assertTestModeSafeTargetPath(paths.locksRoot, "lock");
-              await fsp.mkdir(paths.locksRoot, { recursive: true });
-            },
-            catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
-          });
-          const lockDir = nodePath.join(paths.locksRoot, `${lockName}.lock`);
-          const ownerFile = nodePath.join(lockDir, "owner.json");
-          const startedMs = yield* Clock.currentTimeMillis;
-          const deadline = startedMs + timeoutMs;
-          let delay = 25;
+      withExclusiveLockImpl(lockName, effect, timeoutMs),
 
-          while (true) {
-            const nowMs = yield* Clock.currentTimeMillis;
-            const attempt = yield* Effect.tryPromise({
-              try: async (): Promise<"acquired" | "contended" | "recovered_stale"> => {
-                try {
-                  await fsp.mkdir(lockDir);
-                  await fsp.writeFile(
-                    ownerFile,
-                    JSON.stringify({
-                      pid: process.pid,
-                      acquiredAt: new Date(nowMs).toISOString(),
-                    }),
-                    "utf8",
-                  );
-                  return "acquired";
-                } catch (err: any) {
-                  if (err?.code !== "EEXIST") throw err;
-                  try {
-                    const raw = await fsp.readFile(ownerFile, "utf8");
-                    const owner = JSON.parse(raw) as { pid?: number };
-                    if (owner.pid && !isProcessAlive(owner.pid)) {
-                      const staleTmp = `${lockDir}.stale.${process.pid}.${randomUUID().slice(0, 6)}`;
-                      await fsp.rename(lockDir, staleTmp).catch(() => undefined);
-                      await removeInternalCachePath(staleTmp).catch(() => undefined);
-                      return "recovered_stale";
-                    }
-                  } catch {
-                    // Owner file may still be mid-write; wait via Clock.sleep
-                  }
-                  return "contended";
-                }
-              },
-              catch: (err) => new StoreError({ path: paths.locksRoot, message: String(err) }),
-            });
+    withLibrarySyncLock: (libraryId, effect, timeoutMs = 30_000) =>
+      Effect.gen(function* () {
+        const lockName = librarySyncLockName(libraryId);
+        const lockKey = nodePath.resolve(paths.locksRoot, `${lockName}.lock`);
+        const held = yield* HeldLibrarySyncLocksRef;
+        if (held.has(lockKey)) {
+          return yield* effect;
+        }
+        const nextHeld = new Set(held);
+        nextHeld.add(lockKey);
+        return yield* withExclusiveLockImpl(
+          lockName,
+          effect.pipe(Effect.provideService(HeldLibrarySyncLocksRef, nextHeld)),
+          timeoutMs,
+        );
+      }),
 
-            if (attempt === "acquired") return lockDir;
-            if (attempt === "recovered_stale") continue;
-
-            const afterCheckMs = yield* Clock.currentTimeMillis;
-            if (afterCheckMs >= deadline) {
-              return yield* Effect.fail(
-                new StoreError({
-                  path: paths.locksRoot,
-                  message: `Timed out waiting ${timeoutMs}ms for lock '${lockName}' at ${lockDir}`,
-                }),
-              );
-            }
-            yield* Effect.sleep(Duration.millis(delay));
-            delay = Math.min(250, Math.floor(delay * 1.5));
-          }
-        }),
-        () => effect,
-        (lockDir) =>
-          Effect.promise(async () => {
-            try {
-              await fsp.unlink(nodePath.join(lockDir, "owner.json")).catch(() => undefined);
-              await fsp.rmdir(lockDir).catch(() => undefined);
-            } catch {
-              // ignore cleanup error
-            }
-          }),
-      ),
+    tryWithLibrarySyncLock: <A, E, R>(
+      libraryId: string,
+      effect: Effect.Effect<A, E, R>,
+      waitMs = 750,
+    ) =>
+      Effect.gen(function* () {
+        type Outcome =
+          | { readonly acquired: true; readonly value: A }
+          | { readonly acquired: false };
+        const lockName = librarySyncLockName(libraryId);
+        const lockKey = nodePath.resolve(paths.locksRoot, `${lockName}.lock`);
+        const held = yield* HeldLibrarySyncLocksRef;
+        if (held.has(lockKey)) {
+          const value = yield* effect;
+          return { acquired: true, value } as Outcome;
+        }
+        const nextHeld = new Set(held);
+        nextHeld.add(lockKey);
+        return yield* Effect.acquireUseRelease(
+          tryAcquireDiskLock(lockName, waitMs),
+          (handle): Effect.Effect<Outcome, E, R> =>
+            handle
+              ? effect.pipe(
+                  Effect.provideService(HeldLibrarySyncLocksRef, nextHeld),
+                  Effect.map((value): Outcome => ({ acquired: true, value })),
+                )
+              : Effect.succeed({ acquired: false } as Outcome),
+          (handle) => (handle ? releaseDiskLock(handle) : Effect.void),
+        );
+      }),
 
     getStoreSkillDir,
 
-    hasVerifiedStorePackage: (libraryId, skillId, effectiveRev) =>
+    hasVerifiedStorePackage: (libraryId, skillId, effectiveRev, expectation) =>
       Effect.tryPromise({
         try: () =>
-          verifyStorePackageDir(getStoreSkillDir(libraryId, skillId, effectiveRev), effectiveRev),
+          verifyStorePackageDir(
+            getStoreSkillDir(libraryId, skillId, effectiveRev),
+            effectiveRev,
+            expectation,
+          ),
         catch: (err) => new StoreError({ message: String(err) }),
       }),
 
-    publishImmutablePackage: ({ libraryId, skillId, effectiveRev, files }) =>
+    publishImmutablePackage: ({ libraryId, skillId, effectiveRev, files, baseSubtreeDigest }) =>
       Effect.gen(function* () {
         const publishedMs = yield* Clock.currentTimeMillis;
         return yield* Effect.tryPromise({
           try: async () => {
             const targetDir = getStoreSkillDir(libraryId, skillId, effectiveRev);
             assertTestModeSafeTargetPath(targetDir, "publish-store-package");
-            if (await verifyStorePackageDir(targetDir, effectiveRev)) {
+
+            const seenRelPaths = new Set<string>();
+            const preparedFiles: Array<{
+              readonly path: string;
+              readonly bytes: Uint8Array;
+              readonly size: number;
+              readonly sha256: string;
+              readonly executable: boolean;
+            }> = [];
+            for (const f of files) {
+              const cleanRel = normalizePackageRelPath(f.path);
+              if (!cleanRel) {
+                throw new Error(`Unsafe relative path in skill package: ${f.path}`);
+              }
+              if (seenRelPaths.has(cleanRel)) {
+                throw new Error(`Duplicate relative path in skill package: ${cleanRel}`);
+              }
+              seenRelPaths.add(cleanRel);
+              preparedFiles.push({
+                path: cleanRel,
+                bytes: f.bytes,
+                size: f.bytes.byteLength,
+                sha256: sha256Hex(f.bytes),
+                executable: Boolean(f.executable),
+              });
+            }
+            if (preparedFiles.length === 0) {
+              throw new Error(`Refusing to publish empty store package for ${effectiveRev}`);
+            }
+            preparedFiles.sort((a, b) => a.path.localeCompare(b.path));
+
+            const exactExpectation: StorePackageExpectation = {
+              ...(baseSubtreeDigest !== undefined
+                ? { expectedSubtreeDigest: baseSubtreeDigest }
+                : {}),
+              exactFiles: preparedFiles.map((pf) => ({
+                path: pf.path,
+                sha256: pf.sha256,
+                size: pf.size,
+                executable: pf.executable,
+              })),
+            };
+
+            if (await verifyStorePackageDir(targetDir, effectiveRev, exactExpectation)) {
               return await fsp.realpath(targetDir);
             }
 
             const parentDir = nodePath.dirname(targetDir);
-            const stagingRoot = nodePath.join(paths.storeRoot, ".staging");
-            assertTestModeSafeTargetPath(stagingRoot, "stage-store-package");
+            assertTestModeSafeTargetPath(parentDir, "stage-store-package");
             await fsp.mkdir(parentDir, { recursive: true });
-            await fsp.mkdir(stagingRoot, { recursive: true });
 
-            const stagingDir = nodePath.join(stagingRoot, `pkg-${process.pid}-${randomUUID()}`);
+            const stageNonce = randomUUID().slice(0, 8);
+            const stagingDir = `${targetDir}.tmp-${process.pid}-${stageNonce}`;
             await fsp.mkdir(stagingDir, { recursive: true });
 
             try {
-              const manifestFiles: Array<{ path: string; sha256: string; executable: boolean }> =
-                [];
-              for (const f of files) {
-                const cleanRel = f.path.replace(/^\/+/, "");
-                if (cleanRel.includes("..") || cleanRel.length === 0) {
-                  throw new Error(`Unsafe relative path in skill package: ${f.path}`);
-                }
-                const dest = nodePath.join(stagingDir, cleanRel);
+              const manifestFiles: StoreManifestFileEntry[] = [];
+              for (const pf of preparedFiles) {
+                const dest = nodePath.join(stagingDir, pf.path);
                 await fsp.mkdir(nodePath.dirname(dest), { recursive: true });
-                await fsp.writeFile(dest, f.bytes);
-                const digest = sha256Hex(f.bytes);
-                await fsp.chmod(dest, f.executable ? 0o555 : 0o444);
-                manifestFiles.push({ path: cleanRel, sha256: digest, executable: f.executable });
+                await fsp.writeFile(dest, pf.bytes);
+                await fsp.chmod(dest, pf.executable ? 0o555 : 0o444);
+                manifestFiles.push({
+                  path: pf.path,
+                  size: pf.size,
+                  sha256: pf.sha256,
+                  executable: pf.executable,
+                });
               }
 
+              const treeSha256 = computePackageTreeSha256(manifestFiles);
               const manifestPath = nodePath.join(stagingDir, ".ntn-manifest.json");
               await fsp.writeFile(
                 manifestPath,
-                `${JSON.stringify({ effectiveRev, publishedAt: new Date(publishedMs).toISOString(), files: manifestFiles }, null, 2)}\n`,
+                `${JSON.stringify(
+                  {
+                    schemaVersion: 2,
+                    effectiveRev,
+                    publishedAt: new Date(publishedMs).toISOString(),
+                    treeSha256,
+                    ...(baseSubtreeDigest !== undefined ? { baseSubtreeDigest } : {}),
+                    files: manifestFiles,
+                  },
+                  null,
+                  2,
+                )}\n`,
                 "utf8",
               );
               await fsp.chmod(manifestPath, 0o444);
+              await sealStagingChildrenReadOnly(stagingDir);
+
+              const stagedValid = await verifyStorePackageDir(
+                stagingDir,
+                effectiveRev,
+                exactExpectation,
+                { allowUnsealedRoot: true },
+              );
+              if (!stagedValid) {
+                throw new Error(
+                  `Staged store package failed self-verification before publish (${stagingDir})`,
+                );
+              }
 
               try {
                 await fsp.rename(stagingDir, targetDir);
@@ -854,19 +1139,25 @@ export function makeStoreService(overrides?: {
                   code === "EACCES" ||
                   code === "EPERM"
                 ) {
-                  if (await verifyStorePackageDir(targetDir, effectiveRev)) {
+                  if (await verifyStorePackageDir(targetDir, effectiveRev, exactExpectation)) {
                     await removeInternalCachePath(stagingDir);
                     return await fsp.realpath(targetDir);
                   }
-                  // Partial/corrupted pre-existing internal store package: remove directly and retry atomic rename
+                  // Partial/corrupted pre-existing internal store package: rotate aside and atomically replace
                   if (
                     await fsp
-                      .stat(targetDir)
+                      .lstat(targetDir)
                       .then(() => true)
                       .catch(() => false)
                   ) {
-                    await removeInternalCachePath(targetDir);
-                    await fsp.rename(stagingDir, targetDir);
+                    const brokenDir = `${targetDir}.broken-${process.pid}-${randomUUID().slice(0, 8)}`;
+                    await fsp.chmod(targetDir, 0o755).catch(() => undefined);
+                    await fsp.rename(targetDir, brokenDir);
+                    try {
+                      await fsp.rename(stagingDir, targetDir);
+                    } finally {
+                      await removeInternalCachePath(brokenDir).catch(() => undefined);
+                    }
                   } else {
                     throw err;
                   }
@@ -875,8 +1166,9 @@ export function makeStoreService(overrides?: {
                 }
               }
 
-              // Seal directory permissions to read-only (0555)
-              await sealDirectoryTreeReadOnly(targetDir);
+              if (process.platform !== "win32") {
+                await fsp.chmod(targetDir, 0o555);
+              }
               return await fsp.realpath(targetDir);
             } catch (err) {
               await removeInternalCachePath(stagingDir).catch(() => undefined);
@@ -984,6 +1276,21 @@ export function makeStoreService(overrides?: {
             }
 
             const retentionMs = retentionDays * 86_400_000;
+            const legacyStagingRoot = nodePath.join(paths.storeRoot, ".staging");
+            for (const stgName of await fsp
+              .readdir(legacyStagingRoot)
+              .catch(() => [] as string[])) {
+              const fullStg = nodePath.join(legacyStagingRoot, stgName);
+              const stStg = await fsp.lstat(fullStg).catch(() => null);
+              if (!stStg) continue;
+              const pidMatch = stgName.match(/^pkg-(\d+)-/);
+              const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
+              if (!holderDead && nowMs - stStg.mtimeMs <= repoTreeGraceMs) continue;
+              const realStg = await fsp.realpath(fullStg).catch(() => nodePath.resolve(fullStg));
+              if (!dryRun) await removeInternalCachePath(realStg);
+              pruned.push(realStg);
+            }
+
             const libs = await fsp.readdir(paths.storeRoot).catch(() => [] as string[]);
 
             for (const lib8 of libs) {
@@ -1003,8 +1310,21 @@ export function makeStoreService(overrides?: {
                 for (const rev of revs) {
                   if (rev.startsWith(".")) continue;
                   const revDir = nodePath.join(skillDir, rev);
-                  const st = await fsp.stat(revDir).catch(() => null);
+                  const st = await fsp.lstat(revDir).catch(() => null);
                   if (!st?.isDirectory()) continue;
+                  const stageMatch = rev.match(STORE_STAGE_DIR_RE);
+                  if (stageMatch) {
+                    const stagePid = Number(stageMatch[1]);
+                    const holderDead = !isProcessAlive(stagePid);
+                    if (holderDead || nowMs - st.mtimeMs > repoTreeGraceMs) {
+                      const realStage = await fsp
+                        .realpath(revDir)
+                        .catch(() => nodePath.resolve(revDir));
+                      if (!dryRun) await removeInternalCachePath(realStage);
+                      pruned.push(realStage);
+                    }
+                    continue;
+                  }
                   let publishedMs = st.mtimeMs;
                   try {
                     const m = JSON.parse(
@@ -1119,18 +1439,137 @@ export function makeStoreService(overrides?: {
   };
 }
 
-async function verifyStorePackageDir(dir: string, effectiveRev: string): Promise<boolean> {
+async function verifyStorePackageDir(
+  dir: string,
+  effectiveRev: string,
+  expectation?: StorePackageExpectation,
+  options?: { readonly allowUnsealedRoot?: boolean },
+): Promise<boolean> {
   try {
-    const raw = await fsp.readFile(nodePath.join(dir, ".ntn-manifest.json"), "utf8");
+    const enforcePosixSeal = process.platform !== "win32";
+    const rootSt = await fsp.lstat(dir).catch(() => null);
+    if (!rootSt || !rootSt.isDirectory() || rootSt.isSymbolicLink()) return false;
+    if (enforcePosixSeal && !options?.allowUnsealedRoot && (rootSt.mode & 0o222) !== 0) {
+      return false;
+    }
+
+    const manifestPath = nodePath.join(dir, ".ntn-manifest.json");
+    const manSt = await fsp.lstat(manifestPath).catch(() => null);
+    if (!manSt || !manSt.isFile() || manSt.isSymbolicLink()) return false;
+    if (enforcePosixSeal && (manSt.mode & 0o222) !== 0) return false;
+
+    const raw = await fsp.readFile(manifestPath, "utf8");
     const manifest = JSON.parse(raw) as {
+      schemaVersion?: number;
       effectiveRev: string;
-      files: Array<{ path: string; sha256: string }>;
+      treeSha256?: string;
+      baseSubtreeDigest?: string | null;
+      files: Array<{
+        path: string;
+        size?: number;
+        sha256: string;
+        executable?: boolean;
+      }>;
     };
     if (manifest.effectiveRev !== effectiveRev) return false;
+    if (!Array.isArray(manifest.files) || manifest.files.length === 0) return false;
+
+    const manifestByPath = new Map<
+      string,
+      { readonly sha256: string; readonly size?: number; readonly executable?: boolean }
+    >();
     for (const f of manifest.files) {
-      const bytes = await fsp.readFile(nodePath.join(dir, f.path));
-      if (sha256Hex(bytes) !== f.sha256) return false;
+      if (!f || typeof f.path !== "string" || typeof f.sha256 !== "string") return false;
+      const cleanPath = normalizePackageRelPath(f.path);
+      if (!cleanPath || cleanPath !== f.path || manifestByPath.has(cleanPath)) return false;
+      manifestByPath.set(cleanPath, {
+        sha256: f.sha256,
+        ...(typeof f.size === "number" ? { size: f.size } : {}),
+        ...(typeof f.executable === "boolean" ? { executable: f.executable } : {}),
+      });
     }
+
+    if (typeof manifest.treeSha256 === "string") {
+      if (computePackageTreeSha256(manifest.files) !== manifest.treeSha256) return false;
+    }
+
+    if (expectation) {
+      if (expectation.requireSkillMd && !manifestByPath.has("SKILL.md")) return false;
+      if (expectation.expectedSubtreeDigest !== undefined) {
+        const expectedSub = expectation.expectedSubtreeDigest;
+        const actualSub = manifest.baseSubtreeDigest ?? null;
+        if (expectedSub !== null && actualSub !== expectedSub) {
+          return false;
+        }
+        if (
+          expectedSub === null &&
+          manifest.baseSubtreeDigest !== undefined &&
+          manifest.baseSubtreeDigest !== null
+        ) {
+          return false;
+        }
+      }
+      if (expectation.requiredOverlayPaths) {
+        for (const reqPath of expectation.requiredOverlayPaths) {
+          const normReq = normalizePackageRelPath(reqPath);
+          if (!normReq || !manifestByPath.has(normReq)) return false;
+        }
+      }
+      if (expectation.deletedOverlayPaths) {
+        for (const delPath of expectation.deletedOverlayPaths) {
+          const normDel = normalizePackageRelPath(delPath);
+          if (normDel && manifestByPath.has(normDel)) return false;
+        }
+      }
+      if (expectation.exactFiles) {
+        if (manifestByPath.size !== expectation.exactFiles.length) return false;
+        for (const ef of expectation.exactFiles) {
+          const mf = manifestByPath.get(ef.path);
+          if (!mf) return false;
+          if (mf.sha256 !== ef.sha256) return false;
+          if (mf.size !== undefined && mf.size !== ef.size) return false;
+          if (mf.executable !== undefined && mf.executable !== ef.executable) return false;
+        }
+      }
+    }
+
+    const seenDiskPaths = new Set<string>();
+    const walkAndVerify = async (currentDir: string, relPrefix: string): Promise<boolean> => {
+      const entries = await fsp.readdir(currentDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!relPrefix && entry.name === ".ntn-manifest.json") continue;
+        const fullPath = nodePath.join(currentDir, entry.name);
+        const lst = await fsp.lstat(fullPath).catch(() => null);
+        if (!lst || lst.isSymbolicLink()) return false;
+        const relPath = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        if (lst.isDirectory()) {
+          if (enforcePosixSeal && (lst.mode & 0o222) !== 0) return false;
+          if (!(await walkAndVerify(fullPath, relPath))) return false;
+        } else if (lst.isFile()) {
+          const expected = manifestByPath.get(relPath);
+          if (!expected) return false;
+          if (enforcePosixSeal) {
+            if ((lst.mode & 0o222) !== 0) return false;
+            if (
+              expected.executable !== undefined &&
+              ((lst.mode & 0o111) !== 0) !== expected.executable
+            ) {
+              return false;
+            }
+          }
+          if (expected.size !== undefined && lst.size !== expected.size) return false;
+          const bytes = await fsp.readFile(fullPath);
+          if (sha256Hex(bytes) !== expected.sha256) return false;
+          seenDiskPaths.add(relPath);
+        } else {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    if (!(await walkAndVerify(dir, ""))) return false;
+    if (seenDiskPaths.size !== manifestByPath.size) return false;
     return true;
   } catch {
     return false;

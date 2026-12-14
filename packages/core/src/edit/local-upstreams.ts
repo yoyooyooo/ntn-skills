@@ -1156,7 +1156,10 @@ export function reconcileLocalUpstreamsCommand(args: {
         });
 
         return willWriteLive
-          ? yield* store.withExclusiveLock(`push-${normLibraryId.slice(0, 8)}`, reconcileSinglePass)
+          ? yield* store.withExclusiveLock(
+              `push-${normLibraryId.slice(0, 8)}`,
+              store.withLibrarySyncLock(normLibraryId, reconcileSinglePass),
+            )
           : yield* reconcileSinglePass;
       });
 
