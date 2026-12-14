@@ -5,12 +5,17 @@ import * as nodePath from "node:path";
 import { Effect } from "effect";
 import {
   TEST_LIBRARY_ID,
+  TEXT_CODE_CAPTION,
   addSourceCommand,
   applyLocalPatchWithDiagnostics,
   attachSkillsBatchCommand,
+  codeContentToBlocks,
   createNewSkillCommand,
+  decodeSupportingFilePayload,
   detachSkillsBatchCommand,
   editOrPullSkillCommand,
+  encodeSupportingFilePayload,
+  extractSupportingFileContent,
   initLibraryCommand,
   markdownToBlocks,
   pushOverwriteDirectoryCommand,
@@ -21,6 +26,7 @@ import {
   renderBlocksToMarkdown,
   resetOverlayCommand,
   setSkillMetaCommand,
+  sha256Hex,
   syncCommand,
   syncSourceSkillsCommand,
   upstreamCheckOrApplyCommand,
@@ -820,6 +826,75 @@ describe("Deterministic generative property & stateful model-based fuzzing", () 
           }
         }),
       );
+    },
+  );
+
+  test.concurrent(
+    "4. Supporting Files UTF-8 lossless code-block fuzzer (120 random files across .tsx/.jsx/.md/extensionless/CRLF/surrogate boundaries): 100% SHA-256 byte identity",
+    async () => {
+      const rng = makePrng(BASE_SEED ^ 0x4444);
+      const candidatePaths = [
+        "references/overlay.tsx",
+        "references/card.jsx",
+        "references/spec.md",
+        "references/notes.mdx",
+        "scripts/worker.cts",
+        "scripts/engine.rs",
+        "scripts/helper.swift",
+        "Makefile",
+        "Dockerfile",
+        "shaders/effect.glsl",
+        "config/RAW_ASSET_NO_EXT",
+        ".unknown-dotfile",
+      ];
+      const fragments = [
+        "/**\n * JSDoc bullet\n * - width: 1920\n */",
+        "*paired_star* and _paired_underscore_",
+        "- L1\n  - L2\n    - L3\n      - L4",
+        "<div><span>*html*</span></div>",
+        "```tsx\nconst x = 1 * 2;\n```",
+        "````md\n```sh\necho hi\n```\n````",
+        "# Heading at start of line",
+        "🚀🧪✨ astral-surrogates",
+        "\r\nCRLF_SEGMENT\r\n",
+        "\t\tindented_tabs",
+      ];
+
+      for (let i = 0; i < 120; i++) {
+        const filePath = rng.pick(candidatePaths);
+        let text = "";
+        if (i === 0) {
+          text = "";
+        } else if (i === 1) {
+          // Force surrogate pair across 1800-char boundary + JSON wire UTF-8 encode/decode
+          text = `${"a".repeat(1799)}🚀${"b".repeat(1799)}🧪`;
+        } else {
+          const count = rng.nextFloat() < 0.15 ? rng.int(120, 260) : rng.int(1, 20);
+          const sep = rng.pick(["\n", "\r\n", "", "\n\n"]);
+          text = Array.from({ length: count }, () => rng.pick(fragments)).join(sep);
+        }
+        const origBytes = new TextEncoder().encode(text);
+        const encoded = encodeSupportingFilePayload(origBytes, filePath);
+        const rawBlocks = codeContentToBlocks(encoded, filePath);
+        // Simulate real HTTP JSON UTF-8 serialization over the wire
+        const wireBlocks = JSON.parse(
+          Buffer.from(JSON.stringify(rawBlocks), "utf8").toString("utf8"),
+        ) as ReadonlyArray<any>;
+
+        for (const blk of wireBlocks) {
+          expect(blk.type).toBe("code");
+          expect(blk.code.caption[0]?.text?.content).toBe(TEXT_CODE_CAPTION);
+          expect(blk.code.rich_text.length).toBeLessThanOrEqual(95);
+          for (const seg of blk.code.rich_text) {
+            expect(seg.text.content.length).toBeLessThanOrEqual(1800);
+            expect(seg.text.content.includes("\ufffd")).toBe(false);
+          }
+        }
+
+        const extracted = await extractSupportingFileContent(wireBlocks, filePath, async () => []);
+        const restoredBytes = decodeSupportingFilePayload(extracted);
+        expect(sha256Hex(restoredBytes)).toBe(sha256Hex(origBytes));
+      }
     },
   );
 });

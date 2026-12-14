@@ -1,11 +1,6 @@
 import { StoreError } from "../domain/errors.ts";
 import { UPSTREAM_FILES_PAGE_TITLE } from "../domain/models.ts";
-import {
-  inferCodeLanguage,
-  isScriptLikePath,
-  normalizeUuid,
-  parseSkillFrontmatter,
-} from "../domain/policy.ts";
+import { inferCodeLanguage, normalizeUuid, parseSkillFrontmatter } from "../domain/policy.ts";
 
 export interface NotionRichText {
   readonly type: "text";
@@ -32,6 +27,7 @@ const MAX_RICH_TEXT_ITEMS = 95;
 export const MAX_INLINE_BINARY_BYTES = 200 * 1024;
 export const MAX_INLINE_TEXT_BYTES = 512 * 1024;
 export const BINARY_BASE64_CAPTION = "ntn-binary-base64";
+export const TEXT_CODE_CAPTION = "ntn-text";
 export const NTN_BINARY_TEXT_PREFIX = "ntn-binary-base64:";
 
 export function isBinaryPayload(bytes: Uint8Array): boolean {
@@ -104,10 +100,23 @@ export function binaryBase64ToBlocks(base64Content: string): NotionBlock[] {
 }
 
 export function chunkText(text: string, maxLen = MAX_RICH_TEXT_CHARS): string[] {
+  if (!Number.isInteger(maxLen) || maxLen < 1) {
+    throw new RangeError(`chunkText maxLen must be a positive integer, got ${maxLen}`);
+  }
   if (text.length === 0) return [];
   const chunks: string[] = [];
-  for (let i = 0; i < text.length; i += maxLen) {
-    chunks.push(text.slice(i, i + maxLen));
+  let i = 0;
+  while (i < text.length) {
+    let end = Math.min(text.length, i + maxLen);
+    if (end < text.length && end - i > 1) {
+      const prev = text.charCodeAt(end - 1);
+      const next = text.charCodeAt(end);
+      if (prev >= 0xd800 && prev <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        end -= 1;
+      }
+    }
+    chunks.push(text.slice(i, end));
+    i = end;
   }
   return chunks;
 }
@@ -207,14 +216,15 @@ function longestBacktickRun(s: string): number {
 }
 
 export function codeContentToBlocks(content: string, filePath: string): NotionBlock[] {
-  const language = inferCodeLanguage(filePath);
+  const language = normalizeNotionCodeLang(inferCodeLanguage(filePath));
+  const caption = [{ type: "text", text: { content: TEXT_CODE_CAPTION, link: null } }];
   const allChunks = chunkText(content, MAX_RICH_TEXT_CHARS);
   if (allChunks.length === 0) {
     return [
       {
         object: "block",
         type: "code",
-        code: { language, rich_text: [] },
+        code: { language, caption, rich_text: [] },
       },
     ];
   }
@@ -226,6 +236,7 @@ export function codeContentToBlocks(content: string, filePath: string): NotionBl
       type: "code",
       code: {
         language,
+        caption,
         rich_text: slice.map((c) => ({ type: "text", text: { content: c, link: null } })),
       },
     });
@@ -514,7 +525,7 @@ export function markdownToBlocks(markdown: string): NotionBlock[] {
   return blocks;
 }
 
-const VALID_NOTION_LANGS = new Set([
+export const VALID_NOTION_LANGS: ReadonlySet<string> = new Set([
   "abap",
   "arduino",
   "bash",
@@ -589,21 +600,29 @@ const VALID_NOTION_LANGS = new Set([
   "yaml",
 ]);
 
+const NOTION_LANG_ALIASES: ReadonlyMap<string, string> = new Map<string, string>([
+  ["sh", "shell"],
+  ["zsh", "shell"],
+  ["ts", "typescript"],
+  ["tsx", "typescript"],
+  ["mts", "typescript"],
+  ["cts", "typescript"],
+  ["js", "javascript"],
+  ["jsx", "javascript"],
+  ["mjs", "javascript"],
+  ["cjs", "javascript"],
+  ["py", "python"],
+  ["yml", "yaml"],
+  ["md", "markdown"],
+  ["mdx", "markdown"],
+  ["htm", "html"],
+  ["svg", "xml"],
+  ["txt", "plain text"],
+  ["text", "plain text"],
+]);
+
 function normalizeNotionCodeLang(lang: string): string {
-  const aliases: Record<string, string> = {
-    sh: "shell",
-    zsh: "shell",
-    ts: "typescript",
-    tsx: "typescript",
-    js: "javascript",
-    jsx: "javascript",
-    py: "python",
-    yml: "yaml",
-    md: "markdown",
-    txt: "plain text",
-    text: "plain text",
-  };
-  const mapped = aliases[lang] ?? lang;
+  const mapped = NOTION_LANG_ALIASES.get(lang) ?? lang;
   return VALID_NOTION_LANGS.has(mapped) ? mapped : "plain text";
 }
 
@@ -793,12 +812,33 @@ function renderBlocksSync(
       }
       sections.push(quoted);
     } else if (t === "code") {
-      const codeBody = richTextToPlain(b.code?.rich_text);
-      const langRaw: string = b.code?.language ?? "";
-      const lang = langRaw === "plain text" ? "" : langRaw;
-      const fenceLen = Math.max(3, longestBacktickRun(codeBody) + 1);
-      const fence = "`".repeat(fenceLen);
-      sections.push(`${indent}${fence}${lang}\n${codeBody}\n${indent}${fence}`);
+      if (richTextToPlain(b.code?.caption).trim() === TEXT_CODE_CAPTION) {
+        let rawText = richTextToPlain(b.code?.rich_text);
+        while (
+          idx + 1 < blocks.length &&
+          blocks[idx + 1]!.type === "code" &&
+          richTextToPlain(blocks[idx + 1]!.code?.caption).trim() === TEXT_CODE_CAPTION
+        ) {
+          idx++;
+          rawText += richTextToPlain(blocks[idx]!.code?.rich_text);
+        }
+        const trimmedTrailing = rawText.replace(/\n$/, "");
+        sections.push(
+          indent
+            ? trimmedTrailing
+                .split("\n")
+                .map((l) => `${indent}${l}`)
+                .join("\n")
+            : trimmedTrailing,
+        );
+      } else {
+        const codeBody = richTextToPlain(b.code?.rich_text);
+        const langRaw: string = b.code?.language ?? "";
+        const lang = langRaw === "plain text" ? "" : langRaw;
+        const fenceLen = Math.max(3, longestBacktickRun(codeBody) + 1);
+        const fence = "`".repeat(fenceLen);
+        sections.push(`${indent}${fence}${lang}\n${codeBody}\n${indent}${fence}`);
+      }
     } else if (t === "divider") {
       sections.push(`${indent}---`);
     } else if (t === "table") {
@@ -895,29 +935,64 @@ export async function extractSkillPageContent(
   return { rawMarkdown, upstreamFilesPageId };
 }
 
+function isBlankParagraphBlock(b: NotionBlock): boolean {
+  return (
+    b.type === "paragraph" &&
+    !b.has_children &&
+    !(Array.isArray(b.paragraph?.children) && b.paragraph.children.length > 0) &&
+    richTextToPlain(b.paragraph?.rich_text).trim() === ""
+  );
+}
+
 export async function extractSupportingFileContent(
   topBlocks: ReadonlyArray<NotionBlock>,
   filePath: string,
   fetchChildren: (blockId: string) => Promise<ReadonlyArray<NotionBlock>>,
 ): Promise<string> {
-  const codeBlocks = topBlocks.filter((b) => b.type === "code");
-  if (
-    codeBlocks.length > 0 &&
-    richTextToPlain(codeBlocks[0]!.code?.caption).trim() === BINARY_BASE64_CAPTION
-  ) {
-    const b64 = codeBlocks
-      .filter((b) => richTextToPlain(b.code?.caption).trim() === BINARY_BASE64_CAPTION)
+  const nonEmptyBlocks = topBlocks.filter((b) => !isBlankParagraphBlock(b));
+  const codeBlocks = nonEmptyBlocks.filter((b) => b.type === "code");
+  const binaryBlocks = codeBlocks.filter(
+    (b) => richTextToPlain(b.code?.caption).trim() === BINARY_BASE64_CAPTION,
+  );
+  if (binaryBlocks.length > 0 && binaryBlocks.length === nonEmptyBlocks.length) {
+    const b64 = binaryBlocks
       .map((b) => richTextToPlain(b.code?.rich_text))
       .join("")
       .replace(/\s+/g, "");
     return `${NTN_BINARY_TEXT_PREFIX}${b64}`;
   }
+  const taggedTextBlocks = codeBlocks.filter(
+    (b) => richTextToPlain(b.code?.caption).trim() === TEXT_CODE_CAPTION,
+  );
+  if (taggedTextBlocks.length > 0 && taggedTextBlocks.length === nonEmptyBlocks.length) {
+    return taggedTextBlocks.map((b) => richTextToPlain(b.code?.rich_text)).join("");
+  }
+  const unmarkedCodeBlocks = codeBlocks.filter(
+    (b) => richTextToPlain(b.code?.caption).trim() === "",
+  );
   if (
-    codeBlocks.length > 0 &&
-    (isScriptLikePath(filePath) ||
-      (codeBlocks.length === topBlocks.length && !filePath.toLowerCase().endsWith(".md")))
+    taggedTextBlocks.length > 0 &&
+    taggedTextBlocks.length + unmarkedCodeBlocks.length === nonEmptyBlocks.length
   ) {
-    return codeBlocks.map((b) => richTextToPlain(b.code?.rich_text)).join("");
+    let out = "";
+    let prevWasTagged = true;
+    for (const b of nonEmptyBlocks) {
+      const isTagged = richTextToPlain(b.code?.caption).trim() === TEXT_CODE_CAPTION;
+      const piece = richTextToPlain(b.code?.rich_text);
+      if (out.length > 0 && (!prevWasTagged || !isTagged) && !out.endsWith("\n")) {
+        out += "\n";
+      }
+      out += piece;
+      prevWasTagged = isTagged;
+    }
+    return out;
+  }
+  if (
+    unmarkedCodeBlocks.length > 0 &&
+    unmarkedCodeBlocks.length === nonEmptyBlocks.length &&
+    !/\.mdx?$/i.test(filePath)
+  ) {
+    return unmarkedCodeBlocks.map((b) => richTextToPlain(b.code?.rich_text)).join("");
   }
   const md = await renderBlocksToMarkdown(topBlocks, fetchChildren);
   return md ? `${md}\n` : "";

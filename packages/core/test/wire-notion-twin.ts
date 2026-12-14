@@ -4,6 +4,7 @@ import {
   StoreLiveLayer,
   type StorePort,
   type UpstreamPort,
+  VALID_NOTION_LANGS,
   makeHttpOrNtnTransport,
   makeNotionServiceFromTransport,
   normalizeUuid,
@@ -261,19 +262,42 @@ export class WireNotionTransportTwin {
       const bid = this.nextUuid("00000000-0000-4701-8000");
       const type = raw.type;
       const typeContent = structuredClone(raw[type] ?? {});
-      if (Array.isArray(typeContent.rich_text)) {
-        for (const seg of typeContent.rich_text) {
-          const content = seg.text?.content ?? seg.plain_text ?? "";
-          if (content.length > 2000) {
+      if (
+        type === "code" &&
+        (typeof typeContent.language !== "string" || !VALID_NOTION_LANGS.has(typeContent.language))
+      ) {
+        throw Object.assign(
+          new Error(`Invalid Notion code.language: ${String(typeContent.language)}`),
+          {
+            status: 400,
+            code: "validation_error",
+          },
+        );
+      }
+      for (const field of ["rich_text", "caption"] as const) {
+        if (Array.isArray(typeContent[field])) {
+          if (typeContent[field].length > 100) {
             throw Object.assign(
-              new Error(`rich_text segment exceeds 2000 chars (${content.length})`),
+              new Error(`${field}.length should be <= 100, got ${typeContent[field].length}`),
               {
                 status: 400,
                 code: "validation_error",
               },
             );
           }
-          seg.plain_text = content;
+          for (const seg of typeContent[field]) {
+            const content = seg.text?.content ?? seg.plain_text ?? "";
+            if (content.length > 2000) {
+              throw Object.assign(
+                new Error(`${field} segment exceeds 2000 chars (${content.length})`),
+                {
+                  status: 400,
+                  code: "validation_error",
+                },
+              );
+            }
+            seg.plain_text = content;
+          }
         }
       }
       const nestedChildren: any[] | undefined = Array.isArray(typeContent.children)

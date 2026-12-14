@@ -17,7 +17,6 @@ import {
 import {
   computeOverlapWindowIso,
   formatSha256WithBase,
-  isScriptLikePath,
   isValidSkillSlug,
   normalizeRootPrefixSpec,
   normalizeUuid,
@@ -1299,12 +1298,10 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
           };
 
           const bodyBlocks =
-            input.textContent !== null
+            input.textContent !== null && input.status !== "delete"
               ? input.textContent.startsWith(NTN_BINARY_TEXT_PREFIX)
                 ? binaryBase64ToBlocks(input.textContent.slice(NTN_BINARY_TEXT_PREFIX.length))
-                : isScriptLikePath(input.path)
-                  ? codeContentToBlocks(input.textContent, input.path)
-                  : markdownToBlocks(input.textContent)
+                : codeContentToBlocks(input.textContent, input.path)
               : [];
 
           if (!targetPageId) {

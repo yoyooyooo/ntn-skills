@@ -2166,46 +2166,107 @@ export function computeRequiresClosure(
   return { closureIds, missingOrDisabled };
 }
 
-export function isScriptLikePath(filePath: string): boolean {
-  const lower = filePath.toLowerCase();
-  return (
-    lower.endsWith(".sh") ||
-    lower.endsWith(".bash") ||
-    lower.endsWith(".zsh") ||
-    lower.endsWith(".py") ||
-    lower.endsWith(".ts") ||
-    lower.endsWith(".mts") ||
-    lower.endsWith(".js") ||
-    lower.endsWith(".mjs") ||
-    lower.endsWith(".cjs") ||
-    lower.endsWith(".json") ||
-    lower.endsWith(".yaml") ||
-    lower.endsWith(".yml") ||
-    lower.endsWith(".toml") ||
-    lower.endsWith(".sql")
-  );
-}
+const CODE_LANGUAGE_BY_EXT: ReadonlyMap<string, string> = new Map<string, string>([
+  ["sh", "shell"],
+  ["bash", "bash"],
+  ["zsh", "shell"],
+  ["fish", "shell"],
+  ["ps1", "powershell"],
+  ["py", "python"],
+  ["pyi", "python"],
+  ["ts", "typescript"],
+  ["tsx", "typescript"],
+  ["mts", "typescript"],
+  ["cts", "typescript"],
+  ["js", "javascript"],
+  ["jsx", "javascript"],
+  ["mjs", "javascript"],
+  ["cjs", "javascript"],
+  ["json", "json"],
+  ["jsonc", "json"],
+  ["yaml", "yaml"],
+  ["yml", "yaml"],
+  ["toml", "toml"],
+  ["sql", "sql"],
+  ["md", "markdown"],
+  ["mdx", "markdown"],
+  ["rs", "rust"],
+  ["go", "go"],
+  ["swift", "swift"],
+  ["c", "c"],
+  ["h", "c"],
+  ["cc", "c++"],
+  ["cpp", "c++"],
+  ["cxx", "c++"],
+  ["hpp", "c++"],
+  ["hh", "c++"],
+  ["cs", "c#"],
+  ["java", "java"],
+  ["kt", "kotlin"],
+  ["kts", "kotlin"],
+  ["rb", "ruby"],
+  ["php", "php"],
+  ["lua", "lua"],
+  ["pl", "perl"],
+  ["pm", "perl"],
+  ["r", "r"],
+  ["dart", "dart"],
+  ["scala", "scala"],
+  ["ex", "elixir"],
+  ["exs", "elixir"],
+  ["erl", "erlang"],
+  ["hs", "haskell"],
+  ["clj", "clojure"],
+  ["cljs", "clojure"],
+  ["ml", "ocaml"],
+  ["mli", "ocaml"],
+  ["nix", "nix"],
+  ["css", "css"],
+  ["scss", "scss"],
+  ["sass", "sass"],
+  ["less", "less"],
+  ["html", "html"],
+  ["htm", "html"],
+  ["xml", "xml"],
+  ["svg", "xml"],
+  ["plist", "xml"],
+  ["graphql", "graphql"],
+  ["gql", "graphql"],
+  ["proto", "protobuf"],
+  ["dockerfile", "docker"],
+  ["mk", "makefile"],
+  ["glsl", "glsl"],
+  ["vert", "glsl"],
+  ["frag", "glsl"],
+  ["diff", "diff"],
+  ["patch", "diff"],
+  ["mmd", "mermaid"],
+  ["mermaid", "mermaid"],
+  ["tex", "latex"],
+  ["wasm", "webassembly"],
+  ["wat", "webassembly"],
+]);
 
 export function inferCodeLanguage(filePath: string): string {
-  const ext = filePath.split(".").pop()?.toLowerCase() ?? "";
-  const map: Record<string, string> = {
-    sh: "shell",
-    bash: "bash",
-    zsh: "shell",
-    py: "python",
-    ts: "typescript",
-    mts: "typescript",
-    js: "javascript",
-    mjs: "javascript",
-    cjs: "javascript",
-    json: "json",
-    yaml: "yaml",
-    yml: "yaml",
-    toml: "toml",
-    sql: "sql",
-    md: "markdown",
-  };
-  return map[ext] ?? "plain text";
+  const base = (filePath.split(/[\\/]/).pop() ?? filePath).toLowerCase();
+  if (base === "dockerfile" || base.startsWith("dockerfile.")) {
+    return "docker";
+  }
+  if (base === "makefile" || base === "gnumakefile" || base.startsWith("makefile.")) {
+    return "makefile";
+  }
+  if (
+    base === ".bashrc" ||
+    base === ".bash_profile" ||
+    base === ".zshrc" ||
+    base === ".zprofile" ||
+    base === ".profile"
+  ) {
+    return "shell";
+  }
+  const dotIdx = base.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? base.slice(dotIdx + 1) : "";
+  return CODE_LANGUAGE_BY_EXT.get(ext) ?? "plain text";
 }
 
 export function normalizeOverlayFiles(files: Iterable<FileRecord>): FileRecord[] {

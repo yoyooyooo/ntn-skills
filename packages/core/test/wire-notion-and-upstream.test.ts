@@ -13,6 +13,7 @@ import {
   PRODUCTION_LIBRARY_ID,
   StoreLiveLayer,
   TEST_LIBRARY_ID,
+  TEXT_CODE_CAPTION,
   UpstreamError,
   UpstreamLiveLayer,
   UpstreamPort,
@@ -20,11 +21,16 @@ import {
   appendBoundedTelemetry,
   appendSkillUsageEvent,
   attachSkillsBatchCommand,
+  binaryBase64ToBlocks,
+  chunkText,
   classifyErrorExitCode,
+  codeContentToBlocks,
   compareCanonicalSkillSourcePaths,
   createNewSkillCommand,
   doctorCommand,
   editOrPullSkillCommand,
+  extractSupportingFileContent,
+  inferCodeLanguage,
   infoSourceCommand,
   initLibraryCommand,
   isRepoSkillMarkdownPathAllowed,
@@ -34,6 +40,7 @@ import {
   makeHttpOrNtnTransport,
   makeNotionServiceFromTransport,
   makeUpstreamLiveLayer,
+  markdownToBlocks,
   matchesLocalUpstreamQuery,
   parseGitHubRepo,
   pushWorkdirCommand,
@@ -946,6 +953,302 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
           expect(attachedDotAgents.sourcePath).toBe(".agents/skills/impeccable");
         },
       );
+    },
+  );
+
+  test.concurrent(
+    "8. lossless Files code-block storage across .tsx/.jsx/.md/extensionless/empty/>171KB surrogate boundaries & legacy unmarked backward compatibility",
+    async () => {
+      await withWireSandbox(async ({ tmpRoot, configPath, exportDir, twin, runWire }) => {
+        await writeStoredCredentials({ configPath, notionToken: "ntn_wire_twin_token" });
+        const init = await runWire(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+          }),
+        );
+
+        const srcDir = nodePath.join(tmpRoot, "lossless-files-skill");
+        await fsp.mkdir(nodePath.join(srcDir, "references"), { recursive: true });
+        await fsp.mkdir(nodePath.join(srcDir, "scripts"), { recursive: true });
+        await fsp.mkdir(nodePath.join(srcDir, "shaders"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(srcDir, "SKILL.md"),
+          [
+            "---",
+            'name: "lossless-files-skill"',
+            'description: "Verifies lossless UTF-8 code block storage for all Files entries"',
+            "---",
+            "",
+            "# Lossless Files Skill",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+
+        const tsxPayload = [
+          "/**",
+          " * Reference Overlay Patterns",
+          " * - width: 1920, height: 1080, scale: 1",
+          " * - nested *italic* and _underscore_ tokens",
+          " */",
+          "#pragma-like comment line",
+          "export function OverlayCard({ ratio }: { ratio: number }) {",
+          "  const scaled = *ratio* !== undefined ? ratio * 2 : _default_ * _factor_;",
+          '  return <div className="card"><span>*literal*</span>{scaled}</div>;',
+          "}",
+          "",
+        ].join("\n");
+
+        const jsxPayload =
+          "/**\r\n * CRLF JSDoc header\r\n * - item one\r\n */\r\nexport const Badge = () => <section><b>*raw*</b></section>;";
+
+        // Supporting .md with 4-level nested list, raw HTML tags, nested fences, and NO trailing newline
+        const refMdPayload = [
+          "# Prompt Specification",
+          "",
+          "<details open>",
+          "  <summary><b> Raw HTML Summary </b></summary>",
+          "",
+          "- Level 1",
+          "  - Level 2",
+          "    - Level 3",
+          "      - Level 4 with *paired* and _underscored_ identifiers",
+          "",
+          "````markdown",
+          "```tsx",
+          "/**\n * - inner fence comment\n */",
+          "```",
+          "````",
+          "</details>",
+        ].join("\n");
+
+        const makefilePayload = '.PHONY: check\ncheck:\n\t@echo "tab-preserved *ok*"\n';
+        const glslPayload = "#version 330 core\nvoid main() { float v = 1.0 * 2.0; }\n";
+        const unknownPayload = "RAW_NO_NEWLINE_AT_EOF *a* _b_";
+        const emptyPayload = "";
+        // Multi-code-block (> 95 * 1800 = 171,000 chars) with surrogate-pair emoji straddling char 1799..1800
+        const multiBlockPayload = `${"x".repeat(1799)}🚀${"y".repeat(175_000)}🧪END`;
+
+        const expectedFiles: Record<string, string> = {
+          "references/overlay_patterns.tsx": tsxPayload,
+          "references/widget.jsx": jsxPayload,
+          "references/deep_prompt.md": refMdPayload,
+          Makefile: makefilePayload,
+          "shaders/pass.glsl": glslPayload,
+          "config/OpaqueBlob": unknownPayload,
+          "references/empty.txt": emptyPayload,
+          "references/large_unicode.md": multiBlockPayload,
+        };
+
+        for (const [rel, text] of Object.entries(expectedFiles)) {
+          const full = nodePath.join(srcDir, rel);
+          await fsp.mkdir(nodePath.dirname(full), { recursive: true });
+          await fsp.writeFile(full, text, "utf8");
+        }
+
+        const created = await runWire(
+          createNewSkillCommand({
+            dir: srcDir,
+            visibility: "always",
+            adopt: false,
+          }),
+        );
+        expect(created.uploadedFiles).toBe(Object.keys(expectedFiles).length);
+
+        // Inspect raw Notion wire blocks stored in Files pages: every text file uses code + ntn-text
+        const filePages = [...twin.pages.values()].filter(
+          (p) =>
+            p.parent?.type === "data_source_id" &&
+            p.parent.data_source_id === init.binding.files_ds &&
+            !p.in_trash,
+        );
+        expect(filePages.length).toBe(Object.keys(expectedFiles).length);
+        for (const fp of filePages) {
+          const childIds = twin.childrenByParent.get(fp.id) ?? [];
+          expect(childIds.length).toBeGreaterThanOrEqual(1);
+          for (const cid of childIds) {
+            const blk = twin.blocksById.get(cid)!;
+            expect(blk.type).toBe("code");
+            const cap = (blk.code?.caption ?? []).map((x: any) => x.plain_text ?? "").join("");
+            expect(cap).toBe(TEXT_CODE_CAPTION);
+          }
+        }
+
+        expect(inferCodeLanguage("references/overlay_patterns.tsx")).toBe("typescript");
+        expect(inferCodeLanguage("references/widget.jsx")).toBe("javascript");
+        expect(inferCodeLanguage("references/deep_prompt.md")).toBe("markdown");
+        expect(inferCodeLanguage("Makefile")).toBe("makefile");
+        expect(inferCodeLanguage("Dockerfile.prod")).toBe("docker");
+        expect(inferCodeLanguage("shaders/pass.glsl")).toBe("glsl");
+        expect(inferCodeLanguage("config/OpaqueBlob")).toBe("plain text");
+        // Prototype-chain keys & Windows backslash path boundaries
+        expect(inferCodeLanguage("foo.constructor")).toBe("plain text");
+        expect(inferCodeLanguage(".__proto__")).toBe("plain text");
+        expect(inferCodeLanguage("a.toString")).toBe("plain text");
+        expect(inferCodeLanguage("scripts\\Dockerfile.prod")).toBe("docker");
+        expect(inferCodeLanguage("scripts\\Makefile")).toBe("makefile");
+        expect(inferCodeLanguage("scripts\\.bashrc")).toBe("shell");
+        expect(inferCodeLanguage("dir.ts\\RAW_ASSET")).toBe("plain text");
+        expect(() => chunkText("abc", 0)).toThrow(RangeError);
+        expect(() => chunkText("abc", Number.NaN)).toThrow(RangeError);
+
+        twin.advanceMinutes(3);
+        await runWire(syncCommand({ full: true, dedupeWindowMs: 0 }));
+
+        for (const [rel, text] of Object.entries(expectedFiles)) {
+          const matBytes = new Uint8Array(
+            await fsp.readFile(nodePath.join(exportDir, "lossless-files-skill", rel)),
+          );
+          const origBytes = new TextEncoder().encode(text);
+          expect(sha256Hex(matBytes)).toBe(sha256Hex(origBytes));
+        }
+
+        // Verify edit -> modify .tsx & .md -> push -> sync preserves 100% SHA-256 byte identity
+        const edited = await runWire(editOrPullSkillCommand({ name: "lossless-files-skill" }));
+        const updatedTsx = `${tsxPayload}\n/**\n * - second block\n */\nexport const V2 = 2 * 3 * 4;`;
+        const updatedMd = `${refMdPayload}\n\n<!-- trailing html comment without newline -->`;
+        await fsp.writeFile(
+          nodePath.join(edited.workdir, "references/overlay_patterns.tsx"),
+          updatedTsx,
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(edited.workdir, "references/deep_prompt.md"),
+          updatedMd,
+          "utf8",
+        );
+        const pushed = await runWire(pushWorkdirCommand({ workdir: edited.workdir }));
+        expect(pushed.updatedFiles).toBe(2);
+
+        twin.advanceMinutes(3);
+        await runWire(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        expect(
+          sha256Hex(
+            new Uint8Array(
+              await fsp.readFile(
+                nodePath.join(exportDir, "lossless-files-skill/references/overlay_patterns.tsx"),
+              ),
+            ),
+          ),
+        ).toBe(sha256Hex(new TextEncoder().encode(updatedTsx)));
+        expect(
+          sha256Hex(
+            new Uint8Array(
+              await fsp.readFile(
+                nodePath.join(exportDir, "lossless-files-skill/references/deep_prompt.md"),
+              ),
+            ),
+          ),
+        ).toBe(sha256Hex(new TextEncoder().encode(updatedMd)));
+
+        // Backward compatibility for legacy Files pages lacking ntn-text caption:
+        // (a) legacy rich-text .md (including fence-only .md), (b) legacy unmarked code block + trailing empty UI paragraph, (c) ntn-binary-base64
+        const legacyMdBlocks = markdownToBlocks("# Legacy Doc\n\n- bullet a\n");
+        expect(
+          await extractSupportingFileContent(
+            legacyMdBlocks,
+            "references/legacy.md",
+            async () => [],
+          ),
+        ).toBe("# Legacy Doc\n\n- bullet a\n");
+
+        const legacyFenceOnlyMdBlocks = markdownToBlocks('```json\n{"legacy":true}\n```');
+        expect(
+          await extractSupportingFileContent(
+            legacyFenceOnlyMdBlocks,
+            "references/fence-only.md",
+            async () => [],
+          ),
+        ).toBe('```json\n{"legacy":true}\n```\n');
+
+        const legacyUnmarkedPyBlocks = [
+          {
+            object: "block",
+            type: "code",
+            code: {
+              language: "python",
+              caption: [],
+              rich_text: [{ type: "text", text: { content: "def run():\n    return 42\n" } }],
+            },
+          },
+          {
+            object: "block",
+            type: "paragraph",
+            paragraph: { rich_text: [] },
+          },
+        ];
+        expect(
+          await extractSupportingFileContent(
+            legacyUnmarkedPyBlocks,
+            "scripts/legacy.py",
+            async () => [],
+          ),
+        ).toBe("def run():\n    return 42\n");
+
+        const legacyBinBlocks = binaryBase64ToBlocks(
+          Buffer.from([0, 255, 16, 32]).toString("base64"),
+        );
+        expect(
+          await extractSupportingFileContent(legacyBinBlocks, "assets/raw.bin", async () => []),
+        ).toBe(`ntn-binary-base64:${Buffer.from([0, 255, 16, 32]).toString("base64")}`);
+
+        // (d) legacy non-.md/.mdx file written via markdownToBlocks with ntn-frontmatter + code fence (e.g., .mdc rule)
+        const legacyMdcInput =
+          '---\ndescription: Rule spec\nglobs: "**/*.ts"\n---\n\n```ts\nconst x = 1;\n```\n';
+        const legacyMdcBlocks = markdownToBlocks(legacyMdcInput);
+        expect(
+          await extractSupportingFileContent(legacyMdcBlocks, "rules/strict.mdc", async () => []),
+        ).toBe(
+          '---\ndescription: Rule spec\nglobs: "**/*.ts"\n---\n\n```typescript\nconst x = 1;\n```\n',
+        );
+        // By contrast, newly stored ntn-text blocks for .mdc preserve ```ts byte-for-byte
+        expect(
+          await extractSupportingFileContent(
+            codeContentToBlocks(legacyMdcInput, "rules/strict.mdc"),
+            "rules/strict.mdc",
+            async () => [],
+          ),
+        ).toBe(legacyMdcInput);
+
+        // (e) mixed blocks on an ntn-text page edited manually in Notion Web UI (added paragraph or unmarked code block)
+        const mixedWithNoteBlocks = [
+          {
+            object: "block",
+            type: "paragraph",
+            paragraph: { rich_text: [{ type: "text", text: { content: "Manual web note" } }] },
+          },
+          ...codeContentToBlocks("# Body\n- item 1\n", "references/spec.md"),
+        ];
+        const mixedNoteExtracted = await extractSupportingFileContent(
+          mixedWithNoteBlocks,
+          "references/spec.md",
+          async () => [],
+        );
+        expect(mixedNoteExtracted).toContain("Manual web note");
+        expect(mixedNoteExtracted).toContain("# Body\n- item 1");
+        expect(mixedNoteExtracted).not.toContain("```markdown");
+
+        const mixedWithUnmarkedCode = [
+          ...codeContentToBlocks("const a = 1;", "scripts/util.ts"),
+          {
+            object: "block",
+            type: "code",
+            code: {
+              language: "typescript",
+              caption: [],
+              rich_text: [{ type: "text", text: { content: "const b = 2;\n" } }],
+            },
+          },
+        ];
+        expect(
+          await extractSupportingFileContent(
+            mixedWithUnmarkedCode,
+            "scripts/util.ts",
+            async () => [],
+          ),
+        ).toBe("const a = 1;\nconst b = 2;\n");
+      });
     },
   );
 });
