@@ -20,6 +20,7 @@ import {
   addSourceCommand,
   attachSkillsBatchCommand,
   cleanWorkdirsWithReportCommand,
+  configShowCommand,
   createNewSkillCommand,
   createNewSkillsBatchCommand,
   detachSkillsBatchCommand,
@@ -28,6 +29,7 @@ import {
   editOrPullSkillCommand,
   exportCommand,
   exportScheduleTemplateCommand,
+  findRetiredSkillMatch,
   findSkillsCommand,
   formatCatalogEntryQualifiedName,
   formatInvalidSkillTargetMessage,
@@ -41,16 +43,18 @@ import {
   loadSkillCommand,
   makeCoreLiveLayer,
   migrateSkillsCommand,
+  normalizeUuid,
   packSkillCommand,
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
   removeSkillsBatchCommand,
   resetOverlayCommand,
+  resolveCatalogEntryWithLineageOrFail,
   resolveEntrySourceInfo,
   resolveHomePath,
+  resolveLibraryContext,
   resolveSkillLocalPaths,
-  resolveUniqueCatalogEntryOrFail,
   runScheduledJobCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
@@ -61,6 +65,7 @@ import {
   syncCommand,
   syncSourceSkillsCommand,
   uninstallScheduleCommand,
+  updateConfigIgnoreCommand,
   upstreamCheckOrApplyCommand,
   validateLocalPatchSyntax,
 } from "@ntn-skills/core";
@@ -409,13 +414,22 @@ const initCmd = Command.make(
 const doctorCmd = Command.make(
   "doctor",
   {
+    strict: Flag.Boolean("strict").pipe(
+      Flag.withDescription(
+        "Enforce strict routing hygiene (non-empty Profiles & Scenes on enabled always/discoverable skills) and fail (exit 1) on routing or catalog warnings",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
       const libOpt = Option.getOrUndefined(cfg.library);
-      const report = yield* doctorCommand({ ...(libOpt ? { libraryId: libOpt } : {}) });
+      const report = yield* doctorCommand({
+        ...(libOpt ? { libraryId: libOpt } : {}),
+        ...(cfg.strict ? { strict: true } : {}),
+      });
       const sched = yield* statusScheduleCommand().pipe(Effect.catch(() => Effect.succeed(null)));
       const syncActive = Boolean(sched?.units.some((u) => u.job === "sync" && u.active));
       const checks = [
@@ -679,6 +693,11 @@ const loadCmd = Command.make(
         refresh: cfg.refresh,
         ...(lib ? { libraryId: lib } : {}),
       });
+      if (res.resolvedFromAlias) {
+        yield* Console.error(
+          `[ntn-skills] Deprecated alias '${res.resolvedFromAlias}' -> '${res.entry.name}'; update callers to '${res.entry.name}'.`,
+        );
+      }
       if (cfg.pathOnly && !cfg.json) {
         yield* Console.log(res.storeDir);
         return;
@@ -689,6 +708,7 @@ const loadCmd = Command.make(
         dir: res.storeDir,
         markdown: res.skillMarkdown,
         requiresPaths: res.requiresPaths,
+        ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
       });
       yield* printOut(cfg.json, res, loadedBlock);
     }),
@@ -756,40 +776,83 @@ const infoCmd = Command.make(
         );
       }
       const scopedSrc = scopedSource || undefined;
+      const catDoc = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+      const cfgDoc = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+      const resolvedLibId =
+        (cfgDoc ? resolveLibraryContext(cfgDoc, lib)?.libraryId : undefined) ??
+        (lib ? normalizeUuid(lib) : undefined) ??
+        Object.keys(catDoc?.libraries ?? {})[0];
+      const libState = resolvedLibId ? catDoc?.libraries[resolvedLibId] : undefined;
+
       let foundExact = null;
+      let resolvedFromAlias: string | undefined;
+
       if (prof || cfg.allProfiles) {
         const scopedItems = yield* findSkillsCommand({
-          query: skillPart,
           ...(prof ? { profile: prof } : { allProfiles: true }),
           ...(scopedSrc ? { source: scopedSrc } : {}),
           ...(lib ? { libraryId: lib } : {}),
         });
-        foundExact = yield* resolveUniqueCatalogEntryOrFail({
+        const match = yield* resolveCatalogEntryWithLineageOrFail({
           entries: scopedItems,
           target: cfg.name,
+          sourcesRecord: libState?.sources,
+          skillsRecord: libState?.skills,
+          mainHashCache: libState?.mainHashCache,
         });
+        foundExact = match?.entry ?? null;
+        resolvedFromAlias = match?.resolvedFromAlias;
       } else {
-        // Match `load` resolution order: active host profile catalog first, then allProfiles fallback
+        // Canonical active match first (active profile, then allProfiles), then alias/tombstone fallback
         const activeItems = yield* findSkillsCommand({
-          query: skillPart,
           ...(scopedSrc ? { source: scopedSrc } : {}),
           ...(lib ? { libraryId: lib } : {}),
         });
-        foundExact = yield* resolveUniqueCatalogEntryOrFail({
+        const allProfileItems = yield* findSkillsCommand({
+          allProfiles: true,
+          ...(scopedSrc ? { source: scopedSrc } : {}),
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        const activeDirect = yield* resolveCatalogEntryWithLineageOrFail({
           entries: activeItems,
           target: cfg.name,
+          canonicalOnly: true,
+          sourcesRecord: libState?.sources,
         });
-        if (!foundExact) {
-          const allProfileItems = yield* findSkillsCommand({
-            query: skillPart,
-            allProfiles: true,
-            ...(scopedSrc ? { source: scopedSrc } : {}),
-            ...(lib ? { libraryId: lib } : {}),
-          });
-          foundExact = yield* resolveUniqueCatalogEntryOrFail({
+        if (activeDirect) {
+          foundExact = activeDirect.entry;
+        } else {
+          const crossDirect = yield* resolveCatalogEntryWithLineageOrFail({
             entries: allProfileItems,
             target: cfg.name,
+            canonicalOnly: true,
+            sourcesRecord: libState?.sources,
           });
+          if (crossDirect) {
+            foundExact = crossDirect.entry;
+          } else {
+            const activeLineage = yield* resolveCatalogEntryWithLineageOrFail({
+              entries: activeItems,
+              target: cfg.name,
+              sourcesRecord: libState?.sources,
+              skillsRecord: libState?.skills,
+              mainHashCache: libState?.mainHashCache,
+            });
+            if (activeLineage) {
+              foundExact = activeLineage.entry;
+              resolvedFromAlias = activeLineage.resolvedFromAlias;
+            } else {
+              const crossLineage = yield* resolveCatalogEntryWithLineageOrFail({
+                entries: allProfileItems,
+                target: cfg.name,
+                sourcesRecord: libState?.sources,
+                skillsRecord: libState?.skills,
+                mainHashCache: libState?.mainHashCache,
+              });
+              foundExact = crossLineage?.entry ?? null;
+              resolvedFromAlias = crossLineage?.resolvedFromAlias;
+            }
+          }
         }
       }
       if (!foundExact && cfg.path) {
@@ -798,8 +861,26 @@ const infoCmd = Command.make(
           ...(lib ? { libraryId: lib } : {}),
         });
         foundExact = coldLoaded.entry;
+        resolvedFromAlias = coldLoaded.resolvedFromAlias;
       }
       if (!foundExact) {
+        const retiredHit = findRetiredSkillMatch({
+          libState,
+          target: cfg.name,
+        });
+        if (retiredHit) {
+          const supClause = retiredHit.supersededBy
+            ? ` (superseded target '${retiredHit.supersededBy}' is not active)`
+            : "";
+          return yield* Effect.fail(
+            new NotFoundError({
+              entity: "skill",
+              target: cfg.name,
+              message: `Skill '${cfg.name}' is retired${supClause} in local catalog.`,
+              hints: [`ntn-skills find "${skillPart}" --all-profiles`, "ntn-skills sync"],
+            }),
+          );
+        }
         return yield* Effect.fail(
           new NotFoundError({
             entity: "skill",
@@ -810,11 +891,16 @@ const infoCmd = Command.make(
         );
       }
       let exact = foundExact;
+      if (resolvedFromAlias) {
+        yield* Console.error(
+          `[ntn-skills] Deprecated alias '${resolvedFromAlias}' -> '${exact.name}'; update callers to '${exact.name}'.`,
+        );
+      }
       let materializeWarn: string | null = null;
       let localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
       if (!localPaths.storePath && (cfg.path || !cfg.noMaterialize)) {
         const loadEff = loadSkillCommand({
-          name: cfg.name,
+          name: exact.name,
           skillId: exact.skillId,
           ...(lib ? { libraryId: lib } : {}),
         });
@@ -839,8 +925,13 @@ const infoCmd = Command.make(
       const srcInfo = resolveEntrySourceInfo(exact);
       const text = [
         `Name:           ${exact.name}`,
+        ...(resolvedFromAlias ? [`Resolved From:  ${resolvedFromAlias} (deprecated alias)`] : []),
+        ...(exact.aliases && exact.aliases.length > 0
+          ? [`Aliases:        ${exact.aliases.join(", ")}`]
+          : []),
         `Skill ID:       ${exact.skillId}`,
         `Library ID:     ${exact.libraryId}`,
+        `Status:         ${exact.status ?? "active"}`,
         `Effective Rev:  ${exact.effectiveRev}`,
         `Visibility:     ${exact.visibility}`,
         `Profiles:       ${exact.profiles.join(", ") || "(default)"}`,
@@ -870,6 +961,7 @@ const infoCmd = Command.make(
         cfg.json,
         {
           ...exact,
+          ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
           storePath: localPaths.storePath,
           byNamePath: localPaths.byNamePath,
           bySourcePath: localPaths.bySourcePath,
@@ -1057,8 +1149,8 @@ const statusCmd = Command.make(
       const lines = [
         `Library:      ${rep.libraryId} (scope: ${scopeText})`,
         `Manifest:     ${rep.manifestPath}`,
-        `Catalog:      ${rep.counts.totalEnabled} enabled skill(s) across ${rep.counts.sources} source(s) [always=${rep.counts.always}, discoverable=${rep.counts.discoverable}, manual=${rep.counts.manual}]`,
-        `Draft Buffer: ${rep.drafts.total} Notion-native skill(s)${
+        `Catalog:      ${rep.counts.totalEnabled} enabled skill(s) across ${rep.counts.sources} source(s) [always=${rep.counts.always}, discoverable=${rep.counts.discoverable}, manual=${rep.counts.manual} · native=${rep.counts.native}, upstream=${rep.counts.upstream}]`,
+        `Drafts:       ${rep.drafts.total} incubating/dirty skill(s)${
           rep.drafts.items.length > 0
             ? ` (recent: ${rep.drafts.items
                 .slice(0, 5)
@@ -1924,6 +2016,10 @@ const newCmd = Command.make(
       Flag.withDescription("Alias for --always"),
       Flag.withDefault(false),
     ),
+    draft: Flag.Boolean("draft").pipe(
+      Flag.withDescription("Create skill with incubating lifecycle Status='draft'"),
+      Flag.withDefault(false),
+    ),
     adopt: Flag.Boolean("adopt").pipe(
       Flag.withDefault(false),
       Flag.withDescription(
@@ -1979,6 +2075,7 @@ const newCmd = Command.make(
           profiles: splitMulti(cfg.profiles),
           scenes: splitMulti(cfg.scenes),
           ...(visibility ? { visibility } : {}),
+          ...(cfg.draft ? { draft: true } : {}),
           ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
           ...(lib ? { libraryId: lib } : {}),
         });
@@ -2026,6 +2123,7 @@ const newCmd = Command.make(
         profiles: splitMulti(cfg.profiles),
         scenes: splitMulti(cfg.scenes),
         ...(visibility ? { visibility } : {}),
+        ...(cfg.draft ? { draft: true } : {}),
         ...(adoptOpt !== undefined ? { adopt: adoptOpt } : {}),
         dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
@@ -2107,11 +2205,49 @@ const setCmd = Command.make(
     ),
     enable: Flag.Boolean("enable").pipe(Flag.withDefault(false)),
     disable: Flag.Boolean("disable").pipe(Flag.withDefault(false)),
+    draft: Flag.Boolean("draft").pipe(
+      Flag.withDescription("Set lifecycle Status='draft'"),
+      Flag.withDefault(false),
+    ),
+    active: Flag.Boolean("active").pipe(
+      Flag.withDescription("Set lifecycle Status='active'"),
+      Flag.withDefault(false),
+    ),
+    setProfiles: Flag.String("set-profiles").pipe(
+      Flag.withDescription(
+        "Replace Profiles list (comma-separated or repeatable; pass '' to clear)",
+      ),
+      Flag.atLeast(0),
+    ),
     addProfile: Flag.String("add-profile").pipe(Flag.atLeast(0)),
     rmProfile: Flag.String("rm-profile").pipe(Flag.atLeast(0)),
+    setScenes: Flag.String("set-scenes").pipe(
+      Flag.withDescription("Replace Scenes list (comma-separated or repeatable; pass '' to clear)"),
+      Flag.atLeast(0),
+    ),
+    clearScenes: Flag.Boolean("clear-scenes").pipe(
+      Flag.withDescription("Clear all Scenes on target skill(s)"),
+      Flag.withDefault(false),
+    ),
     addScene: Flag.String("add-scene").pipe(Flag.atLeast(0)),
     rmScene: Flag.String("rm-scene").pipe(Flag.atLeast(0)),
     require: Flag.String("require").pipe(Flag.atLeast(0)),
+    addRequire: Flag.String("add-require").pipe(
+      Flag.withDescription("Append Requires dependency skill(s) without replacing existing ones"),
+      Flag.atLeast(0),
+    ),
+    rmRequire: Flag.String("rm-require").pipe(
+      Flag.withDescription("Remove Requires dependency skill(s)"),
+      Flag.atLeast(0),
+    ),
+    addAlias: Flag.String("add-alias").pipe(
+      Flag.withDescription("Register deprecated lineage @alias slug(s) in Local Patch"),
+      Flag.atLeast(0),
+    ),
+    rmAlias: Flag.String("rm-alias").pipe(
+      Flag.withDescription("Remove @alias slug(s) from Local Patch"),
+      Flag.atLeast(0),
+    ),
     description: Flag.String("description").pipe(
       Flag.withDescription("Set authoritative Description and lock Custom Description=true"),
       Flag.optional,
@@ -2122,7 +2258,7 @@ const setCmd = Command.make(
     ),
     patch: Flag.String("patch").pipe(
       Flag.withDescription(
-        "Set Local Patch materialization rules (@replace, @replace-all, @prepend, @append)",
+        "Set Local Patch materialization rules (@alias, @replace, @replace-all, @prepend, @append)",
       ),
       Flag.optional,
     ),
@@ -2130,14 +2266,41 @@ const setCmd = Command.make(
       Flag.withDescription("Clear Local Patch rules"),
       Flag.withDefault(false),
     ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription("Preview planned updates and no-op pruning without mutating Notion"),
+      Flag.withDefault(false),
+    ),
+    force: Flag.Boolean("force").pipe(
+      Flag.withDescription("Override active reverse-reference check on --disable"),
+      Flag.withDefault(false),
+    ),
+    allowEmptyRouting: Flag.Boolean("allow-empty-routing").pipe(
+      Flag.withDescription("Allow empty Profiles/Scenes under routing_hygiene='strict'"),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
+      if (cfg.enable && cfg.disable) {
+        return yield* Effect.fail(
+          new ConfigError({ message: "Cannot pass both --enable and --disable." }),
+        );
+      }
+      if (cfg.draft && cfg.active) {
+        return yield* Effect.fail(
+          new ConfigError({ message: "Cannot pass both --draft and --active." }),
+        );
+      }
       const lib = Option.getOrUndefined(cfg.library);
       const visOpt = Option.getOrUndefined(cfg.visibility);
       const enable = cfg.enable ? true : cfg.disable ? false : undefined;
+      const status: "active" | "draft" | undefined = cfg.draft
+        ? "draft"
+        : cfg.active
+          ? "active"
+          : undefined;
       const visibility: SkillVisibility | undefined =
         visOpt ??
         (cfg.always || cfg.default
@@ -2156,26 +2319,39 @@ const setCmd = Command.make(
         names: nameList,
         ...(srcOpt ? { sourceQuery: srcOpt } : {}),
         ...(enable !== undefined ? { enable } : {}),
+        ...(status !== undefined ? { status } : {}),
         ...(visibility !== undefined ? { visibility } : {}),
+        ...(cfg.setProfiles.length > 0 ? { setProfiles: splitMulti(cfg.setProfiles) } : {}),
         addProfiles: splitMulti(cfg.addProfile),
         rmProfiles: splitMulti(cfg.rmProfile),
+        ...(cfg.setScenes.length > 0 ? { setScenes: splitMulti(cfg.setScenes) } : {}),
+        ...(cfg.clearScenes ? { clearScenes: true } : {}),
         addScenes: splitMulti(cfg.addScene),
         rmScenes: splitMulti(cfg.rmScene),
-        ...(reqs.length > 0 ? { requireNames: reqs } : {}),
+        ...(cfg.require.length > 0 ? { requireNames: reqs } : {}),
+        ...(cfg.addRequire.length > 0 ? { addRequireNames: splitMulti(cfg.addRequire) } : {}),
+        ...(cfg.rmRequire.length > 0 ? { rmRequireNames: splitMulti(cfg.rmRequire) } : {}),
+        ...(cfg.addAlias.length > 0 ? { addAliases: splitMulti(cfg.addAlias) } : {}),
+        ...(cfg.rmAlias.length > 0 ? { rmAliases: splitMulti(cfg.rmAlias) } : {}),
         ...(descOpt !== undefined ? { description: descOpt } : {}),
         ...(cfg.resetDescription ? { resetDescription: true } : {}),
         ...(patchOpt !== undefined ? { localPatch: patchOpt } : {}),
         ...(cfg.clearPatch ? { clearPatch: true } : {}),
+        ...(cfg.dryRun ? { dryRun: true } : {}),
+        ...(cfg.force ? { force: true } : {}),
+        ...(cfg.allowEmptyRouting ? { allowEmptyRouting: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
       const warnSuffix =
         res.warnings && res.warnings.length > 0
           ? `\nWarnings:\n${res.warnings.map((w) => `  - ${w}`).join("\n")}`
           : "";
+      const unchangedNote = (res.unchanged ?? 0) > 0 ? ` (unchanged=${res.unchanged})` : "";
+      const prefix = res.dryRun ? "[dry-run] Would update" : "Updated";
       yield* printOut(
         cfg.json,
         res,
-        `Updated metadata for ${res.updatedSkills.length} skill(s): ${res.updatedSkills.join(", ")}${warnSuffix}`,
+        `${prefix} metadata for ${res.updatedSkills.length} skill(s)${unchangedNote}: ${res.updatedSkills.join(", ") || "(none)"}${warnSuffix}`,
       );
     }),
 ).pipe(
@@ -2591,6 +2767,23 @@ const rmCmd = Command.make(
   "rm",
   {
     names: Argument.String("name").pipe(Argument.atLeast(1)),
+    into: Flag.String("into").pipe(
+      Flag.withAlias("superseded-by"),
+      Flag.optional,
+      Flag.withDescription(
+        "Merge lineage into active <target> skill (registers @alias on <target>, rewires active Requires, and stamps [Superseded by: <target>])",
+      ),
+    ),
+    rewireRequires: Flag.Boolean("rewire-requires").pipe(
+      Flag.withDescription(
+        "Rewire active dependents' Requires relations to --into <target> (enabled by default when --into is passed)",
+      ),
+      Flag.withDefault(false),
+    ),
+    force: Flag.Boolean("force").pipe(
+      Flag.withDescription("Override active 4-plane reverse-reference gate without --into"),
+      Flag.withDefault(false),
+    ),
     rmFromRepo: Flag.Boolean("rm-from-repo").pipe(
       Flag.withDescription(
         "Also remove skill directory from owned local Git checkout (resolved via config.json local_upstreams or --from-repo)",
@@ -2626,11 +2819,14 @@ const rmCmd = Command.make(
   (cfg) =>
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
+      const intoTarget = Option.getOrUndefined(cfg.into);
       const fromRepo = Option.getOrUndefined(cfg.fromRepo);
       const msg = Option.getOrUndefined(cfg.message);
       const nameList = splitMulti(cfg.names);
       const isSimpleSingle =
         nameList.length === 1 &&
+        !intoTarget &&
+        !cfg.rewireRequires &&
         !cfg.rmFromRepo &&
         !fromRepo &&
         !cfg.push &&
@@ -2639,6 +2835,9 @@ const rmCmd = Command.make(
 
       const batchRes = yield* removeSkillsBatchCommand({
         names: nameList,
+        ...(intoTarget ? { intoTarget } : {}),
+        ...(cfg.rewireRequires ? { rewireRequires: true } : {}),
+        ...(cfg.force ? { force: true } : {}),
         rmFromRepo: cfg.rmFromRepo,
         ...(fromRepo ? { fromRepoDir: fromRepo } : {}),
         push: cfg.push,
@@ -2700,10 +2899,17 @@ const rmCmd = Command.make(
       const header = batchRes.dryRun
         ? `[dry-run] Remove preview for ${batchRes.items.length} skill(s):`
         : `Processed removal for ${batchRes.items.length} skill(s)${commitsSummary ? ` (pushedCommit=${commitsSummary})` : ""}:`;
-      const rows = batchRes.items.map(
-        (it) =>
-          `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.qualifiedName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, removedRepoDir=${it.removedRepoDir}` : ""}`,
-      );
+      const rows = [
+        ...batchRes.items.map(
+          (it) =>
+            `  [${batchRes.dryRun ? "plan" : "ok"}] ${it.qualifiedName}: notion=${it.action}${it.archivedSupportingFiles > 0 ? ` (files->Trash=${it.archivedSupportingFiles})` : ""}${it.removedRepoDir ? `, removedRepoDir=${it.removedRepoDir}` : ""}`,
+        ),
+        ...(batchRes.supersededInto
+          ? [
+              `  [lineage] supersededInto=${batchRes.supersededInto}, aliases=[${(batchRes.registeredAliases ?? []).join(", ")}], rewiredRequires=[${(batchRes.rewiredDependents ?? []).join(", ") || "none"}]`,
+            ]
+          : []),
+      ];
       const tombstoneRows =
         !batchRes.dryRun && thirdPartyRetired.length > 0
           ? [
@@ -3567,12 +3773,108 @@ const mcpCmd = Command.make(
   ),
 );
 
+const configShowCmd = Command.make(
+  "show",
+  {
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const rep = yield* configShowCommand(lib ? { libraryId: lib } : undefined);
+      const lines = [
+        `Config Path:      ${rep.configPath}`,
+        `Active Library:   ${rep.activeLibraryId}`,
+        `Profiles:         ${rep.effectiveProfiles.join(", ")}`,
+        `Prefetch:         ${rep.prefetch}`,
+        `Routing Hygiene:  ${rep.routingHygiene}`,
+        `Export Ignore:    ${rep.exportIgnore.length > 0 ? rep.exportIgnore.join(", ") : "(none)"}`,
+        `Exports (${rep.resolvedExports.length}):`,
+        ...rep.resolvedExports.map(
+          (r) =>
+            `  - ${r.target.dir} [${r.target.mode}${r.target.writable ? ":writable" : ""}]${r.target.exclude?.length ? ` exclude=[${r.target.exclude.join(", ")}]` : ""}`,
+        ),
+        ...(rep.warnings.length > 0 ? [`Warnings:         ${rep.warnings.join("; ")}`] : []),
+      ];
+      yield* printOut(cfg.json, { ok: true, ...rep }, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Show resolved host config.json, routing_hygiene, export_ignore, and export targets",
+  ),
+);
+
+const configIgnoreCmd = Command.make(
+  "ignore",
+  {
+    add: Flag.String("add").pipe(
+      Flag.withDescription(
+        "Add skill basename or simple glob pattern(s) (comma-separated or repeatable)",
+      ),
+      Flag.atLeast(0),
+    ),
+    rm: Flag.String("rm").pipe(
+      Flag.withDescription(
+        "Remove skill basename or simple glob pattern(s) (comma-separated or repeatable)",
+      ),
+      Flag.atLeast(0),
+    ),
+    target: Flag.String("target").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Scope changes to exports[i].exclude for a specific configured export dir",
+      ),
+    ),
+    noSync: Flag.Boolean("no-sync").pipe(
+      Flag.withDescription("Write config.json without running immediate local sync"),
+      Flag.withDefault(false),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription(
+        "Preview updated ignore/exclude patterns without writing config.json or syncing",
+      ),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const targetOpt = Option.getOrUndefined(cfg.target);
+      const lib = Option.getOrUndefined(cfg.library);
+      const rep = yield* updateConfigIgnoreCommand({
+        add: splitMulti(cfg.add),
+        rm: splitMulti(cfg.rm),
+        ...(targetOpt ? { target: targetOpt } : {}),
+        ...(cfg.noSync ? { noSync: true } : {}),
+        ...(cfg.dryRun ? { dryRun: true } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const scopeLabel =
+        rep.scope === "target" ? `exports[${rep.targetDir}].exclude` : "export_ignore";
+      const prefix = rep.dryRun ? "[dry-run] " : "";
+      const summary = `${prefix}${scopeLabel} (${rep.changed ? "updated" : "unchanged"}, synced=${rep.synced}): ${rep.patterns.length > 0 ? rep.patterns.join(", ") : "(empty)"}`;
+      yield* printOut(cfg.json, { ok: true, ...rep }, summary);
+    }),
+).pipe(
+  Command.withDescription(
+    "Declaratively update host config.json export_ignore (or per-target exports[i].exclude with --target) at 0600",
+  ),
+);
+
+const configCmd = Command.make("config", { json: jsonFlag }).pipe(
+  Command.withDescription("Inspect or declaratively update host config.json settings"),
+  Command.withSubcommands([configShowCmd, configIgnoreCmd]),
+);
+
 const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
   Command.withDescription(
     "Notion 3-table skill control-plane synchronizer & local-native CLI (v2)",
   ),
   Command.withSubcommands([
     initCmd,
+    configCmd,
     doctorCmd,
     skillCmd,
     mcpCmd,
@@ -3670,6 +3972,17 @@ const VALUE_TAKING_CLI_FLAGS = new Set([
   "--upstream-every",
   "--every",
   "--hours",
+  "--into",
+  "--superseded-by",
+  "--set-profiles",
+  "--set-scenes",
+  "--add-require",
+  "--rm-require",
+  "--add-alias",
+  "--rm-alias",
+  "--target",
+  "--add",
+  "--rm",
 ]);
 
 const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json=false"]);

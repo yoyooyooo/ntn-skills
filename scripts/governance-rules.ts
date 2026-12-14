@@ -1229,13 +1229,18 @@ function collectCliInvocationsFromTestAst(sf: ts.SourceFile, seen: Set<string>):
   const recordArgvArray = (arr: ts.ArrayLiteralExpression, startIndex = 0): void => {
     const firstEl = arr.elements[startIndex];
     const secondEl = arr.elements[startIndex + 1];
+    const thirdEl = arr.elements[startIndex + 2];
     const firstVals = firstEl && ts.isExpression(firstEl) ? expandElementCandidates(firstEl) : [];
     const secondVals =
       secondEl && ts.isExpression(secondEl) ? expandElementCandidates(secondEl) : [];
+    const thirdVals = thirdEl && ts.isExpression(thirdEl) ? expandElementCandidates(thirdEl) : [];
     for (const p0 of firstVals) {
       seen.add(p0);
       for (const p1 of secondVals) {
         seen.add(`${p0} ${p1}`);
+        for (const p2 of thirdVals) {
+          seen.add(`${p0} ${p1} ${p2}`);
+        }
       }
     }
   };
@@ -1279,10 +1284,11 @@ function collectCliInvocationsFromTestAst(sf: ts.SourceFile, seen: Set<string>):
         const cmdText = extractStaticTemplateOrStringText(n.arguments[0]);
         if (cmdText) {
           for (const m of cmdText.matchAll(
-            /\b(?:ntn-skills|bin\.(?:ts|js))\s+([a-z][a-z0-9-]*)(?:\s+([a-z][a-z0-9-]*))?/g,
+            /\b(?:ntn-skills|bin\.(?:ts|js))\s+([a-z][a-z0-9-]*)(?:\s+([a-z][a-z0-9-]*)(?:\s+([a-z][a-z0-9-]*))?)?/g,
           )) {
             if (m[1]) seen.add(m[1]);
             if (m[1] && m[2]) seen.add(`${m[1]} ${m[2]}`);
+            if (m[1] && m[2] && m[3]) seen.add(`${m[1]} ${m[2]} ${m[3]}`);
           }
         }
       }

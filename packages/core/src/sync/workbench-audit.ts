@@ -9,6 +9,7 @@ import {
   type ExportTarget,
   type LibrarySnapshotState,
   type ManagedCopyMarker,
+  type RoutingHygieneMode,
   type SkillBundles,
   type SkillRecord,
   type SourceRecord,
@@ -19,21 +20,30 @@ import {
 import {
   EXTERNAL_SKILLS_MARKER_FILE_RE,
   applyAuthoritativeFrontmatter,
+  collectCatalogEntryAliases,
+  collectSkillRecordDirectAliases,
   extractExternalManagedSkillComment,
   filterCatalogSkills,
   filterEffectiveSkills,
+  isSkillAndSourceEnabled,
+  isValidSkillSlug,
   matchesAnySimpleGlob,
+  matchesProfiles,
   matchesSkillExcludeEntry,
+  matchesSourceFilter,
   mergeExportExcludeLists,
   normalizeRepoIdentity,
   normalizeSkillSlug,
   normalizeUuid,
   parseExportDirSpec,
+  parseLocalPatch,
   parseSkillFrontmatter,
+  parseSupersededByTarget,
   resolveCanonicalSkillName,
   resolveEntrySourceInfo,
   resolveExportSelection,
   sha256Hex,
+  splitScopedSkillTarget,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
 import { scanLocalSkillDirectory } from "../edit/skill-dir-scan.ts";
@@ -1784,9 +1794,749 @@ export async function auditLocalUpstreamsOffline(args: {
   return out;
 }
 
+export type ReverseReferencePlane = "requires" | "config" | "local_patch" | "body";
+
+export interface SkillReverseReferenceHit {
+  readonly plane: ReverseReferencePlane;
+  readonly kind:
+    | "missing_or_disabled_requires"
+    | "requires_profile_mismatch"
+    | "active_requires"
+    | "config_bundle"
+    | "config_export_skills"
+    | "config_local_upstream"
+    | "local_patch_ref"
+    | "body_ref"
+    | "non_always_export_path_ref";
+  readonly targetSlug: string;
+  readonly targetScopedSource?: string;
+  readonly targetSkillId?: string;
+  readonly referent: string;
+  readonly referentSkillId?: string;
+  readonly broken: boolean;
+  readonly detail: string;
+}
+
+export interface AuditSkillReverseReferencesOptions {
+  readonly libState: LibrarySnapshotState | null | undefined;
+  readonly config?: ConfigFile | null;
+  readonly entries?: ReadonlyArray<CatalogEntry>;
+  readonly exportTargets?: ReadonlyArray<ExportTarget>;
+  readonly excludedReferentSkillIds?: ReadonlySet<string>;
+  readonly excludedTargetSkillIds?: ReadonlySet<string>;
+}
+
+export interface ReverseReferenceAuditReport {
+  readonly brokenWarnings: ReadonlyArray<string>;
+  readonly hits: ReadonlyArray<SkillReverseReferenceHit>;
+}
+
+const META_PLACEHOLDER_SLUGS = new Set([
+  "name",
+  "skill",
+  "skill-name",
+  "slug",
+  "old-slug",
+  "old-slug2",
+  "distinct-slug",
+  "source",
+  "source-name",
+  "target",
+  "old",
+  "new",
+  "dep1",
+  "dep2",
+  "temp",
+  "x",
+]);
+
+interface ExtractedStructuredSkillRef {
+  readonly rawRef: string;
+  readonly scopedSource: string;
+  readonly slug: string;
+  readonly viaAgentsExportPath: boolean;
+}
+
+function extractStructuredSkillReferences(
+  text: string,
+  opts: {
+    readonly includeDollarProse: boolean;
+    readonly includeLeadingRequiresHeader: boolean;
+    readonly knownLibrarySlugs: ReadonlySet<string>;
+  },
+): ReadonlyArray<ExtractedStructuredSkillRef> {
+  if (!text.trim()) return [];
+  const found: ExtractedStructuredSkillRef[] = [];
+  const seen = new Set<string>();
+  const addRef = (rawTarget: string, viaAgentsExportPath = false) => {
+    const cleaned = rawTarget.trim().replace(/^['"`]+|['"`.,;:!?)\]}]+$/g, "");
+    if (!cleaned || cleaned.includes("<") || cleaned.includes(">") || cleaned.includes("*")) return;
+    const parsed = splitScopedSkillTarget(cleaned);
+    if (parsed.invalid || !parsed.skillName) return;
+    const slug = parsed.skillName.toLowerCase();
+    if (!isValidSkillSlug(slug) || META_PLACEHOLDER_SLUGS.has(slug)) return;
+    const scoped = parsed.scopedSource.trim().toLowerCase();
+    if (scoped && !isValidSkillSlug(scoped) && scoped !== "native") return;
+    const key = `${scoped}/${slug}:${viaAgentsExportPath ? "agents" : "ref"}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    found.push({
+      rawRef: scoped ? `${scoped}/${slug}` : slug,
+      scopedSource: scoped,
+      slug,
+      viaAgentsExportPath,
+    });
+  };
+
+  if (opts.includeLeadingRequiresHeader) {
+    for (const m of text.matchAll(/^Requires:\s*([^\n]+)$/gm)) {
+      const items = (m[1] ?? "").split(",");
+      for (const item of items) {
+        const lhs = item.split("=")[0]?.trim() ?? "";
+        if (lhs) addRef(lhs, false);
+      }
+    }
+  }
+
+  for (const m of text.matchAll(
+    /\bntn-skills\s+(?:load|info|edit)\s+(?:--[a-z-]+\s+)*["']?(\$?[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)?)["']?/g,
+  )) {
+    if (m[1]) addRef(m[1], false);
+  }
+
+  for (const m of text.matchAll(
+    /\bskill_load\(\s*(?:\{\s*name\s*:\s*)?["'](\$?[a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)?)["']/g,
+  )) {
+    if (m[1]) addRef(m[1], false);
+  }
+
+  for (const m of text.matchAll(/\bby-name\/([a-z0-9]+(?:-[a-z0-9]+)*)(?:\/|\b)/g)) {
+    if (m[1]) addRef(m[1], false);
+  }
+
+  for (const m of text.matchAll(
+    /(?:~|\$HOME|\$\{HOME\})\/\.agents\/skills\/([a-z0-9]+(?:-[a-z0-9]+)*)(?:\/|\b)/g,
+  )) {
+    if (m[1]) addRef(m[1], true);
+  }
+
+  if (opts.includeDollarProse) {
+    const proseOnly = text
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/~~~[\s\S]*?~~~/g, " ")
+      .replace(/`[^`\n]+`/g, " ");
+    for (const m of proseOnly.matchAll(
+      /(?:^|[\s([{"'])\$(?![0-9]+(?:[kmbt]|yr|mo|wk|hr|ms|s)(?=$|[^a-z0-9/-]))([a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)?)(?=$|[\s.,;:!?)\]}>"'])/g,
+    )) {
+      const tok = m[1];
+      if (!tok) continue;
+      const parsed = splitScopedSkillTarget(tok);
+      if (parsed.invalid || !parsed.skillName) continue;
+      const slug = parsed.skillName.toLowerCase();
+      if (Boolean(parsed.scopedSource) || opts.knownLibrarySlugs.has(slug) || slug.includes("-")) {
+        addRef(tok, false);
+      }
+    }
+  }
+
+  return found;
+}
+
+export function auditSkillReverseReferencesOffline(
+  args: AuditSkillReverseReferencesOptions,
+): ReverseReferenceAuditReport {
+  if (!args.libState) {
+    return { brokenWarnings: [], hits: [] };
+  }
+  const libState = args.libState;
+  const sources = libState.sources;
+  const sourcesMap = new Map(Object.entries(sources));
+  const excludedReferents = new Set(
+    [...(args.excludedReferentSkillIds ?? [])].map((id) => normalizeUuid(id)),
+  );
+  const excludedTargets = new Set(
+    [...(args.excludedTargetSkillIds ?? [])].map((id) => normalizeUuid(id)),
+  );
+
+  const allSkills = Object.values(libState.skills);
+  const allEffectiveUnfiltered = filterEffectiveSkills(allSkills, sourcesMap);
+  const effectiveSkills = allEffectiveUnfiltered.filter(
+    (sk) => !excludedTargets.has(normalizeUuid(sk.id)),
+  );
+  const effectiveById = new Map(effectiveSkills.map((sk) => [normalizeUuid(sk.id), sk]));
+  const referentSkills = effectiveSkills.filter(
+    (sk) => !excludedReferents.has(normalizeUuid(sk.id)),
+  );
+
+  const slugCounts = new Map<string, number>();
+  for (const sk of allEffectiveUnfiltered) {
+    const sl = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    slugCounts.set(sl, (slugCounts.get(sl) ?? 0) + 1);
+  }
+  const fmtSk = (sk: SkillRecord): string => {
+    const sl = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    return formatSkillRecordQualified(sk, sources, (slugCounts.get(sl) ?? 0) > 1);
+  };
+
+  const entryAliasesById = new Map<string, ReadonlyArray<string>>();
+  for (const e of args.entries ?? []) {
+    entryAliasesById.set(normalizeUuid(e.skillId), collectCatalogEntryAliases(e));
+  }
+
+  const activeBySlug = new Map<string, SkillRecord[]>();
+  const activeAliasBySlug = new Map<string, SkillRecord[]>();
+  for (const sk of effectiveSkills) {
+    const normId = normalizeUuid(sk.id);
+    const slug = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    activeBySlug.set(slug, [...(activeBySlug.get(slug) ?? []), sk]);
+    const directAliases = collectSkillRecordDirectAliases(
+      sk,
+      libState.mainHashCache[sk.id]?.rawBody,
+    );
+    const mergedAliases = new Set<string>([
+      ...directAliases,
+      ...(entryAliasesById.get(normId) ?? []),
+    ]);
+    for (const al of mergedAliases) {
+      if (al && al !== slug) {
+        activeAliasBySlug.set(al, [...(activeAliasBySlug.get(al) ?? []), sk]);
+      }
+    }
+  }
+
+  // Soft-retired tombstones pointing to an active skill also count as active alias redirects
+  for (const sk of allSkills) {
+    if (isSkillAndSourceEnabled(sk, sourcesMap)) continue;
+    const sup = parseSupersededByTarget(sk.description);
+    if (!sup) continue;
+    const parsedSup = splitScopedSkillTarget(sup);
+    if (parsedSup.invalid || !parsedSup.skillName) continue;
+    const supSlug = normalizeSkillSlug(parsedSup.skillName) || parsedSup.skillName.toLowerCase();
+    const activeTargets = (activeBySlug.get(supSlug) ?? []).filter((cand) => {
+      if (!parsedSup.scopedSource) return true;
+      const src = cand.originSourceId ? sources[cand.originSourceId] : undefined;
+      return matchesSourceFilter(
+        {
+          originSourceId: cand.originSourceId,
+          originSourceName: src?.name ?? null,
+          originSourceSlug: null,
+          originRepoUrl: src?.repoUrl ?? null,
+        },
+        parsedSup.scopedSource,
+        sources,
+      );
+    });
+    if (activeTargets.length === 1) {
+      const oldSlug = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+      if (oldSlug && !activeBySlug.has(oldSlug)) {
+        const list = activeAliasBySlug.get(oldSlug) ?? [];
+        if (!list.some((x) => x.id === activeTargets[0]!.id)) {
+          activeAliasBySlug.set(oldSlug, [...list, activeTargets[0]!]);
+        }
+      }
+    }
+  }
+
+  const allSkillsBySlug = new Map<string, SkillRecord[]>();
+  const knownLibrarySlugs = new Set<string>();
+  for (const sk of allSkills) {
+    const sl = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    if (sl) {
+      knownLibrarySlugs.add(sl);
+      allSkillsBySlug.set(sl, [...(allSkillsBySlug.get(sl) ?? []), sk]);
+    }
+    for (const al of collectSkillRecordDirectAliases(sk, libState.mainHashCache[sk.id]?.rawBody)) {
+      knownLibrarySlugs.add(al);
+    }
+  }
+
+  const exportTargets = args.exportTargets ?? args.config?.exports ?? [];
+  const exemptBuiltins = new Set<string>(["ntn-skills", "skill-catalog"]);
+  for (const exp of exportTargets) {
+    const rName = exp.router?.name?.trim().toLowerCase();
+    if (rName) exemptBuiltins.add(rName);
+  }
+
+  const agentsExportWhitelistedSlugs = new Set<string>();
+  let agentsExportAllowsNonAlways = false;
+  for (const exp of exportTargets) {
+    const cleanDir = parseExportDirSpec(exp.dir, exp.mode, exp.writable).dir.replace(/\\/g, "/");
+    if (cleanDir.endsWith("/.agents/skills") || cleanDir === "~/.agents/skills") {
+      if (exp.include_all || exp.include_non_default || exp.default_only === false) {
+        agentsExportAllowsNonAlways = true;
+      }
+      for (const s of exp.skills ?? []) {
+        const sl = normalizeSkillSlug(s);
+        if (sl) agentsExportWhitelistedSlugs.add(sl);
+      }
+      for (const b of exp.bundles ?? []) {
+        for (const bs of args.config?.bundles?.[b] ?? []) {
+          const sl = normalizeSkillSlug(bs);
+          if (sl) agentsExportWhitelistedSlugs.add(sl);
+        }
+      }
+    }
+  }
+
+  const filterByScope = (
+    cands: ReadonlyArray<SkillRecord>,
+    scopedSource: string,
+  ): SkillRecord[] => {
+    if (!scopedSource) return [...cands];
+    return cands.filter((cand) => {
+      const src = cand.originSourceId ? sources[cand.originSourceId] : undefined;
+      return matchesSourceFilter(
+        {
+          originSourceId: cand.originSourceId,
+          originSourceName: src?.name ?? null,
+          originSourceSlug: null,
+          originRepoUrl: src?.repoUrl ?? null,
+        },
+        scopedSource,
+        sources,
+      );
+    });
+  };
+
+  const resolveActiveMatches = (slug: string, scopedSource: string): SkillRecord[] => {
+    const canon = filterByScope(activeBySlug.get(slug) ?? [], scopedSource);
+    if (canon.length > 0) return canon;
+    return filterByScope(activeAliasBySlug.get(slug) ?? [], scopedSource);
+  };
+
+  const resolveAnyKnownTargetId = (slug: string, scopedSource: string): string | undefined => {
+    const active = resolveActiveMatches(slug, scopedSource);
+    if (active.length === 1) return active[0]!.id;
+    const known = filterByScope(allSkillsBySlug.get(slug) ?? [], scopedSource);
+    return known.length === 1 ? known[0]!.id : undefined;
+  };
+
+  const hits: SkillReverseReferenceHit[] = [];
+  const brokenWarnings: string[] = [];
+  const seenWarnings = new Set<string>();
+  const pushBroken = (msg: string) => {
+    const trimmed = msg.trim();
+    if (trimmed && !seenWarnings.has(trimmed)) {
+      seenWarnings.add(trimmed);
+      brokenWarnings.push(trimmed);
+    }
+  };
+
+  // Plane 1: Hard Requires (sk.requiresIds)
+  for (const sk of referentSkills) {
+    const skLabel = fmtSk(sk);
+    const skProfiles = sk.profiles.length > 0 ? sk.profiles : ["default"];
+    for (const rawReqId of sk.requiresIds) {
+      const normReqId = normalizeUuid(rawReqId);
+      const reqSkill = effectiveById.get(normReqId);
+      if (!reqSkill) {
+        const rawKnown = libState.skills[normReqId] ?? libState.skills[rawReqId];
+        const targetSlug = rawKnown
+          ? normalizeSkillSlug(rawKnown.name) || rawKnown.name.toLowerCase()
+          : normReqId;
+        const stateNote = rawKnown
+          ? rawKnown.status === "retired"
+            ? "retired"
+            : !rawKnown.enabled
+              ? "disabled"
+              : "source-disabled"
+          : "missing";
+        const detail = `Skill '${skLabel}' Requires '${rawKnown ? fmtSk(rawKnown) : normReqId}' (${stateNote}).`;
+        hits.push({
+          plane: "requires",
+          kind: "missing_or_disabled_requires",
+          targetSlug,
+          targetSkillId: rawKnown ? rawKnown.id : normReqId,
+          referent: skLabel,
+          referentSkillId: sk.id,
+          broken: true,
+          detail,
+        });
+        pushBroken(`[reverse_ref:requires] ${detail}`);
+        continue;
+      }
+
+      const reqLabel = fmtSk(reqSkill);
+      const reqSlug = normalizeSkillSlug(reqSkill.name) || reqSkill.name.toLowerCase();
+      hits.push({
+        plane: "requires",
+        kind: "active_requires",
+        targetSlug: reqSlug,
+        targetSkillId: reqSkill.id,
+        referent: skLabel,
+        referentSkillId: sk.id,
+        broken: false,
+        detail: `Skill '${skLabel}' Requires '${reqLabel}'.`,
+      });
+
+      const reqProfiles = reqSkill.profiles.length > 0 ? reqSkill.profiles : ["default"];
+      const missingProfiles = skProfiles.filter((p) => !reqProfiles.includes(p));
+      if (missingProfiles.length > 0) {
+        const detail = `Skill '${skLabel}' (profiles: [${skProfiles.join(", ")}]) Requires '${reqLabel}' (profiles: [${reqProfiles.join(", ")}]), missing profile(s) [${missingProfiles.join(", ")}].`;
+        hits.push({
+          plane: "requires",
+          kind: "requires_profile_mismatch",
+          targetSlug: reqSlug,
+          targetSkillId: reqSkill.id,
+          referent: skLabel,
+          referentSkillId: sk.id,
+          broken: true,
+          detail,
+        });
+        pushBroken(`[reverse_ref:requires] ${detail}`);
+      }
+    }
+  }
+
+  // Plane 2: Host config.json (bundles, exports[*].skills, local_upstreams)
+  if (args.config) {
+    const bundleMap = args.config.bundles ?? {};
+    for (const [bundleName, items] of Object.entries(bundleMap)) {
+      for (const rawItem of items) {
+        const trimmed = rawItem.trim();
+        if (!trimmed || Object.prototype.hasOwnProperty.call(bundleMap, trimmed)) continue;
+        const parsed = splitScopedSkillTarget(trimmed);
+        if (parsed.invalid || !parsed.skillName) continue;
+        const slug = normalizeSkillSlug(parsed.skillName) || parsed.skillName.toLowerCase();
+        if (exemptBuiltins.has(slug)) continue;
+        const activeMatches = resolveActiveMatches(slug, parsed.scopedSource);
+        const targetId = resolveAnyKnownTargetId(slug, parsed.scopedSource);
+        const referent = `config.json:bundles.${bundleName}`;
+        const broken = activeMatches.length === 0;
+        const detail = broken
+          ? `${referent} references missing/inactive skill '${trimmed}'.`
+          : `${referent} references '${trimmed}'.`;
+        hits.push({
+          plane: "config",
+          kind: "config_bundle",
+          targetSlug: slug,
+          ...(parsed.scopedSource ? { targetScopedSource: parsed.scopedSource } : {}),
+          ...(targetId ? { targetSkillId: targetId } : {}),
+          referent,
+          broken,
+          detail,
+        });
+        if (broken) pushBroken(`[reverse_ref:config] ${detail}`);
+      }
+    }
+
+    for (const exp of exportTargets) {
+      for (const rawItem of exp.skills ?? []) {
+        const trimmed = rawItem.trim();
+        if (!trimmed) continue;
+        const parsed = splitScopedSkillTarget(trimmed);
+        if (parsed.invalid || !parsed.skillName) continue;
+        const slug = normalizeSkillSlug(parsed.skillName) || parsed.skillName.toLowerCase();
+        if (exemptBuiltins.has(slug)) continue;
+        const activeMatches = resolveActiveMatches(slug, parsed.scopedSource);
+        const targetId = resolveAnyKnownTargetId(slug, parsed.scopedSource);
+        const referent = `config.json:exports[${exp.dir}].skills`;
+        const broken = activeMatches.length === 0;
+        const detail = broken
+          ? `${referent} references missing/inactive skill '${trimmed}'.`
+          : `${referent} references '${trimmed}'.`;
+        hits.push({
+          plane: "config",
+          kind: "config_export_skills",
+          targetSlug: slug,
+          ...(parsed.scopedSource ? { targetScopedSource: parsed.scopedSource } : {}),
+          ...(targetId ? { targetSkillId: targetId } : {}),
+          referent,
+          broken,
+          detail,
+        });
+        if (broken) pushBroken(`[reverse_ref:config] ${detail}`);
+      }
+    }
+
+    for (const lu of getConfiguredLocalUpstreams(args.config).filter((u) => u.enabled !== false)) {
+      const toVal = lu.to?.trim() ?? "";
+      if (!toVal) continue;
+      const parsed = splitScopedSkillTarget(toVal);
+      if (parsed.invalid || !parsed.skillName) continue;
+      const slug = normalizeSkillSlug(parsed.skillName) || parsed.skillName.toLowerCase();
+      if (exemptBuiltins.has(slug)) continue;
+      const activeMatches = resolveActiveMatches(slug, parsed.scopedSource);
+      const targetId = resolveAnyKnownTargetId(slug, parsed.scopedSource);
+      const referent = `config.json:local_upstreams[${lu.dir}].to`;
+      const broken = activeMatches.length === 0;
+      const detail = broken
+        ? `${referent} binds to missing/inactive skill '${toVal}'.`
+        : `${referent} binds to '${toVal}'.`;
+      hits.push({
+        plane: "config",
+        kind: "config_local_upstream",
+        targetSlug: slug,
+        ...(parsed.scopedSource ? { targetScopedSource: parsed.scopedSource } : {}),
+        ...(targetId ? { targetSkillId: targetId } : {}),
+        referent,
+        broken,
+        detail,
+      });
+      if (broken) pushBroken(`[reverse_ref:config] ${detail}`);
+    }
+  }
+
+  const recordTextRefHit = (
+    plane: "local_patch" | "body",
+    sk: SkillRecord,
+    referentLabel: string,
+    ref: ExtractedStructuredSkillRef,
+  ) => {
+    if (exemptBuiltins.has(ref.slug)) return;
+    const selfSlug = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    const activeMatches = resolveActiveMatches(ref.slug, ref.scopedSource);
+    const targetId = resolveAnyKnownTargetId(ref.slug, ref.scopedSource);
+
+    if (ref.viaAgentsExportPath && activeMatches.length > 0) {
+      const nonAlwaysTarget = activeMatches.every((m) => m.visibility !== "always");
+      if (
+        nonAlwaysTarget &&
+        !agentsExportAllowsNonAlways &&
+        !agentsExportWhitelistedSlugs.has(ref.slug)
+      ) {
+        const vis = activeMatches[0]!.visibility;
+        const detail = `${referentLabel} references '~/.agents/skills/${ref.slug}/', but '${ref.slug}' has visibility='${vis}' (not exported directly to ~/.agents/skills unless visibility='always'; use 'by-name/${ref.slug}/' or 'ntn-skills load "${ref.slug}" --path-only').`;
+        hits.push({
+          plane,
+          kind: "non_always_export_path_ref",
+          targetSlug: ref.slug,
+          ...(targetId ? { targetSkillId: targetId } : {}),
+          referent: referentLabel,
+          referentSkillId: sk.id,
+          broken: true,
+          detail,
+        });
+        pushBroken(`[reverse_ref:${plane}] ${detail}`);
+      }
+    }
+
+    if (ref.slug === selfSlug && !ref.scopedSource) return;
+
+    const broken = activeMatches.length === 0;
+    const kind = plane === "local_patch" ? "local_patch_ref" : "body_ref";
+    const detail = broken
+      ? `${referentLabel} (${plane === "local_patch" ? "Local Patch" : "cached body"}) references missing/retired skill '${ref.rawRef}'.`
+      : `${referentLabel} (${plane === "local_patch" ? "Local Patch" : "cached body"}) references '${ref.rawRef}'.`;
+    hits.push({
+      plane,
+      kind,
+      targetSlug: ref.slug,
+      ...(ref.scopedSource ? { targetScopedSource: ref.scopedSource } : {}),
+      ...(targetId ? { targetSkillId: targetId } : {}),
+      referent: referentLabel,
+      referentSkillId: sk.id,
+      broken,
+      detail,
+    });
+    if (broken) {
+      pushBroken(`[reverse_ref:${plane}] ${detail}`);
+    }
+  };
+
+  // Plane 3: Local Patch (sk.localPatch) structured references
+  for (const sk of referentSkills) {
+    if (!sk.localPatch?.trim()) continue;
+    const parsedPatch = parseLocalPatch(sk.localPatch);
+    const patchScanSegments = [
+      ...parsedPatch.prepends,
+      ...parsedPatch.appends,
+      ...parsedPatch.replaces.map((r) => r.to),
+    ];
+    if (patchScanSegments.length === 0) continue;
+    const skLabel = fmtSk(sk);
+    const extracted = extractStructuredSkillReferences(patchScanSegments.join("\n"), {
+      includeDollarProse: true,
+      includeLeadingRequiresHeader: true,
+      knownLibrarySlugs,
+    });
+    for (const ref of extracted) {
+      recordTextRefHit("local_patch", sk, skLabel, ref);
+    }
+  }
+
+  // Plane 4: Cached SKILL.md / Files bodies (mainHashCache / fileBodyCache) structured references
+  const filesBySkillId = new Map<string, Array<{ id: string; path: string }>>();
+  for (const f of Object.values(libState.files)) {
+    if (f.status !== "override" || !f.path || f.path === "SKILL.md") continue;
+    const arr = filesBySkillId.get(f.skillId) ?? [];
+    arr.push({ id: f.id, path: f.path });
+    filesBySkillId.set(f.skillId, arr);
+  }
+
+  for (const sk of referentSkills) {
+    const skSlug = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    if (skSlug === "ntn-skills" || sk.id.startsWith("_router-")) continue;
+    const skLabel = fmtSk(sk);
+
+    const cachedMain = libState.mainHashCache[sk.id]?.rawBody;
+    if (cachedMain) {
+      const bodyOnly = parseSkillFrontmatter(cachedMain).body;
+      const extracted = extractStructuredSkillReferences(bodyOnly, {
+        includeDollarProse: false,
+        includeLeadingRequiresHeader: true,
+        knownLibrarySlugs,
+      });
+      for (const ref of extracted) {
+        recordTextRefHit("body", sk, skLabel, ref);
+      }
+    }
+
+    for (const ov of filesBySkillId.get(sk.id) ?? []) {
+      const cachedFile = libState.fileBodyCache[ov.id];
+      if (!cachedFile?.contentBase64) continue;
+      let buf: Buffer;
+      try {
+        buf = Buffer.from(cachedFile.contentBase64, "base64");
+      } catch {
+        continue;
+      }
+      if (buf.length === 0 || buf.includes(0)) continue;
+      const fileText = buf.toString("utf8");
+      const extracted = extractStructuredSkillReferences(fileText, {
+        includeDollarProse: false,
+        includeLeadingRequiresHeader: true,
+        knownLibrarySlugs,
+      });
+      for (const ref of extracted) {
+        recordTextRefHit("body", sk, `${skLabel}:${ov.path}`, ref);
+      }
+    }
+  }
+
+  return { brokenWarnings, hits };
+}
+
+export interface EvaluateRoutingHygieneOptions {
+  readonly mode?: RoutingHygieneMode;
+  readonly libState: LibrarySnapshotState | null | undefined;
+  readonly config?: ConfigFile | null;
+  readonly entries?: ReadonlyArray<CatalogEntry>;
+  readonly exportTargets?: ReadonlyArray<ExportTarget>;
+  readonly activeProfiles?: ReadonlyArray<string>;
+  readonly includeAllProfiles?: boolean;
+}
+
+export interface RoutingHygieneReport {
+  readonly mode: RoutingHygieneMode;
+  readonly hasNonDefaultProfile: boolean;
+  readonly hasActiveSceneTaxonomy: boolean;
+  readonly emptyProfileSkills: ReadonlyArray<string>;
+  readonly emptySceneSkills: ReadonlyArray<string>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export function evaluateRoutingHygieneOffline(
+  args: EvaluateRoutingHygieneOptions,
+): RoutingHygieneReport {
+  const mode: RoutingHygieneMode = args.mode ?? args.config?.routing_hygiene ?? "auto";
+  if (mode === "off" || !args.libState) {
+    return {
+      mode,
+      hasNonDefaultProfile: false,
+      hasActiveSceneTaxonomy: false,
+      emptyProfileSkills: [],
+      emptySceneSkills: [],
+      warnings: [],
+    };
+  }
+
+  const sources = args.libState.sources;
+  const allEffective = filterEffectiveSkills(
+    Object.values(args.libState.skills),
+    new Map(Object.entries(sources)),
+  );
+  const scopedEffective = args.includeAllProfiles
+    ? allEffective
+    : args.activeProfiles && args.activeProfiles.length > 0
+      ? filterCatalogSkills(allEffective, args.activeProfiles)
+      : allEffective;
+
+  const exportTargets = args.exportTargets ?? args.config?.exports ?? [];
+  const isNonDefault = (p: string): boolean => {
+    const t = p.trim();
+    return t.length > 0 && t !== "default";
+  };
+
+  const hasNonDefaultProfile =
+    Boolean(args.config?.profiles?.some(isNonDefault)) ||
+    exportTargets.some((exp) => Boolean(exp.profiles?.some(isNonDefault))) ||
+    allEffective.some((sk) => sk.profiles.some(isNonDefault)) ||
+    Boolean(args.entries?.some((e) => e.profiles.some(isNonDefault)));
+
+  const hasActiveSceneTaxonomy =
+    exportTargets.some((exp) => Boolean(exp.scenes?.some((s) => s.trim().length > 0))) ||
+    allEffective.some((sk) => sk.scenes.some((s) => s.trim().length > 0)) ||
+    Boolean(args.entries?.some((e) => e.scenes.some((s) => s.trim().length > 0)));
+
+  const slugCounts = new Map<string, number>();
+  for (const sk of allEffective) {
+    const sl = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    slugCounts.set(sl, (slugCounts.get(sl) ?? 0) + 1);
+  }
+  const fmtSk = (sk: SkillRecord): string => {
+    const sl = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+    return formatSkillRecordQualified(sk, sources, (slugCounts.get(sl) ?? 0) > 1);
+  };
+
+  // manual skills are ALWAYS exempt in both "auto" and "strict"
+  const candidates = scopedEffective.filter(
+    (sk) => sk.visibility === "always" || sk.visibility === "discoverable",
+  );
+
+  const emptyProfileSkills: string[] = [];
+  const emptySceneSkills: string[] = [];
+
+  for (const sk of candidates) {
+    if (sk.profiles.length === 0 && (mode === "strict" || hasNonDefaultProfile)) {
+      emptyProfileSkills.push(fmtSk(sk));
+    }
+    if (
+      sk.scenes.length === 0 &&
+      (mode === "strict" ||
+        (hasActiveSceneTaxonomy && sk.visibility === "discoverable" && !sk.originSourceId))
+    ) {
+      emptySceneSkills.push(fmtSk(sk));
+    }
+  }
+
+  emptyProfileSkills.sort((a, b) => a.localeCompare(b));
+  emptySceneSkills.sort((a, b) => a.localeCompare(b));
+
+  const fmtSample = (items: ReadonlyArray<string>): string =>
+    items.length <= 6
+      ? items.join(", ")
+      : `${items.slice(0, 6).join(", ")}, +${items.length - 6} more`;
+
+  const warnings: string[] = [];
+  if (emptyProfileSkills.length > 0) {
+    warnings.push(
+      `[routing_hygiene] ${emptyProfileSkills.length} enabled always/discoverable skill(s) have empty Profiles (${fmtSample(emptyProfileSkills)}); assign Profiles via 'ntn-skills set <skill> --add-profile default'.`,
+    );
+  }
+  if (emptySceneSkills.length > 0) {
+    const tierLabel = mode === "strict" ? "always/discoverable" : "native discoverable";
+    warnings.push(
+      `[routing_hygiene] ${emptySceneSkills.length} enabled ${tierLabel} skill(s) have empty Scenes (${fmtSample(emptySceneSkills)}); assign Scenes via 'ntn-skills set <skill> --add-scene <scene>'.`,
+    );
+  }
+
+  return {
+    mode,
+    hasNonDefaultProfile,
+    hasActiveSceneTaxonomy,
+    emptyProfileSkills,
+    emptySceneSkills,
+    warnings,
+  };
+}
+
 export function collectLibraryCatalogWarnings(args: {
   readonly entries: ReadonlyArray<CatalogEntry>;
   readonly libState: LibrarySnapshotState | null | undefined;
+  readonly config?: ConfigFile | null;
+  readonly exportTargets?: ReadonlyArray<ExportTarget>;
+  readonly routingHygieneMode?: RoutingHygieneMode;
   readonly activeProfiles?: ReadonlyArray<string>;
   readonly includeAllProfiles?: boolean;
 }): ReadonlyArray<string> {
@@ -1821,6 +2571,12 @@ export function collectLibraryCatalogWarnings(args: {
         ? filterCatalogSkills(allEffective, args.activeProfiles)
         : allEffective;
     const bySlug = new Map<string, SkillRecord[]>();
+    const entryAliasesById = new Map<string, ReadonlyArray<string>>();
+    for (const e of args.entries) {
+      entryAliasesById.set(normalizeUuid(e.skillId), collectCatalogEntryAliases(e));
+    }
+    const aliasClaims = new Map<string, SkillRecord[]>();
+
     for (const sk of effective) {
       const slug = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
       bySlug.set(slug, [...(bySlug.get(slug) ?? []), sk]);
@@ -1829,7 +2585,21 @@ export function collectLibraryCatalogWarnings(args: {
           pushWarn(`Local Patch syntax issue on '${sk.name}': ${iss.message}`);
         }
       }
+      const directAliases = collectSkillRecordDirectAliases(
+        sk,
+        args.libState.mainHashCache[sk.id]?.rawBody,
+      );
+      const allAliases = new Set<string>([
+        ...directAliases,
+        ...(entryAliasesById.get(normalizeUuid(sk.id)) ?? []),
+      ]);
+      for (const al of allAliases) {
+        if (al && al !== slug) {
+          aliasClaims.set(al, [...(aliasClaims.get(al) ?? []), sk]);
+        }
+      }
     }
+
     for (const [slug, group] of bySlug) {
       if (group.length > 1) {
         const labels = group.map((sk) => formatSkillRecordQualified(sk, sources, true)).sort();
@@ -1837,6 +2607,49 @@ export function collectLibraryCatalogWarnings(args: {
           `Duplicate active skill slug '${slug}' across sources (${labels.join(", ")}); bare by-name/${slug} and bare export skipped (use <source>/${slug}, or run 'ntn-skills rm <source>/${slug}' / 'ntn-skills set <source>/${slug} --disable').`,
         );
       }
+    }
+
+    for (const [aliasSlug, claimants] of aliasClaims) {
+      if (claimants.length <= 1 || bySlug.has(aliasSlug)) continue;
+      let hasOverlappingProfiles = false;
+      for (let i = 0; i < claimants.length && !hasOverlappingProfiles; i++) {
+        const profA = claimants[i]!.profiles.length > 0 ? claimants[i]!.profiles : ["default"];
+        for (let j = i + 1; j < claimants.length; j++) {
+          if (matchesProfiles(claimants[j]!.profiles, profA)) {
+            hasOverlappingProfiles = true;
+            break;
+          }
+        }
+      }
+      if (hasOverlappingProfiles) {
+        const labels = claimants.map((sk) => formatSkillRecordQualified(sk, sources, true)).sort();
+        pushWarn(
+          `Duplicate active skill alias '${aliasSlug}' across overlapping profiles (${labels.join(", ")}); bare load of '${aliasSlug}' will fail with duplicate_name (use <source>/${aliasSlug} or remove duplicate @alias).`,
+        );
+      }
+    }
+
+    const revRefReport = auditSkillReverseReferencesOffline({
+      libState: args.libState,
+      ...(args.config ? { config: args.config } : {}),
+      entries: args.entries,
+      ...(args.exportTargets ? { exportTargets: args.exportTargets } : {}),
+    });
+    for (const bw of revRefReport.brokenWarnings) {
+      pushWarn(bw);
+    }
+
+    const hygieneReport = evaluateRoutingHygieneOffline({
+      ...(args.routingHygieneMode ? { mode: args.routingHygieneMode } : {}),
+      libState: args.libState,
+      ...(args.config ? { config: args.config } : {}),
+      entries: args.entries,
+      ...(args.exportTargets ? { exportTargets: args.exportTargets } : {}),
+      ...(args.activeProfiles ? { activeProfiles: args.activeProfiles } : {}),
+      ...(args.includeAllProfiles ? { includeAllProfiles: args.includeAllProfiles } : {}),
+    });
+    for (const hw of hygieneReport.warnings) {
+      pushWarn(hw);
     }
   }
 

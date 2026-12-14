@@ -26,9 +26,14 @@ import {
 import {
   type ParsedGitPrRemote,
   applyAuthoritativeFrontmatter,
+  collectSkillRecordDirectAliases,
   computeSubtreeDigest,
   expandRootPrefixForPaths,
   extractFileUrlPath,
+  extractSubtreeDigestFromRevision,
+  formatSupersededByDescription,
+  isSkillAndSourceEnabled,
+  isValidSkillSlug,
   libShortHash,
   normalizeGitRemoteUrl,
   normalizeOverlayFiles,
@@ -39,11 +44,16 @@ import {
   parseGitRemoteForPr,
   parseSkillFrontmatter,
   sha256Hex,
+  updateLocalPatchAliases,
 } from "../domain/policy.ts";
 import { isNotionMarkdownEquivalent } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { StorePort, removeInternalCachePath, resolveHomePath } from "../store/store.ts";
-import { resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
+import { resolveConfiguredExports, resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
+import {
+  type SkillReverseReferenceHit,
+  auditSkillReverseReferencesOffline,
+} from "../sync/workbench-audit.ts";
 import {
   type DiscoveredRepoSkill,
   UpstreamPort,
@@ -53,6 +63,7 @@ import {
 } from "../upstream/upstream.ts";
 import {
   advanceSourcePinWithSiblingReconcile,
+  bakeLocalPatchPreservingFrontmatter,
   encodeSupportingFileEffect,
   findSkillOrFail,
   findSourceOrFail,
@@ -61,6 +72,7 @@ import {
   loadSyncedLibrary,
   makeRevisionStamp,
   normalizeSourcePathKey,
+  retainUnabsorbedLocalPatchAliases,
 } from "./edit-engine.ts";
 import { isLocalUpstreamSentinelSkill } from "./local-upstreams.ts";
 import {
@@ -340,12 +352,14 @@ function synthesizeCleanSkillTree(args: {
     }
 
     const rawMain = !args.source || args.skill.customMain ? liveBody.rawMarkdown : upstreamMainMd;
+    const preBakedMain =
+      args.bakePatch && args.skill.localPatch?.trim()
+        ? bakeLocalPatchPreservingFrontmatter(rawMain, args.skill.localPatch)
+        : rawMain;
     const synthesizedMain = applyAuthoritativeFrontmatter(
-      rawMain,
+      preBakedMain,
       args.skill.name,
       args.skill.description,
-      undefined,
-      args.bakePatch ? args.skill.localPatch : undefined,
     );
     tree.set("SKILL.md", {
       path: "SKILL.md",
@@ -906,7 +920,9 @@ export function attachSkillsBatchCommand(args: {
               sourcePath: resolvedPath,
               customMain: nextCustomMain,
               ...(shouldClearCustomDesc ? { customDescription: false } : {}),
-              ...(shouldClearLocalPatch ? { localPatch: "" } : {}),
+              ...(shouldClearLocalPatch
+                ? { localPatch: retainUnabsorbedLocalPatchAliases(sk.localPatch ?? "", rawUpMain) }
+                : {}),
               previewHash: nextPreviewHash,
               revision: makeRevisionStamp(subDigest),
             });
@@ -3098,11 +3114,28 @@ export interface RemoveSkillItemResult {
   readonly archivedSupportingFiles: number;
 }
 
+export interface RemoveSkillsBatchOptions {
+  readonly names: ReadonlyArray<string>;
+  readonly intoTarget?: string;
+  readonly rewireRequires?: boolean;
+  readonly force?: boolean;
+  readonly rmFromRepo?: boolean;
+  readonly fromRepoDir?: string;
+  readonly push?: boolean;
+  readonly commitMessage?: string;
+  readonly archive?: boolean;
+  readonly dryRun?: boolean;
+  readonly libraryId?: string;
+}
+
 export interface RemoveSkillsBatchReport {
   readonly dryRun: boolean;
   readonly items: ReadonlyArray<RemoveSkillItemResult>;
   readonly pushedRepoCommits: Readonly<Record<string, string>>;
   readonly ownedRepoHints: ReadonlyArray<OwnedRepoRemovalHint>;
+  readonly supersededInto?: string;
+  readonly registeredAliases?: ReadonlyArray<string>;
+  readonly rewiredDependents?: ReadonlyArray<string>;
 }
 
 async function findReadonlyLocalUpstreamForRepoOrSource(
@@ -3337,16 +3370,9 @@ export async function resolveOwnedRepoCheckoutForSource(args: {
   return null;
 }
 
-export function removeSkillsBatchCommand(args: {
-  readonly names: ReadonlyArray<string>;
-  readonly rmFromRepo?: boolean;
-  readonly fromRepoDir?: string;
-  readonly push?: boolean;
-  readonly commitMessage?: string;
-  readonly archive?: boolean;
-  readonly dryRun?: boolean;
-  readonly libraryId?: string;
-}): Effect.Effect<
+export function removeSkillsBatchCommand(
+  args: RemoveSkillsBatchOptions,
+): Effect.Effect<
   RemoveSkillsBatchReport,
   | ConfigError
   | NotFoundError
@@ -3383,6 +3409,13 @@ export function removeSkillsBatchCommand(args: {
         }),
       );
     }
+    if (args.rewireRequires && !args.intoTarget?.trim()) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "--rewire-requires requires --into <target> (or --superseded-by <target>).",
+        }),
+      );
+    }
 
     const isDryRun = Boolean(args.dryRun);
     const shouldArchive = Boolean(args.archive || (effectiveRmFromRepo && args.push));
@@ -3397,6 +3430,43 @@ export function removeSkillsBatchCommand(args: {
       if (!targetSkills.some((t) => t.id === sk.id)) targetSkills.push(sk);
     }
     const excludedTargetIds = new Set(targetSkills.map((t) => t.id));
+    const excludedTargetNormIds = new Set(targetSkills.map((t) => normalizeUuid(t.id)));
+
+    const sourcesByIdMap = new Map(Object.entries(libState.sources));
+    let intoSkill: SkillRecord | null = null;
+    let intoDisplayTarget: string | null = null;
+    if (args.intoTarget?.trim()) {
+      const resolvedInto = yield* findSkillOrFail(libState, args.intoTarget.trim());
+      if (!isSkillAndSourceEnabled(resolvedInto, sourcesByIdMap)) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `--into target '${args.intoTarget.trim()}' must be an active enabled skill.`,
+          }),
+        );
+      }
+      if (
+        excludedTargetIds.has(resolvedInto.id) ||
+        excludedTargetNormIds.has(normalizeUuid(resolvedInto.id))
+      ) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `--into target '${resolvedInto.name}' cannot be one of the skills being removed.`,
+          }),
+        );
+      }
+      intoSkill = resolvedInto;
+      const intoSlug = normalizeSkillSlug(resolvedInto.name) || resolvedInto.name.toLowerCase();
+      const activeSameSlugCount = Object.values(libState.skills).filter(
+        (s) =>
+          !excludedTargetIds.has(s.id) &&
+          isSkillAndSourceEnabled(s, sourcesByIdMap) &&
+          (normalizeSkillSlug(s.name) || s.name.toLowerCase()) === intoSlug,
+      ).length;
+      intoDisplayTarget =
+        activeSameSlugCount > 1 && resolvedInto.originSourceId
+          ? formatQualifiedSkillCandidate(resolvedInto, libState.sources)
+          : resolvedInto.name;
+    }
 
     interface PlannedRemovalTarget {
       readonly skill: SkillRecord;
@@ -3613,6 +3683,43 @@ export function removeSkillsBatchCommand(args: {
       });
     }
 
+    // Pre-flight 4-plane reverse-reference gate before ANY Git or Notion mutation
+    if (!intoSkill && !args.force) {
+      const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+      const exportTargets = resolvedExports.targets.map((r) => r.target);
+      const hitKey = (h: SkillReverseReferenceHit): string =>
+        `${h.plane}|${h.kind}|${h.referent}|${h.targetSkillId ?? ""}|${h.targetScopedSource ?? ""}|${h.targetSlug}`;
+      const beforeAudit = auditSkillReverseReferencesOffline({
+        libState,
+        config,
+        exportTargets,
+      });
+      const beforeBroken = new Set(beforeAudit.hits.filter((h) => h.broken).map(hitKey));
+      const afterAudit = auditSkillReverseReferencesOffline({
+        libState,
+        config,
+        exportTargets,
+        excludedReferentSkillIds: excludedTargetNormIds,
+        excludedTargetSkillIds: excludedTargetNormIds,
+      });
+      const newlyBroken = afterAudit.hits.filter((h) => h.broken && !beforeBroken.has(hitKey(h)));
+      if (newlyBroken.length > 0) {
+        const details = newlyBroken.map((h) => `[${h.plane}] ${h.detail}`);
+        const namesLabel = targetSkills.map((s) => s.name).join(", ");
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "reverse_reference",
+            message: `Refusing to remove '${namesLabel}': ${newlyBroken.length} active reverse reference(s) would break (${details.slice(0, 4).join(" | ")}${details.length > 4 ? ` +${details.length - 4} more` : ""}). Pass '--into <target>' to merge lineage & rewire dependents, or '--force' to override.`,
+            details,
+            hints: [
+              `ntn-skills rm ${targetSkills.map((s) => `"${s.name}"`).join(" ")} --into <target>`,
+              `ntn-skills rm ${targetSkills.map((s) => `"${s.name}"`).join(" ")} --force`,
+            ],
+          }),
+        );
+      }
+    }
+
     const runRemove = Effect.gen(function* () {
       const byRepoRoot = new Map<
         string,
@@ -3659,6 +3766,58 @@ export function removeSkillsBatchCommand(args: {
         }
       }
 
+      const intoCanonicalSlug = intoSkill
+        ? normalizeSkillSlug(intoSkill.name) || intoSkill.name.toLowerCase()
+        : "";
+      const aliasesToRegister = intoSkill
+        ? [
+            ...new Set(
+              planned.flatMap((p) => [
+                normalizeSkillSlug(p.skill.name) || p.skill.name.toLowerCase(),
+                ...collectSkillRecordDirectAliases(
+                  p.skill,
+                  libState.mainHashCache[p.skill.id]?.rawBody,
+                ),
+              ]),
+            ),
+          ].filter((al) => al.length > 0 && al !== intoCanonicalSlug && isValidSkillSlug(al))
+        : [];
+
+      const shouldRewireRequires = Boolean(intoSkill && args.rewireRequires !== false);
+      const intoNeedsSelfRequiresPrune = Boolean(
+        intoSkill &&
+          shouldRewireRequires &&
+          intoSkill.requiresIds.some((rid) => excludedTargetNormIds.has(normalizeUuid(rid))),
+      );
+      const prunedIntoRequiresIds: ReadonlyArray<string> | undefined = intoNeedsSelfRequiresPrune
+        ? (() => {
+            const intoNorm = normalizeUuid(intoSkill!.id);
+            const seenNorm = new Set<string>();
+            const kept: string[] = [];
+            for (const rawReq of intoSkill!.requiresIds) {
+              const normReq = normalizeUuid(rawReq);
+              if (excludedTargetNormIds.has(normReq) || normReq === intoNorm) continue;
+              if (!seenNorm.has(normReq)) {
+                seenNorm.add(normReq);
+                kept.push(rawReq);
+              }
+            }
+            return kept;
+          })()
+        : undefined;
+      const dependentsToRewire =
+        intoSkill && shouldRewireRequires
+          ? Object.values(libState.skills)
+              .filter(
+                (cand) =>
+                  !excludedTargetIds.has(cand.id) &&
+                  cand.id !== intoSkill.id &&
+                  isSkillAndSourceEnabled(cand, sourcesByIdMap) &&
+                  cand.requiresIds.some((rid) => excludedTargetNormIds.has(normalizeUuid(rid))),
+              )
+              .sort((a, b) => a.name.localeCompare(b.name))
+          : [];
+
       if (isDryRun) {
         const dryItems: RemoveSkillItemResult[] = [];
         for (const p of planned) {
@@ -3692,6 +3851,16 @@ export function removeSkillsBatchCommand(args: {
           items: dryItems,
           pushedRepoCommits: {},
           ownedRepoHints,
+          ...(intoDisplayTarget ? { supersededInto: intoDisplayTarget } : {}),
+          ...(intoSkill ? { registeredAliases: aliasesToRegister } : {}),
+          ...(intoSkill
+            ? {
+                rewiredDependents: [
+                  ...(intoNeedsSelfRequiresPrune ? [intoSkill.name] : []),
+                  ...dependentsToRewire.map((d) => d.name),
+                ].sort((a, b) => a.localeCompare(b)),
+              }
+            : {}),
         } satisfies RemoveSkillsBatchReport;
       }
 
@@ -3807,50 +3976,140 @@ export function removeSkillsBatchCommand(args: {
         }
       }
 
-      // Causal Step 3: Update Notion skill props (retired safety stamp) and optionally move to Notion Trash
-      const itemsOut: RemoveSkillItemResult[] = [];
+      // Causal Step 2c: When --into <target> is active, register @alias on <target>'s Local Patch FIRST
+      // (survives even rm --archive / --rm-from-repo --push!) and rewire active dependents' Requires relations
       const touchedSkillIds: string[] = [];
       const archivedSkillIds: string[] = [];
+      const rewiredDependentNames: string[] = [];
 
-      for (const p of planned) {
-        yield* notion.updateSkillProps({
-          libraryId,
-          skillId: p.skill.id,
-          enabled: false,
-          visibility: "manual",
-          status: "retired",
-          revision: makeRevisionStamp(),
-        });
-
-        let archivedFilesCount = 0;
-        if (shouldArchive) {
-          const liveFiles = yield* getSkillFilesHydrated({
-            filesDs: binding.files_ds,
-            skillId: p.skill.id,
-            knownFiles: libState.files,
+      if (intoSkill) {
+        const curTargetPatch = intoSkill.localPatch ?? "";
+        const nextTargetPatch =
+          aliasesToRegister.length > 0
+            ? updateLocalPatchAliases(curTargetPatch, {
+                add: aliasesToRegister,
+              })
+            : curTargetPatch;
+        const targetPatchChanged = nextTargetPatch !== curTargetPatch;
+        if (targetPatchChanged || prunedIntoRequiresIds !== undefined) {
+          yield* notion.updateSkillProps({
+            libraryId,
+            skillId: intoSkill.id,
+            ...(targetPatchChanged ? { localPatch: nextTargetPatch } : {}),
+            ...(prunedIntoRequiresIds !== undefined ? { requiresIds: prunedIntoRequiresIds } : {}),
+            revision: makeRevisionStamp(extractSubtreeDigestFromRevision(intoSkill.revision)),
           });
-          for (const rf of liveFiles) {
-            yield* notion.archivePage({ libraryId, pageId: rf.id });
-            allArchivedFileIds.push(rf.id);
-            archivedFilesCount++;
+          touchedSkillIds.push(intoSkill.id);
+          if (prunedIntoRequiresIds !== undefined) {
+            rewiredDependentNames.push(intoSkill.name);
           }
-          yield* notion.archivePage({ libraryId, pageId: p.skill.id });
-          archivedSkillIds.push(p.skill.id);
-        } else {
-          touchedSkillIds.push(p.skill.id);
         }
 
-        itemsOut.push({
-          skillId: p.skill.id,
-          skillName: p.skill.name,
-          qualifiedName: p.qualifiedName,
-          originSourceId: p.skill.originSourceId,
-          originSourceName: p.source?.name ?? null,
-          sourcePath: p.skill.sourcePath,
-          action: shouldArchive ? "archived" : "retired",
-          removedRepoDir: removedDirBySkillId.get(p.skill.id) ?? null,
-          archivedSupportingFiles: archivedFilesCount,
-        });
+        if (dependentsToRewire.length > 0) {
+          const intoNormId = normalizeUuid(intoSkill.id);
+          yield* Effect.forEach(
+            dependentsToRewire,
+            (dep) =>
+              Effect.gen(function* () {
+                const nextReqIds: string[] = [];
+                const seenNorm = new Set<string>();
+                for (const rawReq of dep.requiresIds) {
+                  const mappedId = excludedTargetNormIds.has(normalizeUuid(rawReq))
+                    ? intoSkill!.id
+                    : rawReq;
+                  const normMapped = normalizeUuid(mappedId);
+                  if (normMapped === normalizeUuid(dep.id)) continue;
+                  if (!seenNorm.has(normMapped)) {
+                    seenNorm.add(normMapped);
+                    nextReqIds.push(mappedId);
+                  }
+                }
+                yield* notion.updateSkillProps({
+                  libraryId,
+                  skillId: dep.id,
+                  requiresIds: nextReqIds,
+                  revision: makeRevisionStamp(extractSubtreeDigestFromRevision(dep.revision)),
+                });
+              }),
+            { concurrency: MIGRATE_CONCURRENCY },
+          );
+          for (const dep of dependentsToRewire) {
+            touchedSkillIds.push(dep.id);
+            rewiredDependentNames.push(dep.name);
+          }
+        }
+        rewiredDependentNames.sort((a, b) => a.localeCompare(b));
+      }
+
+      // Causal Step 3: Update Notion skill props (retired safety stamp + optional [Superseded by:] prefix)
+      // and optionally move to Notion Trash with bounded concurrency (3)
+      const step3Results = yield* Effect.forEach(
+        planned,
+        (p) =>
+          Effect.gen(function* () {
+            const supersededDescPatch =
+              !shouldArchive && intoDisplayTarget
+                ? {
+                    description: formatSupersededByDescription(
+                      p.skill.description,
+                      intoDisplayTarget,
+                    ),
+                  }
+                : {};
+            yield* notion.updateSkillProps({
+              libraryId,
+              skillId: p.skill.id,
+              enabled: false,
+              visibility: "manual",
+              status: "retired",
+              ...supersededDescPatch,
+              revision: makeRevisionStamp(),
+            });
+
+            const archivedFileIdsForSkill: string[] = [];
+            if (shouldArchive) {
+              const liveFiles = yield* getSkillFilesHydrated({
+                filesDs: binding.files_ds,
+                skillId: p.skill.id,
+                knownFiles: libState.files,
+              });
+              for (const rf of liveFiles) {
+                yield* notion.archivePage({ libraryId, pageId: rf.id });
+                archivedFileIdsForSkill.push(rf.id);
+              }
+              yield* notion.archivePage({ libraryId, pageId: p.skill.id });
+            }
+
+            const item: RemoveSkillItemResult = {
+              skillId: p.skill.id,
+              skillName: p.skill.name,
+              qualifiedName: p.qualifiedName,
+              originSourceId: p.skill.originSourceId,
+              originSourceName: p.source?.name ?? null,
+              sourcePath: p.skill.sourcePath,
+              action: shouldArchive ? "archived" : "retired",
+              removedRepoDir: removedDirBySkillId.get(p.skill.id) ?? null,
+              archivedSupportingFiles: archivedFileIdsForSkill.length,
+            };
+            return {
+              item,
+              skillId: p.skill.id,
+              archived: shouldArchive,
+              archivedFileIds: archivedFileIdsForSkill,
+            };
+          }),
+        { concurrency: MIGRATE_CONCURRENCY },
+      );
+
+      const itemsOut: RemoveSkillItemResult[] = [];
+      for (const r of step3Results) {
+        itemsOut.push(r.item);
+        allArchivedFileIds.push(...r.archivedFileIds);
+        if (r.archived) {
+          archivedSkillIds.push(r.skillId);
+        } else {
+          touchedSkillIds.push(r.skillId);
+        }
       }
 
       // Causal Step 4: Coalesced local sync & export withdrawal
@@ -3870,6 +4129,9 @@ export function removeSkillsBatchCommand(args: {
         items: itemsOut,
         pushedRepoCommits,
         ownedRepoHints,
+        ...(intoDisplayTarget ? { supersededInto: intoDisplayTarget } : {}),
+        ...(intoSkill ? { registeredAliases: aliasesToRegister } : {}),
+        ...(intoSkill ? { rewiredDependents: rewiredDependentNames } : {}),
       } satisfies RemoveSkillsBatchReport;
     });
 

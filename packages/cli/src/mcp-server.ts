@@ -12,7 +12,7 @@ import {
   formatSkillFindResults,
   loadSkillCommand,
   matchesAllowedScenes,
-  resolveUniqueCatalogEntryOrFail,
+  resolveCatalogEntryWithLineageOrFail,
   syncCommand,
 } from "@ntn-skills/core";
 import type { Effect } from "effect";
@@ -369,25 +369,29 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       const all = await options
         .runCore(findSkillsCommand({ ...libOpt }))
         .catch(() => [] as ReadonlyArray<CatalogEntry>);
-      let localMatch = await options.runCore(
-        resolveUniqueCatalogEntryOrFail({
-          entries: all,
-          target: name,
-          ...libOpt,
-        }),
-      );
-      if (!localMatch) {
-        const allProf = await options
-          .runCore(findSkillsCommand({ allProfiles: true, ...libOpt }))
-          .catch(() => [] as ReadonlyArray<CatalogEntry>);
-        if (allProf.length > 0) {
-          localMatch = await options.runCore(
-            resolveUniqueCatalogEntryOrFail({
-              entries: allProf,
-              target: name,
-              ...libOpt,
-            }),
-          );
+      const allProf = await options
+        .runCore(findSkillsCommand({ allProfiles: true, ...libOpt }))
+        .catch(() => [] as ReadonlyArray<CatalogEntry>);
+      let localMatch: CatalogEntry | null = null;
+      const passes = [
+        { pool: all, canonicalOnly: true },
+        { pool: allProf, canonicalOnly: true },
+        { pool: all, canonicalOnly: false },
+        { pool: allProf, canonicalOnly: false },
+      ] as const;
+      for (const pass of passes) {
+        if (pass.pool.length === 0) continue;
+        const resolved = await options.runCore(
+          resolveCatalogEntryWithLineageOrFail({
+            entries: pass.pool,
+            target: name,
+            ...(pass.canonicalOnly ? { canonicalOnly: true } : {}),
+            ...libOpt,
+          }),
+        );
+        if (resolved) {
+          localMatch = resolved.entry;
+          break;
         }
       }
       if (localMatch && !matchesAllowedScenes(localMatch.scenes, allowedScenes)) {
@@ -419,6 +423,7 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       dir: loaded.storeDir,
       markdown: loaded.skillMarkdown,
       requiresPaths: loaded.requiresPaths,
+      ...(loaded.resolvedFromAlias ? { resolvedFromAlias: loaded.resolvedFromAlias } : {}),
     });
     return makeToolResult(text);
   };

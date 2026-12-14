@@ -6,6 +6,8 @@ export const UPSTREAM_FILES_PAGE_TITLE = "Upstream Files";
 
 export type SourcePolicy = "track" | "pinned" | "manual";
 export type SkillVisibility = "always" | "discoverable" | "manual";
+export type SkillLifecycleStatus = "active" | "draft" | "retired";
+export type RoutingHygieneMode = "auto" | "strict" | "off";
 export type FileOverlayStatus = "override" | "delete";
 export type ExportMode = "symlink" | "copy";
 
@@ -28,6 +30,8 @@ export const SkillRecordSchema = Schema.Struct({
   name: Schema.String,
   description: Schema.String,
   enabled: Schema.Boolean,
+  status: Schema.optional(Schema.Literals(["active", "draft", "retired"])),
+  aliases: Schema.optional(Schema.Array(Schema.String)),
   visibility: Schema.Literals(["always", "discoverable", "manual"]),
   profiles: Schema.Array(Schema.String),
   scenes: Schema.Array(Schema.String),
@@ -145,6 +149,7 @@ export const ConfigFileSchema = Schema.Struct({
   libraries: Schema.Record(Schema.String, LibraryBindingSchema),
   profiles: Schema.optional(Schema.Array(Schema.String)),
   prefetch: Schema.optional(Schema.Literals(["exports-only", "discoverable", "all-profiles"])),
+  routing_hygiene: Schema.optional(Schema.Literals(["auto", "strict", "off"])),
   bundles: Schema.optional(SkillBundlesSchema),
   include_exports: Schema.optional(Schema.Array(Schema.String)),
   export_ignore: Schema.optional(Schema.Array(Schema.String)),
@@ -180,6 +185,8 @@ export const CatalogEntrySchema = Schema.Struct({
   name: Schema.String,
   description: Schema.String,
   enabled: Schema.Boolean,
+  status: Schema.optional(Schema.Literals(["active", "draft", "retired"])),
+  aliases: Schema.optional(Schema.Array(Schema.String)),
   visibility: Schema.Literals(["always", "discoverable", "manual"]),
   profiles: Schema.Array(Schema.String),
   scenes: Schema.Array(Schema.String),

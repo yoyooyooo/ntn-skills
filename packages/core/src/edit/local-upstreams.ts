@@ -22,6 +22,7 @@ import {
   normalizeUuid,
   parseSkillFrontmatter,
   sha256Hex,
+  stripLocalPatchAliasDirectives,
 } from "../domain/policy.ts";
 import {
   decodeSupportingFilePayload,
@@ -41,6 +42,7 @@ import {
   getSkillFilesHydrated,
   makeRevisionStamp,
   readWorkMeta,
+  retainUnabsorbedLocalPatchAliases,
   withRetryableReadback,
 } from "./edit-engine.ts";
 import { formatBlockedFilesMessage, scanLocalSkillDirectory } from "./skill-dir-scan.ts";
@@ -684,6 +686,7 @@ export function reconcileLocalUpstreamsCommand(args: {
 
           const bodyMatchesUpstream = matchesLocalCanon(remoteCanon);
           const activeLocalPatchText = liveSkill.localPatch?.trim() ?? "";
+          const contentOnlyLocalPatchText = stripLocalPatchAliasDirectives(activeLocalPatchText);
           let autoResetCustomMain = false;
           let autoClearLocalPatch = false;
           let shouldWriteMain = false;
@@ -691,9 +694,12 @@ export function reconcileLocalUpstreamsCommand(args: {
 
           if (liveSkill.customMain) {
             let bakedMatches = false;
-            if (activeLocalPatchText.length > 0) {
+            if (contentOnlyLocalPatchText.length > 0) {
               const bakedClean = prepareSkillMarkdownForNotionBody(
-                bakeLocalPatchPreservingFrontmatter(liveBody.rawMarkdown, activeLocalPatchText),
+                bakeLocalPatchPreservingFrontmatter(
+                  liveBody.rawMarkdown,
+                  contentOnlyLocalPatchText,
+                ),
               ).cleanNotionMarkdown;
               bakedMatches = matchesLocalCanon(
                 applyAuthoritativeFrontmatter(bakedClean, liveSkill.name, nextDescription),
@@ -707,9 +713,12 @@ export function reconcileLocalUpstreamsCommand(args: {
               shouldWriteMain = !bodyMatchesUpstream;
             }
           } else {
-            if (activeLocalPatchText.length > 0) {
+            if (contentOnlyLocalPatchText.length > 0) {
               const bakedClean = prepareSkillMarkdownForNotionBody(
-                bakeLocalPatchPreservingFrontmatter(liveBody.rawMarkdown, activeLocalPatchText),
+                bakeLocalPatchPreservingFrontmatter(
+                  liveBody.rawMarkdown,
+                  contentOnlyLocalPatchText,
+                ),
               ).cleanNotionMarkdown;
               const bakedCanon = applyAuthoritativeFrontmatter(
                 bakedClean,
@@ -1115,7 +1124,11 @@ export function reconcileLocalUpstreamsCommand(args: {
             ...(!liveSkill.originSourceId ? { sourcePath: LOCAL_UPSTREAM_SOURCE_PATH } : {}),
             ...(descriptionChanged ? { description: descriptionChanged.to } : {}),
             ...(autoResetCustomMain ? { customMain: false } : {}),
-            ...(autoClearLocalPatch ? { localPatch: "" } : {}),
+            ...(autoClearLocalPatch
+              ? {
+                  localPatch: retainUnabsorbedLocalPatchAliases(activeLocalPatchText, localRawMain),
+                }
+              : {}),
             ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
             revision: newRevision,
           });

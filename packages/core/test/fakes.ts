@@ -283,6 +283,7 @@ export class FakeNotionBackend {
             ...(input.localPatch !== undefined ? { localPatch: input.localPatch } : {}),
             ...(input.revision !== undefined ? { revision: input.revision } : {}),
             ...(input.previewHash !== undefined ? { previewHash: input.previewHash } : {}),
+            ...(input.status !== undefined ? { status: input.status } : {}),
             ...(input.status === "retired" ? { enabled: false } : {}),
             lastEditedTime: self.minuteTruncatedIso(),
           });
@@ -299,6 +300,7 @@ export class FakeNotionBackend {
             name: input.name,
             description: input.description,
             enabled: input.enabled,
+            status: input.status ?? "active",
             visibility: input.visibility,
             profiles: [...input.profiles],
             scenes: [...input.scenes],

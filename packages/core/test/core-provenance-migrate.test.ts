@@ -1001,8 +1001,13 @@ console.log(${JSON.stringify(`http://${tsHost}:3000/acme/team-docs/pull/42`)});
           )._tag,
         ).toBe("Failure");
 
+        // Pre-flight reverse-reference gate blocks removing helper-dep without --into or --force while alpha-flow Requires it
+        expect(
+          (await runLiveGit(Effect.result(removeSkillsBatchCommand({ names: ["helper-dep"] }))))
+            ._tag,
+        ).toBe("Failure");
         // Retired tombstone cannot be resurrected by migrate or edit
-        await runLiveGit(removeSkillsBatchCommand({ names: ["helper-dep"] }));
+        await runLiveGit(removeSkillsBatchCommand({ names: ["helper-dep"], force: true }));
         expect(
           (
             await runLiveGit(

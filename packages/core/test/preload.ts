@@ -83,8 +83,10 @@ if (
   }
 }
 
+const initialSandboxTrashBase = process.env.NTN_SKILLS_TRASH_DIR!;
+
 export function getSandboxTrashBucketDir(tmpRoot: string): string {
-  const trashBase = process.env.NTN_SKILLS_TRASH_DIR!;
+  const trashBase = process.env.NTN_SKILLS_TRASH_DIR?.trim() || initialSandboxTrashBase;
   const tmpBase = nodePath.resolve(os.tmpdir());
   const relFromTmp = nodePath.relative(tmpBase, nodePath.resolve(tmpRoot));
   const bucket =

@@ -72,8 +72,12 @@ ntn-skills export --spec <export-spec.json> [--exclude <c>] [--with-requires | -
 # 支持任意宿主目录（如独立宿主目录 ${HOME}/.custom-agent/workflows:copy 只读拷贝模式，或 :copy:writable 可写拷贝模式，搭配 ~/.agents/skills 软链双面同时导出）
 ntn-skills init --root "<notion-page-url>" [--export ~/.agents/skills] [--export '${HOME}/.custom-agent/workflows:copy'] [--mode symlink|copy] [--profile default] [--json] </dev/null
 
-# 全链路健康体检（凭据 0600 权限、Notion 连通性、目录缓存、导出目录冲突、后台定时同步）
-ntn-skills doctor [--json] </dev/null
+# 查看本机生效配置与导出目标，或以 0600 声明式增删全局 export_ignore / 单目标 exports[i].exclude 屏蔽规则（拒绝手改 JSON 注入路径分隔符）
+ntn-skills config show [--json] </dev/null
+ntn-skills config ignore [--add <pattern...>] [--rm <pattern...>] [--target <export-dir>] [--no-sync] [--dry-run] [--json] </dev/null
+
+# 全链路健康体检（凭据 0600 权限、Notion 连通性、路由卫生 routing_hygiene、4 平面反向引用与目录缓存、导出冲突、后台定时同步；--strict 强制非空 Profiles/Scenes 并将告警升级为失败 exit 1）
+ntn-skills doctor [--strict] [--json] </dev/null
 
 # 纯离线演进池与工作台治理总览（零网络请求；支持 --profile <p> 或 --all-profiles 跨 Profile 检视 Visibility 分布、草稿池、活跃 Overlay、未关闭 work/ 工作区、导出目录冲突、local_upstreams 状态、后台调度报告、目录冲突告警与近 30 天按需加载热度榜）
 ntn-skills status [--days 30] [--profile <p> | --all-profiles] [--json] </dev/null
@@ -139,17 +143,18 @@ ntn-skills abort [<workdir-or-name-or-source/name...>] [--unchanged] [--dry-run]
 # 若 <dir> 直接位于导出目录内（如先在 ~/.agents/skills/<name> 本地孵化试跑），上传成功后会自动将该本地目录移入废纸篓并原地接管为受管软链或编入 skill-catalog；其他临时目录可加 --adopt 自动回收
 # 支持多目录 <dir...>、--pending（扫描配置 exports 中所有非受管本地目录，强制要求显式指定可见性；默认跳过外部软链，--include-symlinks 可纳入）、--exclude 与 --dry-run 零写入预演
 # 批量模式下单条失败（重名/敏感文件/解析异常）隔离记入 failed[] 不连坐健康项，成功项先移入废纸篓，末尾合并执行 1 次本地 sync 重建受管软链
-ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual | --default] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] [--dry-run] [--library <uuid>] [--json] </dev/null
+ntn-skills new [<dir...>] [--pending] [--exclude <name,...>] [--include-symlinks] [--name <name>] [--visibility always|discoverable|manual | --always | --discoverable | --manual | --default] [--draft] [--profiles default,mini] [--scenes ops,ci] [--adopt | --no-adopt] [--dry-run] [--library <uuid>] [--json] </dev/null
 
-# 声明式修改单个或批量技能元数据（支持多个 <name...> 或 --source <源名> 批量修改，无需 edit/push）
+# 声明式修改单个或批量技能元数据（内置 push+sync 双锁与无变化剪枝 unchanged；--disable 前置拦截活跃反向引用且不篡改 Status=draft；支持 @alias 血缘别名增删）
 ntn-skills set [<name-or-source/name...>] [--source <source-name-or-id>] \
   [--visibility always|discoverable|manual | --always | --discoverable | --manual] \
-  [--enable | --disable] \
-  [--add-profile <p>] [--rm-profile <p>] \
-  [--add-scene <s>] [--rm-scene <s>] \
-  [--require <dep1,dep2>] \
+  [--enable | --disable [--force]] [--draft | --active] \
+  [--set-profiles <p...> | --add-profile <p> --rm-profile <p>] \
+  [--set-scenes <s...> | --clear-scenes | --add-scene <s> --rm-scene <s>] [--allow-empty-routing] \
+  [--require <dep1,dep2> | --add-require <dep...> --rm-require <dep...>] \
+  [--add-alias <slug...> --rm-alias <slug...>] \
   [--description <text> | --reset-description] \
-  [--patch <rules> | --clear-patch] </dev/null
+  [--patch <rules> | --clear-patch] [--dry-run] [--json] </dev/null
 
 # 一键归属迁移 / 草稿毕业 / 补丁回流 / 跨仓搬家（严格保证 Skill ID、Visibility、Profiles、Scenes、Requires 不断链；支持直推 --push 或受保护分支零污染隔离 Worktree PR 模式 --pr；--from-repo 仅限跨仓 Repo A != Repo B）
 ntn-skills migrate <name-or-source/name...> --to-repo <local-git-repo> [--source <source-name>] [--subdir skills] [--from-repo <old-git-repo>] [--push | --pr [--branch <branch>] [--base <base-ref>] [--title "<title>"] [--body "<body>"]] [--message "<msg>"] [--no-bake-patch] [--dry-run] [--json] </dev/null
@@ -167,8 +172,8 @@ ntn-skills reset-overlay <name-or-source/name> [<path>] </dev/null
 # 将一个或多个上游 Git Skill 脱离回纯 Notion 自有 Skill（默认烘焙有效 Local Patch、持久化附属文件并回收 Upstream Files 子页；可选 --rm-from-repo 在校验洁净后直接移除老仓子目录并 --push 提交）
 ntn-skills detach <name-or-source/name...> [--no-bake-patch] [--rm-from-repo <local-git-repo> [--push]] [--dry-run] </dev/null
 
-# 下线或双边移除 Skill：默认软退役保留防回流墓碑；对已在 config.json local_upstreams 绑定的自有仓支持 --rm-from-repo [--from-repo <dir>] --push 双边移除并移入 Notion 回收站（--archive）
-ntn-skills rm <name-or-source/name...> [--rm-from-repo [--from-repo <local-git-repo>] [--push] [--message "<msg>"]] [--archive] [--dry-run] [--json] </dev/null
+# 下线、合并血缘或双边移除 Skill：前置执行 4 平面反向引用门禁（Requires / config.json / Local Patch / 正文引用）；传 --into <target>（别名 --superseded-by）自动在 <target> 登记 @alias、改绑活跃 Requires 依赖并写入 [Superseded by: <target>] 墓碑（无后继强拆需显式 --force）
+ntn-skills rm <name-or-source/name...> [--into <target> [--rewire-requires] | --force] [--rm-from-repo [--from-repo <local-git-repo>] [--push] [--message "<msg>"]] [--archive] [--dry-run] [--json] </dev/null
 ```
 
 ### 4.2 三层演进工作流（草稿孵化 -> Overlay 在线调优 -> 沉淀入自有 Git 仓）
