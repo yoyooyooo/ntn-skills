@@ -26,6 +26,7 @@ import {
   type LibrarySnapshotState,
   type ManagedCopyMarker,
   type MaterializedFile,
+  type RoutingHygieneMode,
   type SkillBundles,
   type SkillManifestDocument,
   type SkillRecord,
@@ -39,6 +40,7 @@ import {
   VENDOR_TAMED_SENTINEL_FILE,
   applyAuthoritativeFrontmatter,
   applyAuthoritativeFrontmatterWithDiagnostics,
+  collectSkillRecordDirectAliases,
   computeEffectiveRev,
   computeRequiresClosure,
   computeSubtreeDigest,
@@ -46,6 +48,7 @@ import {
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
+  findRetiredSkillMatch,
   formatCatalogEntryQualifiedName,
   formatInvalidSkillTargetMessage,
   hydrateCatalogEntrySource,
@@ -62,11 +65,14 @@ import {
   normalizeUuid,
   parseExportDirSpec,
   parseSkillFrontmatter,
+  parseSupersededByTarget,
+  resolveCatalogEntryWithLineageOrFail,
   resolveEntrySourceInfo,
   resolveExportSelection,
   resolveUniqueCatalogEntryOrFail,
   sha256Hex,
   splitScopedSkillTarget,
+  stripLocalPatchAliasDirectives,
   synthesizeSkillCatalogPackage,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
@@ -123,6 +129,7 @@ import {
   auditOpenWorkdirsOffline,
   collectLibraryCatalogWarnings,
   detectExternalManagedFingerprint,
+  evaluateRoutingHygieneOffline,
   readBackgroundJobReportsOffline,
   resolveBypassHostAuditDirs,
 } from "./workbench-audit.ts";
@@ -877,6 +884,7 @@ export interface LoadedSkillResult {
   readonly skillMarkdownPath: string;
   readonly skillMarkdown: string;
   readonly requiresPaths: Readonly<Record<string, string>>;
+  readonly resolvedFromAlias?: string;
 }
 
 export function resolveLibraryContext(
@@ -1048,6 +1056,7 @@ export function initLibraryCommand(
           : normalizeUuid(existing.default_library),
       libraries: nextLibraries,
       prefetch: args.prefetch ?? existing?.prefetch ?? "discoverable",
+      ...(existing?.routing_hygiene ? { routing_hygiene: existing.routing_hygiene } : {}),
       ...(resolvedProfiles && resolvedProfiles.length > 0 ? { profiles: resolvedProfiles } : {}),
       ...(existing?.bundles ? { bundles: existing.bundles } : {}),
       ...(existing?.include_exports ? { include_exports: existing.include_exports } : {}),
@@ -1110,9 +1119,14 @@ export interface DoctorReport {
   readonly checks: ReadonlyArray<DoctorCheckItem>;
 }
 
-export function doctorCommand(args: {
+export interface DoctorCommandOptions {
   readonly libraryId?: string;
-}): Effect.Effect<DoctorReport, never, NotionPort | StorePort> {
+  readonly strict?: boolean;
+}
+
+export function doctorCommand(
+  args: DoctorCommandOptions,
+): Effect.Effect<DoctorReport, never, NotionPort | StorePort> {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
@@ -1311,11 +1325,47 @@ export function doctorCommand(args: {
         });
       }
 
-      // 4b. Full catalog.json warnings check (Requires missing/disabled, preview drift, duplicate slugs, upstream fallbacks)
+      // 4b. Routing hygiene & full catalog.json warnings check (Requires/4-plane reverse refs, alias collisions, duplicate slugs)
       const libEntries = (catalog?.entries ?? []).filter((e) => e.libraryId === libraryId);
+      const doctorExportTargets = resolvedExports.targets.map((r) => r.target);
+      const effectiveHygieneMode: RoutingHygieneMode = args.strict
+        ? "strict"
+        : (cfg.routing_hygiene ?? "auto");
+      const routingHygiene = evaluateRoutingHygieneOffline({
+        mode: effectiveHygieneMode,
+        libState,
+        config: cfg,
+        entries: libEntries,
+        exportTargets: doctorExportTargets,
+        ...(cfg.profiles ? { activeProfiles: cfg.profiles } : {}),
+      });
+      if (routingHygiene.mode === "off") {
+        checks.push({
+          name: "routing_hygiene",
+          status: "pass",
+          detail: "Routing hygiene disabled (routing_hygiene=off).",
+        });
+      } else if (routingHygiene.warnings.length > 0) {
+        checks.push({
+          name: "routing_hygiene",
+          status: routingHygiene.mode === "strict" ? "fail" : "warn",
+          detail: routingHygiene.warnings.join(" | "),
+          hint: "Assign explicit Profiles/Scenes via 'ntn-skills set <skill> --add-profile ... --add-scene ...'.",
+        });
+      } else {
+        checks.push({
+          name: "routing_hygiene",
+          status: "pass",
+          detail: `Routing hygiene (${routingHygiene.mode}) clean (multiProfile=${routingHygiene.hasNonDefaultProfile}, sceneTaxonomy=${routingHygiene.hasActiveSceneTaxonomy}).`,
+        });
+      }
+
       const catalogWarnings = collectLibraryCatalogWarnings({
         entries: libEntries,
         libState,
+        config: cfg,
+        exportTargets: doctorExportTargets,
+        routingHygieneMode: effectiveHygieneMode,
         ...(cfg.profiles ? { activeProfiles: cfg.profiles } : {}),
       });
       if (catalogWarnings.length > 0) {
@@ -1323,7 +1373,7 @@ export function doctorCommand(args: {
         const more = catalogWarnings.length > 3 ? ` (+${catalogWarnings.length - 3} more)` : "";
         checks.push({
           name: "catalog_warnings",
-          status: "warn",
+          status: args.strict ? "fail" : "warn",
           detail: `${catalogWarnings.length} catalog warning(s): ${sample}${more}`,
           hint: "Run 'ntn-skills status' to review full warnings or 'ntn-skills sync --full' after resolving.",
         });
@@ -1331,7 +1381,7 @@ export function doctorCommand(args: {
         checks.push({
           name: "catalog_warnings",
           status: "pass",
-          detail: "0 active catalog or duplicate-slug warnings.",
+          detail: "0 active catalog, reverse-reference, or duplicate-slug warnings.",
         });
       }
     }
@@ -1765,6 +1815,7 @@ export function materializeOneSkill(args: {
     readonly updatedLibState: LibrarySnapshotState;
     readonly hotHit: boolean;
     readonly patchIssues: ReadonlyArray<LocalPatchIssue>;
+    readonly frontmatterAliases: ReadonlyArray<string>;
   },
   NotionApiError | AuthError | UpstreamError | StoreError,
   NotionPort | StorePort | UpstreamPort
@@ -1793,11 +1844,19 @@ export function materializeOneSkill(args: {
             fsp.realpath(store.getStoreSkillDir(args.libraryId, args.skill.id, args.effectiveRev)),
           catch: (e) => new StoreError({ message: String(e) }),
         });
+        const hotMd = yield* Effect.tryPromise(() =>
+          fsp.readFile(nodePath.join(real, "SKILL.md"), "utf8"),
+        ).pipe(
+          Effect.catch(() =>
+            Effect.succeed(args.libState.mainHashCache[args.skill.id]?.rawBody ?? ""),
+          ),
+        );
         return {
           storeDir: real,
           updatedLibState: args.libState,
           hotHit: true,
           patchIssues: [] as ReadonlyArray<LocalPatchIssue>,
+          frontmatterAliases: parseSkillFrontmatter(hotMd).aliases ?? [],
         };
       }
     }
@@ -1946,6 +2005,7 @@ export function materializeOneSkill(args: {
       },
       hotHit: false,
       patchIssues: synthesized.patchIssues,
+      frontmatterAliases: parseSkillFrontmatter(synthesized.markdown).aliases ?? [],
     };
   });
 }
@@ -4178,6 +4238,7 @@ export function syncCommand(
             staleOrUnsettled &&
             (isHotOrDefault ||
               needsSettleRecheck ||
+              rywSkillSet.has(sk.id) ||
               (!isFull && hasPriorWatermark && inCurrentDelta));
           if (needsBodyCheck) {
             bodyCheckTasks.push({ sk, settled: isMinuteSettled });
@@ -4455,6 +4516,7 @@ export function syncCommand(
       }
 
       const materializedPaths = new Map<string, string>();
+      const materializedFrontmatterAliases = new Map<string, ReadonlyArray<string>>();
       let materializedCount = 0;
       const plannedMaterializations: string[] = [];
       const closureList = [...closureIds];
@@ -4657,6 +4719,9 @@ export function syncCommand(
               if (fEntry) mutableFileBodyCache[ov.id] = fEntry;
             }
             materializedPaths.set(sid, mat.storeDir);
+            if (mat.frontmatterAliases.length > 0) {
+              materializedFrontmatterAliases.set(sid, mat.frontmatterAliases);
+            }
             materializedCount++;
             if (!mat.hotHit) {
               finishedColdMat++;
@@ -4692,13 +4757,55 @@ export function syncCommand(
         if (resolved) disambiguatedSourceSlugs.set(sid, resolved);
       }
 
+      const activeCanonicalSlugs = new Set(
+        effectiveSkills.map((s) => normalizeSkillSlug(s.name) || s.name.toLowerCase()),
+      );
+      const tombstoneAliasesByTargetId = new Map<string, string[]>();
+      for (const cand of Object.values(workingLibState.skills)) {
+        if (isSkillAndSourceEnabled(cand, sourcesById)) continue;
+        const sup = parseSupersededByTarget(cand.description);
+        if (!sup) continue;
+        const parsedSup = splitScopedSkillTarget(sup);
+        if (parsedSup.invalid || !parsedSup.skillName) continue;
+        const supSlug =
+          normalizeSkillSlug(parsedSup.skillName) || parsedSup.skillName.toLowerCase();
+        const matches = effectiveSkills.filter((act) => {
+          if (
+            act.name.toLowerCase() !== parsedSup.skillName.toLowerCase() &&
+            normalizeSkillSlug(act.name) !== supSlug
+          ) {
+            return false;
+          }
+          if (!parsedSup.scopedSource) return true;
+          const actSrc = act.originSourceId ? sourcesById.get(act.originSourceId) : undefined;
+          return matchesSourceFilter(
+            {
+              originSourceId: act.originSourceId,
+              originSourceName: actSrc?.name ?? null,
+              originSourceSlug: actSrc ? (disambiguatedSourceSlugs.get(actSrc.id) ?? null) : null,
+              originRepoUrl: actSrc?.repoUrl ?? null,
+            },
+            parsedSup.scopedSource,
+            sourcesById,
+          );
+        });
+        if (matches.length === 1) {
+          const oldSlug = normalizeSkillSlug(cand.name) || cand.name.toLowerCase();
+          if (oldSlug && isValidSkillSlug(oldSlug) && !activeCanonicalSlugs.has(oldSlug)) {
+            const arr = tombstoneAliasesByTargetId.get(matches[0]!.id) ?? [];
+            if (!arr.includes(oldSlug)) arr.push(oldSlug);
+            tombstoneAliasesByTargetId.set(matches[0]!.id, arr);
+          }
+        }
+      }
+
       const buildCatalogEntryForSkill = (sk: SkillRecord) =>
         Effect.gen(function* () {
           const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
           const rev = getEffectiveRevFor(sk.id);
+          const prevEntry = prevEntryById.get(sk.id);
           let matPath = materializedPaths.get(sk.id) ?? null;
           if (!matPath) {
-            const prevEntry = prevEntryById.get(sk.id);
             if (prevEntry?.effectiveRev === rev && prevEntry.materializedPath) {
               const ok = yield* store.hasVerifiedStorePackage(
                 libraryId,
@@ -4713,6 +4820,53 @@ export function syncCommand(
               if (ok) matPath = prevEntry.materializedPath;
             }
           }
+          const canonicalSlug = normalizeSkillSlug(sk.name) || sk.name.toLowerCase();
+          const directAliases = collectSkillRecordDirectAliases(
+            sk,
+            workingLibState.mainHashCache[sk.id]?.rawBody,
+          );
+          const fmAliases =
+            materializedFrontmatterAliases.get(sk.id) ??
+            (matPath
+              ? yield* Effect.tryPromise(() =>
+                  fsp.readFile(nodePath.join(matPath!, "SKILL.md"), "utf8"),
+                ).pipe(
+                  Effect.map((md) => parseSkillFrontmatter(md).aliases ?? []),
+                  Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>)),
+                )
+              : prevEntry?.effectiveRev === rev
+                ? (prevEntry.aliases ?? [])
+                : src &&
+                    !sk.customMain &&
+                    (rywSkillSet.has(sk.id) || (prevEntry?.aliases?.length ?? 0) > 0) &&
+                    !unreachableFileSourceIds.has(src.id) &&
+                    !failedSourceHeadErrors.has(src.id)
+                  ? yield* Effect.gen(function* () {
+                      const sha =
+                        src.pinnedCommit ||
+                        (!(resolvedCommits.get(src.id) ?? "").startsWith("ref:")
+                          ? (resolvedCommits.get(src.id) ?? "")
+                          : "") ||
+                        (yield* upstream.resolveHeadCommit(src.repoUrl, src.ref));
+                      const subFiles = yield* upstream.fetchSubtree({
+                        repoUrl: src.repoUrl,
+                        commitSha: sha,
+                        sourcePath: sk.sourcePath || ".",
+                      });
+                      const mainFile = subFiles.find((f) => f.path === "SKILL.md");
+                      return mainFile
+                        ? (parseSkillFrontmatter(new TextDecoder().decode(mainFile.bytes))
+                            .aliases ?? [])
+                        : ([] as ReadonlyArray<string>);
+                    }).pipe(Effect.catch(() => Effect.succeed([] as ReadonlyArray<string>)))
+                  : []);
+          const mergedAliases = [
+            ...new Set([
+              ...directAliases,
+              ...fmAliases,
+              ...(tombstoneAliasesByTargetId.get(sk.id) ?? []),
+            ]),
+          ].filter((a) => a && a !== canonicalSlug && isValidSkillSlug(a));
 
           return {
             libraryId,
@@ -4720,6 +4874,8 @@ export function syncCommand(
             name: sk.name,
             description: sk.description,
             enabled: sk.enabled,
+            status: sk.status ?? "active",
+            ...(mergedAliases.length > 0 ? { aliases: mergedAliases } : {}),
             visibility: sk.visibility,
             profiles: [...sk.profiles],
             scenes: [...sk.scenes],
@@ -5100,6 +5256,8 @@ export function syncCommand(
           addedNames.push(nextE.name);
         } else if (
           prevE.effectiveRev !== nextE.effectiveRev ||
+          (prevE.status ?? "active") !== (nextE.status ?? "active") ||
+          (prevE.aliases ?? []).join("\u0000") !== (nextE.aliases ?? []).join("\u0000") ||
           prevE.visibility !== nextE.visibility ||
           prevE.name !== nextE.name ||
           prevE.description !== nextE.description ||
@@ -5300,11 +5458,26 @@ function scoreCatalogEntryForQuery(
 
   let score = 0;
   let fullHit = false;
+  const entryAliases = e.aliases ?? [];
   if (nameLower === q || (qSlug.length > 0 && nameSlug === qSlug)) {
     score += 1000;
     fullHit = true;
+  } else if (
+    entryAliases.some(
+      (a) => a.toLowerCase() === q || (qSlug.length > 0 && normalizeSkillSlug(a) === qSlug),
+    )
+  ) {
+    score += 900;
+    fullHit = true;
   } else if (nameLower.includes(q) || (qSlug.length >= 3 && nameSlug.includes(qSlug))) {
     score += 350;
+    fullHit = true;
+  } else if (
+    entryAliases.some(
+      (a) => a.toLowerCase().includes(q) || (qSlug.length >= 3 && a.includes(qSlug)),
+    )
+  ) {
+    score += 300;
     fullHit = true;
   }
   if (
@@ -5488,12 +5661,18 @@ function buildOfflineLibraryEffectiveEntries(args: {
           )
         : { sourceName: null, sourceSlug: null };
 
+      const offlineAliases = collectSkillRecordDirectAliases(
+        sk,
+        libState.mainHashCache[sk.id]?.rawBody,
+      );
       out.push({
         libraryId: args.libraryId,
         skillId: sk.id,
         name: sk.name,
         description: sk.description,
         enabled: sk.enabled,
+        status: sk.status ?? "active",
+        ...(offlineAliases.length > 0 ? { aliases: offlineAliases } : {}),
         visibility: sk.visibility,
         profiles: [...sk.profiles],
         scenes: [...sk.scenes],
@@ -5628,7 +5807,11 @@ export function findSkillsCommand(args: {
   });
 }
 
-export { formatCatalogEntryQualifiedName, resolveUniqueCatalogEntryOrFail };
+export {
+  formatCatalogEntryQualifiedName,
+  resolveCatalogEntryWithLineageOrFail,
+  resolveUniqueCatalogEntryOrFail,
+};
 
 export function loadSkillCommand(args: {
   readonly name: string;
@@ -5666,61 +5849,135 @@ export function loadSkillCommand(args: {
       }
     }
 
-    let catalog = yield* store.readCatalog();
-    let entry = yield* resolveUniqueCatalogEntryOrFail({
-      entries: catalog.entries,
-      target: args.name,
-      ...(args.skillId ? { skillId: args.skillId } : {}),
-      libraryId,
-      sourcesRecord: catalog.libraries[libraryId]?.sources,
-    });
-    let libEffectivePool: ReadonlyArray<CatalogEntry> | null = null;
-    if (!entry && catalog.libraries[libraryId]) {
-      libEffectivePool = yield* buildOfflineLibraryEffectiveEntries({
-        libraryId,
-        libState: catalog.libraries[libraryId],
-        existingEntries: catalog.entries,
-        store,
-      });
-      entry = yield* resolveUniqueCatalogEntryOrFail({
-        entries: libEffectivePool,
-        target: args.name,
-        ...(args.skillId ? { skillId: args.skillId } : {}),
-        libraryId,
-        sourcesRecord: catalog.libraries[libraryId]?.sources,
-      });
-    }
+    const resolveWithCanonicalPrecedence = (
+      cat: CatalogDocument,
+    ): Effect.Effect<
+      {
+        readonly entry: CatalogEntry | null;
+        readonly resolvedFromAlias?: string;
+        readonly libEffectivePool: ReadonlyArray<CatalogEntry> | null;
+      },
+      ConfigError | ConflictError | StoreError
+    > =>
+      Effect.gen(function* () {
+        const curLib = cat.libraries[libraryId];
+        let pool: ReadonlyArray<CatalogEntry> | null = null;
+        const getPool = () =>
+          Effect.gen(function* () {
+            if (!pool && curLib) {
+              pool = yield* buildOfflineLibraryEffectiveEntries({
+                libraryId,
+                libState: curLib,
+                existingEntries: cat.entries,
+                store,
+              });
+            }
+            return pool;
+          });
 
-    // Newly created skill fallback: run incremental sync once if missing from local catalog
-    if (!entry && !args.refresh) {
-      yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
-      catalog = yield* store.readCatalog();
-      entry = yield* resolveUniqueCatalogEntryOrFail({
-        entries: catalog.entries,
-        target: args.name,
-        ...(args.skillId ? { skillId: args.skillId } : {}),
-        libraryId,
-        sourcesRecord: catalog.libraries[libraryId]?.sources,
-      });
-      libEffectivePool = null;
-      if (!entry && catalog.libraries[libraryId]) {
-        libEffectivePool = yield* buildOfflineLibraryEffectiveEntries({
-          libraryId,
-          libState: catalog.libraries[libraryId],
-          existingEntries: catalog.entries,
-          store,
-        });
-        entry = yield* resolveUniqueCatalogEntryOrFail({
-          entries: libEffectivePool,
+        // 1. Canonical active match in host profile catalog FIRST, then cross-profile canonical match SECOND
+        // (guarantees a canonical active skill in any profile beats single or duplicate host-profile aliases!)
+        const activeCanonical = yield* resolveCatalogEntryWithLineageOrFail({
+          entries: cat.entries,
           target: args.name,
           ...(args.skillId ? { skillId: args.skillId } : {}),
           libraryId,
-          sourcesRecord: catalog.libraries[libraryId]?.sources,
+          canonicalOnly: true,
+          sourcesRecord: curLib?.sources,
         });
-      }
+        if (activeCanonical) {
+          return { entry: activeCanonical.entry, libEffectivePool: pool };
+        }
+
+        const allPool = yield* getPool();
+        if (allPool && !args.skillId?.trim()) {
+          const crossCanonicalOnly = yield* resolveCatalogEntryWithLineageOrFail({
+            entries: allPool,
+            target: args.name,
+            libraryId,
+            canonicalOnly: true,
+            sourcesRecord: curLib?.sources,
+          });
+          if (crossCanonicalOnly) {
+            return { entry: crossCanonicalOnly.entry, libEffectivePool: pool };
+          }
+        }
+
+        // 2. Alias / tombstone fallback: active host profile first, then all enabled skills
+        const activeLineage = yield* resolveCatalogEntryWithLineageOrFail({
+          entries: cat.entries,
+          target: args.name,
+          ...(args.skillId ? { skillId: args.skillId } : {}),
+          libraryId,
+          sourcesRecord: curLib?.sources,
+          skillsRecord: curLib?.skills,
+          mainHashCache: curLib?.mainHashCache,
+        });
+        if (activeLineage) {
+          return {
+            entry: activeLineage.entry,
+            ...(activeLineage.resolvedFromAlias
+              ? { resolvedFromAlias: activeLineage.resolvedFromAlias }
+              : {}),
+            libEffectivePool: pool,
+          };
+        }
+
+        if (allPool) {
+          const crossLineage = yield* resolveCatalogEntryWithLineageOrFail({
+            entries: allPool,
+            target: args.name,
+            ...(args.skillId ? { skillId: args.skillId } : {}),
+            libraryId,
+            sourcesRecord: curLib?.sources,
+            skillsRecord: curLib?.skills,
+            mainHashCache: curLib?.mainHashCache,
+          });
+          if (crossLineage) {
+            return {
+              entry: crossLineage.entry,
+              ...(crossLineage.resolvedFromAlias
+                ? { resolvedFromAlias: crossLineage.resolvedFromAlias }
+                : {}),
+              libEffectivePool: pool,
+            };
+          }
+        }
+
+        return { entry: null, libEffectivePool: pool };
+      });
+
+    let catalog = yield* store.readCatalog();
+    let resolvedMatch = yield* resolveWithCanonicalPrecedence(catalog);
+
+    // Newly created skill fallback: run incremental sync once if missing from local catalog
+    if (!resolvedMatch.entry && !args.refresh) {
+      yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
+      catalog = yield* store.readCatalog();
+      resolvedMatch = yield* resolveWithCanonicalPrecedence(catalog);
     }
 
+    const entry = resolvedMatch.entry;
+    const resolvedFromAlias = resolvedMatch.resolvedFromAlias;
+    const libEffectivePool = resolvedMatch.libEffectivePool;
+
     if (!entry) {
+      const retiredHit = findRetiredSkillMatch({
+        libState: catalog.libraries[libraryId],
+        target: args.name,
+      });
+      if (retiredHit) {
+        const supClause = retiredHit.supersededBy
+          ? ` (superseded target '${retiredHit.supersededBy}' is not active)`
+          : "";
+        return yield* Effect.fail(
+          new NotFoundError({
+            entity: "skill",
+            target: args.name,
+            message: `Skill '${args.name}' is retired${supClause} in library ${libraryId}.`,
+          }),
+        );
+      }
       return yield* Effect.fail(
         new NotFoundError({
           entity: "skill",
@@ -5890,6 +6147,7 @@ export function loadSkillCommand(args: {
         skillMarkdownPath: mdPath,
         skillMarkdown: md,
         requiresPaths: reqPaths,
+        ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
       };
     }
 
@@ -6116,6 +6374,7 @@ export function loadSkillCommand(args: {
           skillMarkdownPath: mdPath,
           skillMarkdown: md,
           requiresPaths: reqPaths,
+          ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
         };
       }),
     );
@@ -6296,12 +6555,20 @@ function materializeSkillOutsideCatalog(args: {
           }).pipe(Effect.catch(() => Effect.void));
         }
 
+        const outsideAliases = [
+          ...new Set([
+            ...collectSkillRecordDirectAliases(sk, workingLib.mainHashCache[sk.id]?.rawBody),
+            ...mat.frontmatterAliases,
+          ]),
+        ].filter((a) => a && a !== (normalizeSkillSlug(sk.name) || sk.name.toLowerCase()));
         return {
           libraryId: args.libraryId,
           skillId: sk.id,
           name: sk.name,
           description: sk.description,
           enabled: sk.enabled,
+          status: sk.status ?? "active",
+          ...(outsideAliases.length > 0 ? { aliases: outsideAliases } : {}),
           visibility: sk.visibility,
           profiles: [...sk.profiles],
           scenes: [...sk.scenes],
@@ -6918,6 +7185,8 @@ export interface StatusReport {
     readonly always: number;
     readonly discoverable: number;
     readonly manual: number;
+    readonly native: number;
+    readonly upstream: number;
   };
   readonly drafts: {
     readonly total: number;
@@ -6993,24 +7262,20 @@ export function statusCommand(args?: {
       ? Object.values(libState.sources).filter((s) => s.enabled).length
       : 0;
 
-    const draftEntries = entries
-      .filter((e) => !e.originSourceId)
-      .sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
-
     const activeOverlays = entries
       .filter(
         (e) =>
           Boolean(e.originSourceId) &&
           (e.customMain ||
             Boolean(e.customDescription) ||
-            Boolean(e.localPatch?.trim()) ||
+            stripLocalPatchAliasDirectives(e.localPatch).length > 0 ||
             e.overlays.length > 0),
       )
       .map((e) => ({
         name: e.name,
         customMain: e.customMain,
         customDescription: Boolean(e.customDescription),
-        hasLocalPatch: Boolean(e.localPatch?.trim()),
+        hasLocalPatch: stripLocalPatchAliasDirectives(e.localPatch).length > 0,
         overrides: e.overlays.filter((o) => o.status === "override").length,
         deletes: e.overlays.filter((o) => o.status === "delete").length,
         warnings: e.warnings,
@@ -7076,11 +7341,28 @@ export function statusCommand(args?: {
       ],
     );
 
+    const dirtyOrDriftedOpenWorkdirSkillIds = new Set(
+      openWorkdirs.items
+        .filter((w) => w.isDirty || w.isDrifted)
+        .map((w) => normalizeUuid(w.skillId)),
+    );
+    const draftEntries = entries
+      .filter((e) => {
+        const effectiveStatus = e.status ?? libState?.skills[e.skillId]?.status ?? "active";
+        return (
+          effectiveStatus === "draft" ||
+          dirtyOrDriftedOpenWorkdirSkillIds.has(normalizeUuid(e.skillId))
+        );
+      })
+      .sort((a, b) => b.lastEditedTime.localeCompare(a.lastEditedTime));
+
     const catalogWarnings = [
       ...resolvedExports.warnings,
       ...collectLibraryCatalogWarnings({
         entries,
         libState,
+        config,
+        exportTargets: resolvedExports.targets.map((r) => r.target),
         ...(args?.allProfiles
           ? { includeAllProfiles: true }
           : explicitProfile
@@ -7118,6 +7400,8 @@ export function statusCommand(args?: {
         always: entries.filter((e) => e.visibility === "always").length,
         discoverable: entries.filter((e) => e.visibility === "discoverable").length,
         manual: entries.filter((e) => e.visibility === "manual").length,
+        native: entries.filter((e) => !e.originSourceId).length,
+        upstream: entries.filter((e) => Boolean(e.originSourceId)).length,
       },
       drafts: {
         total: draftEntries.length,
@@ -7135,6 +7419,263 @@ export function statusCommand(args?: {
       catalogWarnings,
       backgroundReports,
       topOnDemandLoads,
+    };
+  });
+}
+
+export interface ConfigShowCommandOptions {
+  readonly libraryId?: string;
+}
+
+export interface ConfigShowReport {
+  readonly configPath: string;
+  readonly activeLibraryId: string;
+  readonly routingHygiene: RoutingHygieneMode;
+  readonly effectiveProfiles: ReadonlyArray<string>;
+  readonly prefetch: NonNullable<ConfigFile["prefetch"]>;
+  readonly exportIgnore: ReadonlyArray<string>;
+  readonly config: ConfigFile;
+  readonly resolvedExports: ReadonlyArray<ResolvedExportTarget>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export function configShowCommand(
+  args?: ConfigShowCommandOptions,
+): Effect.Effect<ConfigShowReport, ConfigError, StorePort> {
+  return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const config = yield* store.readConfig();
+    const resolvedCtx = resolveLibraryContext(config, args?.libraryId);
+    const activeLibraryId =
+      resolvedCtx?.libraryId ??
+      normalizeUuid(args?.libraryId ?? process.env.NTN_SKILLS_LIBRARY ?? config.default_library);
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    return {
+      configPath: store.paths.configPath,
+      activeLibraryId,
+      routingHygiene: config.routing_hygiene ?? "auto",
+      effectiveProfiles:
+        config.profiles && config.profiles.length > 0 ? [...config.profiles] : ["default"],
+      prefetch: config.prefetch ?? "discoverable",
+      exportIgnore: [...(config.export_ignore ?? [])],
+      config,
+      resolvedExports: resolvedExports.targets,
+      warnings: resolvedExports.warnings,
+    };
+  });
+}
+
+export interface UpdateConfigIgnoreOptions {
+  readonly add?: ReadonlyArray<string>;
+  readonly rm?: ReadonlyArray<string>;
+  readonly target?: string;
+  readonly noSync?: boolean;
+  readonly dryRun?: boolean;
+  readonly libraryId?: string;
+}
+
+export interface UpdateConfigIgnoreReport {
+  readonly configPath: string;
+  readonly scope: "global" | "target";
+  readonly targetDir: string | null;
+  readonly dryRun: boolean;
+  readonly changed: boolean;
+  readonly added: ReadonlyArray<string>;
+  readonly removed: ReadonlyArray<string>;
+  readonly patterns: ReadonlyArray<string>;
+  readonly synced: boolean;
+}
+
+function validateIgnorePatternOrFail(rawPattern: string): Effect.Effect<string, ConfigError> {
+  const trimmed = rawPattern.trim();
+  if (!trimmed || trimmed === "." || trimmed === "..") {
+    return Effect.fail(
+      new ConfigError({
+        message: `Invalid ignore pattern '${rawPattern}': pattern must be a non-empty skill basename or simple glob.`,
+      }),
+    );
+  }
+  if (trimmed.includes("/") || trimmed.includes("\\") || /\p{Control}/u.test(trimmed)) {
+    return Effect.fail(
+      new ConfigError({
+        message: `Invalid ignore pattern '${rawPattern}': path separators ('/' or '\\') are not allowed; pass a basename or simple glob (e.g. 'ext-*' or 'ext-companion').`,
+      }),
+    );
+  }
+  return Effect.succeed(trimmed);
+}
+
+export function updateConfigIgnoreCommand(
+  args: UpdateConfigIgnoreOptions,
+): Effect.Effect<
+  UpdateConfigIgnoreReport,
+  | ConfigError
+  | NotFoundError
+  | ConflictError
+  | NotionApiError
+  | AuthError
+  | UpstreamError
+  | StoreError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const config = yield* store.readConfig();
+    const isDryRun = Boolean(args.dryRun);
+
+    const validatedAdd: string[] = [];
+    for (const raw of args.add ?? []) {
+      validatedAdd.push(yield* validateIgnorePatternOrFail(raw));
+    }
+    const validatedRm: string[] = [];
+    for (const raw of args.rm ?? []) {
+      validatedRm.push(yield* validateIgnorePatternOrFail(raw));
+    }
+    const rmLowerSet = new Set(validatedRm.map((p) => p.toLowerCase()));
+
+    const targetRaw = args.target?.trim();
+    if (targetRaw) {
+      const parsedTarget = parseExportDirSpec(targetRaw);
+      const targetResolvedAbs = resolveHomePath(parsedTarget.dir);
+      const matchIdx = config.exports.findIndex((exp) => {
+        const expParsed = parseExportDirSpec(exp.dir, exp.mode, exp.writable);
+        return (
+          expParsed.dir === parsedTarget.dir || resolveHomePath(expParsed.dir) === targetResolvedAbs
+        );
+      });
+      if (matchIdx < 0) {
+        const configuredDirs = config.exports.map((e) => e.dir);
+        return yield* Effect.fail(
+          new NotFoundError({
+            entity: "export",
+            target: targetRaw,
+            message: `Export target '${targetRaw}' not found in ${store.paths.configPath} exports (${configuredDirs.join(", ") || "none"}).`,
+          }),
+        );
+      }
+
+      const targetExp = config.exports[matchIdx]!;
+      const currentList = [...(targetExp.exclude ?? [])];
+      const nextList: string[] = [];
+      const seenLower = new Set<string>();
+      const removed: string[] = [];
+      const added: string[] = [];
+
+      for (const existing of currentList) {
+        const clean = existing.trim();
+        if (!clean) continue;
+        const low = clean.toLowerCase();
+        if (rmLowerSet.has(low)) {
+          if (!removed.some((r) => r.toLowerCase() === low)) removed.push(clean);
+          continue;
+        }
+        if (!seenLower.has(low)) {
+          seenLower.add(low);
+          nextList.push(clean);
+        }
+      }
+      for (const cand of validatedAdd) {
+        const low = cand.toLowerCase();
+        if (rmLowerSet.has(low)) continue;
+        if (!seenLower.has(low)) {
+          seenLower.add(low);
+          nextList.push(cand);
+          added.push(cand);
+        }
+      }
+
+      const changed =
+        nextList.length !== currentList.length || nextList.some((v, idx) => v !== currentList[idx]);
+      let synced = false;
+      if (changed && !isDryRun) {
+        const nextExports = config.exports.map((exp, idx) => {
+          if (idx !== matchIdx) return exp;
+          const { exclude: _prevExclude, ...rest } = exp;
+          return nextList.length > 0 ? { ...rest, exclude: nextList } : rest;
+        });
+        yield* store.writeConfig({
+          ...config,
+          exports: nextExports,
+        });
+        if (!args.noSync) {
+          yield* syncCommand({
+            ...(args.libraryId ? { libraryId: args.libraryId } : {}),
+            dedupeWindowMs: 0,
+          });
+          synced = true;
+        }
+      }
+
+      return {
+        configPath: store.paths.configPath,
+        scope: "target",
+        targetDir: targetExp.dir,
+        dryRun: isDryRun,
+        changed,
+        added,
+        removed,
+        patterns: nextList,
+        synced,
+      };
+    }
+
+    const currentGlobal = [...(config.export_ignore ?? [])];
+    const nextGlobal: string[] = [];
+    const seenLower = new Set<string>();
+    const removed: string[] = [];
+    const added: string[] = [];
+
+    for (const existing of currentGlobal) {
+      const clean = existing.trim();
+      if (!clean) continue;
+      const low = clean.toLowerCase();
+      if (rmLowerSet.has(low)) {
+        if (!removed.some((r) => r.toLowerCase() === low)) removed.push(clean);
+        continue;
+      }
+      if (!seenLower.has(low)) {
+        seenLower.add(low);
+        nextGlobal.push(clean);
+      }
+    }
+    for (const cand of validatedAdd) {
+      const low = cand.toLowerCase();
+      if (rmLowerSet.has(low)) continue;
+      if (!seenLower.has(low)) {
+        seenLower.add(low);
+        nextGlobal.push(cand);
+        added.push(cand);
+      }
+    }
+
+    const changed =
+      nextGlobal.length !== currentGlobal.length ||
+      nextGlobal.some((v, idx) => v !== currentGlobal[idx]);
+    let synced = false;
+    if (changed && !isDryRun) {
+      const { export_ignore: _prevIgnore, ...restConfig } = config;
+      const nextConfig: ConfigFile =
+        nextGlobal.length > 0 ? { ...restConfig, export_ignore: nextGlobal } : restConfig;
+      yield* store.writeConfig(nextConfig);
+      if (!args.noSync) {
+        yield* syncCommand({
+          ...(args.libraryId ? { libraryId: args.libraryId } : {}),
+          dedupeWindowMs: 0,
+        });
+        synced = true;
+      }
+    }
+
+    return {
+      configPath: store.paths.configPath,
+      scope: "global",
+      targetDir: null,
+      dryRun: isDryRun,
+      changed,
+      added,
+      removed,
+      patterns: nextGlobal,
+      synced,
     };
   });
 }

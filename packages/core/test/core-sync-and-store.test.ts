@@ -832,8 +832,10 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
             always: 1,
             discoverable: 2,
             manual: 1,
+            native: 4,
+            upstream: 0,
           });
-          expect(st.drafts.total).toBe(4);
+          expect(st.drafts.total).toBe(0);
           expect(st.topOnDemandLoads[0]?.skillName).toBe("obscure-game-shader");
           expect(st.topOnDemandLoads[0]?.loads).toBe(2);
           expect(st.topOnDemandLoads[0]?.visibility).toBe("manual");

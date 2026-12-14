@@ -215,6 +215,7 @@ export interface CreateNewSkillsBatchOptions {
   readonly profiles?: ReadonlyArray<string>;
   readonly scenes?: ReadonlyArray<string>;
   readonly visibility?: SkillVisibility;
+  readonly draft?: boolean;
   readonly adopt?: boolean;
   readonly defaultContext?: boolean;
   readonly dryRun?: boolean;
@@ -850,6 +851,7 @@ export function createNewSkillsBatchCommand(
           name: skillName,
           description: (parsed.description ?? "").trim(),
           enabled: true,
+          status: args.draft ? "draft" : "active",
           visibility: resolvedVisibility,
           profiles,
           scenes,

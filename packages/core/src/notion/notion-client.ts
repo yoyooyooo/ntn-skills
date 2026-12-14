@@ -7,6 +7,7 @@ import {
   type FileRecord,
   type LibraryBinding,
   PRODUCTION_LIBRARY_ID,
+  type SkillLifecycleStatus,
   type SkillRecord,
   type SkillVisibility,
   type SourcePolicy,
@@ -17,6 +18,7 @@ import {
   computeOverlapWindowIso,
   formatSha256WithBase,
   isScriptLikePath,
+  isValidSkillSlug,
   normalizeRootPrefixSpec,
   normalizeUuid,
   parseSha256WithBase,
@@ -93,6 +95,7 @@ export interface CreateSkillInput {
   readonly localPatch?: string;
   readonly revision: string;
   readonly previewHash: string;
+  readonly status?: "active" | "draft";
   readonly markdownBody: string;
 }
 
@@ -667,15 +670,32 @@ export function decodeSkillPage(page: any): SkillRecord {
       : propCheckbox(p["Default Context"])
         ? "always"
         : "manual";
-  const statusSelect = propPlain(p.Status);
+  const statusSelect = propPlain(p.Status).trim();
+  const status: SkillLifecycleStatus =
+    statusSelect === "draft" || statusSelect === "retired" ? statusSelect : "active";
   const enabled =
-    propCheckbox(p.Enabled) && statusSelect !== "retired" && !page.in_trash && !page.archived;
+    propCheckbox(p.Enabled) && status !== "retired" && !page.in_trash && !page.archived;
+  const rawAliases =
+    p.Aliases?.type === "multi_select"
+      ? propMultiSelect(p.Aliases)
+      : p.Aliases
+        ? propPlain(p.Aliases).split(/[\s,;]+/)
+        : [];
+  const aliases = [
+    ...new Set(
+      rawAliases
+        .map((a) => a.trim().toLowerCase())
+        .filter((a) => a.length > 0 && isValidSkillSlug(a)),
+    ),
+  ];
 
   return {
     id: normalizeUuid(page.id),
     name: propPlain(p.Name).trim(),
     description: propPlain(p.Description).trim(),
     enabled,
+    status,
+    ...(aliases.length > 0 ? { aliases } : {}),
     visibility,
     profiles: propMultiSelect(p.Profiles),
     scenes,
@@ -1486,7 +1506,7 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
                 ? [{ type: "text", text: { content: input.previewHash } }]
                 : [],
             },
-            Status: { select: { name: "active" } },
+            Status: { select: { name: input.status ?? "active" } },
           };
 
           const created = await transport.requestJson("POST", "/v1/pages", {

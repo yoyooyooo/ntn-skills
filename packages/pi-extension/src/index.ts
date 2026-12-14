@@ -23,9 +23,9 @@ import {
   normalizeSkillSlug,
   normalizeUuid,
   parseSkillFrontmatter,
+  resolveCatalogEntryWithLineageOrFail,
   resolveEntrySourceInfo,
   resolveStorePaths,
-  resolveUniqueCatalogEntryOrFail,
   sha256Hex,
   splitScopedSkillTarget,
   statusCommand,
@@ -491,6 +491,7 @@ function formatSkillBlock(
   md: string,
   reqs?: Record<string, string>,
   qualifiedName?: string,
+  resolvedFromAlias?: string,
 ): string {
   return formatLoadedSkillBlock({
     name,
@@ -498,6 +499,7 @@ function formatSkillBlock(
     markdown: md,
     ...(reqs ? { requiresPaths: reqs } : {}),
     ...(qualifiedName ? { qualifiedName } : {}),
+    ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
   });
 }
 
@@ -986,6 +988,7 @@ export function registerNtnSkillsExtension(
 
   const tryReadOfflineSnapshotResult = async (
     ce: CatalogEntry,
+    resolvedFromAlias?: string,
   ): Promise<LoadedSkillResult | null> => {
     if (!ce.materializedPath) return null;
     const realDir = await fsp.realpath(ce.materializedPath).catch(() => ce.materializedPath!);
@@ -998,6 +1001,7 @@ export function registerNtnSkillsExtension(
       skillMarkdownPath: mdPath,
       skillMarkdown: md,
       requiresPaths: {},
+      ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
     };
   };
 
@@ -1104,18 +1108,28 @@ export function registerNtnSkillsExtension(
     const resolveEntryWithConflict = async (
       pool: ReadonlyArray<CatalogEntry>,
       target: string,
+      canonicalOnly = false,
     ): Promise<
-      | { readonly kind: "ok"; readonly entry: CatalogEntry | null }
+      | {
+          readonly kind: "ok";
+          readonly entry: CatalogEntry | null;
+          readonly resolvedFromAlias?: string;
+        }
       | { readonly kind: "conflict"; readonly message: string }
     > => {
       try {
         const found = await Effect.runPromise(
-          resolveUniqueCatalogEntryOrFail({
+          resolveCatalogEntryWithLineageOrFail({
             entries: pool,
             target,
+            ...(canonicalOnly ? { canonicalOnly: true } : {}),
           }),
         );
-        return { kind: "ok", entry: found };
+        return {
+          kind: "ok",
+          entry: found?.entry ?? null,
+          ...(found?.resolvedFromAlias ? { resolvedFromAlias: found.resolvedFromAlias } : {}),
+        };
       } catch (err) {
         if (err instanceof ConflictError && err.kind === "duplicate_name") {
           return {
@@ -1130,6 +1144,7 @@ export function registerNtnSkillsExtension(
     const loadCatalogEntry = async (
       ce: CatalogEntry,
       rawTokenLabel: string,
+      resolvedFromAlias?: string,
     ): Promise<ResolvedItem | null> => {
       const identity = makeInFlightKey(ce.libraryId, ce.skillId, ce.effectiveRev);
       if (activeIds.has(identity)) {
@@ -1149,18 +1164,20 @@ export function registerNtnSkillsExtension(
       try {
         const r = await handle.promise.catch(async (loadErr) => {
           if (loadErr instanceof EscapeCancelledError) throw loadErr;
-          const offlineSnap = await tryReadOfflineSnapshotResult(ce);
+          const offlineSnap = await tryReadOfflineSnapshotResult(ce, resolvedFromAlias);
           if (offlineSnap) return offlineSnap;
           throw loadErr;
         });
         const id = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
         const reqs = r.requiresPaths as Record<string, string>;
+        const effectiveAlias = resolvedFromAlias ?? r.resolvedFromAlias;
         const block = formatSkillBlock(
           r.entry.name,
           r.storeDir,
           r.skillMarkdown,
           reqs,
           formatCatalogEntryQualifiedName(r.entry),
+          effectiveAlias,
         );
         return {
           identity: id,
@@ -1237,10 +1254,16 @@ export function registerNtnSkillsExtension(
           const preKnownSrc =
             findSourceGroup(srcPart, sourceGroups) ??
             findSourceGroup(srcPart, allProfileSourceGroups);
-          let scopedRes = await resolveEntryWithConflict(entriesView, name);
-          if (scopedRes.kind === "ok" && !scopedRes.entry) {
-            scopedRes = await resolveEntryWithConflict(allProfileView, name);
-          }
+          const resolveScopedFourPass = async (targetName: string) => {
+            const activeCanon = await resolveEntryWithConflict(entriesView, targetName, true);
+            if (activeCanon.kind === "conflict" || activeCanon.entry) return activeCanon;
+            const crossCanon = await resolveEntryWithConflict(allProfileView, targetName, true);
+            if (crossCanon.kind === "conflict" || crossCanon.entry) return crossCanon;
+            const activeLin = await resolveEntryWithConflict(entriesView, targetName, false);
+            if (activeLin.kind === "conflict" || activeLin.entry) return activeLin;
+            return resolveEntryWithConflict(allProfileView, targetName, false);
+          };
+          let scopedRes = await resolveScopedFourPass(name);
           if (
             scopedRes.kind === "ok" &&
             !scopedRes.entry &&
@@ -1249,10 +1272,7 @@ export function registerNtnSkillsExtension(
             showPending(name, "syncing catalog…", "skill");
             await runner.syncIncremental(true).catch(() => undefined);
             await refreshViewsAfterSync();
-            scopedRes = await resolveEntryWithConflict(entriesView, name);
-            if (scopedRes.kind === "ok" && !scopedRes.entry) {
-              scopedRes = await resolveEntryWithConflict(allProfileView, name);
-            }
+            scopedRes = await resolveScopedFourPass(name);
           }
           if (scopedRes.kind === "conflict") {
             clearPending();
@@ -1286,7 +1306,7 @@ export function registerNtnSkillsExtension(
             );
             return { ok: false as const };
           }
-          const loadedItem = await loadCatalogEntry(ce, name);
+          const loadedItem = await loadCatalogEntry(ce, name, scopedRes.resolvedFromAlias);
           if (!loadedItem) {
             if (isTui) return { ok: false as const };
             continue;
@@ -1315,78 +1335,87 @@ export function registerNtnSkillsExtension(
           pushUniqueItem(hi);
           continue;
         }
-        let activeRes = await resolveEntryWithConflict(entriesView, name);
-        if (activeRes.kind === "conflict") {
-          clearPending();
-          if (isTui) {
-            ctx.ui.notify(activeRes.message, "error");
-            return { ok: false as const };
-          }
-          emitNonTuiDiagnostic(name, activeRes.message);
-          continue;
-        }
-        let ce = activeRes.entry;
-        let lDir = !ce ? snap.localSkillDirs.get(name) : undefined;
-        let lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
-        if (lItem) {
-          pushUniqueItem(lItem);
-          continue;
-        }
-        let fallbackGroup = !ce
-          ? (findSourceGroup(name, sourceGroups) ?? findSourceGroup(name, allProfileSourceGroups))
-          : undefined;
-        if (!ce && !fallbackGroup) {
-          const inactiveRes = await resolveEntryWithConflict(allProfileView, name);
-          if (inactiveRes.kind === "conflict") {
-            clearPending();
-            if (isTui) {
-              ctx.ui.notify(inactiveRes.message, "error");
-              return { ok: false as const };
+        const resolveBareAcrossPools = async (
+          targetName: string,
+        ): Promise<
+          | { readonly kind: "conflict"; readonly message: string }
+          | { readonly kind: "local"; readonly item: ResolvedItem }
+          | { readonly kind: "group"; readonly group: SourceGroup }
+          | {
+              readonly kind: "entry";
+              readonly entry: CatalogEntry | null;
+              readonly resolvedFromAlias?: string;
             }
-            emitNonTuiDiagnostic(name, inactiveRes.message);
-            continue;
+        > => {
+          const activeCanon = await resolveEntryWithConflict(entriesView, targetName, true);
+          if (activeCanon.kind === "conflict") return activeCanon;
+          if (activeCanon.entry) {
+            return { kind: "entry", entry: activeCanon.entry };
           }
-          ce = inactiveRes.entry;
-        }
-        if (!ce && !fallbackGroup && isTui) {
+          const localDir = snap.localSkillDirs.get(targetName);
+          const localItem = localDir
+            ? await resolveLocalDir(targetName, localDir, activeIds)
+            : null;
+          if (localItem) {
+            return { kind: "local", item: localItem };
+          }
+          const groupMatch =
+            findSourceGroup(targetName, sourceGroups) ??
+            findSourceGroup(targetName, allProfileSourceGroups);
+          if (groupMatch) {
+            return { kind: "group", group: groupMatch };
+          }
+          const crossCanon = await resolveEntryWithConflict(allProfileView, targetName, true);
+          if (crossCanon.kind === "conflict") return crossCanon;
+          if (crossCanon.entry) {
+            return { kind: "entry", entry: crossCanon.entry };
+          }
+          const activeLin = await resolveEntryWithConflict(entriesView, targetName, false);
+          if (activeLin.kind === "conflict") return activeLin;
+          if (activeLin.entry) {
+            return {
+              kind: "entry",
+              entry: activeLin.entry,
+              ...(activeLin.resolvedFromAlias
+                ? { resolvedFromAlias: activeLin.resolvedFromAlias }
+                : {}),
+            };
+          }
+          const crossLin = await resolveEntryWithConflict(allProfileView, targetName, false);
+          if (crossLin.kind === "conflict") return crossLin;
+          return {
+            kind: "entry",
+            entry: crossLin.entry,
+            ...(crossLin.resolvedFromAlias
+              ? { resolvedFromAlias: crossLin.resolvedFromAlias }
+              : {}),
+          };
+        };
+
+        let bareOutcome = await resolveBareAcrossPools(name);
+        if (bareOutcome.kind === "entry" && !bareOutcome.entry && isTui) {
           showPending(name, "syncing catalog…");
           await runner.syncIncremental(true).catch(() => undefined);
           await refreshViewsAfterSync();
-          activeRes = await resolveEntryWithConflict(entriesView, name);
-          if (activeRes.kind === "conflict") {
-            clearPending();
-            if (isTui) {
-              ctx.ui.notify(activeRes.message, "error");
-              return { ok: false as const };
-            }
-            emitNonTuiDiagnostic(name, activeRes.message);
-            continue;
-          }
-          ce = activeRes.entry;
-          if (!ce) {
-            lDir = snap.localSkillDirs.get(name);
-            lItem = lDir ? await resolveLocalDir(name, lDir, activeIds) : null;
-            if (lItem) {
-              pushUniqueItem(lItem);
-              continue;
-            }
-            fallbackGroup =
-              findSourceGroup(name, sourceGroups) ?? findSourceGroup(name, allProfileSourceGroups);
-          }
-          if (!ce && !fallbackGroup) {
-            const inactiveAfterSync = await resolveEntryWithConflict(allProfileView, name);
-            if (inactiveAfterSync.kind === "conflict") {
-              clearPending();
-              if (isTui) {
-                ctx.ui.notify(inactiveAfterSync.message, "error");
-                return { ok: false as const };
-              }
-              emitNonTuiDiagnostic(name, inactiveAfterSync.message);
-              continue;
-            }
-            ce = inactiveAfterSync.entry;
-          }
+          bareOutcome = await resolveBareAcrossPools(name);
         }
+        if (bareOutcome.kind === "conflict") {
+          clearPending();
+          if (isTui) {
+            ctx.ui.notify(bareOutcome.message, "error");
+            return { ok: false as const };
+          }
+          emitNonTuiDiagnostic(name, bareOutcome.message);
+          continue;
+        }
+        if (bareOutcome.kind === "local") {
+          pushUniqueItem(bareOutcome.item);
+          continue;
+        }
+        const fallbackGroup = bareOutcome.kind === "group" ? bareOutcome.group : undefined;
+        const ce = bareOutcome.kind === "entry" ? bareOutcome.entry : null;
+        const bareResolvedAlias =
+          bareOutcome.kind === "entry" ? bareOutcome.resolvedFromAlias : undefined;
         if (!ce && fallbackGroup) {
           pushUniqueItem(resolveSourceGroupItem(fallbackGroup));
           continue;
@@ -1399,7 +1428,7 @@ export function registerNtnSkillsExtension(
           }
           continue;
         }
-        const loadedItem = await loadCatalogEntry(ce, name);
+        const loadedItem = await loadCatalogEntry(ce, name, bareResolvedAlias);
         if (!loadedItem) {
           if (isTui) return { ok: false as const };
           continue;
@@ -1562,6 +1591,7 @@ export function registerNtnSkillsExtension(
     ...skillLoadToolRenderers,
     async execute(_id, p) {
       let r: LoadedSkillResult;
+      let resolvedFromAlias: string | undefined;
       if (p.refresh) {
         r = await runCore(loadSkillCommand({ name: p.name, refresh: true }));
       } else {
@@ -1571,21 +1601,41 @@ export function registerNtnSkillsExtension(
         const activePool = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
         let resolved: CatalogEntry | null = null;
         try {
-          resolved = await Effect.runPromise(
-            resolveUniqueCatalogEntryOrFail({
+          const allProfPool = await resolveAllProfileEntriesForSnap(snap);
+          let match = await Effect.runPromise(
+            resolveCatalogEntryWithLineageOrFail({
               entries: activePool,
               target: p.name,
+              canonicalOnly: true,
             }),
           );
-          if (!resolved) {
-            const allProfPool = await resolveAllProfileEntriesForSnap(snap);
-            resolved = await Effect.runPromise(
-              resolveUniqueCatalogEntryOrFail({
+          if (!match) {
+            match = await Effect.runPromise(
+              resolveCatalogEntryWithLineageOrFail({
+                entries: allProfPool,
+                target: p.name,
+                canonicalOnly: true,
+              }),
+            );
+          }
+          if (!match) {
+            match = await Effect.runPromise(
+              resolveCatalogEntryWithLineageOrFail({
+                entries: activePool,
+                target: p.name,
+              }),
+            );
+          }
+          if (!match) {
+            match = await Effect.runPromise(
+              resolveCatalogEntryWithLineageOrFail({
                 entries: allProfPool,
                 target: p.name,
               }),
             );
           }
+          resolved = match?.entry ?? null;
+          resolvedFromAlias = match?.resolvedFromAlias;
         } catch (err) {
           if (err instanceof ConflictError && err.kind === "duplicate_name") {
             throw new Error(formatDuplicateSkillConflictMessage(err, false));
@@ -1596,7 +1646,7 @@ export function registerNtnSkillsExtension(
           r = await runner
             .load(p.name, resolved.libraryId, new AbortController().signal, resolved.skillId)
             .catch(async (loadErr) => {
-              const offlineSnap = await tryReadOfflineSnapshotResult(resolved!);
+              const offlineSnap = await tryReadOfflineSnapshotResult(resolved!, resolvedFromAlias);
               if (offlineSnap) return offlineSnap;
               throw loadErr;
             });
@@ -1611,6 +1661,7 @@ export function registerNtnSkillsExtension(
         r.skillMarkdown,
         reqs,
         formatCatalogEntryQualifiedName(r.entry),
+        resolvedFromAlias ?? r.resolvedFromAlias,
       );
       const identity = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
       const details = { identity, storeDir: r.storeDir, effectiveRev: r.entry.effectiveRev };

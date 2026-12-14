@@ -90,7 +90,7 @@ WCFG
 done
 
 if [[ "$USE_TWIN" -eq 1 ]]; then
-  for _ in $(seq 1 50); do
+  for _ in $(seq 1 250); do
     [[ -s "$VERIFY_ROOT/twin.url" ]] && break
     sleep 0.02
   done

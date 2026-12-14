@@ -17,6 +17,7 @@ import {
   type FileRecord,
   type LibrarySnapshotState,
   type MaterializedFile,
+  type SkillLifecycleStatus,
   type SkillRecord,
   type SkillVisibility,
   type SourcePolicy,
@@ -31,6 +32,7 @@ import {
   applyAuthoritativeFrontmatter,
   applyLocalPatchWithDiagnostics,
   buildDisambiguatedSourceSlugMap,
+  collectSkillRecordDirectAliases,
   computeSubtreeDigest,
   deriveDefaultSourceNameFromUrl,
   describeInvalidRootPrefix,
@@ -61,6 +63,8 @@ import {
   resolveEntrySourceInfo,
   sha256Hex,
   splitScopedSkillTarget,
+  stripLocalPatchAliasDirectives,
+  updateLocalPatchAliases,
   validateLocalPatchSyntax,
 } from "../domain/policy.ts";
 import {
@@ -89,7 +93,11 @@ import {
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
-import { detectExternalManagedFingerprint } from "../sync/workbench-audit.ts";
+import {
+  type SkillReverseReferenceHit,
+  auditSkillReverseReferencesOffline,
+  detectExternalManagedFingerprint,
+} from "../sync/workbench-audit.ts";
 import { type DiscoveredRepoSkill, UpstreamPort } from "../upstream/upstream.ts";
 import {
   LOCAL_UPSTREAM_SOURCE_PATH,
@@ -107,25 +115,75 @@ import {
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
+function stripAliasesFromExtraFrontmatterLines(
+  extraLines: ReadonlyArray<string>,
+): ReadonlyArray<string> {
+  const out: string[] = [];
+  let i = 0;
+  while (i < extraLines.length) {
+    const line = extraLines[i]!;
+    const m = line.match(/^aliases:\s*(.*)$/);
+    if (m) {
+      const val = (m[1] ?? "").trim();
+      i++;
+      if (!val) {
+        while (i < extraLines.length && /^\s*-\s+/.test(extraLines[i]!)) {
+          i++;
+        }
+      }
+      continue;
+    }
+    out.push(line);
+    i++;
+  }
+  return out;
+}
+
+export function retainUnabsorbedLocalPatchAliases(
+  localPatchText: string,
+  upstreamMarkdown: string | null | undefined,
+): string {
+  const patchAliases = parseLocalPatch(localPatchText).aliases;
+  if (patchAliases.length === 0) return "";
+  const upstreamAliases = new Set(
+    upstreamMarkdown ? (parseSkillFrontmatter(upstreamMarkdown).aliases ?? []) : [],
+  );
+  const unabsorbed = patchAliases.filter((a) => !upstreamAliases.has(a));
+  return unabsorbed.length > 0 ? updateLocalPatchAliases("", { add: unabsorbed }) : "";
+}
+
 export function bakeLocalPatchPreservingFrontmatter(
   rawMarkdown: string,
   patchSpec: string,
 ): string {
   const parsed = parseSkillFrontmatter(rawMarkdown);
+  const patchAliases = parseLocalPatch(patchSpec).aliases;
   const patchedBody = applyLocalPatchWithDiagnostics(parsed.body, patchSpec).body;
+  const cleanBody = patchedBody.replace(/^\n+/, "").replace(/\s+$/, "");
   if (!parsed.hasFrontmatter) {
-    return patchedBody;
+    if (patchAliases.length === 0) {
+      return patchedBody;
+    }
+    const fm = `---\naliases: [${patchAliases.map((a) => JSON.stringify(a)).join(", ")}]\n---`;
+    return cleanBody.length > 0 ? `${fm}\n\n${cleanBody}\n` : `${fm}\n`;
   }
+  const mergedAliases = [...new Set([...(parsed.aliases ?? []), ...patchAliases])];
+  const keptExtra =
+    patchAliases.length > 0
+      ? stripAliasesFromExtraFrontmatterLines(parsed.extraLines)
+      : parsed.extraLines;
   const headerLines = [
     "---",
     ...(parsed.name !== undefined ? [`name: ${JSON.stringify(parsed.name)}`] : []),
     ...(parsed.description !== undefined
       ? [`description: ${JSON.stringify(parsed.description)}`]
       : []),
-    ...parsed.extraLines,
+    ...keptExtra,
+    ...(patchAliases.length > 0 && mergedAliases.length > 0
+      ? [`aliases: [${mergedAliases.map((a) => JSON.stringify(a)).join(", ")}]`]
+      : []),
     "---",
   ];
-  const cleanBody = patchedBody.replace(/^\n+/, "").replace(/\s+$/, "");
   return cleanBody.length > 0
     ? `${headerLines.join("\n")}\n\n${cleanBody}\n`
     : `${headerLines.join("\n")}\n`;
@@ -1070,14 +1128,12 @@ export function editOrPullSkillCommand(args: {
     }
 
     const rawMainToUse = !src || liveSkill.customMain ? liveBody.rawMarkdown : upstreamMainMd;
+    const preBakedMainToUse =
+      args.clean && args.bakePatch && liveSkill.localPatch?.trim()
+        ? bakeLocalPatchPreservingFrontmatter(rawMainToUse, liveSkill.localPatch)
+        : rawMainToUse;
     const mainBytes = new TextEncoder().encode(
-      applyAuthoritativeFrontmatter(
-        rawMainToUse,
-        liveSkill.name,
-        liveSkill.description,
-        undefined,
-        args.clean && args.bakePatch ? liveSkill.localPatch : undefined,
-      ),
+      applyAuthoritativeFrontmatter(preBakedMainToUse, liveSkill.name, liveSkill.description),
     );
     treeToWrite.set("SKILL.md", { path: "SKILL.md", bytes: mainBytes, executable: false });
 
@@ -2591,19 +2647,23 @@ function resolveImportedSkillVisibility(
   return disableModelInvocation ? "manual" : (requestedVisibility ?? "manual");
 }
 
-export function createNewSkillCommand(args: {
+export interface CreateNewSkillOptions {
   readonly dir: string;
   readonly name?: string;
   readonly profiles?: ReadonlyArray<string>;
   readonly scenes?: ReadonlyArray<string>;
   readonly visibility?: SkillVisibility;
+  readonly draft?: boolean;
   readonly adopt?: boolean;
   readonly defaultContext?: boolean;
   readonly libraryId?: string;
-}): Effect.Effect<
+}
+
+export function createNewSkillCommand(args: CreateNewSkillOptions): Effect.Effect<
   {
     readonly skillId: string;
     readonly name: string;
+    readonly status: "active" | "draft";
     readonly visibility: SkillVisibility;
     readonly uploadedFiles: number;
     readonly adoptedSourceDir: boolean;
@@ -2786,12 +2846,14 @@ export function createNewSkillCommand(args: {
           ? "manual"
           : "discoverable");
 
+    const resolvedStatus: "active" | "draft" = args.draft ? "draft" : "active";
     const created = yield* notion.createSkillPage({
       libraryId,
       skillsDs: binding.skills_ds,
       name: skillName,
       description: (parsed.description ?? "").trim(),
       enabled: true,
+      status: resolvedStatus,
       visibility: resolvedVisibility,
       profiles: args.profiles?.length ? args.profiles : ["default"],
       scenes: args.scenes ?? [],
@@ -2899,6 +2961,7 @@ export function createNewSkillCommand(args: {
     return {
       skillId: created.id,
       name: skillName,
+      status: resolvedStatus,
       visibility: resolvedVisibility,
       uploadedFiles: createdFileIds.length,
       adoptedSourceDir,
@@ -2908,28 +2971,75 @@ export function createNewSkillCommand(args: {
   });
 }
 
-export function setSkillMetaCommand(args: {
+export interface SetSkillMetaOptions {
   readonly name?: string;
   readonly names?: ReadonlyArray<string>;
   readonly sourceQuery?: string;
   readonly enable?: boolean;
+  readonly status?: "active" | "draft";
   readonly visibility?: SkillVisibility;
   readonly defaultContext?: boolean;
+  readonly setProfiles?: ReadonlyArray<string>;
   readonly addProfiles?: ReadonlyArray<string>;
   readonly rmProfiles?: ReadonlyArray<string>;
+  readonly setScenes?: ReadonlyArray<string>;
+  readonly clearScenes?: boolean;
   readonly addScenes?: ReadonlyArray<string>;
   readonly rmScenes?: ReadonlyArray<string>;
   readonly requireNames?: ReadonlyArray<string>;
+  readonly addRequireNames?: ReadonlyArray<string>;
+  readonly rmRequireNames?: ReadonlyArray<string>;
+  readonly addAliases?: ReadonlyArray<string>;
+  readonly rmAliases?: ReadonlyArray<string>;
   readonly description?: string;
   readonly resetDescription?: boolean;
   readonly localPatch?: string;
   readonly clearPatch?: boolean;
+  readonly dryRun?: boolean;
+  readonly force?: boolean;
+  readonly allowEmptyRouting?: boolean;
   readonly libraryId?: string;
-}): Effect.Effect<
-  {
-    readonly updatedSkills: ReadonlyArray<string>;
-    readonly warnings?: ReadonlyArray<string>;
-  },
+}
+
+export interface SetSkillMetaReport {
+  readonly dryRun?: boolean;
+  readonly updatedSkills: ReadonlyArray<string>;
+  readonly unchangedSkills?: ReadonlyArray<string>;
+  readonly unchanged?: number;
+  readonly warnings?: ReadonlyArray<string>;
+}
+
+function splitAndDedupeCsvTokens(rawItems: ReadonlyArray<string>): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of rawItems) {
+    for (const part of raw.split(",")) {
+      const trimmed = part.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function sameOrderedOrSetStrings(a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean {
+  if (a.length !== b.length) return false;
+  const setB = new Set(b);
+  if (setB.size !== a.length) {
+    return a.every((v, idx) => v === b[idx]);
+  }
+  return a.every((v) => setB.has(v));
+}
+
+function reverseRefHitKey(h: SkillReverseReferenceHit): string {
+  return `${h.plane}|${h.kind}|${h.referent}|${h.targetSkillId ?? ""}|${h.targetScopedSource ?? ""}|${h.targetSlug}`;
+}
+
+export function setSkillMetaCommand(
+  args: SetSkillMetaOptions,
+): Effect.Effect<
+  SetSkillMetaReport,
   | ConfigError
   | NotFoundError
   | ConflictError
@@ -2943,7 +3053,6 @@ export function setSkillMetaCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
-    const { config, libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
 
     if (args.description !== undefined && args.resetDescription) {
       return yield* Effect.fail(
@@ -2959,6 +3068,40 @@ export function setSkillMetaCommand(args: {
         }),
       );
     }
+    if (args.setProfiles !== undefined && (args.addProfiles?.length || args.rmProfiles?.length)) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --set-profiles with --add-profile or --rm-profile.",
+        }),
+      );
+    }
+    if (
+      args.clearScenes &&
+      (args.setScenes !== undefined || args.addScenes?.length || args.rmScenes?.length)
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --clear-scenes with --set-scenes, --add-scene, or --rm-scene.",
+        }),
+      );
+    }
+    if (args.setScenes !== undefined && (args.addScenes?.length || args.rmScenes?.length)) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --set-scenes with --add-scene or --rm-scene.",
+        }),
+      );
+    }
+    if (
+      args.requireNames !== undefined &&
+      (args.addRequireNames?.length || args.rmRequireNames?.length)
+    ) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine --require with --add-require or --rm-require.",
+        }),
+      );
+    }
     if (args.localPatch !== undefined && args.localPatch.trim().length > 0) {
       const syntaxIssues = validateLocalPatchSyntax(args.localPatch);
       if (syntaxIssues.length > 0) {
@@ -2968,6 +3111,31 @@ export function setSkillMetaCommand(args: {
           }),
         );
       }
+    }
+
+    const parsedAddAliases: string[] = [];
+    for (const tok of splitAndDedupeCsvTokens(args.addAliases ?? [])) {
+      const candidate = tok.toLowerCase();
+      if (!isValidSkillSlug(candidate)) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Invalid alias slug '${tok}': must match /^[a-z0-9]+(?:-[a-z0-9]+)*$/.`,
+          }),
+        );
+      }
+      parsedAddAliases.push(candidate);
+    }
+    const parsedRmAliases: string[] = [];
+    for (const tok of splitAndDedupeCsvTokens(args.rmAliases ?? [])) {
+      const candidate = tok.toLowerCase();
+      if (!isValidSkillSlug(candidate)) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Invalid alias slug '${tok}': must match /^[a-z0-9]+(?:-[a-z0-9]+)*$/.`,
+          }),
+        );
+      }
+      parsedRmAliases.push(candidate);
     }
 
     const requestedNames = [...(args.name ? [args.name] : []), ...(args.names ?? [])]
@@ -2982,31 +3150,105 @@ export function setSkillMetaCommand(args: {
       );
     }
 
-    const targetsMap = new Map<string, SkillRecord>();
-    if (args.sourceQuery?.trim()) {
-      const src = yield* findSourceOrFail(libState, args.sourceQuery.trim());
-      for (const sk of Object.values(libState.skills)) {
-        if (sk.originSourceId === src.id) {
-          targetsMap.set(sk.id, sk);
+    const isDryRun = Boolean(args.dryRun);
+    const { libraryId: resolvedLibraryId } = yield* loadResolvedLibrary(args.libraryId);
+
+    const executeSetBody = Effect.gen(function* () {
+      const { config, libraryId, libState } = yield* loadSyncedLibrary(args.libraryId);
+      const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+
+      const targetsMap = new Map<string, SkillRecord>();
+      if (args.sourceQuery?.trim()) {
+        const src = yield* findSourceOrFail(libState, args.sourceQuery.trim());
+        for (const sk of Object.values(libState.skills)) {
+          if (sk.originSourceId === src.id) {
+            targetsMap.set(sk.id, sk);
+          }
         }
       }
-    }
-    for (const nm of requestedNames) {
-      const sk = yield* findSkillOrFail(libState, nm, {
-        includeDisabled: args.enable !== undefined,
-      });
-      targetsMap.set(sk.id, sk);
-    }
+      for (const nm of requestedNames) {
+        const sk = yield* findSkillOrFail(libState, nm, {
+          includeDisabled: args.enable !== undefined || args.status !== undefined,
+        });
+        targetsMap.set(sk.id, sk);
+      }
 
-    const targetList = [...targetsMap.values()].sort((a, b) => a.name.localeCompare(b.name));
-    if (targetList.length === 0) {
-      return { updatedSkills: [] };
-    }
+      const targetList = [...targetsMap.values()].sort((a, b) => a.name.localeCompare(b.name));
+      if (targetList.length === 0) {
+        return {
+          ...(isDryRun ? { dryRun: true } : {}),
+          updatedSkills: [],
+          unchangedSkills: [],
+          unchanged: 0,
+        } satisfies SetSkillMetaReport;
+      }
 
-    let nextRequires: string[] | undefined;
-    if (args.requireNames) {
-      nextRequires = [];
-      for (const reqName of args.requireNames) {
+      // Pre-flight 4-plane reverse-reference gate on --disable
+      if (args.enable === false && !args.force) {
+        const disablingNormIds = new Set(
+          targetList.filter((s) => s.enabled).map((s) => normalizeUuid(s.id)),
+        );
+        if (disablingNormIds.size > 0) {
+          const exportTargets = resolvedExports.targets.map((r) => r.target);
+          const beforeAudit = auditSkillReverseReferencesOffline({
+            libState,
+            config,
+            exportTargets,
+          });
+          const beforeBroken = new Set(
+            beforeAudit.hits.filter((h) => h.broken).map(reverseRefHitKey),
+          );
+          const afterAudit = auditSkillReverseReferencesOffline({
+            libState,
+            config,
+            exportTargets,
+            excludedReferentSkillIds: disablingNormIds,
+            excludedTargetSkillIds: disablingNormIds,
+          });
+          const newlyBroken = afterAudit.hits.filter(
+            (h) => h.broken && !beforeBroken.has(reverseRefHitKey(h)),
+          );
+          if (newlyBroken.length > 0) {
+            const details = newlyBroken.map((h) => `[${h.plane}] ${h.detail}`);
+            const namesLabel = targetList.map((s) => s.name).join(", ");
+            return yield* Effect.fail(
+              new ConflictError({
+                kind: "reverse_reference",
+                message: `Refusing to disable '${namesLabel}': ${newlyBroken.length} active reverse reference(s) would break (${details.slice(0, 4).join(" | ")}${details.length > 4 ? ` +${details.length - 4} more` : ""}). Rewire dependents first, use 'ntn-skills rm <old> --into <target>', or pass --force to override.`,
+                details,
+                hints: [
+                  `ntn-skills set ${targetList.map((s) => `"${s.name}"`).join(" ")} --disable --force`,
+                ],
+              }),
+            );
+          }
+        }
+      }
+
+      let resolvedReplaceRequires: string[] | undefined;
+      if (args.requireNames !== undefined) {
+        resolvedReplaceRequires = [];
+        const seen = new Set<string>();
+        for (const reqName of splitAndDedupeCsvTokens(args.requireNames)) {
+          const found = yield* findSkillOrFail(libState, reqName);
+          if (!found.enabled) {
+            return yield* Effect.fail(
+              new NotFoundError({
+                entity: "skill",
+                target: reqName,
+                message: `Required skill '${reqName}' is disabled.`,
+              }),
+            );
+          }
+          if (!seen.has(found.id)) {
+            seen.add(found.id);
+            resolvedReplaceRequires.push(found.id);
+          }
+        }
+      }
+
+      const resolvedAddRequires: string[] = [];
+      for (const reqName of splitAndDedupeCsvTokens(args.addRequireNames ?? [])) {
         const found = yield* findSkillOrFail(libState, reqName);
         if (!found.enabled) {
           return yield* Effect.fail(
@@ -3017,166 +3259,377 @@ export function setSkillMetaCommand(args: {
             }),
           );
         }
-        nextRequires.push(found.id);
+        if (!resolvedAddRequires.includes(found.id)) resolvedAddRequires.push(found.id);
       }
-    }
 
-    yield* Effect.forEach(
-      targetList,
-      (targetSkill) =>
-        Effect.gen(function* () {
-          const nextProfiles = new Set(targetSkill.profiles);
-          for (const p of args.addProfiles ?? []) nextProfiles.add(p);
-          for (const p of args.rmProfiles ?? []) nextProfiles.delete(p);
+      const resolvedRmRequiresNormIds = new Set<string>();
+      for (const reqName of splitAndDedupeCsvTokens(args.rmRequireNames ?? [])) {
+        const found = yield* findSkillOrFail(libState, reqName, { includeDisabled: true });
+        resolvedRmRequiresNormIds.add(normalizeUuid(found.id));
+      }
 
-          const nextScenes = new Set(targetSkill.scenes);
-          for (const s of args.addScenes ?? []) nextScenes.add(s);
-          for (const s of args.rmScenes ?? []) nextScenes.delete(s);
+      const parsedSetProfiles =
+        args.setProfiles !== undefined ? splitAndDedupeCsvTokens(args.setProfiles) : undefined;
+      const parsedAddProfiles = splitAndDedupeCsvTokens(args.addProfiles ?? []);
+      const parsedRmProfiles = new Set(splitAndDedupeCsvTokens(args.rmProfiles ?? []));
 
-          let nextDescPatch: { description?: string; customDescription?: boolean } = {};
-          if (args.description !== undefined) {
-            nextDescPatch = { description: args.description, customDescription: true };
-          } else if (args.resetDescription) {
-            let restoredDesc: string | undefined;
-            const src = targetSkill.originSourceId
-              ? libState.sources[targetSkill.originSourceId]
-              : undefined;
-            if (src && !targetSkill.customMain) {
-              const commitSha =
-                src.pinnedCommit || (yield* upstream.resolveHeadCommit(src.repoUrl, src.ref));
-              const subtree = yield* upstream
-                .fetchSubtree({
-                  repoUrl: src.repoUrl,
-                  commitSha,
-                  sourcePath: targetSkill.sourcePath || ".",
-                })
-                .pipe(Effect.catch(() => Effect.succeed(null)));
-              const upMain = subtree?.find((f) => f.path === "SKILL.md");
-              if (upMain) {
-                const parsedUp = parseSkillFrontmatter(new TextDecoder().decode(upMain.bytes));
+      const parsedSetScenes =
+        args.setScenes !== undefined ? splitAndDedupeCsvTokens(args.setScenes) : undefined;
+      const parsedAddScenes = splitAndDedupeCsvTokens(args.addScenes ?? []);
+      const parsedRmScenes = new Set(splitAndDedupeCsvTokens(args.rmScenes ?? []));
+
+      interface PlannedSkillMutation {
+        readonly skill: SkillRecord;
+        readonly propsPatch: {
+          readonly enabled?: boolean;
+          readonly status?: SkillLifecycleStatus;
+          readonly visibility?: SkillVisibility;
+          readonly profiles?: ReadonlyArray<string>;
+          readonly scenes?: ReadonlyArray<string>;
+          readonly requiresIds?: ReadonlyArray<string>;
+          readonly description?: string;
+          readonly customDescription?: boolean;
+          readonly localPatch?: string;
+        };
+      }
+
+      const plannedMutations: PlannedSkillMutation[] = [];
+      const unchangedSkills: string[] = [];
+
+      for (const targetSkill of targetList) {
+        const canonicalSlug =
+          normalizeSkillSlug(targetSkill.name) || targetSkill.name.toLowerCase();
+        if (parsedAddAliases.includes(canonicalSlug)) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: `Skill '${targetSkill.name}' cannot register its own canonical slug '${canonicalSlug}' as an alias.`,
+            }),
+          );
+        }
+
+        const curStatus: SkillLifecycleStatus = targetSkill.status ?? "active";
+        const nextEnabled = args.enable !== undefined ? args.enable : targetSkill.enabled;
+        // Fix --disable bug: --disable sets enabled=false WITHOUT clobbering status to "draft"!
+        // --enable restores "active" only if current status was "retired" (unless explicit --draft/--active was passed).
+        const nextStatus: SkillLifecycleStatus =
+          args.status !== undefined
+            ? args.status
+            : args.enable === true && curStatus === "retired"
+              ? "active"
+              : curStatus;
+
+        const nextVisibility: SkillVisibility =
+          args.visibility !== undefined
+            ? args.visibility
+            : args.defaultContext !== undefined
+              ? args.defaultContext
+                ? "always"
+                : "manual"
+              : targetSkill.visibility;
+
+        const baseProfiles =
+          parsedSetProfiles !== undefined ? [...parsedSetProfiles] : [...targetSkill.profiles];
+        const nextProfilesSet = new Set(baseProfiles);
+        for (const p of parsedAddProfiles) nextProfilesSet.add(p);
+        for (const p of parsedRmProfiles) nextProfilesSet.delete(p);
+        const nextProfiles = [...nextProfilesSet];
+
+        const baseScenes = args.clearScenes
+          ? []
+          : parsedSetScenes !== undefined
+            ? [...parsedSetScenes]
+            : [...targetSkill.scenes];
+        const nextScenesSet = new Set(baseScenes);
+        for (const s of parsedAddScenes) nextScenesSet.add(s);
+        for (const s of parsedRmScenes) nextScenesSet.delete(s);
+        const nextScenes = [...nextScenesSet];
+
+        // Slice 4: Strict routing hygiene gate on set --always/--discoverable or clearing routing
+        if (
+          config.routing_hygiene === "strict" &&
+          !args.allowEmptyRouting &&
+          nextEnabled &&
+          (nextVisibility === "always" || nextVisibility === "discoverable")
+        ) {
+          const promotingOrEnabling =
+            args.enable === true ||
+            args.visibility === "always" ||
+            args.visibility === "discoverable" ||
+            args.defaultContext === true;
+          const profileViolation =
+            nextProfiles.length === 0 &&
+            (promotingOrEnabling || parsedSetProfiles !== undefined || parsedRmProfiles.size > 0);
+          const sceneViolation =
+            nextScenes.length === 0 &&
+            (promotingOrEnabling ||
+              Boolean(args.clearScenes) ||
+              parsedSetScenes !== undefined ||
+              parsedRmScenes.size > 0);
+          if (profileViolation || sceneViolation) {
+            const missingFields = [
+              ...(profileViolation ? ["Profiles"] : []),
+              ...(sceneViolation ? ["Scenes"] : []),
+            ].join(" and ");
+            return yield* Effect.fail(
+              new ConflictError({
+                kind: "routing_hygiene",
+                message: `Routing hygiene strict mode forbids empty ${missingFields} on enabled ${nextVisibility} skill '${targetSkill.name}'. Supply --add-profile / --add-scene (or pass --allow-empty-routing to override).`,
+                hints: [
+                  `ntn-skills set "${targetSkill.name}" --add-profile default --add-scene general`,
+                ],
+              }),
+            );
+          }
+        }
+
+        let nextRequires = [...targetSkill.requiresIds];
+        if (resolvedReplaceRequires !== undefined) {
+          nextRequires = [...resolvedReplaceRequires];
+        } else if (resolvedAddRequires.length > 0 || resolvedRmRequiresNormIds.size > 0) {
+          const kept = targetSkill.requiresIds.filter(
+            (id) => !resolvedRmRequiresNormIds.has(normalizeUuid(id)),
+          );
+          const seenNorm = new Set(kept.map((id) => normalizeUuid(id)));
+          for (const addId of resolvedAddRequires) {
+            const normAdd = normalizeUuid(addId);
+            if (!seenNorm.has(normAdd)) {
+              seenNorm.add(normAdd);
+              kept.push(addId);
+            }
+          }
+          nextRequires = kept;
+        }
+        if (nextRequires.some((id) => normalizeUuid(id) === normalizeUuid(targetSkill.id))) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message: `Skill '${targetSkill.name}' cannot require itself.`,
+            }),
+          );
+        }
+
+        let nextDescription = targetSkill.description;
+        let nextCustomDescription = targetSkill.customDescription;
+        if (args.description !== undefined) {
+          nextDescription = args.description;
+          nextCustomDescription = true;
+        } else if (args.resetDescription) {
+          let restoredDesc: string | undefined;
+          const src = targetSkill.originSourceId
+            ? libState.sources[targetSkill.originSourceId]
+            : undefined;
+          if (src && !targetSkill.customMain) {
+            const commitSha =
+              src.pinnedCommit || (yield* upstream.resolveHeadCommit(src.repoUrl, src.ref));
+            const subtree = yield* upstream
+              .fetchSubtree({
+                repoUrl: src.repoUrl,
+                commitSha,
+                sourcePath: targetSkill.sourcePath || ".",
+              })
+              .pipe(Effect.catch(() => Effect.succeed(null)));
+            const upMain = subtree?.find((f) => f.path === "SKILL.md");
+            if (upMain) {
+              const parsedUp = parseSkillFrontmatter(new TextDecoder().decode(upMain.bytes));
+              if (parsedUp.description !== undefined) {
+                restoredDesc = parsedUp.description;
+              }
+            }
+          } else if (!src && !targetSkill.customMain) {
+            const boundLu = yield* Effect.promise(() =>
+              resolveBoundLocalUpstreamDirectory({ config, libState, skill: targetSkill }),
+            );
+            if (boundLu) {
+              const rawUp = yield* Effect.promise(() =>
+                fsp.readFile(nodePath.join(boundLu.absDir, "SKILL.md"), "utf8").catch(() => null),
+              );
+              if (rawUp !== null) {
+                const parsedUp = parseSkillFrontmatter(rawUp);
                 if (parsedUp.description !== undefined) {
                   restoredDesc = parsedUp.description;
                 }
               }
-            } else if (!src && !targetSkill.customMain) {
-              const boundLu = yield* Effect.promise(() =>
-                resolveBoundLocalUpstreamDirectory({ config, libState, skill: targetSkill }),
-              );
-              if (boundLu) {
-                const rawUp = yield* Effect.promise(() =>
-                  fsp.readFile(nodePath.join(boundLu.absDir, "SKILL.md"), "utf8").catch(() => null),
-                );
-                if (rawUp !== null) {
-                  const parsedUp = parseSkillFrontmatter(rawUp);
-                  if (parsedUp.description !== undefined) {
-                    restoredDesc = parsedUp.description;
-                  }
+            }
+          }
+          nextCustomDescription = false;
+          if (restoredDesc !== undefined) {
+            nextDescription = restoredDesc;
+          }
+        }
+
+        const curLocalPatch = targetSkill.localPatch ?? "";
+        const patchTouched =
+          args.localPatch !== undefined ||
+          Boolean(args.clearPatch) ||
+          parsedAddAliases.length > 0 ||
+          parsedRmAliases.length > 0;
+        let nextLocalPatch = curLocalPatch;
+        if (patchTouched) {
+          const basePatch =
+            args.localPatch !== undefined ? args.localPatch : args.clearPatch ? "" : curLocalPatch;
+          nextLocalPatch =
+            parsedAddAliases.length > 0 || parsedRmAliases.length > 0
+              ? updateLocalPatchAliases(basePatch, {
+                  add: parsedAddAliases,
+                  remove: parsedRmAliases,
+                })
+              : basePatch;
+        }
+
+        const enabledChanged = nextEnabled !== targetSkill.enabled;
+        const statusChanged = nextStatus !== curStatus;
+        const visibilityChanged = nextVisibility !== targetSkill.visibility;
+        const profilesChanged = !sameOrderedOrSetStrings(nextProfiles, targetSkill.profiles);
+        const scenesChanged = !sameOrderedOrSetStrings(nextScenes, targetSkill.scenes);
+        const requiresChanged = !sameOrderedOrSetStrings(
+          nextRequires.map(normalizeUuid),
+          targetSkill.requiresIds.map(normalizeUuid),
+        );
+        const descChanged = nextDescription !== targetSkill.description;
+        const customDescChanged = nextCustomDescription !== targetSkill.customDescription;
+        const localPatchChanged = patchTouched && nextLocalPatch !== curLocalPatch;
+
+        if (
+          !enabledChanged &&
+          !statusChanged &&
+          !visibilityChanged &&
+          !profilesChanged &&
+          !scenesChanged &&
+          !requiresChanged &&
+          !descChanged &&
+          !customDescChanged &&
+          !localPatchChanged
+        ) {
+          unchangedSkills.push(targetSkill.name);
+          continue;
+        }
+
+        plannedMutations.push({
+          skill: targetSkill,
+          propsPatch: {
+            ...(enabledChanged ? { enabled: nextEnabled } : {}),
+            ...(statusChanged ? { status: nextStatus } : {}),
+            ...(visibilityChanged ? { visibility: nextVisibility } : {}),
+            ...(profilesChanged ? { profiles: nextProfiles } : {}),
+            ...(scenesChanged ? { scenes: nextScenes } : {}),
+            ...(requiresChanged ? { requiresIds: nextRequires } : {}),
+            ...(descChanged ? { description: nextDescription } : {}),
+            ...(customDescChanged ? { customDescription: nextCustomDescription } : {}),
+            ...(localPatchChanged ? { localPatch: nextLocalPatch } : {}),
+          },
+        });
+      }
+
+      if (isDryRun) {
+        return {
+          dryRun: true,
+          updatedSkills: plannedMutations.map((m) => m.skill.name),
+          unchangedSkills,
+          unchanged: unchangedSkills.length,
+        } satisfies SetSkillMetaReport;
+      }
+
+      if (plannedMutations.length === 0) {
+        return {
+          updatedSkills: [],
+          unchangedSkills,
+          unchanged: unchangedSkills.length,
+        } satisfies SetSkillMetaReport;
+      }
+
+      yield* Effect.forEach(
+        plannedMutations,
+        ({ skill: targetSkill, propsPatch }) =>
+          notion.updateSkillProps({
+            libraryId,
+            skillId: targetSkill.id,
+            ...propsPatch,
+            revision: makeRevisionStamp(extractSubtreeDigestFromRevision(targetSkill.revision)),
+          }),
+        { concurrency: UPSTREAM_SKILL_CONCURRENCY },
+      );
+
+      const syncRep = yield* syncCommand({
+        libraryId,
+        dedupeWindowMs: 0,
+        readYourWrites: { skillIds: plannedMutations.map((m) => m.skill.id) },
+      });
+
+      const patchWarnings: string[] = [];
+      if (args.localPatch !== undefined && args.localPatch.trim().length > 0) {
+        const parsedPatch = parseLocalPatch(args.localPatch);
+        const targetIds = new Set(plannedMutations.map((m) => m.skill.id));
+        const freshCat = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+        const seenSkillIds = new Set<string>();
+        for (const ce of freshCat?.entries ?? []) {
+          if (ce.libraryId === libraryId && targetIds.has(ce.skillId) && ce.materializedPath) {
+            seenSkillIds.add(ce.skillId);
+            for (const w of ce.warnings) {
+              if (w.startsWith("Local Patch")) patchWarnings.push(w);
+            }
+          }
+        }
+        if (parsedPatch.replaces.length > 0) {
+          for (const { skill: sk } of plannedMutations) {
+            if (seenSkillIds.has(sk.id)) continue;
+            const src = sk.originSourceId ? libState.sources[sk.originSourceId] : undefined;
+            let rawMd: string | null = null;
+            if (src && !sk.customMain) {
+              const sha =
+                src.pinnedCommit ||
+                (yield* upstream
+                  .resolveHeadCommit(src.repoUrl, src.ref)
+                  .pipe(Effect.catch(() => Effect.succeed(""))));
+              if (sha) {
+                const sub = yield* upstream
+                  .fetchSubtree({
+                    repoUrl: src.repoUrl,
+                    commitSha: sha,
+                    sourcePath: sk.sourcePath || ".",
+                  })
+                  .pipe(Effect.catch(() => Effect.succeed(null)));
+                const upMain = sub?.find((f) => f.path === "SKILL.md");
+                if (upMain) rawMd = new TextDecoder().decode(upMain.bytes);
+              }
+            } else {
+              const rb = yield* notion
+                .readSkillBody(sk.id, { skipPageMeta: true })
+                .pipe(Effect.catch(() => Effect.succeed(null)));
+              if (rb) rawMd = rb.rawMarkdown;
+            }
+            if (rawMd !== null) {
+              const bodyOnly = parseSkillFrontmatter(rawMd).body;
+              const diag = applyLocalPatchWithDiagnostics(bodyOnly, args.localPatch);
+              for (const iss of diag.issues) {
+                if (iss.kind === "no_match") {
+                  patchWarnings.push(`Local Patch no-match on '${sk.name}': ${iss.message}`);
                 }
               }
             }
-            nextDescPatch = {
-              customDescription: false,
-              ...(restoredDesc !== undefined ? { description: restoredDesc } : {}),
-            };
           }
+        }
+        for (const w of syncRep.warnings) {
+          if (w.startsWith("Local Patch") && !patchWarnings.includes(w)) {
+            patchWarnings.push(w);
+          }
+        }
+      }
 
-          const nextLocalPatch =
-            args.localPatch !== undefined ? args.localPatch : args.clearPatch ? "" : undefined;
-
-          yield* notion.updateSkillProps({
-            libraryId,
-            skillId: targetSkill.id,
-            ...(args.enable !== undefined
-              ? { enabled: args.enable, status: args.enable ? "active" : "draft" }
-              : {}),
-            ...(args.visibility !== undefined
-              ? { visibility: args.visibility }
-              : args.defaultContext !== undefined
-                ? { visibility: args.defaultContext ? ("always" as const) : ("manual" as const) }
-                : {}),
-            ...(args.addProfiles?.length || args.rmProfiles?.length
-              ? { profiles: [...nextProfiles] }
-              : {}),
-            ...(args.addScenes?.length || args.rmScenes?.length ? { scenes: [...nextScenes] } : {}),
-            ...(nextRequires !== undefined ? { requiresIds: nextRequires } : {}),
-            ...nextDescPatch,
-            ...(nextLocalPatch !== undefined ? { localPatch: nextLocalPatch } : {}),
-            revision: makeRevisionStamp(extractSubtreeDigestFromRevision(targetSkill.revision)),
-          });
-        }),
-      { concurrency: UPSTREAM_SKILL_CONCURRENCY },
-    );
-
-    const syncRep = yield* syncCommand({
-      libraryId,
-      dedupeWindowMs: 0,
-      readYourWrites: { skillIds: targetList.map((s) => s.id) },
+      return {
+        updatedSkills: plannedMutations.map((m) => m.skill.name),
+        unchangedSkills,
+        unchanged: unchangedSkills.length,
+        ...(patchWarnings.length > 0 ? { warnings: patchWarnings } : {}),
+      } satisfies SetSkillMetaReport;
     });
 
-    const patchWarnings: string[] = [];
-    if (args.localPatch !== undefined && args.localPatch.trim().length > 0) {
-      const parsedPatch = parseLocalPatch(args.localPatch);
-      const targetIds = new Set(targetList.map((s) => s.id));
-      const freshCat = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
-      const seenSkillIds = new Set<string>();
-      for (const ce of freshCat?.entries ?? []) {
-        if (ce.libraryId === libraryId && targetIds.has(ce.skillId) && ce.materializedPath) {
-          seenSkillIds.add(ce.skillId);
-          for (const w of ce.warnings) {
-            if (w.startsWith("Local Patch")) patchWarnings.push(w);
-          }
-        }
-      }
-      if (parsedPatch.replaces.length > 0) {
-        for (const sk of targetList) {
-          if (seenSkillIds.has(sk.id)) continue;
-          const src = sk.originSourceId ? libState.sources[sk.originSourceId] : undefined;
-          let rawMd: string | null = null;
-          if (src && !sk.customMain) {
-            const sha =
-              src.pinnedCommit ||
-              (yield* upstream
-                .resolveHeadCommit(src.repoUrl, src.ref)
-                .pipe(Effect.catch(() => Effect.succeed(""))));
-            if (sha) {
-              const sub = yield* upstream
-                .fetchSubtree({
-                  repoUrl: src.repoUrl,
-                  commitSha: sha,
-                  sourcePath: sk.sourcePath || ".",
-                })
-                .pipe(Effect.catch(() => Effect.succeed(null)));
-              const upMain = sub?.find((f) => f.path === "SKILL.md");
-              if (upMain) rawMd = new TextDecoder().decode(upMain.bytes);
-            }
-          } else {
-            const rb = yield* notion
-              .readSkillBody(sk.id, { skipPageMeta: true })
-              .pipe(Effect.catch(() => Effect.succeed(null)));
-            if (rb) rawMd = rb.rawMarkdown;
-          }
-          if (rawMd !== null) {
-            const bodyOnly = parseSkillFrontmatter(rawMd).body;
-            const diag = applyLocalPatchWithDiagnostics(bodyOnly, args.localPatch);
-            for (const iss of diag.issues) {
-              if (iss.kind === "no_match") {
-                patchWarnings.push(`Local Patch no-match on '${sk.name}': ${iss.message}`);
-              }
-            }
-          }
-        }
-      }
-      for (const w of syncRep.warnings) {
-        if (w.startsWith("Local Patch") && !patchWarnings.includes(w)) {
-          patchWarnings.push(w);
-        }
-      }
+    if (isDryRun) {
+      return yield* executeSetBody;
     }
-
-    return {
-      updatedSkills: targetList.map((s) => s.name),
-      ...(patchWarnings.length > 0 ? { warnings: patchWarnings } : {}),
-    };
+    return yield* store.withExclusiveLock(
+      `push-${resolvedLibraryId.slice(0, 8)}`,
+      store.withLibrarySyncLock(resolvedLibraryId, executeSetBody, 120_000),
+      120_000,
+    );
   });
 }
 
@@ -4321,6 +4774,7 @@ export function reconcileTrackedUpstreamSkill(
     let autoResetSyncedDesc: string | undefined;
     let autoResetUnlockedDesc = false;
     const activeLocalPatchText = sk.localPatch?.trim() ?? "";
+    const contentOnlyLocalPatchText = stripLocalPatchAliasDirectives(activeLocalPatchText);
     const upstreamMainForCheck = subtreeFiles.find((f) => f.path === "SKILL.md");
     if (upstreamMainForCheck && (sk.customMain || activeLocalPatchText.length > 0)) {
       const rawUpText = new TextDecoder().decode(upstreamMainForCheck.bytes);
@@ -4329,9 +4783,9 @@ export function reconcileTrackedUpstreamSkill(
         const currentBody = yield* notion.readSkillBody(sk.id);
         const rawMatches = isNotionMarkdownEquivalent(currentBody.rawMarkdown, rawUpText);
         let bakedMatches = false;
-        if (activeLocalPatchText.length > 0) {
+        if (contentOnlyLocalPatchText.length > 0) {
           const bakedFromCurrent = prepareSkillMarkdownForNotionBody(
-            bakeLocalPatchPreservingFrontmatter(currentBody.rawMarkdown, activeLocalPatchText),
+            bakeLocalPatchPreservingFrontmatter(currentBody.rawMarkdown, contentOnlyLocalPatchText),
           ).cleanNotionMarkdown;
           bakedMatches = isNotionMarkdownEquivalent(bakedFromCurrent, rawUpText);
         }
@@ -4367,7 +4821,7 @@ export function reconcileTrackedUpstreamSkill(
             autoResetSyncedDesc = parsedUp.description;
           }
         }
-      } else if (activeLocalPatchText.length > 0) {
+      } else if (contentOnlyLocalPatchText.length > 0) {
         const oldUpMain = oldSubtreeFiles?.find((f) => f.path === "SKILL.md");
         const candidateBases: string[] = [];
         if (oldUpMain) {
@@ -4382,7 +4836,7 @@ export function reconcileTrackedUpstreamSkill(
         for (const baseMd of candidateBases) {
           const unbakedClean = prepareSkillMarkdownForNotionBody(baseMd).cleanNotionMarkdown;
           const bakedClean = prepareSkillMarkdownForNotionBody(
-            bakeLocalPatchPreservingFrontmatter(baseMd, activeLocalPatchText),
+            bakeLocalPatchPreservingFrontmatter(baseMd, contentOnlyLocalPatchText),
           ).cleanNotionMarkdown;
           if (
             bakedClean.trim() !== unbakedClean.trim() &&
@@ -4484,23 +4938,37 @@ export function reconcileTrackedUpstreamSkill(
         }
       }
 
+      const upMainForAlias = subtreeFiles.find((f) => f.path === "SKILL.md");
+      const clearedLocalPatch = autoClearLocalPatch
+        ? retainUnabsorbedLocalPatchAliases(
+            activeLocalPatchText,
+            upMainForAlias ? new TextDecoder().decode(upMainForAlias.bytes) : null,
+          )
+        : "";
       yield* notion.updateSkillProps({
         libraryId,
         skillId: sk.id,
         ...(sourcePathChanged ? { sourcePath: targetSourcePath } : {}),
         ...(autoResetCustomMain ? { customMain: false } : {}),
-        ...(autoClearLocalPatch ? { localPatch: "" } : {}),
+        ...(autoClearLocalPatch ? { localPatch: clearedLocalPatch } : {}),
         ...(autoResetCustomDesc ? { customDescription: false } : {}),
         ...(nextDesc !== undefined ? { description: nextDesc } : {}),
         ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
         revision: makeRevisionStamp(newDigest),
       });
     } else if (archivedOverlayCount > 0 || autoResetCustomMain || autoClearLocalPatch) {
+      const upMainForAlias = subtreeFiles.find((f) => f.path === "SKILL.md");
+      const clearedLocalPatch = autoClearLocalPatch
+        ? retainUnabsorbedLocalPatchAliases(
+            activeLocalPatchText,
+            upMainForAlias ? new TextDecoder().decode(upMainForAlias.bytes) : null,
+          )
+        : "";
       yield* notion.updateSkillProps({
         libraryId,
         skillId: sk.id,
         ...(autoResetCustomMain ? { customMain: false } : {}),
-        ...(autoClearLocalPatch ? { localPatch: "" } : {}),
+        ...(autoClearLocalPatch ? { localPatch: clearedLocalPatch } : {}),
         ...(autoResetUnlockedDesc ? { customDescription: false } : {}),
         ...(autoResetSyncedDesc !== undefined ? { description: autoResetSyncedDesc } : {}),
         ...(autoResetPreviewHash !== undefined ? { previewHash: autoResetPreviewHash } : {}),

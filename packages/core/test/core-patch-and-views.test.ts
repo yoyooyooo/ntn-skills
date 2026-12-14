@@ -1714,7 +1714,8 @@ describe("ntn-skills core: Local Patch, Custom Description, retired tombstones &
 
         // Verify statusCommand & doctorCommand remain 100% healthy with local-upstream sentinel
         const stA = await runWithFake(statusCommand({}));
-        expect(stA.drafts.items.some((d) => d.name === "cross-host-tool")).toBe(true);
+        expect(stA.counts.native).toBeGreaterThanOrEqual(1);
+        expect(stA.drafts.items.some((d) => d.name === "cross-host-tool")).toBe(false);
         const docA = await runWithFake(doctorCommand({}));
         expect(docA.checks.find((c) => c.name === "local_upstreams")?.status).toBe("pass");
 

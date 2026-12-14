@@ -1026,13 +1026,84 @@ export function findSkillOrFail(
   });
 }
 
-export function resolveUniqueCatalogEntryOrFail(args: {
+export const SUPERSEDED_BY_PREFIX_RE =
+  /^\[Superseded by:\s*([a-z0-9]+(?:-[a-z0-9]+)*(?:\/[a-z0-9]+(?:-[a-z0-9]+)*)?)\]\s*/i;
+
+export function parseSupersededByTarget(description?: string | null): string | null {
+  if (!description) return null;
+  const m = description.trim().match(SUPERSEDED_BY_PREFIX_RE);
+  return m?.[1] ? m[1].trim().toLowerCase() : null;
+}
+
+export function formatSupersededByDescription(description: string, targetLabel: string): string {
+  const cleanTarget = targetLabel.trim().toLowerCase();
+  const stripped = (description ?? "").trim().replace(SUPERSEDED_BY_PREFIX_RE, "").trim();
+  const prefix = `[Superseded by: ${cleanTarget}]`;
+  return stripped ? `${prefix} ${stripped}`.slice(0, 1900) : prefix;
+}
+
+export function collectCatalogEntryAliases(
+  entry: Pick<CatalogEntry, "name" | "aliases" | "localPatch">,
+  extraAliases?: Iterable<string>,
+): ReadonlyArray<string> {
+  const canonicalSlug = normalizeSkillSlug(entry.name) || entry.name.trim().toLowerCase();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const clean = raw.trim().toLowerCase();
+    if (!clean || clean === canonicalSlug || !isValidSkillSlug(clean) || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  for (const a of entry.aliases ?? []) push(a);
+  if (entry.localPatch?.trim()) {
+    for (const a of parseLocalPatch(entry.localPatch).aliases) push(a);
+  }
+  if (extraAliases) {
+    for (const a of extraAliases) push(a);
+  }
+  return out;
+}
+
+export function collectSkillRecordDirectAliases(
+  skill: Pick<SkillRecord, "name" | "aliases" | "localPatch">,
+  rawMainMarkdown?: string | null,
+): ReadonlyArray<string> {
+  const canonicalSlug = normalizeSkillSlug(skill.name) || skill.name.trim().toLowerCase();
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const clean = raw.trim().toLowerCase();
+    if (!clean || clean === canonicalSlug || !isValidSkillSlug(clean) || seen.has(clean)) return;
+    seen.add(clean);
+    out.push(clean);
+  };
+  for (const a of skill.aliases ?? []) push(a);
+  if (skill.localPatch?.trim()) {
+    for (const a of parseLocalPatch(skill.localPatch).aliases) push(a);
+  }
+  if (rawMainMarkdown) {
+    const fm = parseSkillFrontmatter(rawMainMarkdown);
+    for (const a of fm.aliases ?? []) push(a);
+  }
+  return out;
+}
+
+export interface ResolvedCatalogEntryWithLineage {
+  readonly entry: CatalogEntry;
+  readonly resolvedFromAlias?: string;
+}
+
+export function resolveCatalogEntryWithLineageOrFail(args: {
   readonly entries: ReadonlyArray<CatalogEntry>;
   readonly target: string;
   readonly skillId?: string;
   readonly libraryId?: string;
+  readonly canonicalOnly?: boolean;
   readonly sourcesRecord?: Readonly<Record<string, SourceRecord>>;
-}): Effect.Effect<CatalogEntry | null, ConfigError | ConflictError> {
+  readonly skillsRecord?: Readonly<Record<string, SkillRecord>>;
+  readonly mainHashCache?: LibrarySnapshotState["mainHashCache"];
+}): Effect.Effect<ResolvedCatalogEntryWithLineage | null, ConfigError | ConflictError> {
   const normLib = args.libraryId ? normalizeUuid(args.libraryId) : null;
   const libHydrated = args.entries
     .filter((e) => !normLib || normalizeUuid(e.libraryId) === normLib)
@@ -1040,7 +1111,27 @@ export function resolveUniqueCatalogEntryOrFail(args: {
 
   if (args.skillId?.trim()) {
     const targetId = normalizeUuid(args.skillId.trim());
-    return Effect.succeed(libHydrated.find((e) => normalizeUuid(e.skillId) === targetId) ?? null);
+    const foundById = libHydrated.find((e) => normalizeUuid(e.skillId) === targetId) ?? null;
+    if (!foundById) return Effect.succeed(null);
+    let resolvedFromAlias: string | undefined;
+    if (args.target?.trim()) {
+      const parsedTgt = splitScopedSkillTarget(args.target);
+      if (!parsedTgt.invalid && parsedTgt.skillName) {
+        const reqSlug =
+          normalizeSkillSlug(parsedTgt.skillName) || parsedTgt.skillName.toLowerCase();
+        const entrySlug = normalizeSkillSlug(foundById.name) || foundById.name.toLowerCase();
+        if (reqSlug && reqSlug !== entrySlug) {
+          resolvedFromAlias = reqSlug;
+        }
+      }
+    }
+    if (args.canonicalOnly && resolvedFromAlias) {
+      return Effect.succeed(null);
+    }
+    return Effect.succeed({
+      entry: foundById,
+      ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
+    });
   }
 
   const { scopedSource, skillName, invalid } = splitScopedSkillTarget(args.target);
@@ -1051,16 +1142,245 @@ export function resolveUniqueCatalogEntryOrFail(args: {
     return Effect.succeed(null);
   }
 
-  return resolveScopedSkillFromPool({
-    pool: libHydrated,
-    rawTarget: args.target,
-    skillName,
-    scopedSource,
-    ...(args.sourcesRecord ? { sourcesById: args.sourcesRecord } : {}),
-    checkAmbiguity: true,
-    getId: (e) => e.skillId,
-    formatCandidate: (e) => formatCatalogEntryQualifiedName(e, true, args.sourcesRecord),
+  return Effect.gen(function* () {
+    // 1. Canonical active skill name or <source>/<name> ALWAYS takes strict precedence.
+    const canonical = yield* resolveScopedSkillFromPool({
+      pool: libHydrated,
+      rawTarget: args.target,
+      skillName,
+      scopedSource,
+      ...(args.sourcesRecord ? { sourcesById: args.sourcesRecord } : {}),
+      checkAmbiguity: true,
+      getId: (e) => e.skillId,
+      formatCandidate: (e) => formatCatalogEntryQualifiedName(e, true, args.sourcesRecord),
+    });
+    if (canonical) {
+      return { entry: canonical };
+    }
+    if (args.canonicalOnly) {
+      return null;
+    }
+
+    const needleSlug = normalizeSkillSlug(skillName) || skillName.toLowerCase();
+    if (!needleSlug) return null;
+
+    const failAmbiguousAlias = (
+      matches: ReadonlyArray<CatalogEntry>,
+    ): Effect.Effect<never, ConflictError> => {
+      const labels = [
+        ...new Set(
+          matches.map((e) => formatCatalogEntryQualifiedName(e, true, args.sourcesRecord)),
+        ),
+      ].sort((a, b) => a.localeCompare(b));
+      return Effect.fail(
+        new ConflictError({
+          kind: "duplicate_name",
+          message: `Multiple active skills claim alias '${args.target}' (${labels.join(", ")}); specify '<source>/<skill>' explicitly.`,
+          details: labels,
+          hints: labels.map((c) => `ntn-skills info "${c}"`),
+        }),
+      );
+    };
+
+    // 2. Direct alias match across active entries (frontmatter aliases + Local Patch @alias + optional Aliases property).
+    const aliasMatches: CatalogEntry[] = [];
+    const seenIds = new Set<string>();
+    for (const item of libHydrated) {
+      if (
+        scopedSource &&
+        !matchesSourceFilter(
+          {
+            originSourceId: item.originSourceId,
+            originSourceName: item.originSourceName ?? null,
+            originSourceSlug: item.originSourceSlug ?? null,
+            originRepoUrl: item.originRepoUrl ?? null,
+          },
+          scopedSource,
+          args.sourcesRecord,
+        )
+      ) {
+        continue;
+      }
+      const rawSk = args.skillsRecord?.[item.skillId];
+      const cachedRawMd = args.mainHashCache?.[item.skillId]?.rawBody;
+      const extraFromLib = rawSk ? collectSkillRecordDirectAliases(rawSk, cachedRawMd) : undefined;
+      const allAliases = collectCatalogEntryAliases(item, extraFromLib);
+      if (allAliases.includes(needleSlug)) {
+        const normId = normalizeUuid(item.skillId);
+        if (!seenIds.has(normId)) {
+          seenIds.add(normId);
+          aliasMatches.push(item);
+        }
+      }
+    }
+    if (aliasMatches.length > 1) {
+      return yield* failAmbiguousAlias(aliasMatches);
+    }
+    if (aliasMatches.length === 1) {
+      return { entry: aliasMatches[0]!, resolvedFromAlias: needleSlug };
+    }
+
+    // 3. Soft-retired [Superseded by: <target>] tombstone chain in libState.skills (cycle-guarded).
+    if (args.skillsRecord) {
+      const allLibSkills = Object.values(args.skillsRecord);
+      const matchingTombstones = allLibSkills.filter((sk) => {
+        if (args.sourcesRecord && isSkillAndSourceEnabled(sk, args.sourcesRecord)) return false;
+        if (!parseSupersededByTarget(sk.description)) return false;
+        if (scopedSource) {
+          const src = sk.originSourceId ? args.sourcesRecord?.[sk.originSourceId] : undefined;
+          if (
+            !matchesSourceFilter(
+              {
+                originSourceId: sk.originSourceId,
+                originSourceName: src?.name ?? null,
+                originSourceSlug: null,
+                originRepoUrl: src?.repoUrl ?? null,
+              },
+              scopedSource,
+              args.sourcesRecord,
+            )
+          ) {
+            return false;
+          }
+        }
+        const skLower = sk.name.toLowerCase();
+        const skSlug = normalizeSkillSlug(sk.name);
+        return skLower === skillName.toLowerCase() || skSlug === needleSlug;
+      });
+
+      const resolvedSuccessors = new Map<string, CatalogEntry>();
+      for (const tomb of matchingTombstones) {
+        const visited = new Set<string>([normalizeUuid(tomb.id), needleSlug]);
+        let nextTarget = parseSupersededByTarget(tomb.description);
+        for (let hop = 0; hop < 8 && nextTarget; hop++) {
+          const hopKey = nextTarget.toLowerCase();
+          if (visited.has(hopKey)) break;
+          visited.add(hopKey);
+
+          const parsedHop = splitScopedSkillTarget(nextTarget);
+          if (parsedHop.invalid || !parsedHop.skillName) break;
+
+          const activeHop = yield* resolveScopedSkillFromPool({
+            pool: libHydrated,
+            rawTarget: nextTarget,
+            skillName: parsedHop.skillName,
+            scopedSource: parsedHop.scopedSource,
+            ...(args.sourcesRecord ? { sourcesById: args.sourcesRecord } : {}),
+            checkAmbiguity: true,
+            getId: (e) => e.skillId,
+            formatCandidate: (e) => formatCatalogEntryQualifiedName(e, true, args.sourcesRecord),
+          });
+          if (activeHop) {
+            resolvedSuccessors.set(normalizeUuid(activeHop.skillId), activeHop);
+            break;
+          }
+
+          const hopSlug =
+            normalizeSkillSlug(parsedHop.skillName) || parsedHop.skillName.toLowerCase();
+          const hopTomb = allLibSkills.find((cand) => {
+            if (visited.has(normalizeUuid(cand.id))) return false;
+            if (args.sourcesRecord && isSkillAndSourceEnabled(cand, args.sourcesRecord))
+              return false;
+            if (parsedHop.scopedSource) {
+              const src = cand.originSourceId
+                ? args.sourcesRecord?.[cand.originSourceId]
+                : undefined;
+              if (
+                !matchesSourceFilter(
+                  {
+                    originSourceId: cand.originSourceId,
+                    originSourceName: src?.name ?? null,
+                    originSourceSlug: null,
+                    originRepoUrl: src?.repoUrl ?? null,
+                  },
+                  parsedHop.scopedSource,
+                  args.sourcesRecord,
+                )
+              ) {
+                return false;
+              }
+            }
+            return (
+              cand.name.toLowerCase() === parsedHop.skillName.toLowerCase() ||
+              normalizeSkillSlug(cand.name) === hopSlug
+            );
+          });
+          if (!hopTomb) break;
+          visited.add(normalizeUuid(hopTomb.id));
+          nextTarget = parseSupersededByTarget(hopTomb.description);
+        }
+      }
+
+      const succList = [...resolvedSuccessors.values()];
+      if (succList.length > 1) {
+        return yield* failAmbiguousAlias(succList);
+      }
+      if (succList.length === 1) {
+        return { entry: succList[0]!, resolvedFromAlias: needleSlug };
+      }
+    }
+
+    return null;
   });
+}
+
+export function findRetiredSkillMatch(args: {
+  readonly libState: LibrarySnapshotState | null | undefined;
+  readonly target: string;
+}): { readonly skill: SkillRecord; readonly supersededBy: string | null } | null {
+  if (!args.libState) return null;
+  const { scopedSource, skillName, invalid } = splitScopedSkillTarget(args.target);
+  if (invalid || !skillName) return null;
+  const needleLower = skillName.toLowerCase();
+  const needleSlug = normalizeSkillSlug(skillName);
+  const candidates = Object.values(args.libState.skills).filter((sk) => {
+    const isRetired =
+      sk.status === "retired" || (!sk.enabled && parseSupersededByTarget(sk.description) !== null);
+    if (!isRetired) return false;
+    if (scopedSource) {
+      const src = sk.originSourceId ? args.libState!.sources[sk.originSourceId] : undefined;
+      if (
+        !matchesSourceFilter(
+          {
+            originSourceId: sk.originSourceId,
+            originSourceName: src?.name ?? null,
+            originSourceSlug: null,
+            originRepoUrl: src?.repoUrl ?? null,
+          },
+          scopedSource,
+          args.libState!.sources,
+        )
+      ) {
+        return false;
+      }
+    }
+    return (
+      sk.name.toLowerCase() === needleLower ||
+      (needleSlug.length > 0 && normalizeSkillSlug(sk.name) === needleSlug)
+    );
+  });
+  if (candidates.length === 0) return null;
+  const chosen = [...candidates].sort((a, b) =>
+    b.lastEditedTime.localeCompare(a.lastEditedTime),
+  )[0]!;
+  return {
+    skill: chosen,
+    supersededBy: parseSupersededByTarget(chosen.description),
+  };
+}
+
+export function resolveUniqueCatalogEntryOrFail(args: {
+  readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly target: string;
+  readonly skillId?: string;
+  readonly libraryId?: string;
+  readonly sourcesRecord?: Readonly<Record<string, SourceRecord>>;
+  readonly skillsRecord?: Readonly<Record<string, SkillRecord>>;
+  readonly mainHashCache?: LibrarySnapshotState["mainHashCache"];
+}): Effect.Effect<CatalogEntry | null, ConfigError | ConflictError> {
+  return resolveCatalogEntryWithLineageOrFail(args).pipe(
+    Effect.map((res) => (res ? res.entry : null)),
+  );
 }
 
 export function resolveEntrySourceInfo(
@@ -1166,6 +1486,7 @@ export function computeOverlapWindowIso(watermarkIso: string, overlapMs = 120_00
 export interface ParsedFrontmatter {
   readonly name?: string;
   readonly description?: string;
+  readonly aliases?: ReadonlyArray<string>;
   readonly disableModelInvocation: boolean;
   readonly extraLines: ReadonlyArray<string>;
   readonly body: string;
@@ -1221,6 +1542,7 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
 
   let name: string | undefined;
   let description: string | undefined;
+  let aliases: ReadonlyArray<string> | undefined;
   let disableModelInvocation = false;
   const extraLines: string[] = [];
 
@@ -1261,6 +1583,35 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
       if (rawKey === "disable-model-invocation") {
         const scalar = rhs.replace(/\s+#.*$/, "").trim();
         disableModelInvocation = /^['"]?(true|yes|1)['"]?$/i.test(scalar);
+      } else if (rawKey === "aliases") {
+        const parsedAliases: string[] = [];
+        const seenAliases = new Set<string>();
+        const pushAlias = (rawItem: string) => {
+          const clean = unquoteYamlScalar(rawItem).trim().toLowerCase();
+          if (clean && isValidSkillSlug(clean) && !seenAliases.has(clean)) {
+            seenAliases.add(clean);
+            parsedAliases.push(clean);
+          }
+        };
+        const cleanRhs = rhs.replace(/\s+#.*$/, "").trim();
+        if (cleanRhs.startsWith("[") && cleanRhs.endsWith("]")) {
+          const inner = cleanRhs.slice(1, -1).trim();
+          if (inner.length > 0) {
+            for (const part of inner.split(",")) {
+              pushAlias(part);
+            }
+          }
+        } else if (cleanRhs.length === 0 && blockLines.length > 1) {
+          for (const bl of blockLines.slice(1)) {
+            const itemMatch = bl.match(/^\s*-\s*(.+)$/);
+            if (itemMatch?.[1]) {
+              pushAlias(itemMatch[1].replace(/\s+#.*$/, ""));
+            }
+          }
+        } else if (cleanRhs.length > 0) {
+          pushAlias(cleanRhs);
+        }
+        aliases = parsedAliases;
       }
       extraLines.push(...blockLines);
     }
@@ -1269,6 +1620,7 @@ export function parseSkillFrontmatter(markdown: string): ParsedFrontmatter {
   return {
     ...(name !== undefined ? { name } : {}),
     ...(description !== undefined ? { description } : {}),
+    ...(aliases && aliases.length > 0 ? { aliases } : {}),
     disableModelInvocation,
     extraLines,
     body: restBody,
@@ -1290,6 +1642,7 @@ export interface LocalPatchIssue {
 }
 
 export interface ParsedLocalPatch {
+  readonly aliases: ReadonlyArray<string>;
   readonly replaces: ReadonlyArray<ReplacePatchRule>;
   readonly prepends: ReadonlyArray<string>;
   readonly appends: ReadonlyArray<string>;
@@ -1356,8 +1709,12 @@ function parseReplaceSpecWithDiag(
 
 export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
   const rawNormalized = (rawPatch ?? "").replace(/\r\n/g, "\n");
-  if (!rawNormalized.trim()) return { replaces: [], prepends: [], appends: [], issues: [] };
+  if (!rawNormalized.trim()) {
+    return { aliases: [], replaces: [], prepends: [], appends: [], issues: [] };
+  }
 
+  const aliases: string[] = [];
+  const seenAliases = new Set<string>();
   const replaces: ReplacePatchRule[] = [];
   const prepends: string[] = [];
   const appends: string[] = [];
@@ -1392,6 +1749,44 @@ export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
     if (buffer.length === 0 && trimmed.startsWith("//")) continue;
     if (trimmed.startsWith("\\@")) {
       buffer.push(line.replace(/^(\s*)\\@/, "$1@"));
+      continue;
+    }
+    const aliasMatch = trimmed.match(/^@alias(?:\s+(.*))?$/i);
+    if (aliasMatch) {
+      flushBuffer();
+      const arg = (aliasMatch[1] ?? "").trim();
+      if (!arg) {
+        issues.push({
+          kind: "syntax",
+          line: lineNo,
+          message: `Line ${lineNo}: '@alias' is missing skill slug argument(s) (expected '@alias <old-slug>[, <old-slug2>...]').`,
+        });
+        continue;
+      }
+      const tokens = arg
+        .split(/[\s,]+/)
+        .map((t) => unquoteYamlScalar(t).trim().toLowerCase())
+        .filter(Boolean);
+      if (tokens.length === 0) {
+        issues.push({
+          kind: "syntax",
+          line: lineNo,
+          message: `Line ${lineNo}: '@alias' requires at least one valid skill slug.`,
+        });
+        continue;
+      }
+      for (const tok of tokens) {
+        if (!isValidSkillSlug(tok)) {
+          issues.push({
+            kind: "syntax",
+            line: lineNo,
+            message: `Line ${lineNo}: '@alias' has invalid skill slug '${tok}' (expected lowercase hyphenated slug a-z, 0-9, -).`,
+          });
+        } else if (!seenAliases.has(tok)) {
+          seenAliases.add(tok);
+          aliases.push(tok);
+        }
+      }
       continue;
     }
     const prepMatch = trimmed.match(/^@prepend(?:\s+(.*))?$/i);
@@ -1454,7 +1849,7 @@ export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
       issues.push({
         kind: "syntax",
         line: lineNo,
-        message: `Line ${lineNo}: unknown Local Patch directive '@${unknownDirective[1]}' (supported: @replace, @replace-all, @prepend, @append; escape literal '@' with '\\@').`,
+        message: `Line ${lineNo}: unknown Local Patch directive '@${unknownDirective[1]}' (supported: @alias, @replace, @replace-all, @prepend, @append; escape literal '@' with '\\@').`,
       });
       continue;
     }
@@ -1462,7 +1857,64 @@ export function parseLocalPatch(rawPatch?: string): ParsedLocalPatch {
   }
   flushBuffer();
 
-  return { replaces, prepends, appends, issues };
+  return { aliases, replaces, prepends, appends, issues };
+}
+
+export function stripLocalPatchAliasDirectives(rawPatch?: string): string {
+  const rawNormalized = (rawPatch ?? "").replace(/\r\n/g, "\n");
+  if (!rawNormalized.trim()) return "";
+  const kept: string[] = [];
+  let inCodeFence = false;
+  for (const line of rawNormalized.split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      inCodeFence = !inCodeFence;
+      kept.push(line);
+      continue;
+    }
+    if (!inCodeFence && /^@alias(?:\s|$)/i.test(trimmed)) {
+      continue;
+    }
+    kept.push(line);
+  }
+  return kept.join("\n").trim();
+}
+
+export function updateLocalPatchAliases(
+  rawPatch: string | undefined,
+  opts: {
+    readonly add?: ReadonlyArray<string>;
+    readonly remove?: ReadonlyArray<string>;
+    readonly excludeSelfSlug?: string;
+  },
+): string {
+  const existing = parseLocalPatch(rawPatch).aliases;
+  const selfSlug = opts.excludeSelfSlug ? normalizeSkillSlug(opts.excludeSelfSlug) : "";
+  const removeSet = new Set((opts.remove ?? []).map((r) => r.trim().toLowerCase()).filter(Boolean));
+  const nextAliases: string[] = [];
+  const seen = new Set<string>();
+  const push = (raw: string) => {
+    const clean = raw.trim().toLowerCase();
+    if (
+      !clean ||
+      clean === selfSlug ||
+      removeSet.has(clean) ||
+      !isValidSkillSlug(clean) ||
+      seen.has(clean)
+    ) {
+      return;
+    }
+    seen.add(clean);
+    nextAliases.push(clean);
+  };
+  for (const a of existing) push(a);
+  for (const a of opts.add ?? []) push(a);
+  const bodyWithoutAliases = stripLocalPatchAliasDirectives(rawPatch);
+  const aliasLine = nextAliases.length > 0 ? `@alias ${nextAliases.join(", ")}` : "";
+  if (aliasLine && bodyWithoutAliases) {
+    return `${aliasLine}\n${bodyWithoutAliases}`;
+  }
+  return aliasLine || bodyWithoutAliases;
 }
 
 export function validateLocalPatchSyntax(rawPatch?: string): ReadonlyArray<LocalPatchIssue> {
@@ -1606,7 +2058,7 @@ export interface EffectiveRevInput {
 export function computeEffectiveRev(input: EffectiveRevInput): string {
   const sortedOverlays = [...input.overlays].sort((a, b) => a.path.localeCompare(b.path));
   const sortedRequires = [...input.requiresRevs].sort((a, b) => a.skillId.localeCompare(b.skillId));
-  const trimmedPatch = (input.localPatch ?? "").trim();
+  const trimmedPatch = stripLocalPatchAliasDirectives(input.localPatch);
   const canonical = JSON.stringify({
     v: 2,
     commit: input.originPinnedCommit ?? null,
@@ -1905,7 +2357,12 @@ export function findSkillByNameOrSlug(
   if (exact) return exact;
   const slug = normalizeSkillSlug(skillName);
   if (!slug) return undefined;
-  return scopedPool.find((sk) => normalizeSkillSlug(sk.name) === slug);
+  const byCanonicalSlug = scopedPool.find((sk) => normalizeSkillSlug(sk.name) === slug);
+  if (byCanonicalSlug) return byCanonicalSlug;
+  const aliasMatches = scopedPool.filter((sk) =>
+    collectSkillRecordDirectAliases(sk).includes(slug),
+  );
+  return aliasMatches.length === 1 ? aliasMatches[0] : undefined;
 }
 
 function isSkillExcluded(
@@ -2479,6 +2936,7 @@ export function formatLoadedSkillBlock(args: {
   readonly markdown: string;
   readonly requiresPaths?: Readonly<Record<string, string>>;
   readonly qualifiedName?: string;
+  readonly resolvedFromAlias?: string;
 }): string {
   const parsed = parseSkillFrontmatter(args.markdown);
   let bodyText = parsed.hasFrontmatter ? parsed.body.replace(/^\n+/, "") : args.markdown;
@@ -2497,8 +2955,13 @@ export function formatLoadedSkillBlock(args: {
     parsed.hasFrontmatter && parsed.extraLines.length > 0
       ? `---\n${parsed.extraLines.join("\n")}\n---\n\n`
       : "";
+  const aliasLine =
+    args.resolvedFromAlias &&
+    normalizeSkillSlug(args.resolvedFromAlias) !== normalizeSkillSlug(args.name)
+      ? `Deprecated alias '${args.resolvedFromAlias}' -> '${editTarget}'; update callers to '${editTarget}'.\n`
+      : "";
   const cleanPayload = `${extraFrontmatter}${bodyText.trim()}`.trim();
-  return `<skill name="${args.name}" path="${args.dir}">\nReferences are relative to ${args.dir}.${reqLine}${readOnlyLine}\n\n${cleanPayload}\n</skill>`;
+  return `<skill name="${args.name}" path="${args.dir}">\n${aliasLine}References are relative to ${args.dir}.${reqLine}${readOnlyLine}\n\n${cleanPayload}\n</skill>`;
 }
 
 export function formatLoadedSourceBlock(args: {

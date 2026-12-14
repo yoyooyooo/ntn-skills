@@ -365,7 +365,8 @@ describe("Codified E2E CLI journeys across bare Git remotes & Wire-Twin", () => 
       ).toBe(0);
       expect((await invokeCliE2E(["status", "--days", "30", "--json"], layer)).status).toBe(0);
       expect((await invokeCliE2E(["telemetry", "--hours", "24", "--json"], layer)).status).toBe(0);
-      expect((await invokeCliE2E(["rm", "verify-dep", "--json"], layer)).status).toBe(0);
+      expect((await invokeCliE2E(["rm", "verify-dep", "--json"], layer)).status).toBe(2);
+      expect((await invokeCliE2E(["rm", "verify-dep", "--force", "--json"], layer)).status).toBe(0);
       expect((await invokeCliE2E(["mcp", "--help"], layer)).status).toBe(0);
 
       const bundledDest = nodePath.join(tmp, "export-bundled");

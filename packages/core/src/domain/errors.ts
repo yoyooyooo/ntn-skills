@@ -42,6 +42,8 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
     | "nested_skill_overlap"
     | "production_guard"
     | "readonly_upstream"
+    | "reverse_reference"
+    | "routing_hygiene"
     | "sensitive_files"
     | "unsafe_adopt_target";
   readonly details?: ReadonlyArray<string>;
@@ -50,7 +52,7 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
 
 export class NotFoundError extends Data.TaggedError("NotFoundError")<{
   readonly message: string;
-  readonly entity: "skill" | "source" | "workdir" | "library";
+  readonly entity: "skill" | "source" | "workdir" | "library" | "export";
   readonly target: string;
   readonly details?: ReadonlyArray<string>;
   readonly hints?: ReadonlyArray<string>;
