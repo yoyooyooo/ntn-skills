@@ -330,9 +330,9 @@ export async function runVerifyGovernance(opts?: {
       const pkg = JSON.parse(fs.readFileSync(path.join(repoRoot, vf), "utf8")) as {
         readonly version?: string;
       };
-      if (pkg.version !== "0.3.0") {
+      if (pkg.version !== "2.0.0-dev") {
         errors.push(
-          `Mainline workspace version in '${vf}' must remain '0.3.0' (found '${pkg.version}'; release tags bump isolated commits via scripts/release.ts)`,
+          `Mainline workspace version in '${vf}' must remain '2.0.0-dev' (found '${pkg.version}'; release tags bump isolated commits via scripts/release.ts)`,
         );
       }
     }

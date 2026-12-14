@@ -15,7 +15,7 @@ trap 'rm -rf "$PROBE_DIR"' EXIT
 # Run version check, production write-guard check, test-library doctor & Git remote probes concurrently
 EXPECTED_VER="$(sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/packages/cli/package.json" | head -n 1)"
 
-(node "$NTN_BIN_JS" --version </dev/null | awk '{print $NF}' | sed 's/^v//' > "$PROBE_DIR/ver.txt") &
+(node "$NTN_BIN_JS" --version </dev/null | awk '{print $NF}' | sed -E 's/^v//; s/\+[0-9a-f]+$//' > "$PROBE_DIR/ver.txt") &
 P_VER=$!
 
 PRIMARY_PROTECTED_ID="${NTN_SKILLS_PROTECTED_LIBRARY_IDS:-00000000-0000-4000-8000-000000000001}"

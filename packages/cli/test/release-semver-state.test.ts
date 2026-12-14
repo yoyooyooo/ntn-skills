@@ -94,6 +94,22 @@ describe("scripts/release.ts semver & immutable-tag state machine", () => {
       reusingFailedTag: false,
     });
 
+    // Monotonic bump above highest git tag v2.9.1 when mainline workspace sits at 2.0.0-dev
+    expect(
+      chooseVersion(
+        "2.0.0-dev",
+        ["2.9.0", "2.9.1"],
+        ["2.9.0", "2.9.1"],
+        parseReleaseArgs(["patch"]),
+        baseConfig,
+      ),
+    ).toEqual({
+      next: "2.9.2",
+      base: "2.9.1",
+      reason: "new release from base 2.9.1",
+      reusingFailedTag: false,
+    });
+
     // Refuses backward or already-published version
     expect(() =>
       chooseVersion("0.3.0", ["2.7.0"], ["2.7.0"], parseReleaseArgs(["2.6.9"]), baseConfig),
