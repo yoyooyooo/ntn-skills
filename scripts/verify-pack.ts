@@ -338,7 +338,7 @@ try {
         const realBun = process.execPath;
         fs.writeFileSync(
           path.join(shimBinDir, "bun"),
-          `#!/bin/sh\nif [ "$1" = "install" ]; then\n  echo 1 >> "${installCountFile}"\n  mkdir -p ./node_modules/.installed\n  exit 0\nfi\nexec "${realBun}" "$@"\n`,
+          `#!/bin/sh\nif [ "$1" = "install" ]; then\n  echo "$*" >> "${installCountFile}"\n  mkdir -p ./node_modules/.bun/effect@4.1.7/node_modules/effect/src ./node_modules/.bun/effect@4.1.7/node_modules/effect/dist ./node_modules/.bun/typebox@1.3.27\n  echo "export {};" > ./node_modules/.bun/effect@4.1.7/node_modules/effect/src/index.ts\n  echo "export const x = 1;" > ./node_modules/.bun/effect@4.1.7/node_modules/effect/dist/index.js\n  echo "export declare const x: number;" > ./node_modules/.bun/effect@4.1.7/node_modules/effect/dist/index.d.ts\n  exit 0\nfi\nexec "${realBun}" "$@"\n`,
           { mode: 0o755 },
         );
 
@@ -439,7 +439,49 @@ try {
             `Expected bun install to run exactly once across 2 install.sh runs, ran ${countLines.length}`,
           );
         }
-        return "install.sh(fresh+idempotent+pi)";
+        if (!countLines[0]?.includes("--production")) {
+          throw new Error(
+            `Expected install.sh to invoke bun install --production, got: ${countLines[0]}`,
+          );
+        }
+        if (
+          fs.existsSync(
+            path.join(
+              fakeNtnHome,
+              "release/node_modules/.bun/effect@4.1.7/node_modules/effect/src",
+            ),
+          ) ||
+          fs.existsSync(
+            path.join(
+              fakeNtnHome,
+              "release/node_modules/.bun/effect@4.1.7/node_modules/effect/dist/index.d.ts",
+            ),
+          ) ||
+          fs.existsSync(path.join(fakeNtnHome, "release/node_modules/.bun/typebox@1.3.27"))
+        ) {
+          throw new Error(
+            "install.sh did not strip non-runtime effect/src, .d.ts, or typebox payload",
+          );
+        }
+
+        // 2d) Legacy dev-dependency node_modules triggers one-time slimming reinstall even when bun.lock SHA256 matches
+        fs.mkdirSync(path.join(fakeNtnHome, "release/node_modules/typescript"), {
+          recursive: true,
+        });
+        const slimInst = await runAsync(
+          "bash",
+          [instScript, "--repo", `file://${fakeOriginBare}`, "--with-pi"],
+          { env: baseInstEnv },
+        );
+        if (
+          slimInst.code !== 0 ||
+          fs.existsSync(path.join(fakeNtnHome, "release/node_modules/typescript"))
+        ) {
+          throw new Error(
+            `install.sh did not slim legacy dev node_modules: ${slimInst.stderr || slimInst.stdout}`,
+          );
+        }
+        return "install.sh(fresh+idempotent+prod-slim+pi)";
       })(),
       (async () => {
         const sandboxTmp = path.join(tmpPackDir, "sandbox-tmp");

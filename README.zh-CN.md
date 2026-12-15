@@ -295,6 +295,7 @@ ntn-skills push [<workdir-or-name-or-source/name...>] [--pending] [--exclude <na
 ntn-skills abort [<workdir-or-name-or-source/name...>] [--unchanged] [--dry-run] [--json]
 ntn-skills work list [--json]
 ntn-skills work clean [--days 7] [--force-dirty] [--dry-run] [--json]   # 默认保护未推送脏工作区，传 --force-dirty 才一并回收
+ntn-skills gc [--dry-run] [--grace-hours 24] [--no-git-gc] [--json]     # 可达性驱动的 store/ 历史快照与 repos/ 缓存回收
 
 # 普通目录直推覆盖或误改消费目录一键抢救（位于配置导出目录内默认自动 --adopt 移入废纸篓并重建软链/只读 :copy）
 ntn-skills push <plain-dir> --overwrite [--to <name-or-source/name>] [--adopt | --no-adopt] [--force-description] [--dry-run] [--json]

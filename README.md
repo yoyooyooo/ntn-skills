@@ -294,6 +294,7 @@ ntn-skills push [<workdir-or-name-or-source/name...>] [--pending] [--exclude <na
 ntn-skills abort [<workdir-or-name-or-source/name...>] [--unchanged] [--dry-run] [--json]
 ntn-skills work list [--json]
 ntn-skills work clean [--days 7] [--force-dirty] [--dry-run] [--json]   # Skips dirty workdirs unless --force-dirty
+ntn-skills gc [--dry-run] [--grace-hours 24] [--no-git-gc] [--json]     # Reachability GC for store/ & repos/ caches
 
 # Rescue/overwrite from a plain directory (auto-adopts & restores symlink/sealed :copy inside export roots; or pass --adopt / --no-adopt)
 ntn-skills push <plain-dir> --overwrite [--to <name-or-source/name>] [--adopt | --no-adopt] [--force-description] [--dry-run] [--json]

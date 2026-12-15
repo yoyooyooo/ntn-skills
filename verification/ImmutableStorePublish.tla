@@ -12,7 +12,7 @@ VARIABLES
   stagingState,         \* [1..MaxRev -> "none" | "partial_files" | "verified_manifest"]
   storeState,           \* [1..MaxRev -> "absent" | "partial" | "complete"]
   publishedOrder,       \* subset of 1..MaxRev currently in store
-  oldRevs,              \* subset of publishedOrder older than 14 days
+  oldRevs,              \* subset of publishedOrder past grace window (default 24h)
   exportTarget,         \* 0 (none) or r \in 1..MaxRev
   tmpSymlink            \* 0 (none) or r \in 1..MaxRev
 
@@ -80,14 +80,14 @@ CommitExportRename ==
   /\ tmpSymlink' = 0
   /\ UNCHANGED <<nextRev, stagingState, storeState, publishedOrder, oldRevs>>
 
-\* Time advances > 14 days for some published revision r
+\* Time advances past grace window (default 24h) for some published revision r
 AgeRevisionPast14Days(r) ==
   /\ r \in publishedOrder
   /\ r \notin oldRevs
   /\ oldRevs' = oldRevs \cup {r}
   /\ UNCHANGED <<nextRev, stagingState, storeState, publishedOrder, exportTarget, tmpSymlink>>
 
-\* Retention GC: prune r only if >14 days old, NOT in top KeepRecentCount newest revisions, and NOT active export!
+\* Reachability GC: prune r only if past grace window, outside optional KeepRecentCount floor (0 in v2), and NOT active/in-flight export!
 CountPublishedFrom(r, S) ==
   LET count[i \in 1..(MaxRev + 1)] ==
         IF i > MaxRev THEN 0

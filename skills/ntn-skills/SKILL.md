@@ -79,8 +79,11 @@ ntn-skills config ignore [--add <pattern...>] [--rm <pattern...>] [--target <exp
 # 全链路健康体检（凭据 0600 权限、Notion 连通性、路由卫生 routing_hygiene、4 平面反向引用与目录缓存、导出冲突、后台定时同步；--strict 强制非空 Profiles/Scenes 并将告警升级为失败 exit 1）
 ntn-skills doctor [--strict] [--json] </dev/null
 
-# 纯离线演进池与工作台治理总览（零网络请求；支持 --profile <p> 或 --all-profiles 跨 Profile 检视 Visibility 分布、草稿池、活跃 Overlay、未关闭 work/ 工作区、导出目录冲突、local_upstreams 状态、后台调度报告、目录冲突告警与近 30 天按需加载热度榜）
+# 纯离线演进池与工作台治理总览（零网络请求；支持 --profile <p> 或 --all-profiles 跨 Profile 检视 Visibility 分布、草稿池、活跃 Overlay、未关闭 work/ 工作区、导出目录冲突、store/ 与 repos/ 存储占用及待 GC 摘要、local_upstreams 状态、后台调度报告、目录冲突告警与近 30 天按需加载热度榜）
 ntn-skills status [--days 30] [--profile <p> | --all-profiles] [--json] </dev/null
+
+# 可达性驱动的本地存储垃圾回收（零网络请求；基于 catalog.json + by-name/ + by-source/ + exports/ 软链与 :copy 标记 + 默认 24h 宽限期保护活跃快照，回收孤儿 store/ 历史修订、淘汰过期 repos/{trees,subtrees} 解包树与退役 repos/git 缓存并执行离线 git gc --prune=14.days.ago；--dry-run 严格零磁盘写入）
+ntn-skills gc [--dry-run] [--grace-hours 24] [--no-git-gc] [--library <uuid>] [--json] </dev/null
 
 # 启动内置只读 stdio MCP Server（向 Claude Desktop / Cursor / Antigravity 等任意 MCP 宿主暴露 skill_find 与 skill_load，支持 profile / all_profiles 与多源同名消歧）
 ntn-skills mcp [--library <uuid>] [--scenes <a,b>] [--instructions "<text>"]
@@ -230,7 +233,7 @@ ntn-skills schedule install [--sync-every 12m] [--full-at 04:12] [--upstream-eve
 # 查看定时器运行状态、凭据就绪情况（不暴露明文）与最近同步/上游日志摘要
 ntn-skills schedule status [--json] </dev/null
 
-# 手动单次执行受管作业（内置 2 MiB × 2 日志轮转；sync-full 会顺带清理 >7d 孤儿 workdir）
+# 手动单次执行受管作业（内置 2 MiB × 2 日志轮转；sync-full 会顺带清理 >7d 孤儿 workdir 并自动串联轻量 gc）
 ntn-skills schedule run <sync | sync-full | upstream> [--all] [--max-sources <n>] [--timeout-sec <sec>] [--strict-drift] </dev/null
 
 # 停止并卸载本机受管定时器（单元文件移入系统废纸篓）

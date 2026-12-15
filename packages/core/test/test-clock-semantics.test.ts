@@ -278,24 +278,36 @@ describe("Effect TestClock zero-wall-clock deterministic concurrency, backoff & 
             expect(syncAt6s.coalesced).toBe(false);
             expect(fakeNotion.requestCount).toBeGreaterThan(beforeReq);
 
-            // 2) Publish v2 (+6d), v3 (+6d), v4 (+5d -> v1 is now 17 days old and outside top-3!)
+            // 2) Reachability + 24h grace GC: at +12h (< 24h grace) v1 is protected alongside v2;
+            //    after +20h (v1=32h > 24h, v2=20h < 24h) v1 is pruned while v2 stays under 24h grace alongside v3;
+            //    after +2 days (both v2 & v3 > 24h) only the active catalog revision v4 remains!
             const store = yield* StorePort;
-            for (const [ver, days] of [
-              ["v2", 6],
-              ["v3", 6],
-              ["v4", 5],
-            ] as const) {
-              yield* TestClock.adjust(Duration.days(days));
-              fakeNotion.clockMs = yield* Clock.currentTimeMillis;
-              yield* setSkillMetaCommand({ name: "clock-skill", description: ver });
-            }
             const lib8 = TEST_LIBRARY_ID.replace(/-/g, "").slice(0, 8);
             const skillId = [...fakeNotion.skills.keys()][0]!;
+
+            yield* TestClock.adjust(Duration.hours(12));
+            fakeNotion.clockMs = yield* Clock.currentTimeMillis;
+            yield* setSkillMetaCommand({ name: "clock-skill", description: "v2" });
+            const revsAt12h = yield* Effect.promise(() =>
+              fsp.readdir(nodePath.join(store.paths.storeRoot, lib8, skillId)),
+            );
+            expect(revsAt12h.filter((r) => !r.startsWith(".")).length).toBe(2);
+
+            yield* TestClock.adjust(Duration.hours(20));
+            fakeNotion.clockMs = yield* Clock.currentTimeMillis;
+            yield* setSkillMetaCommand({ name: "clock-skill", description: "v3" });
+            const revsAt32h = yield* Effect.promise(() =>
+              fsp.readdir(nodePath.join(store.paths.storeRoot, lib8, skillId)),
+            );
+            expect(revsAt32h.filter((r) => !r.startsWith(".")).length).toBe(2);
+
+            yield* TestClock.adjust(Duration.days(2));
+            fakeNotion.clockMs = yield* Clock.currentTimeMillis;
+            yield* setSkillMetaCommand({ name: "clock-skill", description: "v4" });
             const revsOnDisk = yield* Effect.promise(() =>
               fsp.readdir(nodePath.join(store.paths.storeRoot, lib8, skillId)),
             );
-            // 4 versions were published, and v1 (17d > 14d, outside newest 3) was automatically pruned!
-            expect(revsOnDisk.filter((r) => !r.startsWith(".")).length).toBe(3);
+            expect(revsOnDisk.filter((r) => !r.startsWith(".")).length).toBe(1);
 
             // 3) Workdir 7-day TTL: kept at +6 days, trashed at +8 days
             yield* editOrPullSkillCommand({ name: "clock-skill" });
