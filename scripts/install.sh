@@ -85,7 +85,8 @@ if [ -d "$RELEASE_DIR/.git" ]; then
   echo "[ntn-skills] Updating existing installation in $RELEASE_DIR ($REF)..."
   git -C "$RELEASE_DIR" remote set-url origin "$REPO_URL" </dev/null
   git -C "$RELEASE_DIR" fetch -q --depth 1 origin "$REF" </dev/null
-  git -C "$RELEASE_DIR" checkout -q FETCH_HEAD </dev/null
+  git -C "$RELEASE_DIR" checkout -q -f FETCH_HEAD </dev/null
+  git -C "$RELEASE_DIR" gc --quiet --prune=now </dev/null >/dev/null 2>&1 || true
 elif [ -e "$RELEASE_DIR" ]; then
   echo "[ntn-skills] Error: $RELEASE_DIR exists but is not a git repository." >&2
   echo "Move it aside first (e.g., to Trash) and re-run install.sh." >&2
@@ -97,6 +98,7 @@ else
   git -C "$RELEASE_DIR" remote add origin "$REPO_URL" </dev/null
   git -C "$RELEASE_DIR" fetch -q --depth 1 origin "$REF" </dev/null
   git -C "$RELEASE_DIR" checkout -q FETCH_HEAD </dev/null
+  git -C "$RELEASE_DIR" gc --quiet --prune=now </dev/null >/dev/null 2>&1 || true
 fi
 
 LOCK_FILE="$RELEASE_DIR/bun.lock"
@@ -111,9 +113,28 @@ if [ -f "$LOCK_STAMP" ]; then
   PREV_SHA="$(cat "$LOCK_STAMP" 2>/dev/null || true)"
 fi
 
+NEED_INSTALL=0
 if [ ! -d "$RELEASE_DIR/node_modules" ] || [ "$CUR_SHA" != "$PREV_SHA" ]; then
-  echo "[ntn-skills] Installing dependencies with Bun..."
-  (cd "$RELEASE_DIR" && "$BUN_BIN" install --frozen-lockfile </dev/null)
+  NEED_INSTALL=1
+elif [ -e "$RELEASE_DIR/node_modules/typescript" ] || [ -e "$RELEASE_DIR/node_modules/@biomejs" ]; then
+  NEED_INSTALL=1
+elif [ -d "$RELEASE_DIR/packages/core" ] && [ ! -e "$RELEASE_DIR/node_modules/@ntn-skills/core" ]; then
+  NEED_INSTALL=1
+fi
+
+if [ "$NEED_INSTALL" = "1" ]; then
+  echo "[ntn-skills] Installing minimal production runtime dependencies with Bun..."
+  rm -rf "$RELEASE_DIR/node_modules" "$RELEASE_DIR/packages/cli/node_modules" "$RELEASE_DIR/packages/core/node_modules" "$RELEASE_DIR/packages/pi-extension/node_modules"
+  (cd "$RELEASE_DIR" && "$BUN_BIN" install --frozen-lockfile --production </dev/null)
+  if [ -d "$RELEASE_DIR/packages/core" ] && [ -d "$RELEASE_DIR/node_modules" ]; then
+    mkdir -p "$RELEASE_DIR/node_modules/@ntn-skills"
+    ln -sfn ../../packages/core "$RELEASE_DIR/node_modules/@ntn-skills/core"
+  fi
+  rm -rf "$RELEASE_DIR/node_modules/typebox" "$RELEASE_DIR/packages/pi-extension/node_modules/typebox" "$RELEASE_DIR/node_modules/.bun"/typebox@*
+  if [ -d "$RELEASE_DIR/node_modules/.bun" ]; then
+    find "$RELEASE_DIR/node_modules/.bun" -type d \( -name "src" -o -name "ai-docs" \) -path "*/node_modules/*effect*/*" -exec rm -rf {} + 2>/dev/null || true
+    find "$RELEASE_DIR/node_modules/.bun" -type f \( -name "*.d.ts" -o -name "*.d.ts.map" -o -name "*.js.map" -o -name "*.ts.map" \) -delete 2>/dev/null || true
+  fi
   printf '%s\n' "$CUR_SHA" > "$LOCK_STAMP"
 else
   echo "[ntn-skills] Dependencies up to date (bun.lock unchanged)."

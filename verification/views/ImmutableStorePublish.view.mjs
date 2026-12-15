@@ -30,7 +30,7 @@ export const step = (action) => {
   if (action.startsWith("CommitRenameToStore")) return "atomic rename to store";
   if (action.startsWith("StageExportSymlink")) return "create temp export symlink";
   if (action.startsWith("CommitExportRename")) return "atomic swap export symlink";
-  if (action.startsWith("AgeRevisionPast14Days")) return "revision ages past 14d";
+  if (action.startsWith("AgeRevisionPast14Days")) return "revision ages past grace window";
   if (action.startsWith("PruneRevision")) return "GC prunes eligible revision";
   if (action === "StutterAtEnd") return null;
   return action;

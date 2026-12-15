@@ -331,9 +331,419 @@ export function resolveStorePaths(overrides?: {
 }
 
 export const DEAD_PROC_TMP_RE = /^(?:extract|sub|gsub|asset)-(\d+)-/;
+export const STORE_STAGE_DIR_RE = /\.(?:tmp|broken)-(\d+)-[0-9a-z-]+$/i;
 
 export function repoGitCacheKey(repoUrl: string): string {
   return sha256Hex(repoUrl.trim()).slice(0, 16);
+}
+
+export function isStrictDescendantPath(candidatePath: string, rootDir: string): boolean {
+  const cand = nodePath.resolve(candidatePath);
+  const root = nodePath.resolve(rootDir);
+  if (process.platform === "win32") {
+    return cand.toLowerCase() !== root.toLowerCase() && isSameOrSubpath(cand, root);
+  }
+  return cand !== root && isSameOrSubpath(cand, root);
+}
+
+export async function removeContainedInternalCachePath(
+  targetPath: string,
+  allowedRootDir: string,
+): Promise<void> {
+  const resolvedTarget = nodePath.resolve(targetPath);
+  const resolvedRoot = nodePath.resolve(allowedRootDir);
+  if (!isStrictDescendantPath(resolvedTarget, resolvedRoot)) {
+    throw new Error(`Refusing to remove cache path outside '${resolvedRoot}': '${resolvedTarget}'`);
+  }
+  const lst = await fsp.lstat(resolvedTarget).catch(() => null);
+  if (!lst) return;
+  if (!lst.isSymbolicLink()) {
+    const [realTarget, realRoot] = await Promise.all([
+      fsp.realpath(resolvedTarget).catch(() => resolvedTarget),
+      fsp.realpath(resolvedRoot).catch(() => resolvedRoot),
+    ]);
+    if (!isStrictDescendantPath(realTarget, realRoot)) {
+      throw new Error(
+        `Refusing to remove realpath '${realTarget}' escaping boundary '${realRoot}'`,
+      );
+    }
+  }
+  await removeInternalCachePath(resolvedTarget);
+}
+
+export async function measurePathBytes(absPath: string, concurrency = 32): Promise<number> {
+  const rootLst = await fsp.lstat(absPath).catch(() => null);
+  if (!rootLst) return 0;
+  if (!rootLst.isDirectory()) return rootLst.size;
+
+  let total = rootLst.size;
+  const dirQueue: string[] = [nodePath.resolve(absPath)];
+  const statBatchSize = Math.max(4, Math.min(128, concurrency));
+
+  while (dirQueue.length > 0) {
+    const currentDirs = dirQueue.splice(0, statBatchSize);
+    const dirListings = await Promise.all(
+      currentDirs.map(async (dir) => {
+        const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => []);
+        return { dir, entries };
+      }),
+    );
+    const pendingStats: string[] = [];
+    for (const { dir, entries } of dirListings) {
+      for (const entry of entries) {
+        const full = nodePath.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          dirQueue.push(full);
+        }
+        pendingStats.push(full);
+      }
+    }
+    for (let i = 0; i < pendingStats.length; i += statBatchSize) {
+      const slice = pendingStats.slice(i, i + statBatchSize);
+      const sizes = await Promise.all(
+        slice.map((p) =>
+          fsp
+            .lstat(p)
+            .then((s) => s.size)
+            .catch(() => 0),
+        ),
+      );
+      for (const sz of sizes) total += sz;
+    }
+  }
+  return total;
+}
+
+export interface RepoGitBareCacheInspection {
+  readonly isBareRepo: boolean;
+  readonly packCount: number;
+  readonly packGarbageFiles: ReadonlyArray<string>;
+  readonly packGarbageBytes: number;
+  readonly looseObjectCount: number;
+  readonly expiredLooseObjectCount: number;
+  readonly staleActiveRefNames: ReadonlyArray<string>;
+  readonly needsCompaction: boolean;
+}
+
+const TEMP_GIT_ARTIFACT_RE = /^(?:tmp_|\.tmp)|\.tmp$/i;
+const GIT_LOOSE_PRUNE_EXPIRE_MS = 14 * 86_400_000;
+const GIT_AUTO_LOOSE_THRESHOLD = 6_700;
+
+export async function inspectRepoGitBareCacheReadOnly(args: {
+  readonly gitDir: string;
+  readonly activeCommitShas: ReadonlySet<string>;
+  readonly nowMs: number;
+  readonly garbageGraceMs?: number;
+}): Promise<RepoGitBareCacheInspection> {
+  const garbageGraceMs = args.garbageGraceMs ?? 3_600_000;
+  const hasHead = await fsp
+    .lstat(nodePath.join(args.gitDir, "HEAD"))
+    .then((s) => s.isFile() || s.isSymbolicLink())
+    .catch(() => false);
+  if (!hasHead) {
+    return {
+      isBareRepo: false,
+      packCount: 0,
+      packGarbageFiles: [],
+      packGarbageBytes: 0,
+      looseObjectCount: 0,
+      expiredLooseObjectCount: 0,
+      staleActiveRefNames: [],
+      needsCompaction: false,
+    };
+  }
+
+  let packCount = 0;
+  let nonCruftPackCount = 0;
+  let cruftPackCount = 0;
+  let expiredCruftPackCount = 0;
+  const packGarbageFiles: string[] = [];
+  let packGarbageBytes = 0;
+  const packDir = nodePath.join(args.gitDir, "objects", "pack");
+  const packDirNames = await fsp.readdir(packDir).catch(() => [] as string[]);
+  const cruftMtimesStems = new Set(
+    packDirNames
+      .filter((n) => n.endsWith(".mtimes") && !TEMP_GIT_ARTIFACT_RE.test(n))
+      .map((n) => n.slice(0, -".mtimes".length)),
+  );
+  for (const name of packDirNames) {
+    if (name.startsWith(".") && !name.startsWith(".tmp")) continue;
+    const full = nodePath.join(packDir, name);
+    const lst = await fsp.lstat(full).catch(() => null);
+    if (!lst?.isFile()) continue;
+    if (name.endsWith(".pack") && !TEMP_GIT_ARTIFACT_RE.test(name)) {
+      packCount++;
+      const stem = name.slice(0, -".pack".length);
+      if (cruftMtimesStems.has(stem)) {
+        cruftPackCount++;
+        if (args.nowMs - lst.mtimeMs >= GIT_LOOSE_PRUNE_EXPIRE_MS) {
+          expiredCruftPackCount++;
+        }
+      } else {
+        nonCruftPackCount++;
+      }
+      continue;
+    }
+    if (TEMP_GIT_ARTIFACT_RE.test(name) && args.nowMs - lst.mtimeMs >= garbageGraceMs) {
+      packGarbageFiles.push(full);
+      packGarbageBytes += lst.size;
+    }
+  }
+
+  let looseObjectCount = 0;
+  let expiredLooseObjectCount = 0;
+  const objectsDir = nodePath.join(args.gitDir, "objects");
+  const fanoutDirs = (await fsp.readdir(objectsDir).catch(() => [] as string[])).filter((d) =>
+    /^[0-9a-f]{2}$/i.test(d),
+  );
+  for (const fan of fanoutDirs) {
+    const fanPath = nodePath.join(objectsDir, fan);
+    const objNames = await fsp.readdir(fanPath).catch(() => [] as string[]);
+    for (const objName of objNames) {
+      if (objName.startsWith("tmp_obj_")) {
+        const lst = await fsp.lstat(nodePath.join(fanPath, objName)).catch(() => null);
+        if (lst?.isFile() && args.nowMs - lst.mtimeMs >= garbageGraceMs) {
+          packGarbageFiles.push(nodePath.join(fanPath, objName));
+          packGarbageBytes += lst.size;
+        }
+        continue;
+      }
+      const lst = await fsp.lstat(nodePath.join(fanPath, objName)).catch(() => null);
+      if (!lst?.isFile()) continue;
+      looseObjectCount++;
+      if (args.nowMs - lst.mtimeMs >= GIT_LOOSE_PRUNE_EXPIRE_MS) {
+        expiredLooseObjectCount++;
+      }
+    }
+  }
+
+  const normalizedActiveShas = new Set<string>();
+  for (const sha of args.activeCommitShas) {
+    const clean = sha.trim().toLowerCase();
+    if (/^[0-9a-f]{40}$/.test(clean)) normalizedActiveShas.add(clean);
+  }
+  const staleActiveRefNames: string[] = [];
+  const activeRefsDir = nodePath.join(args.gitDir, "refs", "ntn", "active");
+  for (const refName of await fsp.readdir(activeRefsDir).catch(() => [] as string[])) {
+    if (refName.startsWith(".")) continue;
+    const rawRef = (
+      await fsp.readFile(nodePath.join(activeRefsDir, refName), "utf8").catch(() => "")
+    )
+      .trim()
+      .toLowerCase();
+    if (!rawRef || !normalizedActiveShas.has(rawRef)) {
+      staleActiveRefNames.push(refName);
+    }
+  }
+
+  const needsCompaction =
+    packGarbageFiles.length > 0 ||
+    nonCruftPackCount > 1 ||
+    cruftPackCount > 1 ||
+    expiredCruftPackCount > 0 ||
+    staleActiveRefNames.length > 0 ||
+    expiredLooseObjectCount > 0 ||
+    looseObjectCount >= GIT_AUTO_LOOSE_THRESHOLD;
+
+  return {
+    isBareRepo: true,
+    packCount,
+    packGarbageFiles,
+    packGarbageBytes,
+    looseObjectCount,
+    expiredLooseObjectCount,
+    staleActiveRefNames,
+    needsCompaction,
+  };
+}
+
+function runLocalGitCacheCmd(
+  gitDir: string,
+  gitArgs: ReadonlyArray<string>,
+  timeoutMs = 120_000,
+): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn("git", ["--no-lazy-fetch", `--git-dir=${gitDir}`, ...gitArgs], {
+      cwd: gitDir,
+      env: {
+        ...process.env,
+        GIT_NO_LAZY_FETCH: "1",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_CONFIG_NOSYSTEM: "1",
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try {
+          child.kill("SIGTERM");
+        } catch {}
+        resolve({ code: 124, stdout, stderr: "git cache command timed out" });
+      }
+    }, timeoutMs);
+    timer.unref?.();
+    child.stdout?.setEncoding("utf8");
+    child.stderr?.setEncoding("utf8");
+    child.stdout?.on("data", (d: string) => {
+      stdout += d;
+    });
+    child.stderr?.on("data", (d: string) => {
+      stderr += d;
+    });
+    child.on("error", (err) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code: 1, stdout, stderr: String(err) });
+      }
+    });
+    child.on("close", (code) => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ code: code ?? 1, stdout, stderr });
+      }
+    });
+  });
+}
+
+export async function compactRepoGitBareCache(args: {
+  readonly gitDir: string;
+  readonly reposGitRoot: string;
+  readonly activeCommitShas: ReadonlySet<string>;
+  readonly nowMs: number;
+  readonly garbageGraceMs?: number;
+}): Promise<{
+  readonly bytesBefore: number;
+  readonly bytesAfter: number;
+  readonly freedBytes: number;
+  readonly compacted: boolean;
+}> {
+  const resolvedGitDir = nodePath.resolve(args.gitDir);
+  const resolvedGitRoot = nodePath.resolve(args.reposGitRoot);
+  if (!isStrictDescendantPath(resolvedGitDir, resolvedGitRoot)) {
+    throw new Error(
+      `Refusing to compact bare git cache outside '${resolvedGitRoot}': '${resolvedGitDir}'`,
+    );
+  }
+  assertTestModeSafeTargetPath(resolvedGitDir, "compact-repo-git-cache");
+
+  const inspection = await inspectRepoGitBareCacheReadOnly({
+    gitDir: resolvedGitDir,
+    activeCommitShas: args.activeCommitShas,
+    nowMs: args.nowMs,
+    ...(args.garbageGraceMs !== undefined ? { garbageGraceMs: args.garbageGraceMs } : {}),
+  });
+  const bytesBefore = await measurePathBytes(resolvedGitDir);
+  if (!inspection.isBareRepo || !inspection.needsCompaction) {
+    return { bytesBefore, bytesAfter: bytesBefore, freedBytes: 0, compacted: false };
+  }
+
+  const desiredRefByName = new Map<string, string>();
+  for (const rawSha of args.activeCommitShas) {
+    const clean = rawSha.trim().toLowerCase();
+    if (!/^[0-9a-f]{40}$/.test(clean)) continue;
+    const existsRes = await runLocalGitCacheCmd(
+      resolvedGitDir,
+      ["cat-file", "-e", `${clean}^{commit}`],
+      10_000,
+    );
+    if (existsRes.code === 0) {
+      const refShort = clean.slice(0, 16);
+      desiredRefByName.set(refShort, clean);
+      await runLocalGitCacheCmd(
+        resolvedGitDir,
+        ["update-ref", `refs/ntn/active/${refShort}`, clean],
+        10_000,
+      );
+    }
+  }
+
+  const activeRefsDir = nodePath.join(resolvedGitDir, "refs", "ntn", "active");
+  for (const refName of await fsp.readdir(activeRefsDir).catch(() => [] as string[])) {
+    if (refName.startsWith(".")) continue;
+    if (!desiredRefByName.has(refName)) {
+      await runLocalGitCacheCmd(
+        resolvedGitDir,
+        ["update-ref", "-d", `refs/ntn/active/${refName}`],
+        10_000,
+      );
+    }
+  }
+  const packedRefsRes = await runLocalGitCacheCmd(
+    resolvedGitDir,
+    ["for-each-ref", "--format=%(refname:short)", "refs/ntn/active"],
+    10_000,
+  );
+  if (packedRefsRes.code === 0 && packedRefsRes.stdout.trim()) {
+    for (const line of packedRefsRes.stdout.split(/\r?\n/)) {
+      const shortName = line.trim().replace(/^ntn\/active\//, "");
+      if (shortName && !desiredRefByName.has(shortName)) {
+        await runLocalGitCacheCmd(
+          resolvedGitDir,
+          ["update-ref", "-d", `refs/ntn/active/${shortName}`],
+          10_000,
+        );
+      }
+    }
+  }
+
+  for (const garbageFile of inspection.packGarbageFiles) {
+    if (isStrictDescendantPath(garbageFile, resolvedGitDir)) {
+      await removeContainedInternalCachePath(garbageFile, resolvedGitDir).catch(() => undefined);
+    }
+  }
+
+  await runLocalGitCacheCmd(resolvedGitDir, ["gc", "--quiet", "--prune=14.days.ago"], 120_000);
+
+  const bytesAfter = await measurePathBytes(resolvedGitDir);
+  return {
+    bytesBefore,
+    bytesAfter,
+    freedBytes: Math.max(0, bytesBefore - bytesAfter),
+    compacted: true,
+  };
+}
+
+export async function inspectActiveDiskLocksReadOnly(
+  locksRoot: string,
+  nowMs: number,
+): Promise<ReadonlyArray<string>> {
+  const entries = await fsp.readdir(locksRoot, { withFileTypes: true }).catch(() => []);
+  const active: string[] = [];
+  for (const e of entries) {
+    if (!e.isDirectory() || !e.name.endsWith(".lock")) continue;
+    const lockDir = nodePath.join(locksRoot, e.name);
+    const ownerFile = nodePath.join(lockDir, "owner.json");
+    try {
+      const raw = await fsp.readFile(ownerFile, "utf8");
+      const owner = JSON.parse(raw) as {
+        pid?: number;
+        lockName?: string;
+        acquiredAt?: string;
+        acquiredAtMs?: number;
+      };
+      if (typeof owner.pid !== "number" || !isProcessAlive(owner.pid)) continue;
+      const acquiredMs =
+        typeof owner.acquiredAtMs === "number"
+          ? owner.acquiredAtMs
+          : typeof owner.acquiredAt === "string"
+            ? Date.parse(owner.acquiredAt)
+            : Number.NaN;
+      if (Number.isFinite(acquiredMs) && nowMs - acquiredMs > STALE_LOCK_MAX_AGE_MS) continue;
+      active.push(owner.lockName || e.name.slice(0, -".lock".length));
+    } catch {
+      const st = await fsp.lstat(lockDir).catch(() => null);
+      if (st && nowMs - st.mtimeMs <= ORPHAN_LOCK_INIT_GRACE_MS) {
+        active.push(e.name.slice(0, -".lock".length));
+      }
+    }
+  }
+  return active.sort();
 }
 
 export async function pruneExpiredRepoTrees(args: {
@@ -367,7 +777,7 @@ export async function pruneExpiredRepoTrees(args: {
     const targetToDelete = st.isSymbolicLink()
       ? nodePath.resolve(full)
       : await fsp.realpath(full).catch(() => nodePath.resolve(full));
-    if (!dryRun) await removeInternalCachePath(targetToDelete);
+    if (!dryRun) await removeContainedInternalCachePath(full, treesRoot);
     pruned.push(targetToDelete);
   }
   return pruned;
@@ -569,7 +979,6 @@ async function sealStagingChildrenReadOnly(stagingDir: string): Promise<void> {
   }
 }
 
-const STORE_STAGE_DIR_RE = /\.(?:tmp|broken)-(\d+)-[0-9a-z-]+$/i;
 const STALE_LOCK_MAX_AGE_MS = 2 * 3_600_000;
 const ORPHAN_LOCK_INIT_GRACE_MS = 15_000;
 
@@ -1255,11 +1664,11 @@ export function makeStoreService(overrides?: {
       protectedDirs,
       activeRepoCommits,
       nowMs: explicitNowMs,
-      minKeepVersions = 3,
-      retentionDays = 14,
+      minKeepVersions = 0,
+      retentionDays = 1,
       repoTreeGraceMs = 3_600_000,
-      repoSubtreeRetentionDays = 7,
-      repoGitRetentionDays = 14,
+      repoSubtreeRetentionDays = 1 / 24,
+      repoGitRetentionDays = 1,
       dryRun = false,
     }) =>
       Effect.gen(function* () {
@@ -1287,7 +1696,7 @@ export function makeStoreService(overrides?: {
               const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
               if (!holderDead && nowMs - stStg.mtimeMs <= repoTreeGraceMs) continue;
               const realStg = await fsp.realpath(fullStg).catch(() => nodePath.resolve(fullStg));
-              if (!dryRun) await removeInternalCachePath(realStg);
+              if (!dryRun) await removeContainedInternalCachePath(fullStg, legacyStagingRoot);
               pruned.push(realStg);
             }
 
@@ -1320,7 +1729,7 @@ export function makeStoreService(overrides?: {
                       const realStage = await fsp
                         .realpath(revDir)
                         .catch(() => nodePath.resolve(revDir));
-                      if (!dryRun) await removeInternalCachePath(realStage);
+                      if (!dryRun) await removeContainedInternalCachePath(revDir, libDir);
                       pruned.push(realStage);
                     }
                     continue;
@@ -1350,8 +1759,14 @@ export function makeStoreService(overrides?: {
                   if (normalizedProtected.has(v.dir) || normalizedProtected.has(v.realDir))
                     continue;
 
-                  if (!dryRun) await removeInternalCachePath(v.realDir);
+                  if (!dryRun) await removeContainedInternalCachePath(v.dir, libDir);
                   pruned.push(v.realDir);
+                }
+                if (!dryRun) {
+                  const remaining = await fsp.readdir(skillDir).catch(() => null);
+                  if (remaining && remaining.length === 0) {
+                    await removeContainedInternalCachePath(skillDir, libDir).catch(() => undefined);
+                  }
                 }
               }
             }
@@ -1401,7 +1816,7 @@ export function makeStoreService(overrides?: {
                 if (!st?.isDirectory()) continue;
                 if (nowMs - st.mtimeMs <= subRetMs) continue;
                 const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-                if (!dryRun) await removeInternalCachePath(real);
+                if (!dryRun) await removeContainedInternalCachePath(full, subtreesRoot);
                 pruned.push(real);
               }
 
@@ -1414,7 +1829,7 @@ export function makeStoreService(overrides?: {
                 if (!st?.isDirectory()) continue;
                 if (nowMs - st.mtimeMs <= gitRetMs) continue;
                 const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-                if (!dryRun) await removeInternalCachePath(real);
+                if (!dryRun) await removeContainedInternalCachePath(full, gitRoot);
                 pruned.push(real);
               }
 
@@ -1426,7 +1841,7 @@ export function makeStoreService(overrides?: {
                 const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
                 if (!st || (!holderDead && nowMs - st.mtimeMs <= repoTreeGraceMs)) continue;
                 const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
-                if (!dryRun) await removeInternalCachePath(real);
+                if (!dryRun) await removeContainedInternalCachePath(full, tmpRoot);
                 pruned.push(real);
               }
             }

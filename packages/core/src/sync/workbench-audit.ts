@@ -259,6 +259,8 @@ export interface ScheduledSyncLastReport {
   readonly prunedCount?: number;
   readonly cleanedWorkdirs?: number;
   readonly skippedDirtyWorkdirs?: number;
+  readonly gcReclaimed?: number;
+  readonly gcFreedBytes?: number;
   readonly warningsCount: number;
   readonly warnings: ReadonlyArray<string>;
   readonly summary: string;

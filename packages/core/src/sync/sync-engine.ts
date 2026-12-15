@@ -87,6 +87,8 @@ import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
 import {
+  DEAD_PROC_TMP_RE,
+  STORE_STAGE_DIR_RE,
   type StorePackageExpectation,
   StorePort,
   type StoreService,
@@ -94,9 +96,17 @@ import {
   assertTestModeSafeTargetPathEffect,
   atomicReplaceDirectorySymlink,
   atomicWriteJson,
+  compactRepoGitBareCache,
   currentHomeDir,
+  inspectActiveDiskLocksReadOnly,
+  inspectRepoGitBareCacheReadOnly,
+  isProcessAlive,
+  isStrictDescendantPath,
+  measurePathBytes,
   moveToSystemTrash,
+  removeContainedInternalCachePath,
   removeInternalCachePath,
+  repoGitCacheKey,
   resolveHomePath,
   resolveRealHostHomeDir,
   sealDirectoryTreeReadOnly,
@@ -1749,6 +1759,59 @@ export function doctorCommand(
           hint: "Re-run 'ntn-skills sync --upstream --all' to inspect or retry failed sources.",
         });
       }
+    }
+
+    // 7. Local storage & release hygiene check (advisory warn on large uncollected cache or un-slimmed release node_modules)
+    const docNowMs = yield* Clock.currentTimeMillis;
+    const docCatalog = yield* store.readCatalog().pipe(
+      Effect.catch(() =>
+        Effect.succeed({
+          version: 2 as const,
+          updatedAt: new Date(0).toISOString(),
+          libraries: {},
+          entries: [],
+        } satisfies CatalogDocument),
+      ),
+    );
+    const storageSummary = yield* summarizeStorageOffline({
+      store,
+      config: cfg,
+      catalog: docCatalog,
+      resolvedExports: resolvedExports.targets.map((r) => r.target),
+      nowMs: docNowMs,
+      ...(libraryId ? { libraryId } : {}),
+    }).pipe(Effect.catch(() => Effect.succeed(null)));
+    if (storageSummary) {
+      const needsGcWarn =
+        storageSummary.store.reclaimableRevisions >= 50 ||
+        storageSummary.totalReclaimableBytes >= 64 * 1024 * 1024 ||
+        storageSummary.release.hasDevDependencies;
+      const detailParts = [
+        `store active=${storageSummary.store.activeRevisions}, grace=${storageSummary.store.protectedGraceRevisions}, reclaimable=${storageSummary.store.reclaimableRevisions} (${formatHumanBytes(storageSummary.store.totalBytes)})`,
+        `repos=${formatHumanBytes(storageSummary.repos.totalBytes)} (reclaimable=${formatHumanBytes(storageSummary.repos.reclaimableBytes)}, gitCompactions=${storageSummary.repos.git.compactionsNeeded})`,
+        ...(storageSummary.release.exists
+          ? [
+              `release=${formatHumanBytes(storageSummary.release.totalBytes)}${storageSummary.release.hasDevDependencies ? " [devDependencies present]" : ""}`,
+            ]
+          : []),
+      ];
+      const hints: string[] = [];
+      if (
+        storageSummary.store.reclaimableRevisions > 0 ||
+        storageSummary.totalReclaimableBytes > 0 ||
+        storageSummary.repos.git.compactionsNeeded > 0
+      ) {
+        hints.push("reclaim stale local caches via 'ntn-skills gc'");
+      }
+      if (storageSummary.release.hasDevDependencies) {
+        hints.push("re-run install.sh to slim release/node_modules to production runtime");
+      }
+      checks.push({
+        name: "storage_hygiene",
+        status: needsGcWarn ? "warn" : "pass",
+        detail: `${detailParts.join("; ")}.`,
+        ...(needsGcWarn && hints.length > 0 ? { hint: hints.join("; ") } : {}),
+      });
     }
 
     const ok = checks.every((c) => c.status !== "fail");
@@ -5230,6 +5293,22 @@ export function syncCommand(
         }
       }
 
+      if (allExportsScanned) {
+        const extraRoots = yield* Effect.tryPromise(() =>
+          collectStoreReachabilityRoots({
+            store,
+            config,
+            catalog: nextCatalog,
+            exportTargets: allExportTargets,
+          }),
+        ).pipe(Effect.catch(() => Effect.succeed(null)));
+        if (extraRoots) {
+          for (const p of extraRoots.protectedStoreDirs) {
+            protectedDirs.add(p);
+          }
+        }
+      }
+
       const pruned = allExportsScanned
         ? yield* store.pruneStore({
             protectedDirs,
@@ -7217,6 +7296,7 @@ export interface StatusReport {
   readonly topOnDemandLoads: ReadonlyArray<
     SkillUsageBucket & { readonly visibility: SkillVisibility | "unknown" }
   >;
+  readonly storage: StatusStorageSummary;
 }
 
 export function statusCommand(args?: {
@@ -7286,8 +7366,8 @@ export function statusCommand(args?: {
       resolvedExports.targets.map((r) => [resolveHomePath(r.target.dir), r.bundles]),
     );
     const nowMs = yield* Clock.currentTimeMillis;
-    const [openWorkdirs, exportAudit, localUpstreams, backgroundReports, usage] = yield* Effect.all(
-      [
+    const [openWorkdirs, exportAudit, localUpstreams, backgroundReports, usage, storage] =
+      yield* Effect.all([
         Effect.tryPromise(() =>
           auditOpenWorkdirsOffline({
             workRoot: store.paths.workRoot,
@@ -7338,8 +7418,15 @@ export function statusCommand(args?: {
         Effect.tryPromise(() => summarizeSkillUsage(args?.days ?? 30, store.paths.homeDir)).pipe(
           Effect.catch(() => Effect.succeed([] as ReadonlyArray<SkillUsageBucket>)),
         ),
-      ],
-    );
+        summarizeStorageOffline({
+          store,
+          config,
+          catalog,
+          resolvedExports: resolvedExports.targets.map((r) => r.target),
+          nowMs,
+          libraryId,
+        }).pipe(Effect.catch(() => Effect.succeed(makeEmptyStatusStorageSummary()))),
+      ]);
 
     const dirtyOrDriftedOpenWorkdirSkillIds = new Set(
       openWorkdirs.items
@@ -7419,7 +7506,1169 @@ export function statusCommand(args?: {
       catalogWarnings,
       backgroundReports,
       topOnDemandLoads,
+      storage,
     };
+  });
+}
+
+export interface StatusStorageSummary {
+  readonly graceHours: number;
+  readonly store: {
+    readonly activeRevisions: number;
+    readonly protectedGraceRevisions: number;
+    readonly reclaimableRevisions: number;
+    readonly totalRevisions: number;
+    readonly totalBytes: number;
+    readonly reclaimableBytes: number;
+  };
+  readonly repos: {
+    readonly totalBytes: number;
+    readonly reclaimableBytes: number;
+    readonly trees: {
+      readonly total: number;
+      readonly active: number;
+      readonly reclaimable: number;
+      readonly totalBytes: number;
+      readonly reclaimableBytes: number;
+    };
+    readonly subtrees: {
+      readonly total: number;
+      readonly active: number;
+      readonly reclaimable: number;
+      readonly totalBytes: number;
+      readonly reclaimableBytes: number;
+    };
+    readonly git: {
+      readonly total: number;
+      readonly active: number;
+      readonly reclaimable: number;
+      readonly compactionsNeeded: number;
+      readonly totalBytes: number;
+      readonly reclaimableBytes: number;
+    };
+  };
+  readonly release: {
+    readonly exists: boolean;
+    readonly totalBytes: number;
+    readonly hasDevDependencies: boolean;
+  };
+  readonly totalReclaimableBytes: number;
+}
+
+export interface GcCommandOptions {
+  readonly libraryId?: string;
+  readonly graceHours?: number;
+  readonly dryRun?: boolean;
+  readonly gitGc?: boolean;
+  readonly nowMs?: number;
+}
+
+export interface GcReclaimedItem {
+  readonly category:
+    | "store_rev"
+    | "store_staging"
+    | "repo_tree"
+    | "repo_subtree"
+    | "repo_git"
+    | "repo_tmp";
+  readonly path: string;
+  readonly bytes: number;
+  readonly skillId?: string;
+  readonly effectiveRev?: string;
+}
+
+export interface GcGitCompactionItem {
+  readonly key: string;
+  readonly path: string;
+  readonly bytesBefore: number;
+  readonly bytesAfter: number;
+  readonly freedBytes: number;
+  readonly compacted: boolean;
+}
+
+export interface GcReport {
+  readonly dryRun: boolean;
+  readonly libraryId: string | null;
+  readonly graceHours: number;
+  readonly activeLocksDetected: ReadonlyArray<string>;
+  readonly roots: {
+    readonly catalogRevisions: number;
+    readonly symlinkTargets: number;
+    readonly managedCopyTargets: number;
+    readonly totalProtectedStoreDirs: number;
+    readonly activeRepoSources: number;
+    readonly activeRepoCommits: number;
+  };
+  readonly store: {
+    readonly totalRevisions: number;
+    readonly activeRevisions: number;
+    readonly protectedGraceRevisions: number;
+    readonly orphanRevisions: number;
+    readonly orphanStagingDirs: number;
+    readonly totalBytes: number;
+    readonly orphanBytes: number;
+    readonly reclaimedPaths: ReadonlyArray<string>;
+  };
+  readonly repos: {
+    readonly trees: {
+      readonly total: number;
+      readonly active: number;
+      readonly protectedGrace: number;
+      readonly orphan: number;
+      readonly totalBytes: number;
+      readonly orphanBytes: number;
+      readonly reclaimedPaths: ReadonlyArray<string>;
+    };
+    readonly subtrees: {
+      readonly total: number;
+      readonly active: number;
+      readonly protectedGrace: number;
+      readonly orphan: number;
+      readonly totalBytes: number;
+      readonly orphanBytes: number;
+      readonly reclaimedPaths: ReadonlyArray<string>;
+    };
+    readonly git: {
+      readonly total: number;
+      readonly active: number;
+      readonly protectedGrace: number;
+      readonly orphan: number;
+      readonly totalBytes: number;
+      readonly orphanBytes: number;
+      readonly compactionsNeeded: number;
+      readonly compacted: number;
+      readonly compactedFreedBytes: number;
+      readonly reclaimedPaths: ReadonlyArray<string>;
+      readonly compactions: ReadonlyArray<GcGitCompactionItem>;
+    };
+    readonly tmp: {
+      readonly orphan: number;
+      readonly orphanBytes: number;
+      readonly reclaimedPaths: ReadonlyArray<string>;
+    };
+    readonly totalBytes: number;
+  };
+  readonly items: ReadonlyArray<GcReclaimedItem>;
+  readonly estimatedFreedBytes: number;
+  readonly freedBytes: number;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+function formatHumanBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+function makeEmptyStatusStorageSummary(graceHours = 24): StatusStorageSummary {
+  return {
+    graceHours,
+    store: {
+      activeRevisions: 0,
+      protectedGraceRevisions: 0,
+      reclaimableRevisions: 0,
+      totalRevisions: 0,
+      totalBytes: 0,
+      reclaimableBytes: 0,
+    },
+    repos: {
+      totalBytes: 0,
+      reclaimableBytes: 0,
+      trees: { total: 0, active: 0, reclaimable: 0, totalBytes: 0, reclaimableBytes: 0 },
+      subtrees: { total: 0, active: 0, reclaimable: 0, totalBytes: 0, reclaimableBytes: 0 },
+      git: {
+        total: 0,
+        active: 0,
+        reclaimable: 0,
+        compactionsNeeded: 0,
+        totalBytes: 0,
+        reclaimableBytes: 0,
+      },
+    },
+    release: {
+      exists: false,
+      totalBytes: 0,
+      hasDevDependencies: false,
+    },
+    totalReclaimableBytes: 0,
+  };
+}
+
+function extractStoreRevisionRootFromPath(
+  candidatePath: string,
+  storeRootVariants: ReadonlyArray<string>,
+): string | null {
+  const resolved = nodePath.resolve(candidatePath);
+  for (const sr of storeRootVariants) {
+    if (!isStrictDescendantPath(resolved, sr)) continue;
+    const rel = nodePath.relative(sr, resolved);
+    const parts = rel.split(nodePath.sep);
+    if (parts.length < 3) continue;
+    const [lib8, skillId, rev] = parts;
+    if (
+      !lib8 ||
+      !skillId ||
+      !rev ||
+      lib8.startsWith(".") ||
+      skillId.startsWith(".") ||
+      rev.startsWith(".") ||
+      STORE_STAGE_DIR_RE.test(rev)
+    ) {
+      continue;
+    }
+    return nodePath.join(sr, lib8, skillId, rev);
+  }
+  return null;
+}
+
+interface CollectedStoreReachabilityRoots {
+  readonly protectedStoreDirs: Set<string>;
+  readonly catalogRevisionsCount: number;
+  readonly symlinkTargetsCount: number;
+  readonly managedCopyTargetsCount: number;
+  readonly activeRepoSourcesCount: number;
+  readonly activeRepoCommits: ReadonlyArray<{
+    readonly repoUrl: string;
+    readonly commitSha: string;
+  }>;
+  readonly catalogHasLibraries: boolean;
+}
+
+async function collectStoreReachabilityRoots(args: {
+  readonly store: StoreService;
+  readonly config: ConfigFile;
+  readonly catalog: CatalogDocument;
+  readonly exportTargets: ReadonlyArray<ExportTarget>;
+}): Promise<CollectedStoreReachabilityRoots> {
+  const { store, config, catalog, exportTargets } = args;
+  const resolvedStoreRoot = nodePath.resolve(store.paths.storeRoot);
+  const realStoreRoot = await fsp.realpath(resolvedStoreRoot).catch(() => resolvedStoreRoot);
+  const storeRootVariants = Array.from(new Set([resolvedStoreRoot, realStoreRoot]));
+  const existingLib8Dirs = (
+    await fsp.readdir(resolvedStoreRoot, { withFileTypes: true }).catch(() => [])
+  )
+    .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+    .map((e) => e.name);
+
+  const protectedStoreDirs = new Set<string>();
+  const addProtectedDir = async (dirPath: string): Promise<boolean> => {
+    const resolved = nodePath.resolve(dirPath);
+    protectedStoreDirs.add(resolved);
+    const real = await fsp.realpath(resolved).catch(() => null);
+    if (real) protectedStoreDirs.add(real);
+    const extractedResolved = extractStoreRevisionRootFromPath(resolved, storeRootVariants);
+    if (extractedResolved) {
+      protectedStoreDirs.add(extractedResolved);
+      const realExtracted = await fsp.realpath(extractedResolved).catch(() => null);
+      if (realExtracted) protectedStoreDirs.add(realExtracted);
+    }
+    if (real) {
+      const extractedReal = extractStoreRevisionRootFromPath(real, storeRootVariants);
+      if (extractedReal) protectedStoreDirs.add(extractedReal);
+    }
+    return Boolean(
+      extractedResolved || (real && extractStoreRevisionRootFromPath(real, storeRootVariants)),
+    );
+  };
+
+  const catalogRevSet = new Set<string>();
+  for (const e of catalog.entries) {
+    if (e.libraryId && e.skillId && e.effectiveRev) {
+      const dir = store.getStoreSkillDir(e.libraryId, e.skillId, e.effectiveRev);
+      catalogRevSet.add(nodePath.resolve(dir));
+      await addProtectedDir(dir);
+    }
+    if (e.materializedPath) {
+      catalogRevSet.add(nodePath.resolve(e.materializedPath));
+      await addProtectedDir(e.materializedPath);
+    }
+  }
+  try {
+    const rawManifest = JSON.parse(
+      await fsp.readFile(store.paths.manifestPath, "utf8"),
+    ) as Partial<SkillManifestDocument>;
+    const manLibId =
+      typeof rawManifest.libraryId === "string" && rawManifest.libraryId.trim()
+        ? normalizeUuid(rawManifest.libraryId)
+        : null;
+    for (const sk of rawManifest.skills ?? []) {
+      if (!sk || typeof sk !== "object") continue;
+      if (manLibId && typeof sk.id === "string" && typeof sk.effectiveRev === "string") {
+        const dir = store.getStoreSkillDir(manLibId, sk.id, sk.effectiveRev);
+        catalogRevSet.add(nodePath.resolve(dir));
+        await addProtectedDir(dir);
+      }
+      if (typeof sk.materializedPath === "string" && sk.materializedPath.trim()) {
+        catalogRevSet.add(nodePath.resolve(sk.materializedPath));
+        await addProtectedDir(sk.materializedPath);
+      }
+    }
+  } catch {
+    // manifest.json optional / not yet created
+  }
+
+  const symlinkRevDirs = new Set<string>();
+  const managedCopyRevDirs = new Set<string>();
+
+  const inspectConsumerEntry = async (entryPath: string): Promise<void> => {
+    const lst = await fsp.lstat(entryPath).catch(() => null);
+    if (!lst) return;
+    if (lst.isSymbolicLink()) {
+      const rawLink = await fsp.readlink(entryPath).catch(() => "");
+      if (rawLink) {
+        const resolvedLink = nodePath.resolve(nodePath.dirname(entryPath), rawLink);
+        const revRoot = extractStoreRevisionRootFromPath(resolvedLink, storeRootVariants);
+        if (revRoot) {
+          symlinkRevDirs.add(revRoot);
+          await addProtectedDir(revRoot);
+        }
+      }
+      const realTarget = await fsp.realpath(entryPath).catch(() => "");
+      if (realTarget) {
+        const revRoot = extractStoreRevisionRootFromPath(realTarget, storeRootVariants);
+        if (revRoot) {
+          symlinkRevDirs.add(revRoot);
+          await addProtectedDir(revRoot);
+        }
+      }
+      return;
+    }
+    if (!lst.isDirectory()) return;
+    const markerPath = nodePath.join(entryPath, ".ntn-managed-copy.json");
+    const rawMarker = await fsp.readFile(markerPath, "utf8").catch(() => null);
+    if (!rawMarker) return;
+    try {
+      const parsed = JSON.parse(rawMarker) as Partial<ManagedCopyMarker>;
+      if (
+        typeof parsed.skillId === "string" &&
+        parsed.skillId.trim() &&
+        typeof parsed.effectiveRev === "string" &&
+        parsed.effectiveRev.trim() &&
+        !parsed.bundled
+      ) {
+        const normSid = normalizeUuid(parsed.skillId.trim());
+        const rev = parsed.effectiveRev.trim();
+        for (const lib8 of existingLib8Dirs) {
+          const candidate = nodePath.join(resolvedStoreRoot, lib8, normSid, rev);
+          managedCopyRevDirs.add(candidate);
+          await addProtectedDir(candidate);
+        }
+      }
+    } catch {
+      // ignore unreadable copy marker
+    }
+  };
+
+  const scanFlatSkillDir = async (dirPath: string): Promise<void> => {
+    const names = await fsp.readdir(dirPath).catch(() => [] as string[]);
+    await Promise.all(names.map((name) => inspectConsumerEntry(nodePath.join(dirPath, name))));
+  };
+
+  await scanFlatSkillDir(store.paths.byNameRoot);
+  const bySourceSubdirs = await fsp
+    .readdir(store.paths.bySourceRoot, { withFileTypes: true })
+    .catch(() => []);
+  await Promise.all(
+    bySourceSubdirs
+      .filter((e) => e.isDirectory() && !e.name.startsWith("."))
+      .map((e) => scanFlatSkillDir(nodePath.join(store.paths.bySourceRoot, e.name))),
+  );
+
+  const bypassDirs = await resolveBypassHostAuditDirs({
+    configuredExportDirs: exportTargets.map((t) => t.dir),
+    ...(config.extra_audit_dirs ? { extraAuditDirs: config.extra_audit_dirs } : {}),
+    ...(config.auto_audit_host_dirs !== undefined
+      ? { autoAuditHostDirs: config.auto_audit_host_dirs }
+      : {}),
+  });
+  const allConsumerDirs = new Set<string>([
+    ...exportTargets.map((t) => resolveHomePath(t.dir)),
+    ...bypassDirs.filter((b) => b.exists).map((b) => b.resolvedDir),
+  ]);
+  await Promise.all([...allConsumerDirs].map((dir) => scanFlatSkillDir(dir)));
+
+  let activeRepoSourcesCount = 0;
+  const activeRepoCommits: Array<{ readonly repoUrl: string; readonly commitSha: string }> = [];
+  const catalogLibStates = Object.values(catalog.libraries);
+  for (const libSnapshot of catalogLibStates) {
+    for (const src of Object.values(libSnapshot.sources)) {
+      if (src.enabled && src.repoUrl.trim()) {
+        activeRepoSourcesCount++;
+        activeRepoCommits.push(
+          ...expandActiveRepoCommitVariants(src.repoUrl, src.pinnedCommit || ""),
+        );
+      }
+    }
+  }
+  for (const ce of catalog.entries) {
+    if (ce.originRepoUrl && ce.originPinnedCommit) {
+      activeRepoCommits.push(
+        ...expandActiveRepoCommitVariants(ce.originRepoUrl, ce.originPinnedCommit),
+      );
+    }
+  }
+
+  return {
+    protectedStoreDirs,
+    catalogRevisionsCount: catalogRevSet.size,
+    symlinkTargetsCount: symlinkRevDirs.size,
+    managedCopyTargetsCount: managedCopyRevDirs.size,
+    activeRepoSourcesCount,
+    activeRepoCommits,
+    catalogHasLibraries: catalogLibStates.length > 0,
+  };
+}
+
+function runStorageGcPass(args: {
+  readonly store: StoreService;
+  readonly config: ConfigFile;
+  readonly catalog: CatalogDocument;
+  readonly exportTargets: ReadonlyArray<ExportTarget>;
+  readonly scopedLibraryId: string | null;
+  readonly graceHours: number;
+  readonly dryRun: boolean;
+  readonly gitGc: boolean;
+  readonly nowMs: number;
+}): Effect.Effect<GcReport, StoreError> {
+  return Effect.gen(function* () {
+    const {
+      store,
+      config,
+      catalog,
+      exportTargets,
+      scopedLibraryId,
+      graceHours,
+      dryRun,
+      gitGc,
+      nowMs,
+    } = args;
+    if (!dryRun) {
+      yield* Effect.try({
+        try: () => assertTestModeSafeTargetPath(store.paths.homeDir, "gc"),
+        catch: (err) => new StoreError({ path: store.paths.homeDir, message: String(err) }),
+      });
+    }
+
+    const storeGraceMs = graceHours * 3_600_000;
+    const repoCacheGraceMs = Math.min(storeGraceMs, 3_600_000);
+    const warnings: string[] = [];
+
+    const [activeLocksDetected, roots] = yield* Effect.tryPromise({
+      try: () =>
+        Promise.all([
+          inspectActiveDiskLocksReadOnly(store.paths.locksRoot, nowMs),
+          collectStoreReachabilityRoots({ store, config, catalog, exportTargets }),
+        ]),
+      catch: (err) => new StoreError({ message: `Failed collecting GC roots: ${String(err)}` }),
+    });
+    const activeLockSet = new Set(activeLocksDetected);
+
+    const items: GcReclaimedItem[] = [];
+    let storeTotalRevisions = 0;
+    let storeActiveRevisions = 0;
+    let storeProtectedGraceRevisions = 0;
+    let storeOrphanRevisions = 0;
+    let storeOrphanStagingDirs = 0;
+    let storeTotalBytes = 0;
+    let storeOrphanBytes = 0;
+    const storeReclaimedPaths: string[] = [];
+
+    let treesTotal = 0;
+    let treesActive = 0;
+    let treesProtectedGrace = 0;
+    let treesOrphan = 0;
+    let treesTotalBytes = 0;
+    let treesOrphanBytes = 0;
+    const treesReclaimedPaths: string[] = [];
+
+    let subTotal = 0;
+    let subActive = 0;
+    let subProtectedGrace = 0;
+    let subOrphan = 0;
+    let subTotalBytes = 0;
+    let subOrphanBytes = 0;
+    const subReclaimedPaths: string[] = [];
+
+    let gitTotal = 0;
+    let gitActive = 0;
+    let gitProtectedGrace = 0;
+    let gitOrphan = 0;
+    let gitTotalBytes = 0;
+    let gitOrphanBytes = 0;
+    let gitCompactionsNeeded = 0;
+    let gitCompactedCount = 0;
+    let gitCompactedFreedBytes = 0;
+    let estimatedGitCompactionBytes = 0;
+    const gitReclaimedPaths: string[] = [];
+    const gitCompactions: GcGitCompactionItem[] = [];
+
+    let tmpOrphan = 0;
+    let tmpOrphanBytes = 0;
+    const tmpReclaimedPaths: string[] = [];
+
+    const pendingGitCompactions: Array<{
+      readonly key: string;
+      readonly dir: string;
+      readonly realDir: string;
+      readonly activeShas: ReadonlySet<string>;
+    }> = [];
+
+    yield* Effect.tryPromise({
+      try: async () => {
+        const scopedLib8 = scopedLibraryId ? libShortHash(scopedLibraryId) : null;
+
+        const legacyStagingRoot = nodePath.join(store.paths.storeRoot, ".staging");
+        for (const stgName of await fsp.readdir(legacyStagingRoot).catch(() => [] as string[])) {
+          const fullStg = nodePath.join(legacyStagingRoot, stgName);
+          const stStg = await fsp.lstat(fullStg).catch(() => null);
+          if (!stStg) continue;
+          const pidMatch = stgName.match(/^pkg-(\d+)-/);
+          const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
+          if (!holderDead && nowMs - stStg.mtimeMs < repoCacheGraceMs) continue;
+          const bytes = await measurePathBytes(fullStg);
+          const realStg = await fsp.realpath(fullStg).catch(() => nodePath.resolve(fullStg));
+          if (!dryRun) {
+            await removeContainedInternalCachePath(fullStg, legacyStagingRoot);
+          }
+          storeOrphanStagingDirs++;
+          storeOrphanBytes += bytes;
+          storeReclaimedPaths.push(realStg);
+          items.push({ category: "store_staging", path: realStg, bytes });
+        }
+
+        const libs = await fsp.readdir(store.paths.storeRoot).catch(() => [] as string[]);
+        for (const lib8 of libs) {
+          if (lib8.startsWith(".")) continue;
+          if (scopedLib8 && lib8 !== scopedLib8) continue;
+          const libDir = nodePath.join(store.paths.storeRoot, lib8);
+          const stLib = await fsp.lstat(libDir).catch(() => null);
+          if (!stLib?.isDirectory()) continue;
+
+          const skillIds = await fsp.readdir(libDir).catch(() => [] as string[]);
+          for (const sid of skillIds) {
+            if (sid.startsWith(".")) continue;
+            const skillDir = nodePath.join(libDir, sid);
+            const stSkill = await fsp.lstat(skillDir).catch(() => null);
+            if (!stSkill?.isDirectory()) continue;
+
+            const revs = await fsp.readdir(skillDir).catch(() => [] as string[]);
+            for (const rev of revs) {
+              if (rev.startsWith(".")) continue;
+              const revDir = nodePath.join(skillDir, rev);
+              const st = await fsp.lstat(revDir).catch(() => null);
+              if (!st?.isDirectory()) continue;
+
+              const stageMatch = rev.match(STORE_STAGE_DIR_RE);
+              if (stageMatch) {
+                const stagePid = Number(stageMatch[1]);
+                const holderDead = !isProcessAlive(stagePid);
+                if (holderDead || nowMs - st.mtimeMs >= repoCacheGraceMs) {
+                  const bytes = await measurePathBytes(revDir);
+                  const realStage = await fsp
+                    .realpath(revDir)
+                    .catch(() => nodePath.resolve(revDir));
+                  if (!dryRun) {
+                    await removeContainedInternalCachePath(revDir, libDir);
+                  }
+                  storeOrphanStagingDirs++;
+                  storeOrphanBytes += bytes;
+                  storeReclaimedPaths.push(realStage);
+                  items.push({
+                    category: "store_staging",
+                    path: realStage,
+                    bytes,
+                    skillId: sid,
+                  });
+                }
+                continue;
+              }
+
+              const bytes = await measurePathBytes(revDir);
+              storeTotalRevisions++;
+              storeTotalBytes += bytes;
+
+              const resolvedRev = nodePath.resolve(revDir);
+              const realRev = await fsp.realpath(revDir).catch(() => resolvedRev);
+              const isProtectedRoot =
+                roots.protectedStoreDirs.has(resolvedRev) || roots.protectedStoreDirs.has(realRev);
+              if (isProtectedRoot) {
+                storeActiveRevisions++;
+                continue;
+              }
+              if (!roots.catalogHasLibraries) {
+                storeProtectedGraceRevisions++;
+                continue;
+              }
+              let effectiveMtimeMs = st.mtimeMs;
+              if (st.mtimeMs > nowMs + 60_000) {
+                try {
+                  const rawMan = JSON.parse(
+                    await fsp.readFile(nodePath.join(revDir, ".ntn-manifest.json"), "utf8"),
+                  ) as { publishedAt?: string };
+                  if (rawMan.publishedAt) {
+                    const parsedPub = Date.parse(rawMan.publishedAt);
+                    if (!Number.isNaN(parsedPub)) effectiveMtimeMs = parsedPub;
+                  }
+                } catch {
+                  // keep st.mtimeMs fallback
+                }
+              }
+              if (storeGraceMs > 0 && nowMs - effectiveMtimeMs < storeGraceMs) {
+                storeProtectedGraceRevisions++;
+                continue;
+              }
+
+              if (!dryRun) {
+                await removeContainedInternalCachePath(revDir, libDir);
+              }
+              storeOrphanRevisions++;
+              storeOrphanBytes += bytes;
+              storeReclaimedPaths.push(realRev);
+              items.push({
+                category: "store_rev",
+                path: realRev,
+                bytes,
+                skillId: sid,
+                effectiveRev: rev,
+              });
+            }
+
+            if (!dryRun) {
+              const remaining = await fsp.readdir(skillDir).catch(() => null);
+              if (remaining && remaining.length === 0) {
+                await removeContainedInternalCachePath(skillDir, libDir).catch(() => undefined);
+              }
+            }
+          }
+        }
+
+        const treesRoot = nodePath.join(store.paths.reposRoot, "trees");
+        const subtreesRoot = nodePath.join(store.paths.reposRoot, "subtrees");
+        const gitRoot = nodePath.join(store.paths.reposRoot, "git");
+        const tmpRoot = nodePath.join(store.paths.reposRoot, ".tmp");
+
+        if (!roots.catalogHasLibraries) {
+          const [tNames, sNames, gNames] = await Promise.all([
+            fsp.readdir(treesRoot).catch(() => [] as string[]),
+            fsp.readdir(subtreesRoot).catch(() => [] as string[]),
+            fsp.readdir(gitRoot).catch(() => [] as string[]),
+          ]);
+          const hasAnyCache =
+            storeTotalRevisions > storeActiveRevisions ||
+            tNames.some((n) => !n.startsWith(".")) ||
+            sNames.some((n) => !n.startsWith(".")) ||
+            gNames.some((n) => !n.startsWith("."));
+          if (hasAnyCache) {
+            warnings.push(
+              "Catalog snapshot has no synced libraries; skipped unreferenced store/ and repos/ eviction until 'ntn-skills sync' populates catalog.json.",
+            );
+          }
+          for (const n of tNames.filter((x) => !x.startsWith("."))) {
+            const b = await measurePathBytes(nodePath.join(treesRoot, n));
+            treesTotal++;
+            treesActive++;
+            treesTotalBytes += b;
+          }
+          for (const n of sNames.filter((x) => !x.startsWith("."))) {
+            const b = await measurePathBytes(nodePath.join(subtreesRoot, n));
+            subTotal++;
+            subActive++;
+            subTotalBytes += b;
+          }
+          for (const n of gNames.filter((x) => !x.startsWith("."))) {
+            const b = await measurePathBytes(nodePath.join(gitRoot, n));
+            gitTotal++;
+            gitActive++;
+            gitTotalBytes += b;
+          }
+          return;
+        }
+
+        const protectedTreeKeys = new Set<string>();
+        const protectedSubtreePrefixes = new Set<string>();
+        const protectedGitKeys = new Set<string>();
+        const activeCommitsByGitKey = new Map<string, Set<string>>();
+
+        for (const rc of roots.activeRepoCommits) {
+          const repoUrl = rc.repoUrl.trim();
+          const commitSha = rc.commitSha.trim();
+          if (!repoUrl) continue;
+          const gKey16 = repoGitCacheKey(repoUrl);
+          const gKey20 = sha256Hex(repoUrl).slice(0, 20);
+          protectedGitKeys.add(gKey16);
+          protectedGitKeys.add(gKey20);
+          if (commitSha) {
+            protectedTreeKeys.add(sha256Hex(`${repoUrl}@${commitSha}`).slice(0, 24));
+            protectedSubtreePrefixes.add(
+              `${sha256Hex(repoUrl).slice(0, 12)}-${commitSha.slice(0, 16)}-`,
+            );
+            for (const gk of [gKey16, gKey20]) {
+              let bucket = activeCommitsByGitKey.get(gk);
+              if (!bucket) {
+                bucket = new Set<string>();
+                activeCommitsByGitKey.set(gk, bucket);
+              }
+              bucket.add(commitSha.toLowerCase());
+            }
+          }
+        }
+
+        for (const name of await fsp.readdir(treesRoot).catch(() => [] as string[])) {
+          if (name.startsWith(".")) continue;
+          const full = nodePath.join(treesRoot, name);
+          const st = await fsp.lstat(full).catch(() => null);
+          if (!st || (!st.isDirectory() && !st.isSymbolicLink())) continue;
+          const bytes = await measurePathBytes(full);
+          treesTotal++;
+          treesTotalBytes += bytes;
+          if (protectedTreeKeys.has(name)) {
+            treesActive++;
+            continue;
+          }
+          if (repoCacheGraceMs > 0 && nowMs - st.mtimeMs < repoCacheGraceMs) {
+            treesProtectedGrace++;
+            continue;
+          }
+          const real = st.isSymbolicLink()
+            ? nodePath.resolve(full)
+            : await fsp.realpath(full).catch(() => nodePath.resolve(full));
+          if (!dryRun) {
+            await removeContainedInternalCachePath(full, treesRoot);
+          }
+          treesOrphan++;
+          treesOrphanBytes += bytes;
+          treesReclaimedPaths.push(real);
+          items.push({ category: "repo_tree", path: real, bytes });
+        }
+
+        for (const name of await fsp.readdir(subtreesRoot).catch(() => [] as string[])) {
+          if (name.startsWith(".")) continue;
+          const full = nodePath.join(subtreesRoot, name);
+          const st = await fsp.lstat(full).catch(() => null);
+          if (!st || (!st.isDirectory() && !st.isSymbolicLink())) continue;
+          const bytes = await measurePathBytes(full);
+          subTotal++;
+          subTotalBytes += bytes;
+          let isProtected = false;
+          for (const pref of protectedSubtreePrefixes) {
+            if (name.startsWith(pref)) {
+              isProtected = true;
+              break;
+            }
+          }
+          if (isProtected) {
+            subActive++;
+            continue;
+          }
+          if (repoCacheGraceMs > 0 && nowMs - st.mtimeMs < repoCacheGraceMs) {
+            subProtectedGrace++;
+            continue;
+          }
+          const real = st.isSymbolicLink()
+            ? nodePath.resolve(full)
+            : await fsp.realpath(full).catch(() => nodePath.resolve(full));
+          if (!dryRun) {
+            await removeContainedInternalCachePath(full, subtreesRoot);
+          }
+          subOrphan++;
+          subOrphanBytes += bytes;
+          subReclaimedPaths.push(real);
+          items.push({ category: "repo_subtree", path: real, bytes });
+        }
+
+        for (const name of await fsp.readdir(gitRoot).catch(() => [] as string[])) {
+          if (name.startsWith(".")) continue;
+          const full = nodePath.join(gitRoot, name);
+          const st = await fsp.lstat(full).catch(() => null);
+          if (!st?.isDirectory()) continue;
+          const bytes = await measurePathBytes(full);
+          gitTotal++;
+          gitTotalBytes += bytes;
+          const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
+          const repoLocked = activeLockSet.has(`repo-git-${name}`);
+
+          if (protectedGitKeys.has(name)) {
+            gitActive++;
+            const activeShas = activeCommitsByGitKey.get(name) ?? new Set<string>();
+            const gitInsp = await inspectRepoGitBareCacheReadOnly({
+              gitDir: full,
+              activeCommitShas: activeShas,
+              nowMs,
+              garbageGraceMs: repoCacheGraceMs,
+            });
+            if (gitInsp.needsCompaction) {
+              gitCompactionsNeeded++;
+              if (dryRun || !gitGc || repoLocked) {
+                estimatedGitCompactionBytes += gitInsp.packGarbageBytes;
+                gitCompactions.push({
+                  key: name,
+                  path: real,
+                  bytesBefore: bytes,
+                  bytesAfter: Math.max(0, bytes - gitInsp.packGarbageBytes),
+                  freedBytes: gitInsp.packGarbageBytes,
+                  compacted: false,
+                });
+              } else {
+                pendingGitCompactions.push({
+                  key: name,
+                  dir: full,
+                  realDir: real,
+                  activeShas,
+                });
+              }
+            }
+            continue;
+          }
+
+          if (repoLocked || (repoCacheGraceMs > 0 && nowMs - st.mtimeMs < repoCacheGraceMs)) {
+            gitProtectedGrace++;
+            continue;
+          }
+          if (!dryRun) {
+            await removeContainedInternalCachePath(full, gitRoot);
+          }
+          gitOrphan++;
+          gitOrphanBytes += bytes;
+          gitReclaimedPaths.push(real);
+          items.push({ category: "repo_git", path: real, bytes });
+        }
+
+        for (const name of await fsp.readdir(tmpRoot).catch(() => [] as string[])) {
+          const full = nodePath.join(tmpRoot, name);
+          const st = await fsp.lstat(full).catch(() => null);
+          if (!st) continue;
+          const pidMatch = name.match(DEAD_PROC_TMP_RE);
+          const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
+          if (!holderDead && repoCacheGraceMs > 0 && nowMs - st.mtimeMs < repoCacheGraceMs) {
+            continue;
+          }
+          const bytes = await measurePathBytes(full);
+          const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
+          if (!dryRun) {
+            await removeContainedInternalCachePath(full, tmpRoot);
+          }
+          tmpOrphan++;
+          tmpOrphanBytes += bytes;
+          tmpReclaimedPaths.push(real);
+          items.push({ category: "repo_tmp", path: real, bytes });
+        }
+      },
+      catch: (err) => new StoreError({ message: `Storage GC sweep failed: ${String(err)}` }),
+    });
+
+    if (!dryRun && gitGc && pendingGitCompactions.length > 0) {
+      const gitRoot = nodePath.join(store.paths.reposRoot, "git");
+      for (const item of pendingGitCompactions) {
+        const compRes = yield* store
+          .withExclusiveLock(
+            `repo-git-${item.key}`,
+            Effect.tryPromise({
+              try: () =>
+                compactRepoGitBareCache({
+                  gitDir: item.dir,
+                  reposGitRoot: gitRoot,
+                  activeCommitShas: item.activeShas,
+                  nowMs,
+                  garbageGraceMs: repoCacheGraceMs,
+                }),
+              catch: (err) =>
+                new StoreError({
+                  path: item.dir,
+                  message: `Failed compacting bare git cache ${item.key}: ${String(err)}`,
+                }),
+            }),
+            120_000,
+          )
+          .pipe(
+            Effect.catch((err) => {
+              warnings.push(err.message);
+              return Effect.succeed(null);
+            }),
+          );
+        if (compRes) {
+          if (compRes.compacted) gitCompactedCount++;
+          gitCompactedFreedBytes += compRes.freedBytes;
+          gitTotalBytes = Math.max(0, gitTotalBytes - compRes.freedBytes);
+          gitCompactions.push({
+            key: item.key,
+            path: item.realDir,
+            bytesBefore: compRes.bytesBefore,
+            bytesAfter: compRes.bytesAfter,
+            freedBytes: compRes.freedBytes,
+            compacted: compRes.compacted,
+          });
+        }
+      }
+    }
+
+    const directOrphanBytes =
+      storeOrphanBytes + treesOrphanBytes + subOrphanBytes + gitOrphanBytes + tmpOrphanBytes;
+    const freedBytes = dryRun ? 0 : directOrphanBytes + gitCompactedFreedBytes;
+    const estimatedFreedBytes = dryRun
+      ? directOrphanBytes + estimatedGitCompactionBytes
+      : freedBytes;
+
+    return {
+      dryRun,
+      libraryId: scopedLibraryId,
+      graceHours,
+      activeLocksDetected,
+      roots: {
+        catalogRevisions: roots.catalogRevisionsCount,
+        symlinkTargets: roots.symlinkTargetsCount,
+        managedCopyTargets: roots.managedCopyTargetsCount,
+        totalProtectedStoreDirs: roots.protectedStoreDirs.size,
+        activeRepoSources: roots.activeRepoSourcesCount,
+        activeRepoCommits: roots.activeRepoCommits.length,
+      },
+      store: {
+        totalRevisions: storeTotalRevisions,
+        activeRevisions: storeActiveRevisions,
+        protectedGraceRevisions: storeProtectedGraceRevisions,
+        orphanRevisions: storeOrphanRevisions,
+        orphanStagingDirs: storeOrphanStagingDirs,
+        totalBytes: storeTotalBytes,
+        orphanBytes: storeOrphanBytes,
+        reclaimedPaths: storeReclaimedPaths,
+      },
+      repos: {
+        trees: {
+          total: treesTotal,
+          active: treesActive,
+          protectedGrace: treesProtectedGrace,
+          orphan: treesOrphan,
+          totalBytes: treesTotalBytes,
+          orphanBytes: treesOrphanBytes,
+          reclaimedPaths: treesReclaimedPaths,
+        },
+        subtrees: {
+          total: subTotal,
+          active: subActive,
+          protectedGrace: subProtectedGrace,
+          orphan: subOrphan,
+          totalBytes: subTotalBytes,
+          orphanBytes: subOrphanBytes,
+          reclaimedPaths: subReclaimedPaths,
+        },
+        git: {
+          total: gitTotal,
+          active: gitActive,
+          protectedGrace: gitProtectedGrace,
+          orphan: gitOrphan,
+          totalBytes: gitTotalBytes,
+          orphanBytes: gitOrphanBytes,
+          compactionsNeeded: gitCompactionsNeeded,
+          compacted: gitCompactedCount,
+          compactedFreedBytes: gitCompactedFreedBytes,
+          reclaimedPaths: gitReclaimedPaths,
+          compactions: gitCompactions,
+        },
+        tmp: {
+          orphan: tmpOrphan,
+          orphanBytes: tmpOrphanBytes,
+          reclaimedPaths: tmpReclaimedPaths,
+        },
+        totalBytes: treesTotalBytes + subTotalBytes + gitTotalBytes,
+      },
+      items,
+      estimatedFreedBytes,
+      freedBytes,
+      warnings,
+    };
+  });
+}
+
+function summarizeStorageOffline(args: {
+  readonly store: StoreService;
+  readonly config: ConfigFile;
+  readonly catalog: CatalogDocument;
+  readonly resolvedExports: ReadonlyArray<ExportTarget>;
+  readonly nowMs: number;
+  readonly libraryId?: string;
+  readonly graceHours?: number;
+}): Effect.Effect<StatusStorageSummary, StoreError> {
+  return Effect.gen(function* () {
+    const graceHours = args.graceHours ?? 24;
+    const gcPreview = yield* runStorageGcPass({
+      store: args.store,
+      config: args.config,
+      catalog: args.catalog,
+      exportTargets: args.resolvedExports,
+      scopedLibraryId: args.libraryId ? normalizeUuid(args.libraryId) : null,
+      graceHours,
+      dryRun: true,
+      gitGc: true,
+      nowMs: args.nowMs,
+    });
+    const releaseDir = nodePath.join(args.store.paths.homeDir, "release");
+    const releaseInfo = yield* Effect.tryPromise({
+      try: async () => {
+        const st = await fsp.lstat(releaseDir).catch(() => null);
+        if (!st?.isDirectory()) {
+          return { exists: false, totalBytes: 0, hasDevDependencies: false };
+        }
+        const [totalBytes, hasTs, hasBiome] = await Promise.all([
+          measurePathBytes(releaseDir),
+          fsp
+            .lstat(nodePath.join(releaseDir, "node_modules", "typescript"))
+            .then(() => true)
+            .catch(() => false),
+          fsp
+            .lstat(nodePath.join(releaseDir, "node_modules", "@biomejs"))
+            .then(() => true)
+            .catch(() => false),
+        ]);
+        return {
+          exists: true,
+          totalBytes,
+          hasDevDependencies: hasTs || hasBiome,
+        };
+      },
+      catch: () => new StoreError({ path: releaseDir, message: "Failed reading release dir" }),
+    }).pipe(
+      Effect.catch(() =>
+        Effect.succeed({ exists: false, totalBytes: 0, hasDevDependencies: false }),
+      ),
+    );
+
+    const gitGarbageBytes = gcPreview.repos.git.compactions.reduce(
+      (sum, c) => sum + c.freedBytes,
+      0,
+    );
+    const reposReclaimableBytes =
+      gcPreview.repos.trees.orphanBytes +
+      gcPreview.repos.subtrees.orphanBytes +
+      gcPreview.repos.git.orphanBytes +
+      gcPreview.repos.tmp.orphanBytes +
+      gitGarbageBytes;
+
+    return {
+      graceHours,
+      store: {
+        activeRevisions: gcPreview.store.activeRevisions,
+        protectedGraceRevisions: gcPreview.store.protectedGraceRevisions,
+        reclaimableRevisions: gcPreview.store.orphanRevisions,
+        totalRevisions: gcPreview.store.totalRevisions,
+        totalBytes: gcPreview.store.totalBytes,
+        reclaimableBytes: gcPreview.store.orphanBytes,
+      },
+      repos: {
+        totalBytes: gcPreview.repos.totalBytes,
+        reclaimableBytes: reposReclaimableBytes,
+        trees: {
+          total: gcPreview.repos.trees.total,
+          active: gcPreview.repos.trees.active + gcPreview.repos.trees.protectedGrace,
+          reclaimable: gcPreview.repos.trees.orphan,
+          totalBytes: gcPreview.repos.trees.totalBytes,
+          reclaimableBytes: gcPreview.repos.trees.orphanBytes,
+        },
+        subtrees: {
+          total: gcPreview.repos.subtrees.total,
+          active: gcPreview.repos.subtrees.active + gcPreview.repos.subtrees.protectedGrace,
+          reclaimable: gcPreview.repos.subtrees.orphan,
+          totalBytes: gcPreview.repos.subtrees.totalBytes,
+          reclaimableBytes: gcPreview.repos.subtrees.orphanBytes,
+        },
+        git: {
+          total: gcPreview.repos.git.total,
+          active: gcPreview.repos.git.active + gcPreview.repos.git.protectedGrace,
+          reclaimable: gcPreview.repos.git.orphan,
+          compactionsNeeded: gcPreview.repos.git.compactionsNeeded,
+          totalBytes: gcPreview.repos.git.totalBytes,
+          reclaimableBytes: gcPreview.repos.git.orphanBytes + gitGarbageBytes,
+        },
+      },
+      release: releaseInfo,
+      totalReclaimableBytes: gcPreview.estimatedFreedBytes,
+    };
+  });
+}
+
+export function gcCommand(
+  options?: GcCommandOptions,
+): Effect.Effect<GcReport, ConfigError | StoreError, StorePort> {
+  return Effect.gen(function* () {
+    const graceHours = options?.graceHours ?? 24;
+    if (!Number.isFinite(graceHours) || graceHours < 0) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Invalid --grace-hours '${String(options?.graceHours)}': expected a finite non-negative number.`,
+        }),
+      );
+    }
+    const dryRun = Boolean(options?.dryRun);
+    const gitGc = options?.gitGc ?? true;
+    const store = yield* StorePort;
+    const config = yield* store.readConfig();
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const exportTargets = resolvedExports.targets.map((r) => r.target);
+    const scopedLibraryId = options?.libraryId ? normalizeUuid(options.libraryId) : null;
+
+    if (dryRun) {
+      const catalog = yield* store.readCatalog();
+      const nowMs = options?.nowMs ?? (yield* Clock.currentTimeMillis);
+      const rep = yield* runStorageGcPass({
+        store,
+        config,
+        catalog,
+        exportTargets,
+        scopedLibraryId,
+        graceHours,
+        dryRun: true,
+        gitGc,
+        nowMs,
+      });
+      return {
+        ...rep,
+        warnings: [...resolvedExports.warnings, ...rep.warnings],
+      };
+    }
+
+    const initialCatalog = yield* store.readCatalog();
+    const lockLibraryIds = Array.from(
+      new Set(
+        (scopedLibraryId
+          ? [scopedLibraryId]
+          : [
+              config.default_library,
+              ...Object.keys(config.libraries ?? {}),
+              ...Object.keys(initialCatalog.libraries),
+            ]
+        )
+          .map((id) => id?.trim())
+          .filter((id): id is string => Boolean(id))
+          .map(normalizeUuid),
+      ),
+    ).sort((a, b) => a.localeCompare(b));
+
+    const executeLocked = Effect.gen(function* () {
+      const freshCatalog = yield* store.readCatalog();
+      const freshConfig = yield* store.readConfig();
+      const freshExports = yield* resolveConfiguredExports(freshConfig, store.paths.configPath);
+      const nowMs = options?.nowMs ?? (yield* Clock.currentTimeMillis);
+      const rep = yield* runStorageGcPass({
+        store,
+        config: freshConfig,
+        catalog: freshCatalog,
+        exportTargets: freshExports.targets.map((r) => r.target),
+        scopedLibraryId,
+        graceHours,
+        dryRun: false,
+        gitGc,
+        nowMs,
+      });
+      return {
+        ...rep,
+        warnings: [...freshExports.warnings, ...rep.warnings],
+      };
+    });
+
+    return yield* lockLibraryIds.reduceRight(
+      (acc, libId) => store.withLibrarySyncLock(libId, acc, 60_000),
+      executeLocked,
+    );
   });
 }
 

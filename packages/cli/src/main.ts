@@ -35,6 +35,7 @@ import {
   formatInvalidSkillTargetMessage,
   formatLoadedSkillBlock,
   formatStructuredCliError,
+  gcCommand,
   infoSourceCommand,
   initLibraryCommand,
   installScheduleCommand,
@@ -1171,6 +1172,11 @@ const statusCmd = Command.make(
         `Workspaces:   ${workSummary}`,
         `Exports:      ${exportSummary}`,
         ...(hostRadarLine ? [hostRadarLine] : []),
+        `Storage:      store=${formatBytesCli(rep.storage.store.totalBytes)} (active=${rep.storage.store.activeRevisions}, grace=${rep.storage.store.protectedGraceRevisions}, reclaimable=${rep.storage.store.reclaimableRevisions}/${formatBytesCli(rep.storage.store.reclaimableBytes)}) · repos=${formatBytesCli(rep.storage.repos.totalBytes)} (trees=${rep.storage.repos.trees.total}[reclaimable=${rep.storage.repos.trees.reclaimable}], subtrees=${rep.storage.repos.subtrees.total}[reclaimable=${rep.storage.repos.subtrees.reclaimable}], git=${rep.storage.repos.git.total}[reclaimable=${rep.storage.repos.git.reclaimable}, compact=${rep.storage.repos.git.compactionsNeeded}])${
+          rep.storage.release.exists
+            ? ` · release=${formatBytesCli(rep.storage.release.totalBytes)}${rep.storage.release.hasDevDependencies ? "[dev-deps]" : ""}`
+            : ""
+        }`,
         ...(rep.localUpstreams.length > 0
           ? [
               `Local Repos:  ${
@@ -3868,6 +3874,72 @@ const configCmd = Command.make("config", { json: jsonFlag }).pipe(
   Command.withSubcommands([configShowCmd, configIgnoreCmd]),
 );
 
+function formatBytesCli(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`;
+}
+
+const gcCmd = Command.make(
+  "gc",
+  {
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription(
+        "Preview unreachable store revisions and stale repo caches without any disk writes",
+      ),
+      Flag.withDefault(false),
+    ),
+    graceHours: Flag.String("grace-hours").pipe(
+      Flag.withDescription(
+        "Grace window in hours protecting newly materialized store revisions (default: 24)",
+      ),
+      Flag.withDefault("24"),
+    ),
+    noGitGc: Flag.Boolean("no-git-gc").pipe(
+      Flag.withDescription("Skip offline git gc --prune=14.days.ago on active bare repo caches"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const rawGrace = cfg.graceHours.trim();
+      const parsedGrace = rawGrace === "" ? Number.NaN : Number(rawGrace);
+      if (!Number.isFinite(parsedGrace) || parsedGrace < 0) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Invalid --grace-hours '${cfg.graceHours}': expected a finite non-negative number.`,
+          }),
+        );
+      }
+      const lib = Option.getOrUndefined(cfg.library);
+      const rep = yield* gcCommand({
+        dryRun: cfg.dryRun,
+        graceHours: parsedGrace,
+        gitGc: !cfg.noGitGc,
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      const prefix = rep.dryRun ? "[dry-run] " : "";
+      const freedLabel = rep.dryRun
+        ? `estimatedFreed=${formatBytesCli(rep.estimatedFreedBytes)}`
+        : `freed=${formatBytesCli(rep.freedBytes)}`;
+      const lines = [
+        `${prefix}ntn-skills gc (graceHours=${rep.graceHours}): ${freedLabel}`,
+        `  store: active=${rep.store.activeRevisions}, grace=${rep.store.protectedGraceRevisions}, orphanRevs=${rep.store.orphanRevisions}, orphanStaging=${rep.store.orphanStagingDirs} (${formatBytesCli(rep.store.orphanBytes)})`,
+        `  repos: trees=${rep.repos.trees.orphan}/${rep.repos.trees.total} (${formatBytesCli(rep.repos.trees.orphanBytes)}), subtrees=${rep.repos.subtrees.orphan}/${rep.repos.subtrees.total} (${formatBytesCli(rep.repos.subtrees.orphanBytes)}), git=${rep.repos.git.orphan}/${rep.repos.git.total} (${formatBytesCli(rep.repos.git.orphanBytes)}), gitCompacted=${rep.repos.git.compacted}/${rep.repos.git.compactionsNeeded} (${formatBytesCli(rep.repos.git.compactedFreedBytes)}), tmp=${rep.repos.tmp.orphan} (${formatBytesCli(rep.repos.tmp.orphanBytes)})`,
+        ...rep.warnings.map((w) => `  warning: ${w}`),
+      ];
+      yield* printOut(cfg.json, { ok: true, ...rep }, lines.join("\n"));
+    }),
+).pipe(
+  Command.withDescription(
+    "Reclaim unreachable store revisions, stale upstream repo caches, and bare Git pack garbage",
+  ),
+);
+
 const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
   Command.withDescription(
     "Notion 3-table skill control-plane synchronizer & local-native CLI (v2)",
@@ -3876,6 +3948,7 @@ const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
     initCmd,
     configCmd,
     doctorCmd,
+    gcCmd,
     skillCmd,
     mcpCmd,
     syncCmd,
@@ -3972,6 +4045,7 @@ const VALUE_TAKING_CLI_FLAGS = new Set([
   "--upstream-every",
   "--every",
   "--hours",
+  "--grace-hours",
   "--into",
   "--superseded-by",
   "--set-profiles",

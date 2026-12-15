@@ -32,6 +32,7 @@ import {
 import {
   StorePort,
   assertTestModeSafeTargetPath,
+  atomicReplaceDirectorySymlink,
   atomicWriteJson,
   currentHomeDir,
   currentXdgCacheHome,
@@ -39,10 +40,12 @@ import {
   currentXdgDataHome,
   currentXdgStateHome,
   moveToSystemTrash,
+  removeContainedInternalCachePath,
   resolveHomePath,
 } from "../store/store.ts";
 import {
   type ScheduledSyncLastReport,
+  gcCommand,
   loadResolvedLibrary,
   syncCommand,
 } from "../sync/sync-engine.ts";
@@ -357,17 +360,26 @@ export function runScheduledJobCommand(args: {
           olderThanDays: 7,
           libraryId: res.libraryId,
         });
+        const gcRep = yield* gcCommand({
+          ...(args.libraryId ? { libraryId: args.libraryId } : {}),
+          graceHours: 24,
+          gitGc: true,
+        });
         const finishedMs = yield* Clock.currentTimeMillis;
         const finishedAt = new Date(finishedMs).toISOString();
         const durationMs = finishedMs - startedMs;
-        const combinedWarnings = [...res.warnings, ...cleanRep.warnings];
+        const combinedWarnings = [...res.warnings, ...cleanRep.warnings, ...gcRep.warnings];
         const dirtySuffix =
           cleanRep.skippedDirty.length > 0
             ? ` skippedDirtyWorkdirs=${cleanRep.skippedDirty.length}`
             : "";
+        const gcSuffix =
+          gcRep.items.length > 0 || gcRep.freedBytes > 0
+            ? ` gcReclaimed=${gcRep.items.length} gcFreedBytes=${gcRep.freedBytes}`
+            : "";
         const warnSuffix =
           combinedWarnings.length > 0 ? ` warnings=${combinedWarnings.length}` : "";
-        const summary = `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount} pruned=${res.prunedCount} cleanedWorkdirs=${cleanRep.cleaned.length}${dirtySuffix}${warnSuffix}`;
+        const summary = `library=${res.libraryId} catalog=${res.catalogCount} materialized=${res.materializedCount} exported=${res.exportedCount} pruned=${res.prunedCount} cleanedWorkdirs=${cleanRep.cleaned.length}${dirtySuffix}${gcSuffix}${warnSuffix}`;
         const syncReport: ScheduledSyncLastReport = {
           job: "sync-full",
           libraryId: res.libraryId,
@@ -384,6 +396,8 @@ export function runScheduledJobCommand(args: {
           prunedCount: res.prunedCount,
           cleanedWorkdirs: cleanRep.cleaned.length,
           skippedDirtyWorkdirs: cleanRep.skippedDirty.length,
+          gcReclaimed: gcRep.items.length,
+          gcFreedBytes: gcRep.freedBytes,
           warningsCount: combinedWarnings.length,
           warnings: combinedWarnings,
           summary,
@@ -688,7 +702,77 @@ export async function syncReleaseSnapshotIdempotent(
       await moveToSystemTrash(relPeer).catch(() => undefined);
     }
   }
+  await slimReleaseRuntimeNodeModules(releaseRoot);
   await writeFileIfChanged(markerPath, `${lockSha}\n`, 0o644);
+}
+
+async function slimReleaseRuntimeNodeModules(releaseRoot: string): Promise<void> {
+  const nodeModulesRoot = nodePath.join(releaseRoot, "node_modules");
+  const hasNm = await fsp
+    .lstat(nodeModulesRoot)
+    .then((s) => s.isDirectory())
+    .catch(() => false);
+  if (!hasNm) return;
+
+  const corePkgDir = nodePath.join(releaseRoot, "packages", "core");
+  const coreLinkPath = nodePath.join(nodeModulesRoot, "@ntn-skills", "core");
+  const [hasCorePkg, hasCoreLink] = await Promise.all([
+    fsp
+      .lstat(corePkgDir)
+      .then((s) => s.isDirectory())
+      .catch(() => false),
+    fsp
+      .lstat(coreLinkPath)
+      .then(() => true)
+      .catch(() => false),
+  ]);
+  if (hasCorePkg && !hasCoreLink) {
+    await atomicReplaceDirectorySymlink(corePkgDir, coreLinkPath).catch(() => undefined);
+  }
+
+  const bunStoreRoot = nodePath.join(nodeModulesRoot, ".bun");
+  const bunEntries = await fsp.readdir(bunStoreRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of bunEntries) {
+    if (!entry.isDirectory()) continue;
+    const pkgStoreDir = nodePath.join(bunStoreRoot, entry.name);
+    if (entry.name.startsWith("typebox@")) {
+      await removeContainedInternalCachePath(pkgStoreDir, bunStoreRoot).catch(() => undefined);
+      continue;
+    }
+    if (entry.name.startsWith("effect@") || entry.name.startsWith("@effect+")) {
+      const innerNm = nodePath.join(pkgStoreDir, "node_modules");
+      for (const relDrop of [
+        "effect/src",
+        "effect/ai-docs",
+        "@effect/platform-node/src",
+        "@effect/platform-node/ai-docs",
+        "@effect/platform-node-shared/src",
+        "@effect/platform-node-shared/ai-docs",
+      ]) {
+        const dropAbs = nodePath.join(innerNm, relDrop);
+        await removeContainedInternalCachePath(dropAbs, pkgStoreDir).catch(() => undefined);
+      }
+    }
+    await stripNonRuntimeTypeAndMapFiles(pkgStoreDir, bunStoreRoot);
+  }
+}
+
+async function stripNonRuntimeTypeAndMapFiles(dirAbs: string, allowedRoot: string): Promise<void> {
+  const entries = await fsp.readdir(dirAbs, { withFileTypes: true }).catch(() => []);
+  for (const e of entries) {
+    const full = nodePath.join(dirAbs, e.name);
+    if (e.isDirectory()) {
+      await stripNonRuntimeTypeAndMapFiles(full, allowedRoot);
+    } else if (
+      e.isFile() &&
+      (e.name.endsWith(".d.ts") ||
+        e.name.endsWith(".d.ts.map") ||
+        e.name.endsWith(".js.map") ||
+        e.name.endsWith(".ts.map"))
+    ) {
+      await removeContainedInternalCachePath(full, allowedRoot).catch(() => undefined);
+    }
+  }
 }
 
 function escapeXml(raw: string): string {
