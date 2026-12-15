@@ -88,6 +88,7 @@ import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
 import {
   DEAD_PROC_TMP_RE,
+  LIVE_PID_STAGE_MAX_AGE_MS,
   STORE_STAGE_DIR_RE,
   type StorePackageExpectation,
   StorePort,
@@ -98,6 +99,7 @@ import {
   atomicWriteJson,
   compactRepoGitBareCache,
   currentHomeDir,
+  formatLibrarySyncLockName,
   inspectActiveDiskLocksReadOnly,
   inspectRepoGitBareCacheReadOnly,
   isProcessAlive,
@@ -689,6 +691,7 @@ export interface ResolvedExportTarget {
 export interface ResolvedConfiguredExports {
   readonly targets: ReadonlyArray<ResolvedExportTarget>;
   readonly warnings: ReadonlyArray<string>;
+  readonly hasIncludeErrors?: boolean;
 }
 
 export function resolveConfiguredExports(
@@ -700,6 +703,7 @@ export function resolveConfiguredExports(
     const globalExportIgnore = config.export_ignore;
     const targets: ResolvedExportTarget[] = [];
     const warnings: string[] = [];
+    let hasIncludeErrors = false;
     const seenDirs = new Map<string, string>();
 
     const registerTarget = (
@@ -747,6 +751,7 @@ export function resolveConfiguredExports(
       }).pipe(Effect.result);
 
       if (loadedRes._tag === "Failure") {
+        hasIncludeErrors = true;
         warnings.push(
           `Failed to load include_exports '${trimmed}' (${absIncludePath}): ${loadedRes.failure.message}; skipped.`,
         );
@@ -758,7 +763,7 @@ export function resolveConfiguredExports(
       }
     }
 
-    return { targets, warnings };
+    return { targets, warnings, hasIncludeErrors };
   });
 }
 
@@ -1778,6 +1783,7 @@ export function doctorCommand(
       config: cfg,
       catalog: docCatalog,
       resolvedExports: resolvedExports.targets.map((r) => r.target),
+      hasIncludeExportErrors: Boolean(resolvedExports.hasIncludeErrors),
       nowMs: docNowMs,
       ...(libraryId ? { libraryId } : {}),
     }).pipe(Effect.catch(() => Effect.succeed(null)));
@@ -5219,7 +5225,7 @@ export function syncCommand(
       }
 
       let exportedCount = 0;
-      let allExportsScanned = true;
+      let allExportsScanned = !resolvedExports.hasIncludeErrors;
       const plannedExports: PlannedExportTargetReport[] = [];
       for (const { target: exp, finalExportEntries, routerSkill } of preparedExports) {
         if (isDryRun) {
@@ -5300,9 +5306,12 @@ export function syncCommand(
             config,
             catalog: nextCatalog,
             exportTargets: allExportTargets,
+            hasIncludeExportErrors: Boolean(resolvedExports.hasIncludeErrors),
           }),
         ).pipe(Effect.catch(() => Effect.succeed(null)));
-        if (extraRoots) {
+        if (!extraRoots || extraRoots.incompleteRootScanReasons.length > 0) {
+          allExportsScanned = false;
+        } else {
           for (const p of extraRoots.protectedStoreDirs) {
             protectedDirs.add(p);
           }
@@ -7423,6 +7432,7 @@ export function statusCommand(args?: {
           config,
           catalog,
           resolvedExports: resolvedExports.targets.map((r) => r.target),
+          hasIncludeExportErrors: Boolean(resolvedExports.hasIncludeErrors),
           nowMs,
           libraryId,
         }).pipe(Effect.catch(() => Effect.succeed(makeEmptyStatusStorageSummary()))),
@@ -7734,6 +7744,13 @@ interface CollectedStoreReachabilityRoots {
     readonly commitSha: string;
   }>;
   readonly catalogHasLibraries: boolean;
+  readonly incompleteRootScanReasons: ReadonlyArray<string>;
+}
+
+function isIgnorableMissingFsError(err: unknown): boolean {
+  const code =
+    err && typeof err === "object" && "code" in err ? String((err as { code?: unknown }).code) : "";
+  return code === "ENOENT" || code === "ENOTDIR";
 }
 
 async function collectStoreReachabilityRoots(args: {
@@ -7741,13 +7758,25 @@ async function collectStoreReachabilityRoots(args: {
   readonly config: ConfigFile;
   readonly catalog: CatalogDocument;
   readonly exportTargets: ReadonlyArray<ExportTarget>;
+  readonly hasIncludeExportErrors?: boolean;
 }): Promise<CollectedStoreReachabilityRoots> {
   const { store, config, catalog, exportTargets } = args;
+  const incompleteRootScanReasons: string[] = [];
+  if (args.hasIncludeExportErrors) {
+    incompleteRootScanReasons.push("include_exports failed to load");
+  }
   const resolvedStoreRoot = nodePath.resolve(store.paths.storeRoot);
   const realStoreRoot = await fsp.realpath(resolvedStoreRoot).catch(() => resolvedStoreRoot);
   const storeRootVariants = Array.from(new Set([resolvedStoreRoot, realStoreRoot]));
   const existingLib8Dirs = (
-    await fsp.readdir(resolvedStoreRoot, { withFileTypes: true }).catch(() => [])
+    await fsp.readdir(resolvedStoreRoot, { withFileTypes: true }).catch((err) => {
+      if (!isIgnorableMissingFsError(err)) {
+        incompleteRootScanReasons.push(
+          `storeRoot(${String((err as { code?: string })?.code ?? err)})`,
+        );
+      }
+      return [];
+    })
   )
     .filter((e) => e.isDirectory() && !e.name.startsWith("."))
     .map((e) => e.name);
@@ -7805,18 +7834,35 @@ async function collectStoreReachabilityRoots(args: {
         await addProtectedDir(sk.materializedPath);
       }
     }
-  } catch {
-    // manifest.json optional / not yet created
+  } catch (err) {
+    if (!isIgnorableMissingFsError(err)) {
+      incompleteRootScanReasons.push(
+        `manifest.json(${String((err as { code?: string })?.code ?? "parse_error")})`,
+      );
+    }
   }
 
   const symlinkRevDirs = new Set<string>();
   const managedCopyRevDirs = new Set<string>();
 
   const inspectConsumerEntry = async (entryPath: string): Promise<void> => {
-    const lst = await fsp.lstat(entryPath).catch(() => null);
+    const lst = await fsp.lstat(entryPath).catch((err) => {
+      if (!isIgnorableMissingFsError(err)) {
+        incompleteRootScanReasons.push(
+          `lstat:${entryPath}(${String((err as { code?: string })?.code ?? err)})`,
+        );
+      }
+      return null;
+    });
     if (!lst) return;
     if (lst.isSymbolicLink()) {
-      const rawLink = await fsp.readlink(entryPath).catch(() => "");
+      const rawLink = await fsp.readlink(entryPath).catch((err) => {
+        const code = String((err as { code?: string })?.code ?? "");
+        if (!isIgnorableMissingFsError(err) && code !== "EINVAL") {
+          incompleteRootScanReasons.push(`readlink:${entryPath}(${code || String(err)})`);
+        }
+        return "";
+      });
       if (rawLink) {
         const resolvedLink = nodePath.resolve(nodePath.dirname(entryPath), rawLink);
         const revRoot = extractStoreRevisionRootFromPath(resolvedLink, storeRootVariants);
@@ -7837,7 +7883,14 @@ async function collectStoreReachabilityRoots(args: {
     }
     if (!lst.isDirectory()) return;
     const markerPath = nodePath.join(entryPath, ".ntn-managed-copy.json");
-    const rawMarker = await fsp.readFile(markerPath, "utf8").catch(() => null);
+    const rawMarker = await fsp.readFile(markerPath, "utf8").catch((err) => {
+      if (!isIgnorableMissingFsError(err)) {
+        incompleteRootScanReasons.push(
+          `managed_copy_marker:${markerPath}(${String((err as { code?: string })?.code ?? err)})`,
+        );
+      }
+      return null;
+    });
     if (!rawMarker) return;
     try {
       const parsed = JSON.parse(rawMarker) as Partial<ManagedCopyMarker>;
@@ -7857,19 +7910,33 @@ async function collectStoreReachabilityRoots(args: {
         }
       }
     } catch {
-      // ignore unreadable copy marker
+      incompleteRootScanReasons.push(`managed_copy_marker:${markerPath}(invalid_json)`);
     }
   };
 
   const scanFlatSkillDir = async (dirPath: string): Promise<void> => {
-    const names = await fsp.readdir(dirPath).catch(() => [] as string[]);
+    const names = await fsp.readdir(dirPath).catch((err) => {
+      if (!isIgnorableMissingFsError(err)) {
+        incompleteRootScanReasons.push(
+          `readdir:${dirPath}(${String((err as { code?: string })?.code ?? err)})`,
+        );
+      }
+      return [] as string[];
+    });
     await Promise.all(names.map((name) => inspectConsumerEntry(nodePath.join(dirPath, name))));
   };
 
   await scanFlatSkillDir(store.paths.byNameRoot);
   const bySourceSubdirs = await fsp
     .readdir(store.paths.bySourceRoot, { withFileTypes: true })
-    .catch(() => []);
+    .catch((err) => {
+      if (!isIgnorableMissingFsError(err)) {
+        incompleteRootScanReasons.push(
+          `readdir:${store.paths.bySourceRoot}(${String((err as { code?: string })?.code ?? err)})`,
+        );
+      }
+      return [];
+    });
   await Promise.all(
     bySourceSubdirs
       .filter((e) => e.isDirectory() && !e.name.startsWith("."))
@@ -7918,6 +7985,7 @@ async function collectStoreReachabilityRoots(args: {
     activeRepoSourcesCount,
     activeRepoCommits,
     catalogHasLibraries: catalogLibStates.length > 0,
+    incompleteRootScanReasons,
   };
 }
 
@@ -7931,6 +7999,9 @@ function runStorageGcPass(args: {
   readonly dryRun: boolean;
   readonly gitGc: boolean;
   readonly nowMs: number;
+  readonly hasIncludeExportErrors?: boolean;
+  readonly heldSyncLockNames?: ReadonlySet<string>;
+  readonly skipSharedReposForLibraryScope?: boolean;
 }): Effect.Effect<GcReport, StoreError> {
   return Effect.gen(function* () {
     const {
@@ -7959,11 +8030,40 @@ function runStorageGcPass(args: {
       try: () =>
         Promise.all([
           inspectActiveDiskLocksReadOnly(store.paths.locksRoot, nowMs),
-          collectStoreReachabilityRoots({ store, config, catalog, exportTargets }),
+          collectStoreReachabilityRoots({
+            store,
+            config,
+            catalog,
+            exportTargets,
+            ...(args.hasIncludeExportErrors ? { hasIncludeExportErrors: true } : {}),
+          }),
         ]),
       catch: (err) => new StoreError({ message: `Failed collecting GC roots: ${String(err)}` }),
     });
     const activeLockSet = new Set(activeLocksDetected);
+    const hasIncompleteRootScan = roots.incompleteRootScanReasons.length > 0;
+    if (hasIncompleteRootScan) {
+      warnings.push(
+        `Incomplete reachability root scan (${roots.incompleteRootScanReasons.join("; ")}); skipped store/ revision eviction to prevent false reclamation.`,
+      );
+    }
+    const heldSyncLockNames = args.heldSyncLockNames ?? new Set<string>();
+    const blockingRepoLocks = activeLocksDetected.filter(
+      (lk) =>
+        lk.startsWith("upstream-") ||
+        (!dryRun && lk.startsWith("sync-") && !heldSyncLockNames.has(lk)),
+    );
+    const skipSharedReposEviction =
+      blockingRepoLocks.length > 0 || (!dryRun && Boolean(args.skipSharedReposForLibraryScope));
+    if (blockingRepoLocks.length > 0) {
+      warnings.push(
+        `Active concurrent lock(s) [${blockingRepoLocks.join(", ")}] detected; deferred shared repos/ cache eviction.`,
+      );
+    } else if (!dryRun && args.skipSharedReposForLibraryScope) {
+      warnings.push(
+        "Library-scoped GC on a multi-library configuration only locks the target library; deferred shared repos/ cache eviction.",
+      );
+    }
 
     const items: GcReclaimedItem[] = [];
     let storeTotalRevisions = 0;
@@ -8025,8 +8125,16 @@ function runStorageGcPass(args: {
           const stStg = await fsp.lstat(fullStg).catch(() => null);
           if (!stStg) continue;
           const pidMatch = stgName.match(/^pkg-(\d+)-/);
-          const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
-          if (!holderDead && nowMs - stStg.mtimeMs < repoCacheGraceMs) continue;
+          if (pidMatch) {
+            if (
+              isProcessAlive(Number(pidMatch[1])) &&
+              nowMs - stStg.mtimeMs < LIVE_PID_STAGE_MAX_AGE_MS
+            ) {
+              continue;
+            }
+          } else if (repoCacheGraceMs > 0 && nowMs - stStg.mtimeMs < repoCacheGraceMs) {
+            continue;
+          }
           const bytes = await measurePathBytes(fullStg);
           const realStg = await fsp.realpath(fullStg).catch(() => nodePath.resolve(fullStg));
           if (!dryRun) {
@@ -8044,14 +8152,14 @@ function runStorageGcPass(args: {
           if (scopedLib8 && lib8 !== scopedLib8) continue;
           const libDir = nodePath.join(store.paths.storeRoot, lib8);
           const stLib = await fsp.lstat(libDir).catch(() => null);
-          if (!stLib?.isDirectory()) continue;
+          if (!stLib?.isDirectory() || stLib.isSymbolicLink()) continue;
 
           const skillIds = await fsp.readdir(libDir).catch(() => [] as string[]);
           for (const sid of skillIds) {
             if (sid.startsWith(".")) continue;
             const skillDir = nodePath.join(libDir, sid);
             const stSkill = await fsp.lstat(skillDir).catch(() => null);
-            if (!stSkill?.isDirectory()) continue;
+            if (!stSkill?.isDirectory() || stSkill.isSymbolicLink()) continue;
 
             const revs = await fsp.readdir(skillDir).catch(() => [] as string[]);
             for (const rev of revs) {
@@ -8064,13 +8172,13 @@ function runStorageGcPass(args: {
               if (stageMatch) {
                 const stagePid = Number(stageMatch[1]);
                 const holderDead = !isProcessAlive(stagePid);
-                if (holderDead || nowMs - st.mtimeMs >= repoCacheGraceMs) {
+                if (holderDead || nowMs - st.mtimeMs >= LIVE_PID_STAGE_MAX_AGE_MS) {
                   const bytes = await measurePathBytes(revDir);
                   const realStage = await fsp
                     .realpath(revDir)
                     .catch(() => nodePath.resolve(revDir));
                   if (!dryRun) {
-                    await removeContainedInternalCachePath(revDir, libDir);
+                    await removeContainedInternalCachePath(revDir, store.paths.storeRoot);
                   }
                   storeOrphanStagingDirs++;
                   storeOrphanBytes += bytes;
@@ -8097,7 +8205,7 @@ function runStorageGcPass(args: {
                 storeActiveRevisions++;
                 continue;
               }
-              if (!roots.catalogHasLibraries) {
+              if (!roots.catalogHasLibraries || hasIncompleteRootScan) {
                 storeProtectedGraceRevisions++;
                 continue;
               }
@@ -8121,7 +8229,7 @@ function runStorageGcPass(args: {
               }
 
               if (!dryRun) {
-                await removeContainedInternalCachePath(revDir, libDir);
+                await removeContainedInternalCachePath(revDir, store.paths.storeRoot);
               }
               storeOrphanRevisions++;
               storeOrphanBytes += bytes;
@@ -8138,7 +8246,9 @@ function runStorageGcPass(args: {
             if (!dryRun) {
               const remaining = await fsp.readdir(skillDir).catch(() => null);
               if (remaining && remaining.length === 0) {
-                await removeContainedInternalCachePath(skillDir, libDir).catch(() => undefined);
+                await removeContainedInternalCachePath(skillDir, store.paths.storeRoot).catch(
+                  () => undefined,
+                );
               }
             }
           }
@@ -8149,7 +8259,7 @@ function runStorageGcPass(args: {
         const gitRoot = nodePath.join(store.paths.reposRoot, "git");
         const tmpRoot = nodePath.join(store.paths.reposRoot, ".tmp");
 
-        if (!roots.catalogHasLibraries) {
+        if (!roots.catalogHasLibraries || skipSharedReposEviction) {
           const [tNames, sNames, gNames] = await Promise.all([
             fsp.readdir(treesRoot).catch(() => [] as string[]),
             fsp.readdir(subtreesRoot).catch(() => [] as string[]),
@@ -8160,7 +8270,7 @@ function runStorageGcPass(args: {
             tNames.some((n) => !n.startsWith(".")) ||
             sNames.some((n) => !n.startsWith(".")) ||
             gNames.some((n) => !n.startsWith("."));
-          if (hasAnyCache) {
+          if (!roots.catalogHasLibraries && hasAnyCache) {
             warnings.push(
               "Catalog snapshot has no synced libraries; skipped unreferenced store/ and repos/ eviction until 'ntn-skills sync' populates catalog.json.",
             );
@@ -8340,8 +8450,14 @@ function runStorageGcPass(args: {
           const st = await fsp.lstat(full).catch(() => null);
           if (!st) continue;
           const pidMatch = name.match(DEAD_PROC_TMP_RE);
-          const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
-          if (!holderDead && repoCacheGraceMs > 0 && nowMs - st.mtimeMs < repoCacheGraceMs) {
+          if (pidMatch) {
+            if (
+              isProcessAlive(Number(pidMatch[1])) &&
+              nowMs - st.mtimeMs < LIVE_PID_STAGE_MAX_AGE_MS
+            ) {
+              continue;
+            }
+          } else if (repoCacheGraceMs > 0 && nowMs - st.mtimeMs < repoCacheGraceMs) {
             continue;
           }
           const bytes = await measurePathBytes(full);
@@ -8488,6 +8604,7 @@ function summarizeStorageOffline(args: {
   readonly nowMs: number;
   readonly libraryId?: string;
   readonly graceHours?: number;
+  readonly hasIncludeExportErrors?: boolean;
 }): Effect.Effect<StatusStorageSummary, StoreError> {
   return Effect.gen(function* () {
     const graceHours = args.graceHours ?? 24;
@@ -8501,6 +8618,7 @@ function summarizeStorageOffline(args: {
       dryRun: true,
       gitGc: true,
       nowMs: args.nowMs,
+      ...(args.hasIncludeExportErrors ? { hasIncludeExportErrors: true } : {}),
     });
     const releaseDir = nodePath.join(args.store.paths.homeDir, "release");
     const releaseInfo = yield* Effect.tryPromise({
@@ -8619,6 +8737,7 @@ export function gcCommand(
         dryRun: true,
         gitGc,
         nowMs,
+        ...(resolvedExports.hasIncludeErrors ? { hasIncludeExportErrors: true } : {}),
       });
       return {
         ...rep,
@@ -8627,26 +8746,45 @@ export function gcCommand(
     }
 
     const initialCatalog = yield* store.readCatalog();
-    const lockLibraryIds = Array.from(
+    const allKnownLibraryIds = Array.from(
       new Set(
-        (scopedLibraryId
-          ? [scopedLibraryId]
-          : [
-              config.default_library,
-              ...Object.keys(config.libraries ?? {}),
-              ...Object.keys(initialCatalog.libraries),
-            ]
-        )
+        [
+          config.default_library,
+          ...Object.keys(config.libraries ?? {}),
+          ...Object.keys(initialCatalog.libraries),
+        ]
           .map((id) => id?.trim())
           .filter((id): id is string => Boolean(id))
           .map(normalizeUuid),
       ),
     ).sort((a, b) => a.localeCompare(b));
+    const lockLibraryIds = Array.from(
+      new Set(
+        (scopedLibraryId ? [scopedLibraryId] : allKnownLibraryIds)
+          .map((id) => id?.trim())
+          .filter((id): id is string => Boolean(id))
+          .map(normalizeUuid),
+      ),
+    ).sort((a, b) => a.localeCompare(b));
+    const heldSyncLockNames = new Set(lockLibraryIds.map((id) => formatLibrarySyncLockName(id)));
 
     const executeLocked = Effect.gen(function* () {
       const freshCatalog = yield* store.readCatalog();
       const freshConfig = yield* store.readConfig();
       const freshExports = yield* resolveConfiguredExports(freshConfig, store.paths.configPath);
+      const freshKnownLibraryIds = new Set(
+        [
+          freshConfig.default_library,
+          ...Object.keys(freshConfig.libraries ?? {}),
+          ...Object.keys(freshCatalog.libraries),
+        ]
+          .map((id) => id?.trim())
+          .filter((id): id is string => Boolean(id))
+          .map(normalizeUuid),
+      );
+      const skipSharedReposForLibraryScope = Boolean(
+        scopedLibraryId && Array.from(freshKnownLibraryIds).some((id) => id !== scopedLibraryId),
+      );
       const nowMs = options?.nowMs ?? (yield* Clock.currentTimeMillis);
       const rep = yield* runStorageGcPass({
         store,
@@ -8658,6 +8796,9 @@ export function gcCommand(
         dryRun: false,
         gitGc,
         nowMs,
+        ...(freshExports.hasIncludeErrors ? { hasIncludeExportErrors: true } : {}),
+        heldSyncLockNames,
+        skipSharedReposForLibraryScope,
       });
       return {
         ...rep,

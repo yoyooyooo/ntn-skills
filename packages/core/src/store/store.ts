@@ -357,11 +357,21 @@ export async function removeContainedInternalCachePath(
   }
   const lst = await fsp.lstat(resolvedTarget).catch(() => null);
   if (!lst) return;
-  if (!lst.isSymbolicLink()) {
-    const [realTarget, realRoot] = await Promise.all([
-      fsp.realpath(resolvedTarget).catch(() => resolvedTarget),
-      fsp.realpath(resolvedRoot).catch(() => resolvedRoot),
-    ]);
+  const realRoot = await fsp.realpath(resolvedRoot).catch(() => resolvedRoot);
+  if (lst.isSymbolicLink()) {
+    const parentDir = nodePath.dirname(resolvedTarget);
+    const realParent = await fsp.realpath(parentDir).catch(() => parentDir);
+    const parentSameAsRoot =
+      process.platform === "win32"
+        ? realParent.toLowerCase() === realRoot.toLowerCase()
+        : realParent === realRoot;
+    if (!parentSameAsRoot && !isStrictDescendantPath(realParent, realRoot)) {
+      throw new Error(
+        `Refusing to remove symlink parent '${realParent}' escaping boundary '${realRoot}'`,
+      );
+    }
+  } else {
+    const realTarget = await fsp.realpath(resolvedTarget).catch(() => resolvedTarget);
     if (!isStrictDescendantPath(realTarget, realRoot)) {
       throw new Error(
         `Refusing to remove realpath '${realTarget}' escaping boundary '${realRoot}'`,
@@ -522,6 +532,20 @@ export async function inspectRepoGitBareCacheReadOnly(args: {
     const clean = sha.trim().toLowerCase();
     if (/^[0-9a-f]{40}$/.test(clean)) normalizedActiveShas.add(clean);
   }
+  const activeRefMap = new Map<string, string>();
+  const packedRefsRaw = await fsp
+    .readFile(nodePath.join(args.gitDir, "packed-refs"), "utf8")
+    .catch(() => "");
+  if (packedRefsRaw) {
+    for (const rawLine of packedRefsRaw.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith("^")) continue;
+      const m = line.match(/^([0-9a-f]{40,64})\s+refs\/ntn\/active\/([^\s]+)$/i);
+      if (m?.[1] && m[2]) {
+        activeRefMap.set(m[2], m[1].toLowerCase());
+      }
+    }
+  }
   const staleActiveRefNames: string[] = [];
   const activeRefsDir = nodePath.join(args.gitDir, "refs", "ntn", "active");
   for (const refName of await fsp.readdir(activeRefsDir).catch(() => [] as string[])) {
@@ -531,7 +555,10 @@ export async function inspectRepoGitBareCacheReadOnly(args: {
     )
       .trim()
       .toLowerCase();
-    if (!rawRef || !normalizedActiveShas.has(rawRef)) {
+    activeRefMap.set(refName, rawRef);
+  }
+  for (const [refName, rawRef] of activeRefMap) {
+    if (!rawRef || !normalizedActiveShas.has(rawRef) || refName !== rawRef.slice(0, 16)) {
       staleActiveRefNames.push(refName);
     }
   }
@@ -708,6 +735,12 @@ export async function compactRepoGitBareCache(args: {
     compacted: true,
   };
 }
+
+export function formatLibrarySyncLockName(libraryId: string): string {
+  return `sync-${normalizeUuid(libraryId).slice(0, 8)}`;
+}
+
+export const LIVE_PID_STAGE_MAX_AGE_MS = 2 * 3_600_000;
 
 export async function inspectActiveDiskLocksReadOnly(
   locksRoot: string,
@@ -1146,8 +1179,7 @@ export function makeStoreService(overrides?: {
   const getStoreSkillDir = (libraryId: string, skillId: string, effectiveRev: string): string =>
     nodePath.join(paths.storeRoot, libShortHash(libraryId), normalizeUuid(skillId), effectiveRev);
 
-  const librarySyncLockName = (libraryId: string): string =>
-    `sync-${normalizeUuid(libraryId).slice(0, 8)}`;
+  const librarySyncLockName = (libraryId: string): string => formatLibrarySyncLockName(libraryId);
 
   interface AcquiredLockHandle {
     readonly lockDir: string;
@@ -1685,6 +1717,7 @@ export function makeStoreService(overrides?: {
             }
 
             const retentionMs = retentionDays * 86_400_000;
+            const livePidStageGraceMs = Math.max(repoTreeGraceMs, STALE_LOCK_MAX_AGE_MS);
             const legacyStagingRoot = nodePath.join(paths.storeRoot, ".staging");
             for (const stgName of await fsp
               .readdir(legacyStagingRoot)
@@ -1693,8 +1726,16 @@ export function makeStoreService(overrides?: {
               const stStg = await fsp.lstat(fullStg).catch(() => null);
               if (!stStg) continue;
               const pidMatch = stgName.match(/^pkg-(\d+)-/);
-              const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
-              if (!holderDead && nowMs - stStg.mtimeMs <= repoTreeGraceMs) continue;
+              if (pidMatch) {
+                if (
+                  isProcessAlive(Number(pidMatch[1])) &&
+                  nowMs - stStg.mtimeMs <= livePidStageGraceMs
+                ) {
+                  continue;
+                }
+              } else if (nowMs - stStg.mtimeMs <= repoTreeGraceMs) {
+                continue;
+              }
               const realStg = await fsp.realpath(fullStg).catch(() => nodePath.resolve(fullStg));
               if (!dryRun) await removeContainedInternalCachePath(fullStg, legacyStagingRoot);
               pruned.push(realStg);
@@ -1705,13 +1746,15 @@ export function makeStoreService(overrides?: {
             for (const lib8 of libs) {
               if (lib8.startsWith(".")) continue;
               const libDir = nodePath.join(paths.storeRoot, lib8);
-              const stLib = await fsp.stat(libDir).catch(() => null);
-              if (!stLib?.isDirectory()) continue;
+              const stLib = await fsp.lstat(libDir).catch(() => null);
+              if (!stLib?.isDirectory() || stLib.isSymbolicLink()) continue;
 
               const skillIds = await fsp.readdir(libDir).catch(() => [] as string[]);
               for (const sid of skillIds) {
                 if (sid.startsWith(".")) continue;
                 const skillDir = nodePath.join(libDir, sid);
+                const stSkill = await fsp.lstat(skillDir).catch(() => null);
+                if (!stSkill?.isDirectory() || stSkill.isSymbolicLink()) continue;
                 const revs = await fsp.readdir(skillDir).catch(() => [] as string[]);
                 const versionInfos: Array<{ dir: string; realDir: string; publishedMs: number }> =
                   [];
@@ -1725,11 +1768,11 @@ export function makeStoreService(overrides?: {
                   if (stageMatch) {
                     const stagePid = Number(stageMatch[1]);
                     const holderDead = !isProcessAlive(stagePid);
-                    if (holderDead || nowMs - st.mtimeMs > repoTreeGraceMs) {
+                    if (holderDead || nowMs - st.mtimeMs > livePidStageGraceMs) {
                       const realStage = await fsp
                         .realpath(revDir)
                         .catch(() => nodePath.resolve(revDir));
-                      if (!dryRun) await removeContainedInternalCachePath(revDir, libDir);
+                      if (!dryRun) await removeContainedInternalCachePath(revDir, paths.storeRoot);
                       pruned.push(realStage);
                     }
                     continue;
@@ -1759,13 +1802,15 @@ export function makeStoreService(overrides?: {
                   if (normalizedProtected.has(v.dir) || normalizedProtected.has(v.realDir))
                     continue;
 
-                  if (!dryRun) await removeContainedInternalCachePath(v.dir, libDir);
+                  if (!dryRun) await removeContainedInternalCachePath(v.dir, paths.storeRoot);
                   pruned.push(v.realDir);
                 }
                 if (!dryRun) {
                   const remaining = await fsp.readdir(skillDir).catch(() => null);
                   if (remaining && remaining.length === 0) {
-                    await removeContainedInternalCachePath(skillDir, libDir).catch(() => undefined);
+                    await removeContainedInternalCachePath(skillDir, paths.storeRoot).catch(
+                      () => undefined,
+                    );
                   }
                 }
               }
@@ -1812,7 +1857,7 @@ export function makeStoreService(overrides?: {
                 }
                 if (isProtected) continue;
                 const full = nodePath.join(subtreesRoot, name);
-                const st = await fsp.stat(full).catch(() => null);
+                const st = await fsp.lstat(full).catch(() => null);
                 if (!st?.isDirectory()) continue;
                 if (nowMs - st.mtimeMs <= subRetMs) continue;
                 const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
@@ -1825,7 +1870,7 @@ export function makeStoreService(overrides?: {
               for (const name of await fsp.readdir(gitRoot).catch(() => [] as string[])) {
                 if (name.startsWith(".") || protectedGitKeys.has(name)) continue;
                 const full = nodePath.join(gitRoot, name);
-                const st = await fsp.stat(full).catch(() => null);
+                const st = await fsp.lstat(full).catch(() => null);
                 if (!st?.isDirectory()) continue;
                 if (nowMs - st.mtimeMs <= gitRetMs) continue;
                 const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
@@ -1836,10 +1881,19 @@ export function makeStoreService(overrides?: {
               const tmpRoot = nodePath.join(paths.reposRoot, ".tmp");
               for (const name of await fsp.readdir(tmpRoot).catch(() => [] as string[])) {
                 const full = nodePath.join(tmpRoot, name);
-                const st = await fsp.stat(full).catch(() => null);
+                const st = await fsp.lstat(full).catch(() => null);
+                if (!st) continue;
                 const pidMatch = name.match(DEAD_PROC_TMP_RE);
-                const holderDead = pidMatch ? !isProcessAlive(Number(pidMatch[1])) : false;
-                if (!st || (!holderDead && nowMs - st.mtimeMs <= repoTreeGraceMs)) continue;
+                if (pidMatch) {
+                  if (
+                    isProcessAlive(Number(pidMatch[1])) &&
+                    nowMs - st.mtimeMs <= livePidStageGraceMs
+                  ) {
+                    continue;
+                  }
+                } else if (nowMs - st.mtimeMs <= repoTreeGraceMs) {
+                  continue;
+                }
                 const real = await fsp.realpath(full).catch(() => nodePath.resolve(full));
                 if (!dryRun) await removeContainedInternalCachePath(full, tmpRoot);
                 pruned.push(real);

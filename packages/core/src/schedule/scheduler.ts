@@ -672,8 +672,32 @@ export async function syncReleaseSnapshotIdempotent(
     .stat(nodePath.join(releaseRoot, "node_modules"))
     .then((s) => s.isDirectory())
     .catch(() => false);
+  const [hasLegacyTs, hasLegacyBiome] = await Promise.all([
+    fsp
+      .lstat(nodePath.join(releaseRoot, "node_modules", "typescript"))
+      .then(() => true)
+      .catch(() => false),
+    fsp
+      .lstat(nodePath.join(releaseRoot, "node_modules", "@biomejs"))
+      .then(() => true)
+      .catch(() => false),
+  ]);
+  const hasLegacyDevDeps = hasLegacyTs || hasLegacyBiome;
 
-  if (!hasNodeModules || prevSha !== lockSha) {
+  if (!hasNodeModules || prevSha !== lockSha || hasLegacyDevDeps) {
+    if (hasNodeModules) {
+      for (const relNm of [
+        "node_modules",
+        nodePath.join("packages", "cli", "node_modules"),
+        nodePath.join("packages", "core", "node_modules"),
+        nodePath.join("packages", "pi-extension", "node_modules"),
+      ]) {
+        await removeContainedInternalCachePath(
+          nodePath.join(releaseRoot, relNm),
+          releaseRoot,
+        ).catch(() => undefined);
+      }
+    }
     const installRes = await execSubprocess(
       bunBin,
       ["install", "--frozen-lockfile", "--production"],
@@ -716,17 +740,17 @@ async function slimReleaseRuntimeNodeModules(releaseRoot: string): Promise<void>
 
   const corePkgDir = nodePath.join(releaseRoot, "packages", "core");
   const coreLinkPath = nodePath.join(nodeModulesRoot, "@ntn-skills", "core");
-  const [hasCorePkg, hasCoreLink] = await Promise.all([
+  const [hasCorePkg, hasResolvedCoreTarget] = await Promise.all([
     fsp
       .lstat(corePkgDir)
       .then((s) => s.isDirectory())
       .catch(() => false),
     fsp
-      .lstat(coreLinkPath)
-      .then(() => true)
+      .stat(coreLinkPath)
+      .then((s) => s.isDirectory())
       .catch(() => false),
   ]);
-  if (hasCorePkg && !hasCoreLink) {
+  if (hasCorePkg && !hasResolvedCoreTarget) {
     await atomicReplaceDirectorySymlink(corePkgDir, coreLinkPath).catch(() => undefined);
   }
 
