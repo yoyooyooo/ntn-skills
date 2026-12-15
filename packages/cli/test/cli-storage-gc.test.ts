@@ -10,6 +10,7 @@ import {
   createNewSkillCommand,
   editOrPullSkillCommand,
   initLibraryCommand,
+  inspectRepoGitBareCacheReadOnly,
   isStrictDescendantPath,
   libShortHash,
   normalizeGitRemoteUrl,
@@ -590,6 +591,263 @@ describe("Storage GC, repos cache pruning, status/doctor observability & release
       expect(await exists(nodePath.join(effectStorePkg, "dist/index.d.ts"))).toBe(false);
       expect(await exists(nodePath.join(effectStorePkg, "dist/index.js.map"))).toBe(false);
       expect(await exists(nodePath.join(relRoot, "node_modules/.bun/typebox@1.3.27"))).toBe(false);
+
+      // [P2-1] Ancestor-symlink escape is rejected even when leaf target is a symlink
+      const escapedParentLink = nodePath.join(storeLibDir, "escaped-parent");
+      const leafSymlinkInsideOutside = nodePath.join(outsideDir, "leaf-link");
+      await fsp.symlink("keep.txt", leafSymlinkInsideOutside);
+      await fsp.symlink(outsideDir, escapedParentLink);
+      await expect(
+        removeContainedInternalCachePath(
+          nodePath.join(escapedParentLink, "leaf-link"),
+          storeLibDir,
+        ),
+      ).rejects.toThrow(/escaping boundary/);
+      expect(await exists(leafSymlinkInsideOutside)).toBe(true);
+
+      // [P2-3] Dangling @ntn-skills/core symlink is repaired automatically, and legacy typescript triggers reinstall
+      const coreLink = nodePath.join(relRoot, "node_modules/@ntn-skills/core");
+      await removeContainedInternalCachePath(coreLink, relRoot);
+      await fsp.symlink(nodePath.join(tmpRoot, "missing-core-target"), coreLink);
+      await syncReleaseSnapshotIdempotent(srcRepo, relRoot, "/usr/bin/false");
+      expect(
+        await fsp
+          .stat(coreLink)
+          .then((s) => s.isDirectory())
+          .catch(() => false),
+      ).toBe(true);
+
+      await fsp.mkdir(nodePath.join(relRoot, "node_modules/typescript"), { recursive: true });
+      await expect(
+        syncReleaseSnapshotIdempotent(srcRepo, relRoot, "/usr/bin/false"),
+      ).rejects.toThrow(/bun install in/);
+    } finally {
+      await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmpRoot);
+    }
+  });
+
+  test("3. Concurrency & fail-closed guards: --grace-hours 0 live-PID staging protection, active upstream lock / multi-lib repos deferral, include_exports fail-closed & packed-refs inspection", async () => {
+    const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-gc-guards-"));
+    try {
+      // [P2-2] inspectRepoGitBareCacheReadOnly detects stale refs/ntn/active/* inside packed-refs with zero writes
+      const bareDir = nodePath.join(tmpRoot, "packed-bare.git");
+      await fsp.mkdir(nodePath.join(bareDir, "objects/pack"), { recursive: true });
+      await fsp.writeFile(nodePath.join(bareDir, "HEAD"), "ref: refs/heads/main\n", "utf8");
+      const oldSha = "1111111111111111111111111111111111111111";
+      const newSha = "2222222222222222222222222222222222222222";
+      await fsp.writeFile(
+        nodePath.join(bareDir, "packed-refs"),
+        `# pack-refs with: peeled fully-peeled sorted\n${oldSha} refs/ntn/active/${oldSha.slice(0, 16)}\n`,
+        "utf8",
+      );
+      const inspStale = await inspectRepoGitBareCacheReadOnly({
+        gitDir: bareDir,
+        activeCommitShas: new Set([newSha]),
+        nowMs: Date.now(),
+      });
+      expect(inspStale.staleActiveRefNames).toEqual([oldSha.slice(0, 16)]);
+      expect(inspStale.needsCompaction).toBe(true);
+
+      const inspFresh = await inspectRepoGitBareCacheReadOnly({
+        gitDir: bareDir,
+        activeCommitShas: new Set([oldSha]),
+        nowMs: Date.now(),
+      });
+      expect(inspFresh.staleActiveRefNames).toEqual([]);
+      expect(inspFresh.needsCompaction).toBe(false);
+
+      // Set up wire twin library for live-PID & fail-closed tests
+      const homeDir = nodePath.join(tmpRoot, "home");
+      const configDir = nodePath.join(tmpRoot, "config");
+      const configPath = nodePath.join(configDir, "ntn-skills", "config.json");
+      const exportDir = nodePath.join(tmpRoot, "export-main");
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const fakeUpstream = new FakeUpstreamBackend();
+      const layer = twin.makeCoreWireLayer({ homeDir, configPath, fakeUpstream });
+      const run = <A, E>(eff: Effect.Effect<A, E, any>) =>
+        Effect.runPromise(eff.pipe(Effect.provide(layer)));
+
+      await withProcessEnvLock(async () => {
+        const prevRealHome = process.env.HOME;
+        const prevXdgCfg = process.env.XDG_CONFIG_HOME;
+        const prevHome = process.env.NTN_SKILLS_HOME;
+        const prevCfg = process.env.NTN_SKILLS_CONFIG;
+        process.env.HOME = tmpRoot;
+        process.env.XDG_CONFIG_HOME = configDir;
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        try {
+          await fsp.mkdir(nodePath.dirname(configPath), { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(nodePath.dirname(configPath), "credentials.env"),
+            "NOTION_TOKEN=ntn_test_gc_guards_token_123456\n",
+            { encoding: "utf8", mode: 0o600 },
+          );
+          await run(
+            initLibraryCommand({
+              rootPageId: TEST_LIBRARY_ID,
+              exportDirs: [exportDir],
+            }),
+          );
+          const cfg0 = JSON.parse(await fsp.readFile(configPath, "utf8"));
+          cfg0.auto_audit_host_dirs = false;
+          await fsp.writeFile(configPath, `${JSON.stringify(cfg0, null, 2)}\n`, {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+
+          const seedDir = nodePath.join(tmpRoot, "seed-guard");
+          await fsp.mkdir(seedDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(seedDir, "SKILL.md"),
+            "---\nname: guard-skill\ndescription: Guard skill v1.\n---\n# V1\n",
+            "utf8",
+          );
+          const created = await run(
+            createNewSkillCommand({
+              dir: seedDir,
+              visibility: "always",
+              profiles: ["default"],
+              scenes: ["ops"],
+            }),
+          );
+          const lib8 = libShortHash(TEST_LIBRARY_ID);
+          const skillStoreDir = nodePath.join(homeDir, "store", lib8, created.skillId);
+          const orphanRevDir = nodePath.join(
+            skillStoreDir,
+            "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+          );
+          await fsp.mkdir(orphanRevDir, { recursive: true });
+          await fsp.writeFile(nodePath.join(orphanRevDir, "SKILL.md"), "# Orphan\n", "utf8");
+          const oldDate = new Date(Date.now() - 72 * 3_600_000);
+          await fsp.utimes(orphanRevDir, oldDate, oldDate);
+
+          // [P1-1a] Live-PID staging dirs survive `--grace-hours 0`
+          const livePid = process.pid;
+          const liveRepoTmp = nodePath.join(homeDir, "repos/.tmp", `extract-${livePid}-active`);
+          const deadRepoTmp = nodePath.join(homeDir, "repos/.tmp", "extract-999999-dead");
+          const liveStoreStage = nodePath.join(
+            skillStoreDir,
+            `aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.tmp-${livePid}-1`,
+          );
+          for (const d of [liveRepoTmp, deadRepoTmp, liveStoreStage]) {
+            await fsp.mkdir(d, { recursive: true });
+            await fsp.writeFile(nodePath.join(d, "work.txt"), "staging", "utf8");
+          }
+
+          // [P1-2] Broken include_exports fails closed on store/ revision eviction
+          const cfgBroken = JSON.parse(await fsp.readFile(configPath, "utf8"));
+          cfgBroken.include_exports = [nodePath.join(tmpRoot, "missing-include-exports.json")];
+          await fsp.writeFile(configPath, `${JSON.stringify(cfgBroken, null, 2)}\n`, {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+
+          const failClosedRes = await invokeCli(["gc", "--grace-hours", "0", "--json"], layer);
+          expect(failClosedRes.status).toBe(0);
+          const failClosedJson = JSON.parse(failClosedRes.stdout);
+          expect(failClosedJson.store.orphanRevisions).toBe(0);
+          expect(
+            failClosedJson.warnings.some((w: string) =>
+              w.includes("Incomplete reachability root scan"),
+            ),
+          ).toBe(true);
+          expect(
+            await fsp
+              .lstat(orphanRevDir)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(true);
+          expect(
+            await fsp
+              .lstat(liveRepoTmp)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(true);
+          expect(
+            await fsp
+              .lstat(liveStoreStage)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(true);
+          expect(
+            await fsp
+              .lstat(deadRepoTmp)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+
+          // [P1-1b] Active upstream-* lock defers shared repos/ eviction while allowing healthy store/ GC
+          const cfgClean = JSON.parse(await fsp.readFile(configPath, "utf8"));
+          Reflect.deleteProperty(cfgClean, "include_exports");
+          await fsp.writeFile(configPath, `${JSON.stringify(cfgClean, null, 2)}\n`, {
+            encoding: "utf8",
+            mode: 0o600,
+          });
+          const orphanRepoTree = nodePath.join(homeDir, "repos/trees", "deadbeef0123456789abcdef");
+          await fsp.mkdir(orphanRepoTree, { recursive: true });
+          await fsp.writeFile(nodePath.join(orphanRepoTree, "README.md"), "tree", "utf8");
+          await fsp.utimes(orphanRepoTree, oldDate, oldDate);
+
+          const upstreamLockDir = nodePath.join(homeDir, ".locks", `upstream-${lib8}.lock`);
+          await fsp.mkdir(upstreamLockDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(upstreamLockDir, "owner.json"),
+            JSON.stringify({
+              pid: livePid,
+              lockName: `upstream-${lib8}`,
+              acquiredAtMs: Date.now(),
+            }),
+            "utf8",
+          );
+
+          const lockDeferRes = await invokeCli(["gc", "--grace-hours", "0", "--json"], layer);
+          expect(lockDeferRes.status).toBe(0);
+          const lockDeferJson = JSON.parse(lockDeferRes.stdout);
+          expect(lockDeferJson.store.orphanRevisions).toBe(1);
+          expect(lockDeferJson.repos.trees.orphan).toBe(0);
+          expect(
+            lockDeferJson.warnings.some((w: string) =>
+              w.includes("deferred shared repos/ cache eviction"),
+            ),
+          ).toBe(true);
+          expect(
+            await fsp
+              .lstat(orphanRevDir)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+          expect(
+            await fsp
+              .lstat(orphanRepoTree)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(true);
+
+          await removeInternalCachePath(upstreamLockDir);
+          const finalGcRes = await invokeCli(["gc", "--grace-hours", "0", "--json"], layer);
+          expect(finalGcRes.status).toBe(0);
+          const finalGcJson = JSON.parse(finalGcRes.stdout);
+          expect(finalGcJson.repos.trees.orphan).toBe(1);
+          expect(
+            await fsp
+              .lstat(orphanRepoTree)
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+        } finally {
+          if (prevRealHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+          else process.env.HOME = prevRealHome;
+          if (prevXdgCfg === undefined) Reflect.deleteProperty(process.env, "XDG_CONFIG_HOME");
+          else process.env.XDG_CONFIG_HOME = prevXdgCfg;
+          if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          else process.env.NTN_SKILLS_HOME = prevHome;
+          if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          else process.env.NTN_SKILLS_CONFIG = prevCfg;
+        }
+      });
     } finally {
       await removeInternalCachePath(tmpRoot).catch(() => undefined);
       await cleanupSandboxTrashBucket(tmpRoot);
