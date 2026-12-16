@@ -16,7 +16,7 @@ import {
   classifyErrorExitCode,
   isStoreLockTimeoutError,
 } from "../domain/errors.ts";
-import { sha256Hex } from "../domain/policy.ts";
+import { assertWritableConfigOrFail, isReadonlyMode, sha256Hex } from "../domain/policy.ts";
 import {
   type UpstreamBatchReport,
   cleanWorkdirsWithReportCommand,
@@ -356,10 +356,13 @@ export function runScheduledJobCommand(args: {
           full: true,
           dedupeWindowMs: 0,
         });
-        const cleanRep = yield* cleanWorkdirsWithReportCommand({
-          olderThanDays: 7,
-          libraryId: res.libraryId,
-        });
+        const curCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+        const cleanRep = isReadonlyMode(curCfg)
+          ? { dryRun: false, cleaned: [], skippedDirty: [], warnings: [] }
+          : yield* cleanWorkdirsWithReportCommand({
+              olderThanDays: 7,
+              libraryId: res.libraryId,
+            });
         const gcRep = yield* gcCommand({
           ...(args.libraryId ? { libraryId: args.libraryId } : {}),
           graceHours: 24,
@@ -900,6 +903,8 @@ export function installScheduleCommand(
 > {
   return Effect.gen(function* () {
     const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "schedule install");
     const { libraryId } = yield* loadResolvedLibrary(args?.libraryId);
 
     const syncIntervalSec = yield* parseDurationSeconds(args?.syncEvery ?? "12m");
@@ -1464,8 +1469,15 @@ export function uninstallScheduleCommand(args?: {
   readonly launchAgentsDir?: string;
   readonly systemdUserDir?: string;
   readonly skipOsActivation?: boolean;
-}): Effect.Effect<{ readonly removedUnits: ReadonlyArray<string> }, StoreError, StorePort> {
+}): Effect.Effect<
+  { readonly removedUnits: ReadonlyArray<string> },
+  ConflictError | StoreError,
+  StorePort
+> {
   return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "schedule uninstall");
     const platform = args?.platformOverride ?? process.platform;
     const removedUnits: string[] = [];
 

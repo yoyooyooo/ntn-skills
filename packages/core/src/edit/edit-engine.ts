@@ -2491,6 +2491,8 @@ export function abortWorkdirsBatchCommand(args: {
 > {
   return Effect.gen(function* () {
     const store = yield* StorePort;
+    const cfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(cfg, "abort");
     const explicitTargets = (args.targets ?? []).map((t) => t.trim()).filter(Boolean);
     const unchangedOnly = Boolean(args.unchanged);
     const isDryRun = Boolean(args.dryRun);
@@ -2504,7 +2506,6 @@ export function abortWorkdirsBatchCommand(args: {
       );
     }
 
-    const cfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
     const resolvedLibId = args.libraryId
       ? normalizeUuid(args.libraryId)
       : cfg
@@ -2674,8 +2675,11 @@ export function cleanWorkdirsWithReportCommand(args?: {
   readonly forceDirty?: boolean;
   readonly dryRun?: boolean;
   readonly libraryId?: string;
-}): Effect.Effect<CleanWorkdirsReport, StoreError, StorePort> {
+}): Effect.Effect<CleanWorkdirsReport, ConflictError | StoreError, StorePort> {
   return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const cfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(cfg, "work clean");
     const olderThanDays = args?.olderThanDays ?? 7;
     const forceDirty = Boolean(args?.forceDirty);
     const dryRun = Boolean(args?.dryRun);
@@ -2738,7 +2742,7 @@ export function cleanWorkdirsWithReportCommand(args?: {
 export function cleanWorkdirsCommand(
   olderThanDays = 7,
   options?: { readonly forceDirty?: boolean; readonly libraryId?: string },
-): Effect.Effect<ReadonlyArray<string>, StoreError, StorePort> {
+): Effect.Effect<ReadonlyArray<string>, ConflictError | StoreError, StorePort> {
   return cleanWorkdirsWithReportCommand({
     olderThanDays,
     ...(options?.forceDirty ? { forceDirty: true } : {}),

@@ -998,6 +998,10 @@ export function initLibraryCommand(
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
+    const existing = yield* store
+      .readConfig()
+      .pipe(Effect.catchTag("ConfigError", () => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(existing, "init");
     const libraryId = normalizeUuid(args.rootPageId);
 
     let binding: LibraryBinding;
@@ -1010,10 +1014,6 @@ export function initLibraryCommand(
       createdTables = boot.createdTables;
     }
 
-    const existing = yield* store
-      .readConfig()
-      .pipe(Effect.catchTag("ConfigError", () => Effect.succeed(null)));
-    yield* assertWritableConfigOrFail(existing, "init");
     const nextLibraries: Record<string, LibraryBinding> = {
       ...(existing?.libraries ?? {}),
       [libraryId]: binding,
