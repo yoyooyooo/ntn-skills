@@ -18,6 +18,7 @@ import {
   type UpstreamPort,
   abortWorkdirsBatchCommand,
   addSourceCommand,
+  assertWritableConfigOrFail,
   attachSkillsBatchCommand,
   cleanWorkdirsWithReportCommand,
   configShowCommand,
@@ -56,6 +57,7 @@ import {
   resolveHomePath,
   resolveLibraryContext,
   resolveSkillLocalPaths,
+  resolveStrictScopeOrFail,
   runScheduledJobCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
@@ -547,6 +549,11 @@ const syncCmd = Command.make(
       }
 
       if (cfg.upstream) {
+        const storeForSync = yield* StorePort;
+        const preflightCfg = yield* storeForSync
+          .readConfig()
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        yield* assertWritableConfigOrFail(preflightCfg, "sync --upstream");
         const upstreamRep = yield* upstreamCheckOrApplyCommand({
           ...(libOpt ? { libraryId: libOpt } : {}),
           apply: true,
@@ -779,6 +786,7 @@ const infoCmd = Command.make(
       const scopedSrc = scopedSource || undefined;
       const catDoc = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
       const cfgDoc = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+      const strictScope = yield* resolveStrictScopeOrFail(cfgDoc);
       const resolvedLibId =
         (cfgDoc ? resolveLibraryContext(cfgDoc, lib)?.libraryId : undefined) ??
         (lib ? normalizeUuid(lib) : undefined) ??
@@ -813,7 +821,11 @@ const infoCmd = Command.make(
           allProfiles: true,
           ...(scopedSrc ? { source: scopedSrc } : {}),
           ...(lib ? { libraryId: lib } : {}),
-        });
+        }).pipe(
+          Effect.catchTag("ConflictError", (err) =>
+            err.kind === "scope_restricted" ? Effect.succeed(activeItems) : Effect.fail(err),
+          ),
+        );
         const activeDirect = yield* resolveCatalogEntryWithLineageOrFail({
           entries: activeItems,
           target: cfg.name,
@@ -865,6 +877,14 @@ const infoCmd = Command.make(
         resolvedFromAlias = coldLoaded.resolvedFromAlias;
       }
       if (!foundExact) {
+        if (strictScope) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "scope_restricted",
+              message: `Skill '${cfg.name}' is outside configured strict scope or does not exist in local catalog.`,
+            }),
+          );
+        }
         const retiredHit = findRetiredSkillMatch({
           libState,
           target: cfg.name,

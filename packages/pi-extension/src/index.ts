@@ -1499,7 +1499,8 @@ export function registerNtnSkillsExtension(
       };
 
       if (!hasQuery && !hasScene && !hasSource && !hasVis) {
-        let all = await runCore(findSkillsCommand(profileArgs)).catch(async () => {
+        let all = await runCore(findSkillsCommand(profileArgs)).catch(async (err) => {
+          if (err instanceof ConflictError) throw err;
           await runner.syncIncremental(true);
           return runCore(findSkillsCommand(profileArgs));
         });
@@ -1525,7 +1526,8 @@ export function registerNtnSkillsExtension(
         ...(defaultSceneVis ? { visibility: defaultSceneVis } : {}),
         ...profileArgs,
       };
-      const items = await runCore(findSkillsCommand(q)).catch(async () => {
+      const items = await runCore(findSkillsCommand(q)).catch(async (err) => {
+        if (err instanceof ConflictError) throw err;
         await runner.syncIncremental(true);
         return runCore(findSkillsCommand(q));
       });

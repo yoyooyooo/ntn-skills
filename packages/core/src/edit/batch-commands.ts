@@ -21,6 +21,7 @@ import {
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
+  assertWritableConfigOrFail,
   extractSubtreeDigestFromRevision,
   filterCatalogSkills,
   filterEffectiveSkills,
@@ -243,6 +244,8 @@ export function createNewSkillsBatchCommand(
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "new");
     const explicitDirs = (args.dirs ?? []).map((d) => d.trim()).filter(Boolean);
     const isPending = Boolean(args.pending);
     const isDryRun = Boolean(args.dryRun);
@@ -1040,6 +1043,8 @@ export function pushWorkdirsBatchCommand(
 > {
   return Effect.gen(function* () {
     const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "push");
     const explicitDirs = (args.dirs ?? []).map((d) => d.trim()).filter(Boolean);
     const isPending = Boolean(args.pending);
     const isDryRun = Boolean(args.dryRun);
@@ -1294,6 +1299,8 @@ export function pushOverwriteDirectoryCommand(
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "push --overwrite");
     const absDir = resolveHomePath(args.dir);
     const isDryRun = Boolean(args.dryRun);
 

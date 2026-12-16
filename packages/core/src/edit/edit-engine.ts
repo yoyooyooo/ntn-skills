@@ -31,6 +31,7 @@ import {
   IGNORED_MANAGED_COPY_BASENAMES,
   applyAuthoritativeFrontmatter,
   applyLocalPatchWithDiagnostics,
+  assertWritableConfigOrFail,
   buildDisambiguatedSourceSlugMap,
   collectSkillRecordDirectAliases,
   computeSubtreeDigest,
@@ -61,6 +62,7 @@ import {
   redactUrlCredentials,
   resolveCanonicalSkillName,
   resolveEntrySourceInfo,
+  resolveStrictScopeOrFail,
   sha256Hex,
   splitScopedSkillTarget,
   stripLocalPatchAliasDirectives,
@@ -1006,18 +1008,32 @@ export function editOrPullSkillCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!args.clean) {
+      yield* assertWritableConfigOrFail(preflightCfg, "edit");
+    }
+    const strictScope = yield* resolveStrictScopeOrFail(preflightCfg);
     const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
 
     const resolvedSkillId = yield* findSkillOrFail(libState, args.name).pipe(
       Effect.map((sk) => sk.id),
-      Effect.catchTag("NotFoundError", () =>
-        Effect.fail(
-          new NotFoundError({
-            entity: "skill",
-            target: args.name,
-            message: `Skill '${args.name}' not found in library ${libraryId}.`,
-          }),
-        ),
+      Effect.catchTag(
+        "NotFoundError",
+        (): Effect.Effect<never, ConflictError | NotFoundError> =>
+          strictScope
+            ? Effect.fail(
+                new ConflictError({
+                  kind: "scope_restricted",
+                  message: `Skill '${args.name}' is outside configured strict scope or does not exist in library ${libraryId}.`,
+                }),
+              )
+            : Effect.fail(
+                new NotFoundError({
+                  entity: "skill",
+                  target: args.name,
+                  message: `Skill '${args.name}' not found in library ${libraryId}.`,
+                }),
+              ),
       ),
     );
 
@@ -1920,6 +1936,8 @@ export function pushSingleWorkdirInternal(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "push");
     const resolvedTarget = yield* resolveWorkdirTarget({
       target: args.workdir,
       mode: "push",
@@ -2683,6 +2701,7 @@ export function createNewSkillCommand(args: CreateNewSkillOptions): Effect.Effec
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const config = yield* store.readConfig();
+    yield* assertWritableConfigOrFail(config, "new");
     const { libraryId, binding, catalog, libState } = yield* loadSyncedLibrary(args.libraryId);
     const absDir = resolveHomePath(args.dir);
     const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
@@ -3053,6 +3072,8 @@ export function setSkillMetaCommand(
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "set");
 
     if (args.description !== undefined && args.resetDescription) {
       return yield* Effect.fail(
@@ -3650,7 +3671,10 @@ export function resetOverlayCommand(args: {
 > {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
+    const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "reset-overlay");
     const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(args.libraryId);
     const sk = yield* findSkillOrFail(libState, args.name);
     if (!sk.originSourceId) {
@@ -3935,6 +3959,8 @@ export function addSourceCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "source add");
     if (hasEmbeddedHttpCredentials(args.repoUrl)) {
       return yield* Effect.fail(
         new ConfigError({
@@ -4194,6 +4220,8 @@ export function setSourceMetaCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "source set");
     const normRoot =
       args.rootPrefix !== undefined ? yield* validateRootPrefixOrFail(args.rootPrefix) : undefined;
     const { libraryId: resolvedLibraryId } = yield* loadResolvedLibrary(args.libraryId);
@@ -4268,6 +4296,8 @@ export function syncSourceSkillsCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "source sync");
     const isDryRun = Boolean(args.dryRun);
     const runSourceSync = Effect.gen(function* () {
       const { libraryId, binding, libState } = yield* loadTableMetadataLibrary(args.libraryId);
@@ -5130,6 +5160,10 @@ export function upstreamCheckOrApplyCommand(
     const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
     const store = yield* StorePort;
+    if (args.apply) {
+      const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+      yield* assertWritableConfigOrFail(preflightCfg, "upstream apply");
+    }
     const startedMs = yield* Clock.currentTimeMillis;
     const startedAt = new Date(startedMs).toISOString();
     const deadlineMs =

@@ -5,6 +5,7 @@ import { Effect } from "effect";
 import { ConfigError, ConflictError, NotFoundError } from "./errors.ts";
 import type {
   CatalogEntry,
+  ConfigFile,
   ExportMode,
   ExportTarget,
   FileRecord,
@@ -2827,10 +2828,14 @@ export function synthesizeSkillCatalogPackage(args: {
   }
 
   const hasSourcesSection = sourceSummaryLines.length > 0;
+  const materializedCount = sorted.filter((e) => Boolean(e.materializedPath)).length;
+  const unmaterializedCount = sorted.length - materializedCount;
   const topLoadInstruction = normalizedByNameRoot
-    ? hasSourcesSection
-      ? `Open the matching scene or source file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}.`
-      : `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
+    ? unmaterializedCount > 0
+      ? `Open the matching scene${hasSourcesSection ? " or source" : ""} file below: ${materializedCount} materialized skill(s) are ready at \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}, while ${unmaterializedCount} unmaterialized skill(s) marked *(load via ...)* must be fetched via \`${cliCmd} load "<name>" --path-only </dev/null\`.`
+      : hasSourcesSection
+        ? `Open the matching scene or source file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}.`
+        : `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
     : hasSourcesSection
       ? `Open the matching scene or source file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`
       : `Open the matching scene file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`;
@@ -2838,7 +2843,9 @@ export function synthesizeSkillCatalogPackage(args: {
   const readOnlyBoundaryInstruction = `Read-only snapshot: never edit exports/\`:copy\`/\`store/\` in place or via generic Notion page tools; modify skills only via \`${cliCmd} edit "<qualifiedName>"\` -> local test -> \`${cliCmd} diff --remote\` -> \`${cliCmd} push\`.`;
 
   const byNameDescClause = normalizedByNameRoot
-    ? `; skill files live at ${normalizedByNameRoot}/<name>/SKILL.md`
+    ? unmaterializedCount > 0
+      ? `; ${materializedCount} materialized at ${normalizedByNameRoot}/<name>/SKILL.md, ${unmaterializedCount} on-demand via ${cliCmd} load`
+      : `; skill files live at ${normalizedByNameRoot}/<name>/SKILL.md`
     : "";
   const topDescription = `On-demand index of ${sorted.length} specialized skills by scene${byNameDescClause}. Read ONLY when top-level skills do not cover a specialized workflow or tool; skip for routine coding/Q&A, or use skill_find directly if available.`;
 
@@ -2885,6 +2892,118 @@ export function matchesAllowedScenes(
   const allowedLower = new Set(allowedScenes.map((s) => s.trim().toLowerCase()).filter(Boolean));
   if (allowedLower.size === 0) return true;
   return entryScenes.some((s) => allowedLower.has(s.trim().toLowerCase()));
+}
+
+export interface ResolvedStrictScope {
+  readonly profiles: ReadonlyArray<string>;
+  readonly profileSetLower: ReadonlySet<string>;
+  readonly skills: ReadonlyArray<string>;
+  readonly bareSkillNames: ReadonlyArray<string>;
+  readonly bareSkillSlugSet: ReadonlySet<string>;
+  readonly qualifiedSkillSlugSet: ReadonlySet<string>;
+}
+
+export function isReadonlyMode(
+  config?: Pick<ConfigFile, "readonly" | "scope"> | null,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  const raw = env.NTN_SKILLS_READONLY?.trim().toLowerCase();
+  if (raw === "0" || raw === "false") return false;
+  if (raw === "1" || raw === "true") return true;
+  return Boolean(config?.readonly || config?.scope?.readonly);
+}
+
+export function assertWritableConfigOrFail(
+  config: Pick<ConfigFile, "readonly" | "scope"> | null | undefined,
+  actionLabel = "mutating command",
+  env: NodeJS.ProcessEnv = process.env,
+): Effect.Effect<void, ConflictError> {
+  if (!isReadonlyMode(config, env)) {
+    return Effect.void;
+  }
+  return Effect.fail(
+    new ConflictError({
+      kind: "readonly_mode",
+      message: `Blocked ${actionLabel}: ntn-skills is configured in read-only mode (set NTN_SKILLS_READONLY=0 to override temporarily).`,
+    }),
+  );
+}
+
+export function resolveStrictScopeOrFail(
+  config?: Pick<ConfigFile, "scope"> | null,
+): Effect.Effect<ResolvedStrictScope | null, ConflictError> {
+  if (config?.scope?.strict !== true) {
+    return Effect.succeed(null);
+  }
+  const profiles = [...new Set((config.scope.profiles ?? []).map((p) => p.trim()).filter(Boolean))];
+  const skills = [...new Set((config.scope.skills ?? []).map((s) => s.trim()).filter(Boolean))];
+  if (profiles.length === 0 && skills.length === 0) {
+    return Effect.fail(
+      new ConflictError({
+        kind: "scope_restricted",
+        message:
+          "Configuration enables scope.strict=true without declaring any allowed scope.profiles or scope.skills.",
+      }),
+    );
+  }
+  const bareNames = new Set<string>();
+  const bareSlugs = new Set<string>();
+  const qualifiedSlugs = new Set<string>();
+  for (const rawTarget of skills) {
+    const parsed = splitScopedSkillTarget(rawTarget);
+    if (!parsed.invalid && parsed.scopedSource) {
+      const srcSlug = normalizeSourceSlug(parsed.scopedSource);
+      const skSlug = normalizeSkillSlug(parsed.skillName) || parsed.skillName.toLowerCase();
+      if (srcSlug && skSlug) {
+        qualifiedSlugs.add(`${srcSlug}/${skSlug}`);
+      }
+      bareNames.add(parsed.skillName);
+    } else {
+      bareNames.add(rawTarget);
+      const skSlug = normalizeSkillSlug(rawTarget) || rawTarget.toLowerCase();
+      if (skSlug) bareSlugs.add(skSlug);
+    }
+  }
+  return Effect.succeed({
+    profiles,
+    profileSetLower: new Set(profiles.map((p) => p.toLowerCase())),
+    skills,
+    bareSkillNames: [...bareNames],
+    bareSkillSlugSet: bareSlugs,
+    qualifiedSkillSlugSet: qualifiedSlugs,
+  });
+}
+
+export function matchesStrictScopeSeed(
+  skill: Pick<SkillRecord, "name" | "profiles" | "originSourceId">,
+  scope: ResolvedStrictScope,
+  sourcesById?: ReadonlyMap<string, SourceRecord>,
+): boolean {
+  if (scope.profiles.length > 0 && matchesProfiles(skill.profiles, scope.profiles)) {
+    return true;
+  }
+  const skSlug = normalizeSkillSlug(skill.name) || skill.name.trim().toLowerCase();
+  if (
+    scope.bareSkillSlugSet.has(skSlug) ||
+    scope.bareSkillSlugSet.has(skill.name.trim().toLowerCase())
+  ) {
+    return true;
+  }
+  if (scope.qualifiedSkillSlugSet.size > 0) {
+    const src = skill.originSourceId ? sourcesById?.get(skill.originSourceId) : undefined;
+    const srcSlug = src ? normalizeSourceSlug(src.name) : "native";
+    if (srcSlug && scope.qualifiedSkillSlugSet.has(`${srcSlug}/${skSlug}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isProfileAllowedInStrictScope(
+  profile: string,
+  scope: ResolvedStrictScope,
+): boolean {
+  return scope.profileSetLower.has(profile.trim().toLowerCase());
 }
 
 export function formatSkillCatalogOverview(

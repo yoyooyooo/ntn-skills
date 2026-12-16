@@ -365,6 +365,14 @@ export class WireNotionTransportTwin {
       const txt = plainFromRichText(propVal?.rich_text ?? propVal?.title);
       return txt === filter.rich_text.equals;
     }
+    if (filter.title?.equals !== undefined) {
+      const txt = plainFromRichText(propVal?.title ?? propVal?.rich_text);
+      return txt === filter.title.equals;
+    }
+    if (filter.multi_select?.contains !== undefined) {
+      const items: any[] = propVal?.multi_select ?? [];
+      return items.some((it) => it?.name === filter.multi_select.contains);
+    }
     if (filter.select?.equals !== undefined) {
       return (propVal?.select?.name ?? null) === filter.select.equals;
     }

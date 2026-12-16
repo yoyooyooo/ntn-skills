@@ -37,9 +37,11 @@ import {
 import {
   IGNORED_MANAGED_COPY_BASENAMES,
   type LocalPatchIssue,
+  type ResolvedStrictScope,
   VENDOR_TAMED_SENTINEL_FILE,
   applyAuthoritativeFrontmatter,
   applyAuthoritativeFrontmatterWithDiagnostics,
+  assertWritableConfigOrFail,
   collectSkillRecordDirectAliases,
   computeEffectiveRev,
   computeRequiresClosure,
@@ -52,12 +54,14 @@ import {
   formatCatalogEntryQualifiedName,
   formatInvalidSkillTargetMessage,
   hydrateCatalogEntrySource,
+  isProfileAllowedInStrictScope,
   isSkillAndSourceEnabled,
   isValidSkillSlug,
   libShortHash,
   matchesProfiles,
   matchesSimpleGlob,
   matchesSourceFilter,
+  matchesStrictScopeSeed,
   mergeExportExcludeLists,
   normalizeOverlayFiles,
   normalizeSkillSlug,
@@ -69,6 +73,7 @@ import {
   resolveCatalogEntryWithLineageOrFail,
   resolveEntrySourceInfo,
   resolveExportSelection,
+  resolveStrictScopeOrFail,
   resolveUniqueCatalogEntryOrFail,
   sha256Hex,
   splitScopedSkillTarget,
@@ -1008,6 +1013,7 @@ export function initLibraryCommand(
     const existing = yield* store
       .readConfig()
       .pipe(Effect.catchTag("ConfigError", () => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(existing, "init");
     const nextLibraries: Record<string, LibraryBinding> = {
       ...(existing?.libraries ?? {}),
       [libraryId]: binding,
@@ -1073,6 +1079,8 @@ export function initLibraryCommand(
       prefetch: args.prefetch ?? existing?.prefetch ?? "discoverable",
       ...(existing?.routing_hygiene ? { routing_hygiene: existing.routing_hygiene } : {}),
       ...(resolvedProfiles && resolvedProfiles.length > 0 ? { profiles: resolvedProfiles } : {}),
+      ...(existing?.readonly !== undefined ? { readonly: existing.readonly } : {}),
+      ...(existing?.scope ? { scope: existing.scope } : {}),
       ...(existing?.bundles ? { bundles: existing.bundles } : {}),
       ...(existing?.include_exports ? { include_exports: existing.include_exports } : {}),
       ...(existing?.export_ignore ? { export_ignore: existing.export_ignore } : {}),
@@ -3855,6 +3863,7 @@ export function syncCommand(
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
     const { config, libraryId, binding } = yield* loadResolvedLibrary(options.libraryId);
+    const strictScope = yield* resolveStrictScopeOrFail(config);
     const dedupeWindowMs = options.dedupeWindowMs ?? 5_000;
     const isDryRun = Boolean(options.dryRun);
 
@@ -3959,12 +3968,21 @@ export function syncCommand(
         libraryId,
         binding,
         watermarkIso: isFull ? null : prevLib.watermark,
+        ...(strictScope
+          ? {
+              scopeFilter: {
+                profiles: strictScope.profiles,
+                bareSkillNames: strictScope.bareSkillNames,
+              },
+            }
+          : {}),
       });
 
       const mergedSources: Record<string, SourceRecord> = isFull ? {} : { ...prevLib.sources };
       for (const s of delta.sources) mergedSources[s.id] = s;
 
-      const mergedSkills: Record<string, SkillRecord> = isFull ? {} : { ...prevLib.skills };
+      const mergedSkills: Record<string, SkillRecord> =
+        isFull || strictScope ? {} : { ...prevLib.skills };
       for (const sk of delta.skills) mergedSkills[sk.id] = sk;
 
       const mergedFiles: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
@@ -4097,6 +4115,122 @@ export function syncCommand(
         }
       }
 
+      if (strictScope) {
+        const candidateSourcesMap = new Map<string, SourceRecord>(Object.entries(mergedSources));
+        const seedCandidates = Object.values(mergedSkills).filter(
+          (sk) =>
+            sk.enabled &&
+            sk.status !== "retired" &&
+            matchesStrictScopeSeed(sk, strictScope, candidateSourcesMap),
+        );
+        const scopedSkillsMap = new Map<string, SkillRecord>(seedCandidates.map((s) => [s.id, s]));
+        const deltaSkillIdSet = new Set<string>(delta.skills.map((s) => s.id));
+        const newlyFetchedClosureSkillIds: string[] = [];
+        const reqQueue: string[] = seedCandidates.flatMap((s) =>
+          s.requiresIds.map((rid) => normalizeUuid(rid)),
+        );
+        const visitedReqIds = new Set<string>(scopedSkillsMap.keys());
+        while (reqQueue.length > 0) {
+          const reqId = reqQueue.shift()!;
+          if (!reqId || visitedReqIds.has(reqId)) continue;
+          visitedReqIds.add(reqId);
+          const reqSk =
+            mergedSkills[reqId] ?? prevLib.skills[reqId] ?? (yield* notion.getSkillRecord(reqId));
+          if (!reqSk || !reqSk.enabled || reqSk.status === "retired") continue;
+          // If reused from prevLib.skills on incremental sync, refresh live record so Requires mutations are never stale
+          const freshReqSk =
+            deltaSkillIdSet.has(reqSk.id) || rywSkillSet.has(reqSk.id)
+              ? reqSk
+              : ((yield* notion.getSkillRecord(reqSk.id)) ?? null);
+          if (!freshReqSk || !freshReqSk.enabled || freshReqSk.status === "retired") continue;
+          scopedSkillsMap.set(freshReqSk.id, freshReqSk);
+          if (!deltaSkillIdSet.has(freshReqSk.id)) {
+            newlyFetchedClosureSkillIds.push(freshReqSk.id);
+          }
+          for (const childReq of freshReqSk.requiresIds) {
+            const normChild = normalizeUuid(childReq);
+            if (normChild && !visitedReqIds.has(normChild)) {
+              reqQueue.push(normChild);
+            }
+          }
+        }
+
+        // Verify every referenced Origin Source is present and enabled
+        for (const sk of [...scopedSkillsMap.values()]) {
+          if (!sk.originSourceId) continue;
+          let src = candidateSourcesMap.get(sk.originSourceId) ?? null;
+          if (!src) {
+            src = yield* notion.getSourceRecord(sk.originSourceId);
+            if (src) candidateSourcesMap.set(src.id, src);
+          }
+          if (!src || !src.enabled) {
+            scopedSkillsMap.delete(sk.id);
+          }
+        }
+
+        // Re-compute reachable subgraph from valid seeds so orphaned Requires of disabled-source seeds are dropped
+        const validSeedIds = new Set<string>();
+        for (const sk of scopedSkillsMap.values()) {
+          if (matchesStrictScopeSeed(sk, strictScope, candidateSourcesMap)) {
+            validSeedIds.add(sk.id);
+          }
+        }
+        const reachableIds = new Set<string>();
+        const reachQueue = [...validSeedIds];
+        while (reachQueue.length > 0) {
+          const curId = reachQueue.shift()!;
+          if (!scopedSkillsMap.has(curId) || reachableIds.has(curId)) continue;
+          reachableIds.add(curId);
+          const curSk = scopedSkillsMap.get(curId)!;
+          for (const rid of curSk.requiresIds) {
+            const normRid = normalizeUuid(rid);
+            if (scopedSkillsMap.has(normRid) && !reachableIds.has(normRid)) {
+              reachQueue.push(normRid);
+            }
+          }
+        }
+
+        // Fetch supporting/overlay Files for any newly added Requires skills not covered by queryDelta
+        for (const cid of newlyFetchedClosureSkillIds) {
+          if (!reachableIds.has(cid)) continue;
+          const prevSk = prevLib.skills[cid];
+          const curSk = scopedSkillsMap.get(cid);
+          if (isFull || !prevSk || (curSk && prevSk.revision !== curSk.revision)) {
+            const closureFiles = yield* notion.getSkillFiles({
+              filesDs: binding.files_ds,
+              skillId: cid,
+            });
+            for (const fid of Object.keys(mergedFiles)) {
+              if (mergedFiles[fid]?.skillId === cid) delete mergedFiles[fid];
+            }
+            for (const cf of closureFiles) mergedFiles[cf.id] = cf;
+          }
+        }
+
+        // Strictly prune mergedSkills, mergedSources, and mergedFiles to reachable scope closure
+        for (const sid of Object.keys(mergedSkills)) {
+          delete mergedSkills[sid];
+        }
+        const referencedSourceIds = new Set<string>();
+        for (const rid of reachableIds) {
+          const sk = scopedSkillsMap.get(rid)!;
+          mergedSkills[rid] = sk;
+          if (sk.originSourceId) referencedSourceIds.add(sk.originSourceId);
+        }
+        for (const srcId of Object.keys(mergedSources)) {
+          delete mergedSources[srcId];
+        }
+        for (const srcId of referencedSourceIds) {
+          const src = candidateSourcesMap.get(srcId);
+          if (src) mergedSources[srcId] = src;
+        }
+        for (const [fid, fRec] of Object.entries(mergedFiles)) {
+          if (!reachableIds.has(fRec.skillId)) {
+            delete mergedFiles[fid];
+          }
+        }
+      }
+
       // Derive watermark strictly from Notion server-side `lastEditedTime` coordinates (eliminates client clock skew!)
       let maxServerMs = prevLib.watermark ? Date.parse(prevLib.watermark) : 0;
       if (isFull) maxServerMs = 0;
@@ -4112,6 +4246,11 @@ export function syncCommand(
 
       const nextFileBodyCache = { ...prevLib.fileBodyCache };
       for (const fId of rywFileSet) delete nextFileBodyCache[fId];
+      if (strictScope) {
+        for (const fId of Object.keys(nextFileBodyCache)) {
+          if (!(fId in mergedFiles)) delete nextFileBodyCache[fId];
+        }
+      }
       for (const [fId, fRec] of Object.entries(mergedFiles)) {
         const cachedFile = nextFileBodyCache[fId];
         if (
@@ -4124,6 +4263,11 @@ export function syncCommand(
       }
       const nextMainHashCache = { ...prevLib.mainHashCache };
       for (const skId of rywSkillSet) delete nextMainHashCache[skId];
+      if (strictScope) {
+        for (const skId of Object.keys(nextMainHashCache)) {
+          if (!(skId in mergedSkills)) delete nextMainHashCache[skId];
+        }
+      }
       for (const [skId, skRec] of Object.entries(mergedSkills)) {
         const prevSk = prevLib.skills[skId];
         if (
@@ -4148,7 +4292,14 @@ export function syncCommand(
       const sourcesById = new Map(Object.entries(mergedSources));
       const effectiveSkills = filterEffectiveSkills(Object.values(mergedSkills), sourcesById);
       const effectiveById = new Map(effectiveSkills.map((s) => [s.id, s]));
-      const catalogSkills = filterCatalogSkills(effectiveSkills, config.profiles);
+      const baseProfileCatalogSkills = filterCatalogSkills(effectiveSkills, config.profiles);
+      const baseProfileIdSet = new Set(baseProfileCatalogSkills.map((s) => s.id));
+      const catalogSkills = strictScope
+        ? effectiveSkills.filter(
+            (sk) =>
+              baseProfileIdSet.has(sk.id) || matchesStrictScopeSeed(sk, strictScope, sourcesById),
+          )
+        : baseProfileCatalogSkills;
 
       const filesBySkillId = new Map<string, FileRecord[]>();
       for (const f of Object.values(mergedFiles)) {
@@ -4228,6 +4379,44 @@ export function syncCommand(
 
       // Persist intermediate caches while keeping the previous watermark intact so an interrupted cold sync
       // resumes instantly with 0 duplicate Notion body fetches on the next run.
+      const hasExistingLibEntries = currentCatalog.entries.some((e) => e.libraryId === libraryId);
+      const buildProvisionalColdEntries = (): CatalogEntry[] => {
+        const otherEntries = currentCatalog.entries.filter((e) => e.libraryId !== libraryId);
+        const provisional: CatalogEntry[] = catalogSkills.map((sk) => {
+          const src = sk.originSourceId ? (sourcesById.get(sk.originSourceId) ?? null) : null;
+          return {
+            libraryId,
+            skillId: sk.id,
+            name: sk.name,
+            description: sk.description,
+            enabled: sk.enabled,
+            status: sk.status ?? "active",
+            visibility: sk.visibility,
+            profiles: [...sk.profiles],
+            scenes: [...sk.scenes],
+            requiresIds: [...sk.requiresIds],
+            originSourceId: src?.id ?? null,
+            originSourceName: src?.name ?? null,
+            originSourceSlug: src ? normalizeSourceSlug(src.name, src.repoUrl) : null,
+            originRepoUrl: src?.repoUrl ?? null,
+            originRef: src?.ref ?? null,
+            originPinnedCommit: src ? src.pinnedCommit || null : null,
+            sourcePath: sk.sourcePath,
+            customMain: sk.customMain,
+            customDescription: Boolean(sk.customDescription),
+            localPatch: sk.localPatch ?? "",
+            revision: sk.revision,
+            previewHash: sk.previewHash,
+            effectiveRev: sha256Hex(`${sk.id}:${sk.revision}:${sk.lastEditedTime}`),
+            materializedPath: null,
+            warnings: [],
+            overlays: [],
+            lastEditedTime: sk.lastEditedTime,
+          };
+        });
+        provisional.sort((a, b) => a.name.localeCompare(b.name));
+        return [...otherEntries, ...provisional];
+      };
       const saveIntermediateCheckpoint = (
         mainCacheSnapshot: LibrarySnapshotState["mainHashCache"],
         fileCacheSnapshot: LibrarySnapshotState["fileBodyCache"],
@@ -4248,7 +4437,9 @@ export function syncCommand(
                     fileBodyCache: { ...fileCacheSnapshot },
                   },
                 },
-                entries: currentCatalog.entries,
+                entries: hasExistingLibEntries
+                  ? currentCatalog.entries
+                  : buildProvisionalColdEntries(),
               })
               .pipe(Effect.catch(() => Effect.void));
 
@@ -5819,6 +6010,66 @@ function sortClosurePostOrder(
   return ordered;
 }
 
+function computeAllowedStrictScopeSkillIds(args: {
+  readonly libState?: LibrarySnapshotState | undefined;
+  readonly entries: ReadonlyArray<CatalogEntry>;
+  readonly libraryId: string;
+  readonly scope: ResolvedStrictScope;
+}): ReadonlySet<string> {
+  const sourcesById = new Map<string, SourceRecord>(Object.entries(args.libState?.sources ?? {}));
+  const requiresById = new Map<string, ReadonlyArray<string>>();
+  const seedIds = new Set<string>();
+
+  if (args.libState) {
+    for (const sk of Object.values(args.libState.skills)) {
+      if (!sk.enabled || sk.status === "retired") continue;
+      if (sk.originSourceId) {
+        const src = sourcesById.get(sk.originSourceId);
+        if (src && !src.enabled) continue;
+      }
+      requiresById.set(sk.id, sk.requiresIds.map(normalizeUuid));
+      if (matchesStrictScopeSeed(sk, args.scope, sourcesById)) {
+        seedIds.add(sk.id);
+      }
+    }
+  }
+
+  for (const e of args.entries) {
+    if (e.libraryId !== args.libraryId || !e.enabled || e.status === "retired") continue;
+    if (!requiresById.has(e.skillId)) {
+      requiresById.set(e.skillId, e.requiresIds.map(normalizeUuid));
+    }
+    if (e.originSourceId && !sourcesById.has(e.originSourceId) && e.originSourceName) {
+      sourcesById.set(e.originSourceId, {
+        id: e.originSourceId,
+        name: e.originSourceName,
+        repoUrl: e.originRepoUrl ?? "",
+        ref: e.originRef ?? "main",
+        pinnedCommit: e.originPinnedCommit ?? "",
+        policy: "track",
+        enabled: true,
+        lastChecked: null,
+        lastEditedTime: e.lastEditedTime,
+      });
+    }
+    if (matchesStrictScopeSeed(e, args.scope, sourcesById)) {
+      seedIds.add(e.skillId);
+    }
+  }
+
+  const allowed = new Set<string>();
+  const queue = [...seedIds];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    if (!cur || allowed.has(cur)) continue;
+    allowed.add(cur);
+    for (const rid of requiresById.get(cur) ?? []) {
+      if (rid && !allowed.has(rid)) queue.push(rid);
+    }
+  }
+  return allowed;
+}
+
 export function findSkillsCommand(args: {
   readonly query?: string;
   readonly scene?: string;
@@ -5827,7 +6078,11 @@ export function findSkillsCommand(args: {
   readonly profile?: string;
   readonly allProfiles?: boolean;
   readonly libraryId?: string;
-}): Effect.Effect<ReadonlyArray<CatalogEntry>, ConfigError | StoreError, StorePort> {
+}): Effect.Effect<
+  ReadonlyArray<CatalogEntry>,
+  ConfigError | ConflictError | StoreError,
+  StorePort
+> {
   return Effect.gen(function* () {
     const explicitProfile = args.profile?.trim();
     if (explicitProfile && args.allProfiles) {
@@ -5840,16 +6095,44 @@ export function findSkillsCommand(args: {
 
     const store = yield* StorePort;
     const config = yield* store.readConfig();
+    const strictScope = yield* resolveStrictScopeOrFail(config);
+    if (strictScope) {
+      if (args.allProfiles) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message:
+              "Blocked --all-profiles query: strict scope restricts visibility to configured scope.",
+          }),
+        );
+      }
+      if (explicitProfile && !isProfileAllowedInStrictScope(explicitProfile, strictScope)) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message: `Blocked profile '${explicitProfile}': outside configured strict scope [${strictScope.profiles.join(", ")}].`,
+          }),
+        );
+      }
+    }
     const targetLib = normalizeUuid(
       args.libraryId ?? process.env.NTN_SKILLS_LIBRARY ?? config.default_library,
     );
     const catalog = yield* store.readCatalog();
     const libSources = catalog.libraries[targetLib]?.sources;
+    const allowedScopeIds = strictScope
+      ? computeAllowedStrictScopeSkillIds({
+          libState: catalog.libraries[targetLib],
+          entries: catalog.entries,
+          libraryId: targetLib,
+          scope: strictScope,
+        })
+      : null;
     const q = (args.query ?? "").trim().toLowerCase();
     const scene = args.scene?.trim();
     const source = args.source?.trim();
 
-    const basePool: ReadonlyArray<CatalogEntry> =
+    const rawPool: ReadonlyArray<CatalogEntry> =
       explicitProfile || args.allProfiles
         ? yield* buildOfflineLibraryEffectiveEntries({
             libraryId: targetLib,
@@ -5860,6 +6143,9 @@ export function findSkillsCommand(args: {
         : catalog.entries
             .filter((e) => e.libraryId === targetLib)
             .map((e) => hydrateCatalogEntrySource(e, libSources));
+    const basePool = allowedScopeIds
+      ? rawPool.filter((e) => allowedScopeIds.has(e.skillId))
+      : rawPool;
 
     const candidates = basePool.filter((e) => {
       if (explicitProfile && !matchesProfiles(e.profiles, [explicitProfile])) return false;
@@ -5920,7 +6206,8 @@ export function loadSkillCommand(args: {
   return Effect.gen(function* () {
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
-    const { libraryId } = yield* loadResolvedLibrary(args.libraryId);
+    const { config, libraryId } = yield* loadResolvedLibrary(args.libraryId);
+    const strictScope = yield* resolveStrictScopeOrFail(config);
 
     if (args.refresh) {
       yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
@@ -5949,16 +6236,28 @@ export function loadSkillCommand(args: {
     > =>
       Effect.gen(function* () {
         const curLib = cat.libraries[libraryId];
+        const allowedScopeIds = strictScope
+          ? computeAllowedStrictScopeSkillIds({
+              libState: curLib,
+              entries: cat.entries,
+              libraryId,
+              scope: strictScope,
+            })
+          : null;
+        const scopedActiveEntries = allowedScopeIds
+          ? cat.entries.filter((e) => allowedScopeIds.has(e.skillId))
+          : cat.entries;
         let pool: ReadonlyArray<CatalogEntry> | null = null;
         const getPool = () =>
           Effect.gen(function* () {
             if (!pool && curLib) {
-              pool = yield* buildOfflineLibraryEffectiveEntries({
+              const built = yield* buildOfflineLibraryEffectiveEntries({
                 libraryId,
                 libState: curLib,
-                existingEntries: cat.entries,
+                existingEntries: scopedActiveEntries,
                 store,
               });
+              pool = allowedScopeIds ? built.filter((e) => allowedScopeIds.has(e.skillId)) : built;
             }
             return pool;
           });
@@ -5966,7 +6265,7 @@ export function loadSkillCommand(args: {
         // 1. Canonical active match in host profile catalog FIRST, then cross-profile canonical match SECOND
         // (guarantees a canonical active skill in any profile beats single or duplicate host-profile aliases!)
         const activeCanonical = yield* resolveCatalogEntryWithLineageOrFail({
-          entries: cat.entries,
+          entries: scopedActiveEntries,
           target: args.name,
           ...(args.skillId ? { skillId: args.skillId } : {}),
           libraryId,
@@ -5993,7 +6292,7 @@ export function loadSkillCommand(args: {
 
         // 2. Alias / tombstone fallback: active host profile first, then all enabled skills
         const activeLineage = yield* resolveCatalogEntryWithLineageOrFail({
-          entries: cat.entries,
+          entries: scopedActiveEntries,
           target: args.name,
           ...(args.skillId ? { skillId: args.skillId } : {}),
           libraryId,
@@ -6050,6 +6349,14 @@ export function loadSkillCommand(args: {
     const libEffectivePool = resolvedMatch.libEffectivePool;
 
     if (!entry) {
+      if (strictScope) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message: `Skill '${args.name}' is outside configured strict scope or does not exist in scoped catalog for library ${libraryId}.`,
+          }),
+        );
+      }
       const retiredHit = findRetiredSkillMatch({
         libState: catalog.libraries[libraryId],
         target: args.name,
@@ -6706,6 +7013,7 @@ export function exportCommand(
   return Effect.gen(function* () {
     const store = yield* StorePort;
     const { config, libraryId } = yield* loadResolvedLibrary(args.libraryId);
+    const strictScope = yield* resolveStrictScopeOrFail(config);
 
     if (args.specPath && args.toDir) {
       return yield* Effect.fail(
@@ -6867,6 +7175,37 @@ export function exportCommand(
 
     const notion = yield* NotionPort;
     const { binding } = yield* loadResolvedLibrary(args.libraryId);
+    if (strictScope) {
+      if (args.includeNonDefault) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message:
+              "Blocked --include-non-default export: strict scope forbids cross-profile export expansion.",
+          }),
+        );
+      }
+      for (const item of planItems) {
+        if (item.target.include_all || item.target.include_non_default) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "scope_restricted",
+              message: `Blocked export target '${item.target.dir}': include_all / include_non_default is forbidden under strict scope.`,
+            }),
+          );
+        }
+        for (const prof of item.target.profiles ?? []) {
+          if (!isProfileAllowedInStrictScope(prof, strictScope)) {
+            return yield* Effect.fail(
+              new ConflictError({
+                kind: "scope_restricted",
+                message: `Blocked export target '${item.target.dir}': profile '${prof}' is outside configured strict scope [${strictScope.profiles.join(", ")}].`,
+              }),
+            );
+          }
+        }
+      }
+    }
     const catalog = yield* store.readCatalog();
     let freshCat = catalog;
     let freshLib: LibrarySnapshotState;
@@ -6876,6 +7215,14 @@ export function exportCommand(
           libraryId,
           binding,
           watermarkIso: null,
+          ...(strictScope
+            ? {
+                scopeFilter: {
+                  profiles: strictScope.profiles,
+                  bareSkillNames: strictScope.bareSkillNames,
+                },
+              }
+            : {}),
         });
         const sources: Record<string, SourceRecord> = {};
         for (const s of delta.sources) sources[s.id] = s;
@@ -7081,6 +7428,14 @@ export function exportCommand(
         bundles: planItem.bundles,
         sourcesById,
       });
+      if (strictScope && selection.missingSkills.length > 0) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message: `Blocked export target '${target.dir}': requested skill(s) [${selection.missingSkills.join(", ")}] are outside configured strict scope.`,
+          }),
+        );
+      }
 
       const targetWarnings: string[] = [];
       if (selection.missingBundles.length > 0) {
@@ -7313,7 +7668,7 @@ export function statusCommand(args?: {
   readonly days?: number;
   readonly profile?: string;
   readonly allProfiles?: boolean;
-}): Effect.Effect<StatusReport, ConfigError | StoreError, StorePort> {
+}): Effect.Effect<StatusReport, ConfigError | ConflictError | StoreError, StorePort> {
   return Effect.gen(function* () {
     const explicitProfile = args?.profile?.trim();
     if (explicitProfile && args?.allProfiles) {
@@ -7326,12 +7681,40 @@ export function statusCommand(args?: {
 
     const store = yield* StorePort;
     const config = yield* store.readConfig();
+    const strictScope = yield* resolveStrictScopeOrFail(config);
+    if (strictScope) {
+      if (args?.allProfiles) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message:
+              "Blocked status --all-profiles: strict scope restricts visibility to configured scope.",
+          }),
+        );
+      }
+      if (explicitProfile && !isProfileAllowedInStrictScope(explicitProfile, strictScope)) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "scope_restricted",
+            message: `Blocked status --profile '${explicitProfile}': outside configured strict scope [${strictScope.profiles.join(", ")}].`,
+          }),
+        );
+      }
+    }
     const libraryId = normalizeUuid(
       args?.libraryId ?? process.env.NTN_SKILLS_LIBRARY ?? config.default_library,
     );
     const catalog = yield* store.readCatalog();
     const libState = catalog.libraries[libraryId];
-    const baseEntries: ReadonlyArray<CatalogEntry> =
+    const allowedScopeIds = strictScope
+      ? computeAllowedStrictScopeSkillIds({
+          libState,
+          entries: catalog.entries,
+          libraryId,
+          scope: strictScope,
+        })
+      : null;
+    const rawBaseEntries: ReadonlyArray<CatalogEntry> =
       explicitProfile || args?.allProfiles
         ? yield* buildOfflineLibraryEffectiveEntries({
             libraryId,
@@ -7342,6 +7725,9 @@ export function statusCommand(args?: {
         : catalog.entries
             .filter((e) => e.libraryId === libraryId)
             .map((e) => hydrateCatalogEntrySource(e, libState?.sources));
+    const baseEntries = allowedScopeIds
+      ? rawBaseEntries.filter((e) => allowedScopeIds.has(e.skillId))
+      : rawBaseEntries;
     const entries = explicitProfile
       ? baseEntries.filter((e) => matchesProfiles(e.profiles, [explicitProfile]))
       : baseEntries;
@@ -8911,6 +9297,7 @@ export function updateConfigIgnoreCommand(
   return Effect.gen(function* () {
     const store = yield* StorePort;
     const config = yield* store.readConfig();
+    yield* assertWritableConfigOrFail(config, "config ignore");
     const isDryRun = Boolean(args.dryRun);
 
     const validatedAdd: string[] = [];

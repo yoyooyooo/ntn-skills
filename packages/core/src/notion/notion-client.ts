@@ -1,5 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
+import * as nodeHttp from "node:http";
+import * as nodeHttps from "node:https";
 import { Clock, Context, Duration, Effect, Layer } from "effect";
 import { AuthError, ConflictError, NotionApiError } from "../domain/errors.ts";
 import {
@@ -19,6 +21,7 @@ import {
   formatSha256WithBase,
   isValidSkillSlug,
   normalizeRootPrefixSpec,
+  normalizeSkillSlug,
   normalizeUuid,
   parseSha256WithBase,
 } from "../domain/policy.ts";
@@ -115,6 +118,11 @@ export interface BootstrapLibraryResult {
   readonly createdTables: ReadonlyArray<"sources" | "skills" | "files">;
 }
 
+export interface QueryDeltaScopeFilter {
+  readonly profiles: ReadonlyArray<string>;
+  readonly bareSkillNames: ReadonlyArray<string>;
+}
+
 export interface NotionService {
   readonly discoverLibrary: (
     rootPageId: string,
@@ -126,6 +134,7 @@ export interface NotionService {
     readonly libraryId: string;
     readonly binding: LibraryBinding;
     readonly watermarkIso: string | null;
+    readonly scopeFilter?: QueryDeltaScopeFilter;
   }) => Effect.Effect<QueryDeltaResult, NotionApiError | AuthError>;
   readonly getSourceRecord: (
     sourcePageId: string,
@@ -287,6 +296,91 @@ function isNotFoundNotionError(err: NotionApiError): boolean {
   return err.status === 404 || err.code === "object_not_found";
 }
 
+function hasActiveHttpProxyEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  for (const key of [
+    "HTTPS_PROXY",
+    "https_proxy",
+    "HTTP_PROXY",
+    "http_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+  ]) {
+    if (env[key]?.trim()) return true;
+  }
+  return false;
+}
+
+export function directNodeFetch(rawUrl: string, init: RequestInit): Promise<Response> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(rawUrl);
+    const transportMod = parsed.protocol === "https:" ? nodeHttps : nodeHttp;
+    const signal = init.signal;
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error("Request aborted"));
+      return;
+    }
+    const headers: Record<string, string> = {};
+    if (init.headers) {
+      new Headers(init.headers).forEach((v, k) => {
+        headers[k] = v;
+      });
+    }
+    const bodyBuf =
+      typeof init.body === "string"
+        ? Buffer.from(init.body, "utf8")
+        : init.body instanceof Uint8Array
+          ? Buffer.from(init.body)
+          : null;
+    if (bodyBuf && !headers["content-length"] && !headers["Content-Length"]) {
+      headers["Content-Length"] = String(bodyBuf.byteLength);
+    }
+    const req = transportMod.request(
+      parsed,
+      {
+        method: init.method ?? "GET",
+        headers,
+        agent: false,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          const respHeaders = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) {
+              for (const item of v) respHeaders.append(k, item);
+            } else if (typeof v === "string") {
+              respHeaders.set(k, v);
+            }
+          }
+          resolve(
+            new Response(Buffer.concat(chunks), {
+              status: res.statusCode ?? 502,
+              statusText: res.statusMessage ?? "",
+              headers: respHeaders,
+            }),
+          );
+        });
+        res.on("error", (err) => {
+          if (signal) signal.removeEventListener("abort", onAbort);
+          reject(err);
+        });
+      },
+    );
+    const onAbort = () => {
+      req.destroy(signal?.reason instanceof Error ? signal.reason : new Error("Request aborted"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      reject(err);
+    });
+    if (bodyBuf) req.write(bodyBuf);
+    req.end();
+  });
+}
+
 export function makeHttpOrNtnTransport(options?: {
   readonly notionToken?: string;
   readonly ntnBin?: string;
@@ -295,6 +389,7 @@ export function makeHttpOrNtnTransport(options?: {
   readonly configPath?: string;
   readonly homeDir?: string;
   readonly fetchImpl?: typeof fetch;
+  readonly allowDirectProxyFallback?: boolean;
   readonly sleepImpl?: (ms: number) => Promise<void>;
   readonly nowImpl?: () => number;
 }): LowLevelNotionTransport {
@@ -313,6 +408,7 @@ export function makeHttpOrNtnTransport(options?: {
   };
   let nextAllowedAt = 0;
   let lastServerTimeMs: number | undefined;
+  let verifiedDirectNotionFallback = false;
 
   const isLoopbackTestBase = (): boolean => {
     if (options?.minIntervalMs !== undefined || process.env.NTN_SKILLS_TEST_ONLY !== "1") {
@@ -360,6 +456,9 @@ export function makeHttpOrNtnTransport(options?: {
           (method === "DELETE" && normalizedPath.startsWith("/v1/blocks/")) ||
           (method === "PATCH" && normalizedPath.startsWith("/v1/pages/")) ||
           normalizedPath.endsWith("/query");
+        const canFallbackDirect =
+          options?.allowDirectProxyFallback === true ||
+          (!options?.fetchImpl && apiBase === "https://api.notion.com" && hasActiveHttpProxyEnv());
         let attempt = 0;
         while (true) {
           attempt++;
@@ -377,7 +476,51 @@ export function makeHttpOrNtnTransport(options?: {
               signal: ctrl.signal,
               ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
             };
-            const res = await doFetch(url, init);
+            let res: Response;
+            if (canFallbackDirect && verifiedDirectNotionFallback) {
+              res = await directNodeFetch(url, init);
+            } else {
+              try {
+                res = await doFetch(url, init);
+              } catch (fetchErr) {
+                if (!canFallbackDirect) throw fetchErr;
+                const directCtrl = new AbortController();
+                const directTimer = setTimeout(() => directCtrl.abort(), timeoutMs);
+                try {
+                  res = await directNodeFetch(url, { ...init, signal: directCtrl.signal });
+                  verifiedDirectNotionFallback = true;
+                } finally {
+                  clearTimeout(directTimer);
+                }
+              }
+              if (
+                canFallbackDirect &&
+                !verifiedDirectNotionFallback &&
+                (res.status === 407 ||
+                  res.status === 502 ||
+                  res.status === 503 ||
+                  res.status === 504 ||
+                  (res.status === 403 && !res.headers.get("x-notion-request-id")))
+              ) {
+                let isGenuineNotionError = false;
+                if (res.status === 403) {
+                  const probeTxt = await res
+                    .clone()
+                    .text()
+                    .catch(() => "");
+                  isGenuineNotionError = probeTxt.includes('"object":"error"');
+                }
+                if (!isGenuineNotionError) {
+                  const directRes = await directNodeFetch(url, init).catch(() => null);
+                  if (directRes) {
+                    res = directRes;
+                    if (directRes.status !== 407 && directRes.status < 502) {
+                      verifiedDirectNotionFallback = true;
+                    }
+                  }
+                }
+              }
+            }
             const exactServerHdr = res.headers.get("x-notion-server-time-ms");
             if (exactServerHdr && /^\d+$/.test(exactServerHdr)) {
               lastServerTimeMs = Number(exactServerHdr);
@@ -1160,18 +1303,91 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
         });
       }),
 
-    queryDelta: ({ binding, watermarkIso }) =>
+    queryDelta: ({ binding, watermarkIso, scopeFilter }) =>
       wrap(async () => {
-        const filterObj = watermarkIso
+        const watermarkClause = watermarkIso
           ? {
-              filter: {
-                timestamp: "last_edited_time",
-                last_edited_time: {
-                  on_or_after: computeOverlapWindowIso(watermarkIso),
-                },
+              timestamp: "last_edited_time",
+              last_edited_time: {
+                on_or_after: computeOverlapWindowIso(watermarkIso),
               },
             }
           : undefined;
+        const filterObj = watermarkClause ? { filter: watermarkClause } : undefined;
+
+        if (scopeFilter) {
+          const skillOrClauses: Record<string, any>[] = [];
+          for (const prof of scopeFilter.profiles) {
+            const cleanProf = prof.trim();
+            if (cleanProf) {
+              skillOrClauses.push({
+                property: "Profiles",
+                multi_select: { contains: cleanProf },
+              });
+            }
+          }
+          const seenSkillNames = new Set<string>();
+          for (const rawName of scopeFilter.bareSkillNames) {
+            const trimmed = rawName.trim();
+            if (!trimmed) continue;
+            for (const cand of [trimmed, normalizeSkillSlug(trimmed)]) {
+              if (cand && !seenSkillNames.has(cand)) {
+                seenSkillNames.add(cand);
+                skillOrClauses.push({
+                  property: "Name",
+                  title: { equals: cand },
+                });
+              }
+            }
+          }
+
+          const queryScopedSkillPages = async (): Promise<any[]> => {
+            if (skillOrClauses.length === 0) return [];
+            const dedup = new Map<string, any>();
+            for (let i = 0; i < skillOrClauses.length; i += 50) {
+              const chunk = skillOrClauses.slice(i, i + 50);
+              const filter = chunk.length === 1 ? chunk[0]! : { or: chunk };
+              const pages = await queryDataSourcePages(binding.skills_ds, { filter });
+              for (const p of pages) {
+                if (p?.id) dedup.set(normalizeUuid(p.id), p);
+              }
+            }
+            return [...dedup.values()];
+          };
+
+          const [rawSources, rawSkills] = await Promise.all([
+            queryDataSourcePages(binding.sources_ds, filterObj),
+            queryScopedSkillPages(),
+          ]);
+          const decodedSkills = rawSkills.map(decodeSkillPage);
+          const scopedSkillIds = [...new Set(decodedSkills.map((s) => normalizeUuid(s.id)))];
+
+          const rawFilesDedup = new Map<string, any>();
+          for (let i = 0; i < scopedSkillIds.length; i += 50) {
+            const idChunk = scopedSkillIds.slice(i, i + 50);
+            const relClauses = idChunk.map((id) => ({
+              property: "Skill",
+              relation: { contains: id },
+            }));
+            const relFilter = relClauses.length === 1 ? relClauses[0]! : { or: relClauses };
+            const filesFilter = watermarkClause ? { and: [watermarkClause, relFilter] } : relFilter;
+            const pages = await queryDataSourcePages(binding.files_ds, { filter: filesFilter });
+            for (const p of pages) {
+              if (p?.id) rawFilesDedup.set(normalizeUuid(p.id), p);
+            }
+          }
+
+          return {
+            sources: rawSources.filter((p) => !p.in_trash && !p.archived).map(decodeSourcePage),
+            skills: decodedSkills,
+            files: [...rawFilesDedup.values()]
+              .map(decodeFilePage)
+              .filter((f): f is FileRecord => f !== null),
+            ...(transport.getLastServerTimeMs?.() !== undefined
+              ? { serverNowMs: transport.getLastServerTimeMs() }
+              : {}),
+          };
+        }
 
         const [rawSources, rawSkills, rawFiles] = await Promise.all([
           queryDataSourcePages(binding.sources_ds, filterObj),

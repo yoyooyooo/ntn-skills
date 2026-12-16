@@ -26,6 +26,7 @@ import {
 import {
   type ParsedGitPrRemote,
   applyAuthoritativeFrontmatter,
+  assertWritableConfigOrFail,
   collectSkillRecordDirectAliases,
   computeSubtreeDigest,
   expandRootPrefixForPaths,
@@ -58,6 +59,7 @@ import {
   type DiscoveredRepoSkill,
   UpstreamPort,
   buildGitSubprocessEnv,
+  hasGitUrlScopedProxy,
   isRepoSkillMarkdownPathAllowed,
   shouldBypassProxyForUrl,
 } from "../upstream/upstream.ts";
@@ -187,14 +189,18 @@ function runSubprocessCmd(
   });
 }
 
-function runGitCmd(
+async function runGitCmd(
   args: ReadonlyArray<string>,
   cwd: string,
   bypassProxy = false,
+  remoteUrl?: string,
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
-  const gitPrefix = bypassProxy
-    ? ["-c", "http.proxy=", "-c", "https.proxy=", "-c", "gc.auto=0"]
-    : ["-c", "gc.auto=0"];
+  const preserveUrlProxy =
+    bypassProxy && remoteUrl ? await hasGitUrlScopedProxy(remoteUrl, cwd) : false;
+  const gitPrefix =
+    bypassProxy && !preserveUrlProxy
+      ? ["-c", "http.proxy=", "-c", "https.proxy=", "-c", "gc.auto=0"]
+      : ["-c", "gc.auto=0"];
   return runSubprocessCmd("git", [...gitPrefix, ...args], cwd, bypassProxy);
 }
 
@@ -468,6 +474,8 @@ export function attachSkillsBatchCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "attach");
     const requestedNames = (args.names ?? []).map((n) => n.trim()).filter(Boolean);
     const isDryRun = Boolean(args.dryRun);
     const resolvedOldRepo = args.rmFromRepoDir ? resolveHomePath(args.rmFromRepoDir) : null;
@@ -1136,6 +1144,8 @@ export function detachSkillsBatchCommand(args: {
   return Effect.gen(function* () {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "detach");
     const requestedNames = args.names.map((n) => n.trim()).filter(Boolean);
     if (requestedNames.length === 0) {
       return yield* Effect.fail(
@@ -1772,7 +1782,7 @@ function preflightFastForwardPullIfClean(
       }
       if (!pullArgs) return;
 
-      const pullRes = await runGitCmd(pullArgs, repoDir, bypass);
+      const pullRes = await runGitCmd(pullArgs, repoDir, bypass, originUrl);
       if (pullRes.code !== 0) {
         throw new UpstreamError({
           url: originUrl,
@@ -1831,7 +1841,12 @@ function commitAndPushPathsInRepo(args: {
         }
       }
 
-      const pushRes = await runGitCmd(["push", "-q", "origin", "HEAD"], args.repoDir, bypass);
+      const pushRes = await runGitCmd(
+        ["push", "-q", "origin", "HEAD"],
+        args.repoDir,
+        bypass,
+        originUrl,
+      );
       if (pushRes.code !== 0) {
         throw new UpstreamError({
           url: originUrl,
@@ -1925,6 +1940,8 @@ export function migrateSkillsCommand(args: {
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "migrate");
 
     const requestedNames = args.names.map((n) => n.trim()).filter(Boolean);
     if (requestedNames.length === 0) {
@@ -2448,6 +2465,7 @@ export function migrateSkillsCommand(args: {
               ["fetch", "-q", "origin", prBase],
               repoGitMeta.gitRoot,
               bypassProxy,
+              repoGitMeta.originUrl,
             );
             if (fetchRes.code !== 0) {
               throw new UpstreamError({
@@ -2560,6 +2578,7 @@ export function migrateSkillsCommand(args: {
                   ["ls-remote", "--heads", "origin", `refs/heads/${prBranch}`],
                   wtDir,
                   bypassProxy,
+                  repoGitMeta.originUrl,
                 );
                 const existingRemoteSha = lsRemoteBranch.stdout.trim().split(/\s+/)[0] ?? "";
                 if (/^[0-9a-f]{40}$/i.test(existingRemoteSha)) {
@@ -2567,7 +2586,7 @@ export function migrateSkillsCommand(args: {
                 }
               }
               pushArgs.push("origin", `HEAD:refs/heads/${prBranch}`);
-              const pushRes = await runGitCmd(pushArgs, wtDir, bypassProxy);
+              const pushRes = await runGitCmd(pushArgs, wtDir, bypassProxy, repoGitMeta.originUrl);
               if (pushRes.code !== 0) {
                 throw new UpstreamError({
                   url: repoGitMeta.originUrl,
@@ -3387,6 +3406,8 @@ export function removeSkillsBatchCommand(
     const notion = yield* NotionPort;
     const store = yield* StorePort;
     const upstream = yield* UpstreamPort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    yield* assertWritableConfigOrFail(preflightCfg, "rm");
     const requestedNames = args.names.map((n) => n.trim()).filter(Boolean);
     if (requestedNames.length === 0) {
       return yield* Effect.fail(
