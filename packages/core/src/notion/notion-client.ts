@@ -1370,8 +1370,7 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
               relation: { contains: id },
             }));
             const relFilter = relClauses.length === 1 ? relClauses[0]! : { or: relClauses };
-            const filesFilter = watermarkClause ? { and: [watermarkClause, relFilter] } : relFilter;
-            const pages = await queryDataSourcePages(binding.files_ds, { filter: filesFilter });
+            const pages = await queryDataSourcePages(binding.files_ds, { filter: relFilter });
             for (const p of pages) {
               if (p?.id) rawFilesDedup.set(normalizeUuid(p.id), p);
             }

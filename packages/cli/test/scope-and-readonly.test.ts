@@ -306,6 +306,22 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
       expect(loadCaveman.json.entry.name).toBe("caveman");
       expect(Object.keys(loadCaveman.json.requiresPaths)).toEqual(["shared-base"]);
 
+      // P0-1 regression: source list, source info, and upstream check enforce strictScope (0 out-of-scope source/skill leaks!)
+      const srcListRes = await invokeCliJson(["source", "list"], vmLayer);
+      expect(srcListRes.status).toBe(0);
+      expect(srcListRes.json.map((s: any) => s.name).sort()).toEqual(["my-skills", "shared-tools"]);
+
+      const srcInfoInScope = await invokeCliJson(["source", "info", "my-skills"], vmLayer);
+      expect(srcInfoInScope.status).toBe(0);
+      expect(srcInfoInScope.json.activeSkills).toEqual(["caveman"]);
+
+      const upCheckRes = await invokeCliJson(["upstream", "check"], vmLayer);
+      expect(upCheckRes.status).toBe(0);
+      expect(upCheckRes.json.sources.map((s: any) => s.sourceName).sort()).toEqual([
+        "my-skills",
+        "shared-tools",
+      ]);
+
       // Out-of-scope / --all-profiles queries fail closed with exitCode: 2, code: "scope_restricted"
       for (const badArgs of [
         ["find", "--all-profiles"],
@@ -318,6 +334,8 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
         ["export", "--to", nodePath.join(tmpRoot, "bad-exp"), "--profile", "default"],
         ["export", "--to", nodePath.join(tmpRoot, "bad-exp2"), "--skills", "corp-secret"],
         ["status", "--all-profiles"],
+        ["source", "info", "corp-private"],
+        ["upstream", "check", "corp-private"],
       ]) {
         const res = await invokeCliJson(badArgs, vmLayer);
         expect(res.status).toBe(2);
@@ -419,6 +437,24 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
       expect(postEvictSync.json.catalogCount).toBe(0);
       const evictedCat = JSON.parse(await fsp.readFile(vmStorePaths.catalogPath, "utf8"));
       expect(Object.keys(evictedCat.libraries[initRes.libraryId].skills)).toHaveLength(0);
+
+      // P1 regression: tagging a skill with pre-existing Files rows into "cursor" on incremental sync pulls its Files immediately!
+      await runAdmin(
+        setSkillMetaCommand({
+          names: ["secret-native"],
+          setProfiles: ["cursor"],
+        }),
+      );
+      const postAddFileSkillSync = await invokeCliJson(["sync", "--no-coalesce"], vmLayer);
+      expect(postAddFileSkillSync.status).toBe(0);
+      expect(postAddFileSkillSync.json.catalogCount).toBe(1);
+      const loadedWithFile = await invokeCliJson(["load", "secret-native"], vmLayer);
+      expect(loadedWithFile.status).toBe(0);
+      const matScript = await fsp.readFile(
+        nodePath.join(loadedWithFile.json.storeDir, "scripts", "token.sh"),
+        "utf8",
+      );
+      expect(matScript).toContain("TOP_SECRET_PAYLOAD");
     } finally {
       await removeInternalCachePath(tmpRoot).catch(() => undefined);
       await cleanupSandboxTrashBucket(tmpRoot);
@@ -447,6 +483,8 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
         process.env.NTN_SKILLS_TMPFS_CREDENTIALS_DIR = shmDir;
         try {
           expect(resolveCredentialsEnvPath(fallbackCfg)).toBe(credFile);
+          // P0-2 regression: passing default resolveStorePaths().configPath also resolves tmpfs credentials!
+          expect(resolveCredentialsEnvPath(resolveStorePaths().configPath)).toBe(credFile);
           const creds = await readStoredCredentials(fallbackCfg);
           expect(creds.notionToken).toBe("ntn_tmpfs_token");
           expect(creds.githubToken).toBe("ghp_tmpfs_token");

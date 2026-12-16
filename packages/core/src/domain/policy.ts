@@ -2991,7 +2991,7 @@ export function matchesStrictScopeSeed(
   }
   if (scope.qualifiedSkillSlugSet.size > 0) {
     const src = skill.originSourceId ? sourcesById?.get(skill.originSourceId) : undefined;
-    const srcSlug = src ? normalizeSourceSlug(src.name) : "native";
+    const srcSlug = src ? normalizeSourceSlug(src.name, src.repoUrl) : "native";
     if (srcSlug && scope.qualifiedSkillSlugSet.has(`${srcSlug}/${skSlug}`)) {
       return true;
     }
