@@ -591,6 +591,13 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
         nodePath.join(workRepo, "skills", "caveman", "SKILL.md"),
         "---\nname: caveman\ndescription: Sparse pulled\n---\n# Caveman\n",
       );
+      await fsp.mkdir(nodePath.join(workRepo, "skills", "caveman", "scripts"), { recursive: true });
+      for (let idx = 0; idx < 30; idx++) {
+        await fsp.writeFile(
+          nodePath.join(workRepo, "skills", "caveman", "scripts", `mod-${idx}.ts`),
+          `export const v${idx} = ${idx};\n`,
+        );
+      }
       await fsp.writeFile(
         nodePath.join(workRepo, "skills", "huge-sibling", "big.txt"),
         "X".repeat(8192),
@@ -643,7 +650,9 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
               });
             }).pipe(Effect.provide(layer)),
           );
-          expect(files.map((f) => f.path)).toEqual(["SKILL.md"]);
+          expect(files).toHaveLength(31);
+          expect(files.some((f) => f.path === "SKILL.md")).toBe(true);
+          expect(files.some((f) => f.path === "scripts/mod-29.ts")).toBe(true);
           expect(codeloadHits).toBe(0);
         } finally {
           if (prevGitCfg === undefined) Reflect.deleteProperty(process.env, "GIT_CONFIG_GLOBAL");
