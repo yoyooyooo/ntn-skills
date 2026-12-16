@@ -56,6 +56,7 @@ import {
   resolveCanonicalSkillName,
   resolveConfiguredExports,
   resolveExportSelection,
+  resolveInheritedSourceVisibility,
   resolveStorePaths,
   scanLocalSkillDirectory,
   setSkillMetaCommand,
@@ -1179,6 +1180,160 @@ describe("ntn-skills core: edit/diff/push, overlays, sensitive scanner & batch c
           expect(
             await fsp.readFile(nodePath.join(loadedRehearsal.storeDir, "SKILL.md"), "utf8"),
           ).toContain("disable-model-invocation: true");
+
+          // (c) resolveInheritedSourceVisibility unit matrix
+          expect(resolveInheritedSourceVisibility(undefined, [])).toBe("manual");
+          expect(resolveInheritedSourceVisibility("discoverable", [{ visibility: "manual" }])).toBe(
+            "discoverable",
+          );
+          expect(
+            resolveInheritedSourceVisibility(undefined, [
+              { visibility: "always" },
+              { visibility: "always" },
+            ]),
+          ).toBe("always");
+          expect(
+            resolveInheritedSourceVisibility(undefined, [
+              { visibility: "always" },
+              { visibility: "discoverable" },
+              { visibility: "manual" },
+            ]),
+          ).toBe("discoverable");
+          expect(
+            resolveInheritedSourceVisibility(undefined, [
+              { visibility: "discoverable" },
+              { visibility: "manual" },
+            ]),
+          ).toBe("manual");
+
+          // (d) Add a second discoverable sibling via source sync (inheriting discoverable once non-manual > manual, or explicit visibility on source sync)
+          const mixedCommitV2 = "2234567890abcdef1234567890abcdef12345678";
+          fakeUpstream.setRepo(mixedRepoUrl, "main", mixedCommitV2, [
+            {
+              path: "skills/normal-ops/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "normal-ops"\ndescription: "Auto-routed ops skill"\n---\n\n# Normal Ops\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/normal-ops-two/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "normal-ops-two"\ndescription: "Second auto-routed ops skill"\n---\n\n# Normal Ops Two\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/blind-rehearsal/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "blind-rehearsal"\ndescription: "Operator-triggered rehearsal"\ndisable-model-invocation: true\n---\n\n# Blind Rehearsal\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/umbrella-entry/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "umbrella-entry"\ndescription: "Slash entry promoted by user"\ndisable-model-invocation: true\n---\n\n# Umbrella Entry\n',
+              ),
+              executable: false,
+            },
+          ]);
+          const syncedV2 = await runWithFake(
+            syncSourceSkillsCommand({
+              sourceQuery: "mixed-invocation",
+              updatePinned: true,
+              visibility: "discoverable",
+            }),
+          );
+          expect(syncedV2.registeredSkills.sort()).toEqual(["normal-ops-two", "umbrella-entry"]);
+          // `normal-ops-two` took explicit `discoverable`, while `umbrella-entry` stayed `manual` due to `disable-model-invocation: true`
+          expect(
+            (await runWithFake(findSkillsCommand({ query: "normal-ops-two" })))[0]?.visibility,
+          ).toBe("discoverable");
+          expect(
+            (await runWithFake(findSkillsCommand({ query: "umbrella-entry" })))[0]?.visibility,
+          ).toBe("manual");
+
+          // User intentionally promotes `umbrella-entry` to `discoverable` in Notion (even though upstream keeps `disable-model-invocation: true`)
+          await runWithFake(
+            setSkillMetaCommand({
+              name: "umbrella-entry",
+              visibility: "discoverable",
+              setScenes: ["ops"],
+            }),
+          );
+
+          // (e) Upstream advances to v3 (`discoverable` majority: 3 discoverable vs 1 manual):
+          //   - `normal-ops` newly adds `disable-model-invocation: true` -> transitions `discoverable -> manual`
+          //   - `blind-rehearsal` removes `disable-model-invocation: true` -> transitions `manual -> discoverable`
+          //   - `umbrella-entry` edits body while keeping `disable-model-invocation: true` -> preserves user's `discoverable` override!
+          //   - `brand-new-auto` added without `disable-model-invocation` -> inherits `discoverable`!
+          //   - `brand-new-manual` added with `disable-model-invocation: true` -> stays `manual`!
+          const mixedCommitV3 = "3234567890abcdef1234567890abcdef12345678";
+          fakeUpstream.setRepo(mixedRepoUrl, "main", mixedCommitV3, [
+            {
+              path: "skills/normal-ops/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "normal-ops"\ndescription: "Now restricted to slash command"\ndisable-model-invocation: true\n---\n\n# Normal Ops Restricted\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/normal-ops-two/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "normal-ops-two"\ndescription: "Second auto-routed ops skill"\n---\n\n# Normal Ops Two\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/blind-rehearsal/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "blind-rehearsal"\ndescription: "Now opened for auto-invocation"\n---\n\n# Blind Rehearsal Opened\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/umbrella-entry/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "umbrella-entry"\ndescription: "Slash entry promoted by user"\ndisable-model-invocation: true\n---\n\n# Umbrella Entry v3 Updated Body\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/brand-new-auto/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "brand-new-auto"\ndescription: "Newly added auto skill"\n---\n\n# Brand New Auto\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/brand-new-manual/SKILL.md",
+              bytes: new TextEncoder().encode(
+                '---\nname: "brand-new-manual"\ndescription: "Newly added slash-only skill"\ndisable-model-invocation: true\n---\n\n# Brand New Manual\n',
+              ),
+              executable: false,
+            },
+          ]);
+
+          await runWithFake(
+            upstreamCheckOrApplyCommand({
+              sourceQuery: "mixed-invocation",
+              apply: true,
+            }),
+          );
+
+          const afterV3 = new Map(
+            (await runWithFake(findSkillsCommand({ source: "mixed-invocation" }))).map((e) => [
+              e.name,
+              e.visibility,
+            ]),
+          );
+          expect(afterV3.get("normal-ops")).toBe("manual");
+          expect(afterV3.get("normal-ops-two")).toBe("discoverable");
+          expect(afterV3.get("blind-rehearsal")).toBe("discoverable");
+          expect(afterV3.get("umbrella-entry")).toBe("discoverable");
+          expect(afterV3.get("brand-new-auto")).toBe("discoverable");
+          expect(afterV3.get("brand-new-manual")).toBe("manual");
         }
       });
     },

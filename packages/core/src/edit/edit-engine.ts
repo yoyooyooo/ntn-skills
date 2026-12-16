@@ -733,6 +733,25 @@ export function resolveInheritedSourceProfiles(
   return ["default"];
 }
 
+export function resolveInheritedSourceVisibility(
+  explicitVisibility: SkillVisibility | undefined,
+  childSkills: ReadonlyArray<Pick<SkillRecord, "visibility">>,
+): SkillVisibility {
+  if (explicitVisibility !== undefined) return explicitVisibility;
+  if (childSkills.length === 0) return "manual";
+  let alwaysCount = 0;
+  let discoverableCount = 0;
+  let manualCount = 0;
+  for (const sk of childSkills) {
+    if (sk.visibility === "always") alwaysCount++;
+    else if (sk.visibility === "discoverable") discoverableCount++;
+    else manualCount++;
+  }
+  if (alwaysCount === childSkills.length) return "always";
+  if (alwaysCount + discoverableCount > manualCount) return "discoverable";
+  return "manual";
+}
+
 export function validateRootPrefixOrFail(raw?: string | null): Effect.Effect<string, ConfigError> {
   if (raw === undefined || raw === null) {
     return Effect.succeed("");
@@ -4369,6 +4388,7 @@ export function syncSourceSkillsCommand(args: {
   readonly dryRun?: boolean;
   readonly updatePinned?: boolean;
   readonly includeRetired?: boolean;
+  readonly visibility?: SkillVisibility;
   readonly profiles?: ReadonlyArray<string>;
   readonly libraryId?: string;
 }): Effect.Effect<
@@ -4444,6 +4464,10 @@ export function syncSourceSkillsCommand(args: {
         sourceEnabledChildSkills,
         sourceRetiredChildSkills,
       );
+      const targetVisibility = resolveInheritedSourceVisibility(
+        args.visibility,
+        sourceEnabledChildSkills,
+      );
       const filesBySkillId = new Map<string, FileRecord[]>();
       for (const f of Object.values(libState.files)) {
         const arr = filesBySkillId.get(f.skillId) ?? [];
@@ -4501,6 +4525,7 @@ export function syncSourceSkillsCommand(args: {
                   targetSourcePath: rel.discovered.sourcePath,
                   sourcePathChanged: true,
                   skillFiles: filesBySkillId.get(rel.skill.id) ?? [],
+                  inheritedVisibility: targetVisibility,
                   dryRun: false,
                 });
                 syncArchivedFileIds.push(...recRes.archivedFileIds);
@@ -4621,7 +4646,10 @@ export function syncSourceSkillsCommand(args: {
                   skillId: sk.id,
                   enabled: true,
                   status: "active",
-                  visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
+                  visibility: resolveImportedSkillVisibility(
+                    d.disableModelInvocation,
+                    targetVisibility,
+                  ),
                   sourcePath: d.sourcePath,
                   ...(explicitProfiles.length > 0 ? { profiles: explicitProfiles } : {}),
                   ...(nextDesc !== undefined ? { description: nextDesc } : {}),
@@ -4651,7 +4679,10 @@ export function syncSourceSkillsCommand(args: {
                   name: d.name,
                   description: d.description,
                   enabled: true,
-                  visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
+                  visibility: resolveImportedSkillVisibility(
+                    d.disableModelInvocation,
+                    targetVisibility,
+                  ),
                   profiles: targetProfiles,
                   scenes: [],
                   requiresIds: [],
@@ -4704,6 +4735,7 @@ export function syncSourceSkillsCommand(args: {
                   targetSourcePath: normalizeSourcePathKey(sk.sourcePath),
                   sourcePathChanged: false,
                   skillFiles: filesBySkillId.get(sk.id) ?? [],
+                  inheritedVisibility: targetVisibility,
                   dryRun: isDryRun,
                 });
                 syncArchivedFileIds.push(...recRes.archivedFileIds);
@@ -4807,6 +4839,7 @@ export interface ReconcileTrackedUpstreamSkillArgs {
   readonly targetSourcePath: string;
   readonly sourcePathChanged: boolean;
   readonly skillFiles: ReadonlyArray<FileRecord>;
+  readonly inheritedVisibility?: SkillVisibility;
   readonly dryRun: boolean;
 }
 
@@ -4844,16 +4877,31 @@ export function reconcileTrackedUpstreamSkill(
     const overrideRows = activeOverlays.filter((ov) => ov.status === "override");
     const deleteRows = activeOverlays.filter((ov) => ov.status === "delete");
     const newDigest = computeSubtreeDigest(subtreeFiles);
+    const upstreamMainForCheck = subtreeFiles.find((f) => f.path === "SKILL.md");
+    const rawNewMainText = upstreamMainForCheck
+      ? new TextDecoder().decode(upstreamMainForCheck.bytes)
+      : null;
+    const newParsedMain = rawNewMainText !== null ? parseSkillFrontmatter(rawNewMainText) : null;
+    const defaultOpenVis: SkillVisibility = args.inheritedVisibility ?? "manual";
+    const possibleDisableTransition =
+      newParsedMain !== null &&
+      Boolean(src.pinnedCommit) &&
+      src.pinnedCommit !== latestCommit &&
+      ((newParsedMain.disableModelInvocation && sk.visibility !== "manual") ||
+        (!newParsedMain.disableModelInvocation &&
+          sk.visibility === "manual" &&
+          defaultOpenVis !== "manual"));
 
     const prevRevDigest = extractSubtreeDigestFromRevision(sk.revision);
     const oldFetchPath = sk.sourcePath.trim() ? normalizeSourcePathKey(sk.sourcePath) : sourcePath;
     const needsOldSubtree =
-      !sourcePathChanged &&
-      Boolean(src.pinnedCommit) &&
-      src.pinnedCommit !== latestCommit &&
-      (!prevRevDigest ||
-        Boolean(sk.localPatch?.trim()) ||
-        overrideRows.some((ov) => !ov.baseSha256));
+      (!sourcePathChanged &&
+        Boolean(src.pinnedCommit) &&
+        src.pinnedCommit !== latestCommit &&
+        (!prevRevDigest ||
+          Boolean(sk.localPatch?.trim()) ||
+          overrideRows.some((ov) => !ov.baseSha256))) ||
+      possibleDisableTransition;
     const oldSubtreeFiles =
       needsOldSubtree && src.pinnedCommit
         ? yield* upstream
@@ -4911,9 +4959,8 @@ export function reconcileTrackedUpstreamSkill(
     let autoResetUnlockedDesc = false;
     const activeLocalPatchText = sk.localPatch?.trim() ?? "";
     const contentOnlyLocalPatchText = stripLocalPatchAliasDirectives(activeLocalPatchText);
-    const upstreamMainForCheck = subtreeFiles.find((f) => f.path === "SKILL.md");
-    if (upstreamMainForCheck && (sk.customMain || activeLocalPatchText.length > 0)) {
-      const rawUpText = new TextDecoder().decode(upstreamMainForCheck.bytes);
+    if (rawNewMainText !== null && (sk.customMain || activeLocalPatchText.length > 0)) {
+      const rawUpText = rawNewMainText;
 
       if (sk.customMain) {
         const currentBody = yield* notion.readSkillBody(sk.id);
@@ -4985,13 +5032,32 @@ export function reconcileTrackedUpstreamSkill(
       }
     }
 
+    let nextVisibility: SkillVisibility | undefined;
+    if (
+      possibleDisableTransition &&
+      (!sk.customMain || autoResetCustomMain) &&
+      oldSubtreeFiles &&
+      newParsedMain
+    ) {
+      const oldMainFile = oldSubtreeFiles.find((f) => f.path === "SKILL.md");
+      if (oldMainFile) {
+        const oldParsedMain = parseSkillFrontmatter(new TextDecoder().decode(oldMainFile.bytes));
+        if (!oldParsedMain.disableModelInvocation && newParsedMain.disableModelInvocation) {
+          nextVisibility = "manual";
+        } else if (oldParsedMain.disableModelInvocation && !newParsedMain.disableModelInvocation) {
+          nextVisibility = defaultOpenVis;
+        }
+      }
+    }
+
     const effectivePrevDigest = prevRevDigest ?? oldDigest;
     if (
       !sourcePathChanged &&
       effectivePrevDigest === newDigest &&
       archivedOverlayCount === 0 &&
       !autoResetCustomMain &&
-      !autoClearLocalPatch
+      !autoClearLocalPatch &&
+      nextVisibility === undefined
     ) {
       return { changed: false, archivedFileIds: [], warnings };
     }
@@ -5085,6 +5151,7 @@ export function reconcileTrackedUpstreamSkill(
         libraryId,
         skillId: sk.id,
         ...(sourcePathChanged ? { sourcePath: targetSourcePath } : {}),
+        ...(nextVisibility !== undefined ? { visibility: nextVisibility } : {}),
         ...(autoResetCustomMain ? { customMain: false } : {}),
         ...(autoClearLocalPatch ? { localPatch: clearedLocalPatch } : {}),
         ...(autoResetCustomDesc ? { customDescription: false } : {}),
@@ -5092,7 +5159,12 @@ export function reconcileTrackedUpstreamSkill(
         ...(nextPreviewHash !== undefined ? { previewHash: nextPreviewHash } : {}),
         revision: makeRevisionStamp(newDigest),
       });
-    } else if (archivedOverlayCount > 0 || autoResetCustomMain || autoClearLocalPatch) {
+    } else if (
+      archivedOverlayCount > 0 ||
+      autoResetCustomMain ||
+      autoClearLocalPatch ||
+      nextVisibility !== undefined
+    ) {
       const upMainForAlias = subtreeFiles.find((f) => f.path === "SKILL.md");
       const clearedLocalPatch = autoClearLocalPatch
         ? retainUnabsorbedLocalPatchAliases(
@@ -5103,6 +5175,7 @@ export function reconcileTrackedUpstreamSkill(
       yield* notion.updateSkillProps({
         libraryId,
         skillId: sk.id,
+        ...(nextVisibility !== undefined ? { visibility: nextVisibility } : {}),
         ...(autoResetCustomMain ? { customMain: false } : {}),
         ...(autoClearLocalPatch ? { localPatch: clearedLocalPatch } : {}),
         ...(autoResetUnlockedDesc ? { customDescription: false } : {}),
@@ -5150,6 +5223,7 @@ export function advanceSourcePinWithSiblingReconcile(args: {
     const archivedFileIds: string[] = [];
 
     if (siblings.length > 0) {
+      const inheritedSibVis = resolveInheritedSourceVisibility(undefined, siblings);
       const filesBySkillId = new Map<string, FileRecord[]>();
       for (const f of Object.values(args.libState.files)) {
         const arr = filesBySkillId.get(f.skillId) ?? [];
@@ -5167,6 +5241,7 @@ export function advanceSourcePinWithSiblingReconcile(args: {
             targetSourcePath: normalizeSourcePathKey(sib.sourcePath),
             sourcePathChanged: false,
             skillFiles: filesBySkillId.get(sib.id) ?? [],
+            inheritedVisibility: inheritedSibVis,
             dryRun: false,
           }).pipe(
             Effect.map((r) => ({ id: sib.id, ...r })),
@@ -5918,6 +5993,10 @@ export function upstreamCheckOrApplyCommand(
             const hasHygieneWork = Boolean(
               preHygiene && (preHygiene.toRetire.length > 0 || preHygiene.toRelocate.length > 0),
             );
+            const inheritedSourceVisibility = resolveInheritedSourceVisibility(
+              undefined,
+              childSkills,
+            );
             let hasFullValidDrift = false;
             if (
               !commitChanged &&
@@ -5938,6 +6017,7 @@ export function upstreamCheckOrApplyCommand(
                     targetSourcePath: normalizeSourcePathKey(vsk.sourcePath),
                     sourcePathChanged: false,
                     skillFiles: filesBySkillId.get(vsk.id) ?? [],
+                    inheritedVisibility: inheritedSourceVisibility,
                     dryRun: true,
                   }),
                 { concurrency: UPSTREAM_SKILL_CONCURRENCY },
@@ -6129,7 +6209,10 @@ export function upstreamCheckOrApplyCommand(
                   name: d.name,
                   description: d.description,
                   enabled: true,
-                  visibility: "manual",
+                  visibility: resolveImportedSkillVisibility(
+                    d.disableModelInvocation,
+                    inheritedSourceVisibility,
+                  ),
                   profiles: [],
                   scenes: [],
                   requiresIds: [],
@@ -6174,6 +6257,7 @@ export function upstreamCheckOrApplyCommand(
                       targetSourcePath: normalizeSourcePathKey(vsk.sourcePath),
                       sourcePathChanged: false,
                       skillFiles: filesBySkillId.get(vsk.id) ?? [],
+                      inheritedVisibility: inheritedSourceVisibility,
                       dryRun: true,
                     }).pipe(Effect.map((r) => ({ name: vsk.name, unchanged: !r.changed }))),
                   { concurrency: UPSTREAM_SKILL_CONCURRENCY },
@@ -6431,6 +6515,7 @@ export function upstreamCheckOrApplyCommand(
                         targetSourcePath,
                         sourcePathChanged: relocationEntry !== null,
                         skillFiles: filesBySkillId.get(sk.id) ?? [],
+                        inheritedVisibility: inheritedSourceVisibility,
                         dryRun: false,
                       });
                       localArchivedFileIds.push(...recRes.archivedFileIds);
@@ -6476,7 +6561,10 @@ export function upstreamCheckOrApplyCommand(
                         name: d.name,
                         description: d.description,
                         enabled: true,
-                        visibility: resolveImportedSkillVisibility(d.disableModelInvocation),
+                        visibility: resolveImportedSkillVisibility(
+                          d.disableModelInvocation,
+                          inheritedSourceVisibility,
+                        ),
                         profiles: inheritedAddedProfiles,
                         scenes: [],
                         requiresIds: [],

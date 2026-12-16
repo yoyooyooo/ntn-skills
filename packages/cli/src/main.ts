@@ -3057,7 +3057,9 @@ const sourceAddCmd = Command.make(
       Flag.optional,
     ),
     visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
-      Flag.withDescription("Initial Visibility for discovered skills (default: manual)"),
+      Flag.withDescription(
+        "Initial Visibility for discovered skills (default: manual; skills setting disable-model-invocation: true always stay manual)",
+      ),
       Flag.optional,
     ),
     discoverable: Flag.Boolean("discoverable").pipe(
@@ -3066,6 +3068,10 @@ const sourceAddCmd = Command.make(
     ),
     always: Flag.Boolean("always").pipe(
       Flag.withDescription("Shorthand for --visibility always"),
+      Flag.withDefault(false),
+    ),
+    manual: Flag.Boolean("manual").pipe(
+      Flag.withDescription("Shorthand for --visibility manual"),
       Flag.withDefault(false),
     ),
     profiles: Flag.String("profiles").pipe(
@@ -3090,8 +3096,19 @@ const sourceAddCmd = Command.make(
       const rt = Option.getOrUndefined(cfg.root);
       const lib = Option.getOrUndefined(cfg.library);
       const visOpt = Option.getOrUndefined(cfg.visibility);
-      const vis: SkillVisibility | undefined =
-        visOpt ?? (cfg.always ? "always" : cfg.discoverable ? "discoverable" : undefined);
+      const chosenVis = new Set<SkillVisibility>();
+      if (visOpt) chosenVis.add(visOpt);
+      if (cfg.always) chosenVis.add("always");
+      if (cfg.discoverable) chosenVis.add("discoverable");
+      if (cfg.manual) chosenVis.add("manual");
+      if (chosenVis.size > 1) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Conflicting visibility flags specified (${Array.from(chosenVis).join(", ")}). Pick one.`,
+          }),
+        );
+      }
+      const vis: SkillVisibility | undefined = Array.from(chosenVis)[0];
       const profList = splitMulti(cfg.profiles);
       const scList = splitMulti(cfg.scenes);
       const res = yield* addSourceCommand({
@@ -3186,6 +3203,24 @@ const sourceSyncCmd = Command.make(
       ),
       Flag.withDefault(false),
     ),
+    visibility: Flag.Literals("visibility", ["always", "discoverable", "manual"]).pipe(
+      Flag.withDescription(
+        "Visibility for newly discovered/restored skills (inherits existing source majority when omitted; disable-model-invocation: true stays manual)",
+      ),
+      Flag.optional,
+    ),
+    discoverable: Flag.Boolean("discoverable").pipe(
+      Flag.withDescription("Shorthand for --visibility discoverable"),
+      Flag.withDefault(false),
+    ),
+    always: Flag.Boolean("always").pipe(
+      Flag.withDescription("Shorthand for --visibility always"),
+      Flag.withDefault(false),
+    ),
+    manual: Flag.Boolean("manual").pipe(
+      Flag.withDescription("Shorthand for --visibility manual"),
+      Flag.withDefault(false),
+    ),
     profiles: Flag.String("profiles").pipe(
       Flag.withDescription(
         "Explicit Profiles tags for newly discovered skills (comma-separated or repeatable; inherits uniform existing child profiles when omitted)",
@@ -3199,6 +3234,20 @@ const sourceSyncCmd = Command.make(
     Effect.gen(function* () {
       const rt = Option.getOrUndefined(cfg.root);
       const lib = Option.getOrUndefined(cfg.library);
+      const visOpt = Option.getOrUndefined(cfg.visibility);
+      const chosenVis = new Set<SkillVisibility>();
+      if (visOpt) chosenVis.add(visOpt);
+      if (cfg.always) chosenVis.add("always");
+      if (cfg.discoverable) chosenVis.add("discoverable");
+      if (cfg.manual) chosenVis.add("manual");
+      if (chosenVis.size > 1) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Conflicting visibility flags specified (${Array.from(chosenVis).join(", ")}). Pick one.`,
+          }),
+        );
+      }
+      const vis: SkillVisibility | undefined = Array.from(chosenVis)[0];
       const profList = splitMulti(cfg.profiles);
       const res = yield* syncSourceSkillsCommand({
         sourceQuery: cfg.source,
@@ -3207,6 +3256,7 @@ const sourceSyncCmd = Command.make(
         dryRun: cfg.dryRun,
         updatePinned: cfg.updatePinned,
         includeRetired: cfg.includeRetired,
+        ...(vis ? { visibility: vis } : {}),
         ...(profList.length > 0 ? { profiles: profList } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });

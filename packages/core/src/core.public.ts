@@ -234,6 +234,7 @@ export {
   pushWorkdirCommand,
   resetOverlayCommand,
   resolveInheritedSourceProfiles,
+  resolveInheritedSourceVisibility,
   resolveWorkdirTarget,
   retainUnabsorbedLocalPatchAliases,
   setSkillMetaCommand,

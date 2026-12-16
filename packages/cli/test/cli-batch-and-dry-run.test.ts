@@ -476,6 +476,29 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         // Omitting --ref auto-detected `master`, and omitting --visibility emitted the manual visibility Tip!
         expect(rAddCompany.stdout).toContain("(ref=master)");
         expect(rAddCompany.stdout).toContain("Tip: Skills default to visibility=manual");
+        expect(
+          (
+            await invokeCli(
+              [
+                "source",
+                "add",
+                "https://git.example.com/acme/conflict-vis.git",
+                "--always",
+                "--manual",
+              ],
+              layer,
+            )
+          ).status,
+        ).toBe(2);
+        expect(
+          (await invokeCli(["source", "sync", "team-docs", "--discoverable", "--manual"], layer))
+            .status,
+        ).toBe(2);
+        const rSourceSyncVis = await invokeCli(
+          ["source", "sync", "team-docs", "--discoverable", "--dry-run"],
+          layer,
+        );
+        expect(rSourceSyncVis.status).toBe(0);
 
         // Make off-profile `team-docs` (profiles=["company"]) unreachable on this host (profiles=["default","pro"]):
         // `sync --upstream --all` soft-skips with exit 0 instead of failing with exit 75!

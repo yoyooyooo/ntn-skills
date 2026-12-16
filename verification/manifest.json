@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "d8ab5dfdc81dbbba6743e24bb1ca08e74d23955e",
+  "baseCommit": "f60a8a7bee7a2e92f399e45a8936bf39e1e107c1",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -93,7 +93,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/edit/provenance-migrate.ts": "b1295765607eb6277da8af4a94313e8aed6db529a819be1a719b45343a92d17c",
-        "packages/core/src/edit/edit-engine.ts": "8e66f199f00a30c45f3ae833e3d99ce98ce7ac1b5ec8571dba6388ac46117b45"
+        "packages/core/src/edit/edit-engine.ts": "d1ec4d5d77e9a6c742ecfd079d119f703072daa6fea1652440793729180faa07"
       }
     },
     {
@@ -130,7 +130,7 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/edit-engine.ts": "8e66f199f00a30c45f3ae833e3d99ce98ce7ac1b5ec8571dba6388ac46117b45",
+        "packages/core/src/edit/edit-engine.ts": "d1ec4d5d77e9a6c742ecfd079d119f703072daa6fea1652440793729180faa07",
         "packages/core/src/notion/notion-client.ts": "99606c59f4ba14e6842d36105ef8d8f879a0ffa8b2cecc5ebc7e8015e28cae6a"
       }
     },
