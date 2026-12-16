@@ -1933,17 +1933,17 @@ export function makeUpstreamLiveLayer(options?: {
                       } | null = null;
                       let coThrown: unknown = null;
                       try {
-                        coRes = await runGitRemoteWithProxyFallback(
+                        // Stage only the target subtree into GIT_INDEX_FILE via `read-tree`, then
+                        // materialize via `checkout-index -a -f` so Git batches all missing promisor
+                        // blobs into a single packfile fetch instead of N per-file round-trips.
+                        const rtRes = await runGitRemoteWithProxyFallback(
                           normRepoUrl,
                           [
                             `--git-dir=${gitCacheDir}`,
                             `--work-tree=${unpackSub}`,
-                            "checkout",
-                            "-q",
-                            "-f",
-                            refSpec,
-                            "--",
-                            cleanSub,
+                            "read-tree",
+                            `--prefix=${cleanSub}/`,
+                            `${refSpec}:${cleanSub}`,
                           ],
                           {
                             cwd: gitCacheDir,
@@ -1951,6 +1951,25 @@ export function makeUpstreamLiveLayer(options?: {
                             extraEnv: { GIT_INDEX_FILE: tmpIndex },
                           },
                         );
+                        coRes =
+                          rtRes.code === 0
+                            ? await runGitRemoteWithProxyFallback(
+                                normRepoUrl,
+                                [
+                                  `--git-dir=${gitCacheDir}`,
+                                  `--work-tree=${unpackSub}`,
+                                  "checkout-index",
+                                  "-q",
+                                  "-a",
+                                  "-f",
+                                ],
+                                {
+                                  cwd: gitCacheDir,
+                                  timeoutMs: sparseFetchTimeoutMs,
+                                  extraEnv: { GIT_INDEX_FILE: tmpIndex },
+                                },
+                              )
+                            : rtRes;
                       } catch (err) {
                         coThrown = err;
                       }
@@ -1961,7 +1980,11 @@ export function makeUpstreamLiveLayer(options?: {
                           : coRes?.stderr.trim() ||
                             coRes?.stdout.trim() ||
                             `git checkout exited ${coRes?.code ?? 1}`;
-                        if (/did not match any file\(s\) known to git/i.test(coDetail)) {
+                        if (
+                          /did not match any file\(s\) known to git|not a valid object name|failed to unpack tree object|not a tree/i.test(
+                            coDetail,
+                          )
+                        ) {
                           throw makeSafeUpstreamError(
                             repoUrl,
                             `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
