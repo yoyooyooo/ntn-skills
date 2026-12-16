@@ -323,7 +323,7 @@ ntn-skills source add <repo-url> [--name <name>] [--ref main] [--root skills] [-
 ntn-skills source list [--json]
 ntn-skills source info <source> [--json]
 ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [--root <prefix,...>] [--enable | --disable]
-ntn-skills source sync <source> [--root <subdir>] [--prune] [--update-pinned] [--include-retired] [--profiles <p1,p2>] [--dry-run] [--json]
+ntn-skills source sync <source> [--root <subdir>] [--prune] [--update-pinned] [--include-retired] [--visibility manual|discoverable|always | --discoverable] [--profiles <p1,p2>] [--dry-run] [--json]
 ntn-skills upstream check [<source>] [--all | --include-manual] [--strict-drift] [--json]
 ntn-skills upstream apply [<source>] [--all | --include-manual] [--sync] [--full] [--dry-run] [--max-sources 10] [--timeout-sec 900] [--strict-drift] [--json]
 

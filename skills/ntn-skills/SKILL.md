@@ -199,13 +199,13 @@ ntn-skills rm <name-or-source/name...> [--into <target> [--rewire-requires] | --
 ```bash
 # 注册新 Git 仓库源并自动扫描导入其中所有 SKILL.md（可用 --root 持久化单个或逗号分隔的多个子目录前缀，也可写 */skill 或 tasks/*/skill：技能名默认取父目录，只打包 skill/ 内文件；同一 Source 的两个 root 发现同名技能会以 duplicate_name 失败。默认过滤 test/tests/fixtures/e2e/.agents/.agent/.pi/.cursor/.codex/.automations/harness/dist/build 等目录并按正本路径择优消解同名镜像）
 # 注：支持 --profiles <p1,p2> 指定初始 Profile（如 --profiles company）；含 disable-model-invocation: true 的子技能也会自动归入 manual
-ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable] [--profiles company] [--scenes ops,coding] </dev/null
+ntn-skills source add <repo-url> [--name <source-name>] [--ref main] [--policy track|pinned|manual] [--root skills] [--visibility manual|discoverable|always | --discoverable | --always | --manual] [--profiles company] [--scenes ops,coding] </dev/null
 
 # 调整已有上游源的策略、分支、Root Prefix（传 --root "" 可清空）或启停状态
 ntn-skills source set <source> [--policy track|pinned|manual] [--ref <branch>] [--root <prefix,...>] [--enable | --disable] </dev/null
 
-# 扫描已有上游源补注册缺失的 SKILL.md、修复空/镜像遮蔽 Source Path，并可选 --prune 软退役失效/越界子技能（保护本地定制项；未显式传 --profiles 时自动继承一致的子技能 Profiles；支持 --dry-run）
-ntn-skills source sync <source> [--root <subdir>] [--prune] [--dry-run] [--update-pinned] [--include-retired] [--profiles <p1,p2>] [--json] </dev/null
+# 扫描已有上游源补注册缺失的 SKILL.md、修复空/镜像遮蔽 Source Path，并可选 --prune 软退役失效/越界子技能（保护本地定制项；未显式传 --profiles / --visibility 时自动按既有活跃子技能继承，含 disable-model-invocation: true 的技能自动保持 manual；支持 --dry-run）
+ntn-skills source sync <source> [--root <subdir>] [--prune] [--dry-run] [--update-pinned] [--include-retired] [--visibility manual|discoverable|always | --discoverable | --always | --manual] [--profiles <p1,p2>] [--json] </dev/null
 
 # 只读检查 track 源（传 --all / --include-manual 扫描全部非 pinned 启用源，或指定单源）是否有新 commit 或失效路径待对账
 ntn-skills upstream check [<source>] [--all | --include-manual] [--concurrency 6] [--timeout-sec 120] [--report-file <path>] [--strict-drift] [--json] </dev/null
