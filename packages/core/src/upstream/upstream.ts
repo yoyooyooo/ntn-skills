@@ -21,6 +21,7 @@ import {
   resolveCanonicalSkillName,
   sha256Hex,
 } from "../domain/policy.ts";
+import { directNodeFetch } from "../notion/notion-client.ts";
 import { readStoredCredentials } from "../store/credentials.ts";
 import {
   DEAD_PROC_TMP_RE,
@@ -729,13 +730,16 @@ async function runCmd(
     readonly cwd?: string;
     readonly timeoutMs?: number;
     readonly bypassProxy?: boolean;
+    readonly preserveUrlScopedProxy?: boolean;
     readonly extraEnv?: Readonly<Record<string, string>>;
   },
 ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> {
   const timeoutMs = opts?.timeoutMs ?? 60_000;
   const bypassProxy = Boolean(opts?.bypassProxy);
   const finalArgs =
-    bypassProxy && bin === "git" ? ["-c", "http.proxy=", "-c", "https.proxy=", ...args] : [...args];
+    bypassProxy && bin === "git" && !opts?.preserveUrlScopedProxy
+      ? ["-c", "http.proxy=", "-c", "https.proxy=", ...args]
+      : [...args];
   return new Promise((resolve, reject) => {
     const child = spawn(bin, finalArgs, {
       cwd: opts?.cwd,
@@ -778,6 +782,22 @@ async function runCmd(
       }
     });
   });
+}
+
+export async function hasGitUrlScopedProxy(repoUrl: string, cwd?: string): Promise<boolean> {
+  const normUrl = normalizeGitRemoteUrl(repoUrl);
+  if (!/^https?:\/\//i.test(normUrl)) return false;
+  for (const key of ["http.proxy", "https.proxy"] as const) {
+    const probe = await runCmd(
+      "git",
+      ["-c", "http.proxy=", "-c", "https.proxy=", "config", "--get-urlmatch", key, normUrl],
+      { ...(cwd ? { cwd } : {}), timeoutMs: 3_000 },
+    ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+    if (probe.code === 0 && probe.stdout.trim().length > 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 let cachedGhCliToken: string | null | undefined;
@@ -911,17 +931,51 @@ async function fetchWithSafeAuthRedirect(
   initialUrl: string,
   init: RequestInit,
   maxRedirects = 5,
+  allowDirectProxyFallback = false,
 ): Promise<Response> {
   let currentUrl = initialUrl;
   let currentHeaders: Record<string, string> = {
     ...((init.headers as Record<string, string> | undefined) ?? {}),
   };
-  for (let hop = 0; hop <= maxRedirects; hop++) {
-    const res = await doFetch(currentUrl, {
+  const fetchOneHop = async (
+    hopUrl: string,
+    hopHeaders: Record<string, string>,
+  ): Promise<Response> => {
+    const hopInit: RequestInit = {
       ...init,
-      headers: currentHeaders,
+      headers: hopHeaders,
       redirect: "manual",
-    });
+    };
+    if (allowDirectProxyFallback && hasActiveProxyEnv() && shouldBypassProxyForUrl(hopUrl)) {
+      return directNodeFetch(hopUrl, hopInit);
+    }
+    let res: Response;
+    try {
+      res = await doFetch(hopUrl, hopInit);
+    } catch (err) {
+      if (allowDirectProxyFallback && hasActiveProxyEnv()) {
+        return directNodeFetch(hopUrl, hopInit);
+      }
+      throw err;
+    }
+    if (
+      allowDirectProxyFallback &&
+      hasActiveProxyEnv() &&
+      (res.status === 407 ||
+        res.status === 502 ||
+        res.status === 503 ||
+        res.status === 504 ||
+        (res.status === 403 &&
+          !res.headers.get("x-github-request-id") &&
+          !res.headers.get("x-ratelimit-remaining")))
+    ) {
+      const directRes = await directNodeFetch(hopUrl, hopInit).catch(() => null);
+      if (directRes) return directRes;
+    }
+    return res;
+  };
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const res = await fetchOneHop(currentUrl, currentHeaders);
     if (![301, 302, 303, 307, 308].includes(res.status)) {
       return res;
     }
@@ -936,11 +990,12 @@ async function fetchWithSafeAuthRedirect(
     }
     currentUrl = nextUrl.toString();
   }
-  return doFetch(currentUrl, { ...init, headers: currentHeaders, redirect: "manual" });
+  return fetchOneHop(currentUrl, currentHeaders);
 }
 
 export function makeUpstreamLiveLayer(options?: {
   readonly fetchImpl?: typeof fetch;
+  readonly allowDirectProxyFallback?: boolean;
   readonly gitTimeoutMs?: {
     readonly lsRemote?: number;
     readonly sparseFetch?: number;
@@ -950,6 +1005,7 @@ export function makeUpstreamLiveLayer(options?: {
 }): Layer.Layer<UpstreamPort, never, StorePort> {
   const doFetch: typeof fetch =
     options?.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
+  const allowDirectHttpFallback = options?.allowDirectProxyFallback ?? !options?.fetchImpl;
   const lsRemoteTimeoutMs = options?.gitTimeoutMs?.lsRemote ?? 30_000;
   const sparseFetchTimeoutMs = options?.gitTimeoutMs?.sparseFetch ?? 60_000;
   const fullFetchTimeoutMs = options?.gitTimeoutMs?.fullFetch ?? 120_000;
@@ -1002,11 +1058,14 @@ export function makeUpstreamLiveLayer(options?: {
       ): Promise<{ readonly code: number; readonly stdout: string; readonly stderr: string }> => {
         const normUrl = normalizeGitRemoteUrl(repoUrl);
         const key = getRepoCacheKey(normUrl);
+        const preserveUrlScopedProxy = await hasGitUrlScopedProxy(normUrl, opts?.cwd);
         const initialBypass =
           shouldBypassProxyForUrl(normUrl) ||
           (key.length > 0 && verifiedDirectBypassRepos.has(key));
         const canRetryDirect =
-          !initialBypass && isNonGitHubHttpRemote(normUrl) && hasActiveProxyEnv();
+          !initialBypass &&
+          (isNonGitHubHttpRemote(normUrl) || /^https?:\/\//i.test(normUrl)) &&
+          hasActiveProxyEnv();
         const isSshRemote = /^ssh:\/\//i.test(normUrl);
 
         let firstErr: unknown = null;
@@ -1016,7 +1075,11 @@ export function makeUpstreamLiveLayer(options?: {
           readonly stderr: string;
         } | null = null;
         try {
-          firstRes = await runCmd("git", gitArgs, { ...opts, bypassProxy: initialBypass });
+          firstRes = await runCmd("git", gitArgs, {
+            ...opts,
+            bypassProxy: initialBypass,
+            preserveUrlScopedProxy,
+          });
           if (firstRes.code === 0) {
             return firstRes;
           }
@@ -1031,10 +1094,18 @@ export function makeUpstreamLiveLayer(options?: {
           if (sshRetryBackoffMs > 0) {
             await Effect.runPromise(Effect.sleep(sshRetryBackoffMs));
           }
-          return await runCmd("git", gitArgs, { ...opts, bypassProxy: initialBypass });
+          return await runCmd("git", gitArgs, {
+            ...opts,
+            bypassProxy: initialBypass,
+            preserveUrlScopedProxy,
+          });
         }
         if (canRetryDirect && isProxyOrGatewayInterceptionError(errText)) {
-          const retryRes = await runCmd("git", gitArgs, { ...opts, bypassProxy: true });
+          const retryRes = await runCmd("git", gitArgs, {
+            ...opts,
+            bypassProxy: true,
+            preserveUrlScopedProxy,
+          });
           if (retryRes.code === 0 && key.length > 0) {
             verifiedDirectBypassRepos.add(key);
           }
@@ -1248,9 +1319,15 @@ export function makeUpstreamLiveLayer(options?: {
           if (gh) {
             try {
               const codeloadUrl = `https://codeload.github.com/${gh.owner}/${gh.repo}/tar.gz/${commitSha}`;
-              let res = await fetchWithSafeAuthRedirect(doFetch, codeloadUrl, {
-                signal: AbortSignal.timeout(90_000),
-              });
+              let res = await fetchWithSafeAuthRedirect(
+                doFetch,
+                codeloadUrl,
+                {
+                  signal: AbortSignal.timeout(90_000),
+                },
+                5,
+                allowDirectHttpFallback,
+              );
               if (res.status === 404 || res.status === 401 || res.status === 403) {
                 const token = await resolveGitHubToken(store.paths.configPath);
                 if (token) {
@@ -1265,6 +1342,8 @@ export function makeUpstreamLiveLayer(options?: {
                       },
                       signal: AbortSignal.timeout(90_000),
                     },
+                    5,
+                    allowDirectHttpFallback,
                   );
                 }
               }
@@ -1431,6 +1510,8 @@ export function makeUpstreamLiveLayer(options?: {
                     doFetch,
                     `https://api.github.com/repos/${gh.owner}/${gh.repo}`,
                     { headers, signal: AbortSignal.timeout(15_000) },
+                    5,
+                    allowDirectHttpFallback,
                   ).catch(() => null);
                   if (repoRes?.ok) {
                     const repoJson = (await repoRes.json().catch(() => null)) as {
@@ -1443,6 +1524,8 @@ export function makeUpstreamLiveLayer(options?: {
                         doFetch,
                         `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(branch)}`,
                         { headers, signal: AbortSignal.timeout(15_000) },
+                        5,
+                        allowDirectHttpFallback,
                       ).catch(() => null);
                       if (commitRes?.ok) {
                         const commitJson = (await commitRes.json().catch(() => null)) as {
@@ -1529,6 +1612,8 @@ export function makeUpstreamLiveLayer(options?: {
                     doFetch,
                     `https://api.github.com/repos/${gh.owner}/${gh.repo}/commits/${encodeURIComponent(cleanRef)}`,
                     { headers, signal: AbortSignal.timeout(15_000) },
+                    5,
+                    allowDirectHttpFallback,
                   ).catch(() => null);
                   if (res?.ok) {
                     const json = (await res.json().catch(() => null)) as { sha?: string } | null;
@@ -1630,10 +1715,16 @@ export function makeUpstreamLiveLayer(options?: {
                       ...(token ? { Authorization: `Bearer ${token}` } : {}),
                     };
                     const treeUrl = `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${commitSha}:${cleanSub}?recursive=1`;
-                    const treeRes = await fetchWithSafeAuthRedirect(doFetch, treeUrl, {
-                      headers,
-                      signal: AbortSignal.timeout(15_000),
-                    });
+                    const treeRes = await fetchWithSafeAuthRedirect(
+                      doFetch,
+                      treeUrl,
+                      {
+                        headers,
+                        signal: AbortSignal.timeout(15_000),
+                      },
+                      5,
+                      allowDirectHttpFallback,
+                    );
                     if (treeRes.ok) {
                       const treeJson = (await treeRes.json()) as {
                         truncated?: boolean;
@@ -1659,10 +1750,16 @@ export function makeUpstreamLiveLayer(options?: {
                             await Promise.all(
                               batch.map(async (b) => {
                                 const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${cleanSub}/${b.path}`;
-                                let r = await fetchWithSafeAuthRedirect(doFetch, rawUrl, {
-                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
-                                  signal: AbortSignal.timeout(20_000),
-                                });
+                                let r = await fetchWithSafeAuthRedirect(
+                                  doFetch,
+                                  rawUrl,
+                                  {
+                                    headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                    signal: AbortSignal.timeout(20_000),
+                                  },
+                                  5,
+                                  allowDirectHttpFallback,
+                                );
                                 if (!r.ok && token) {
                                   r = await fetchWithSafeAuthRedirect(
                                     doFetch,
@@ -1674,6 +1771,8 @@ export function makeUpstreamLiveLayer(options?: {
                                       },
                                       signal: AbortSignal.timeout(20_000),
                                     },
+                                    5,
+                                    allowDirectHttpFallback,
                                   );
                                 }
                                 if (!r.ok) throw new Error(`HTTP ${r.status} fetching ${rawUrl}`);
@@ -1728,9 +1827,9 @@ export function makeUpstreamLiveLayer(options?: {
                   }
                 }
 
-                // For non-GitHub remotes (file://, local bare repos, Forgejo/Gitea/GHE), use sparse subpath git checkout first;
-                // for GitHub remotes with >24 files (e.g. Archify, last30days), skip slow blob:none promisor roundtrips and use 1-shot codeload tarball in ensureFullCommitTree below!
-                if (!gh) {
+                // Use blob:none sparse subpath git checkout before falling back to full-repo tarball
+                // (covers non-GitHub remotes AND GitHub skills when API is rate-limited/unauthenticated or >24 files).
+                {
                   checkNegativeRepoCache(normRepoUrl);
                   const repoLockKey = repoGitCacheKey(normRepoUrl);
                   const gitCacheDir = nodePath.join(store.paths.reposRoot, "git", repoLockKey);
@@ -1983,6 +2082,8 @@ export function makeUpstreamLiveLayer(options?: {
                     doFetch,
                     `https://api.github.com/repos/${gh.owner}/${gh.repo}/git/trees/${commitSha}?recursive=1`,
                     { headers, signal: AbortSignal.timeout(20_000) },
+                    5,
+                    allowDirectHttpFallback,
                   );
                   if (tRes.ok) {
                     const tJson = (await tRes.json()) as {
@@ -2026,10 +2127,16 @@ export function makeUpstreamLiveLayer(options?: {
                           await Promise.all(
                             batch.map(async (mb) => {
                               const rawUrl = `https://raw.githubusercontent.com/${gh.owner}/${gh.repo}/${commitSha}/${mb.path}`;
-                              let r = await fetchWithSafeAuthRedirect(doFetch, rawUrl, {
-                                headers: token ? { Authorization: `Bearer ${token}` } : {},
-                                signal: AbortSignal.timeout(15_000),
-                              }).catch(() => null);
+                              let r = await fetchWithSafeAuthRedirect(
+                                doFetch,
+                                rawUrl,
+                                {
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                  signal: AbortSignal.timeout(15_000),
+                                },
+                                5,
+                                allowDirectHttpFallback,
+                              ).catch(() => null);
                               if ((!r || !r.ok) && token) {
                                 r = await fetchWithSafeAuthRedirect(
                                   doFetch,
@@ -2041,6 +2148,8 @@ export function makeUpstreamLiveLayer(options?: {
                                     },
                                     signal: AbortSignal.timeout(15_000),
                                   },
+                                  5,
+                                  allowDirectHttpFallback,
                                 );
                               }
                               if (!r || !r.ok) throw new Error(`Failed reading ${mb.path}`);
@@ -2158,10 +2267,16 @@ export function makeUpstreamLiveLayer(options?: {
                   }
                 }
 
-                let res = await fetchWithSafeAuthRedirect(doFetch, url, {
-                  headers,
-                  signal: AbortSignal.timeout(30_000),
-                });
+                let res = await fetchWithSafeAuthRedirect(
+                  doFetch,
+                  url,
+                  {
+                    headers,
+                    signal: AbortSignal.timeout(30_000),
+                  },
+                  5,
+                  allowDirectHttpFallback,
+                );
                 if (
                   (res.status === 401 || res.status === 403 || res.status === 404) &&
                   isGitHubHost &&
@@ -2174,10 +2289,16 @@ export function makeUpstreamLiveLayer(options?: {
                       message: `GitHub asset returned HTTP ${res.status} and no GITHUB_TOKEN is available: ${url}`,
                     });
                   }
-                  res = await fetchWithSafeAuthRedirect(doFetch, url, {
-                    headers: { ...headers, Authorization: `Bearer ${token}` },
-                    signal: AbortSignal.timeout(30_000),
-                  });
+                  res = await fetchWithSafeAuthRedirect(
+                    doFetch,
+                    url,
+                    {
+                      headers: { ...headers, Authorization: `Bearer ${token}` },
+                      signal: AbortSignal.timeout(30_000),
+                    },
+                    5,
+                    allowDirectHttpFallback,
+                  );
                 }
 
                 if (res.status === 401 || res.status === 403) {

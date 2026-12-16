@@ -26,6 +26,7 @@ export {
   NotionPort,
   type BootstrapLibraryResult,
   type NotionService,
+  directNodeFetch,
   makeHttpOrNtnTransport,
   makeNotionServiceFromTransport,
 } from "./notion/notion-client.ts";
@@ -78,6 +79,7 @@ export {
   buildGitSubprocessEnv,
   compareCanonicalSkillSourcePaths,
   hasActiveProxyEnv,
+  hasGitUrlScopedProxy,
   isProxyOrGatewayInterceptionError,
   isRepoLevelUnreachableOrAuthFailure,
   isRepoSkillMarkdownPathAllowed,

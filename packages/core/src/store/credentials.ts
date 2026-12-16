@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { assertTestModeSafeTargetPath, resolveHomePath, resolveStorePaths } from "./store.ts";
@@ -18,9 +19,48 @@ export interface CredentialsInspection {
 
 const ALLOWED_KEYS = new Set(["NOTION_TOKEN", "NOTION_API_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"]);
 
+function resolveVerifiedTmpfsCredentialsPath(configPath?: string): string | null {
+  const explicitTmpfsDir = process.env.NTN_SKILLS_TMPFS_CREDENTIALS_DIR?.trim();
+  if (!explicitTmpfsDir) {
+    if (
+      process.env.NTN_SKILLS_TEST_ONLY === "1" ||
+      Boolean(configPath?.trim()) ||
+      Boolean(process.env.NTN_SKILLS_CONFIG?.trim()) ||
+      process.platform === "win32" ||
+      typeof process.getuid !== "function"
+    ) {
+      return null;
+    }
+  }
+  const uid = typeof process.getuid === "function" ? process.getuid() : null;
+  const dir = explicitTmpfsDir
+    ? resolveHomePath(explicitTmpfsDir)
+    : `/dev/shm/ntn-skills-${String(uid)}`;
+  const candidate = nodePath.join(dir, "credentials.env");
+  try {
+    const dirSt = fs.lstatSync(dir);
+    if (!dirSt.isDirectory() || dirSt.isSymbolicLink()) return null;
+    if (process.platform !== "win32") {
+      if (uid !== null && dirSt.uid !== uid) return null;
+      if ((dirSt.mode & 0o077) !== 0) return null;
+    }
+    const fileSt = fs.lstatSync(candidate);
+    if (!fileSt.isFile() || fileSt.isSymbolicLink()) return null;
+    if (process.platform !== "win32") {
+      if (uid !== null && fileSt.uid !== uid) return null;
+      if ((fileSt.mode & 0o077) !== 0) return null;
+    }
+    return candidate;
+  } catch {
+    return null;
+  }
+}
+
 export function resolveCredentialsEnvPath(configPath?: string): string {
   const explicit = process.env.NTN_SKILLS_CREDENTIALS_ENV?.trim();
   if (explicit) return resolveHomePath(explicit);
+  const tmpfsCred = resolveVerifiedTmpfsCredentialsPath(configPath);
+  if (tmpfsCred) return tmpfsCred;
   const resolvedCfg = resolveStorePaths(configPath ? { configPath } : undefined).configPath;
   return nodePath.join(nodePath.dirname(resolvedCfg), "credentials.env");
 }

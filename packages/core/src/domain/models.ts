@@ -143,11 +143,21 @@ export const ForeignTameRuleSchema = Schema.Struct({
 });
 export type ForeignTameRule = typeof ForeignTameRuleSchema.Type;
 
+export const ScopeConfigSchema = Schema.Struct({
+  profiles: Schema.optional(Schema.Array(Schema.String)),
+  skills: Schema.optional(Schema.Array(Schema.String)),
+  strict: Schema.optional(Schema.Boolean),
+  readonly: Schema.optional(Schema.Boolean),
+});
+export type ScopeConfig = typeof ScopeConfigSchema.Type;
+
 export const ConfigFileSchema = Schema.Struct({
   version: Schema.Literal(2),
   default_library: Schema.String,
   libraries: Schema.Record(Schema.String, LibraryBindingSchema),
   profiles: Schema.optional(Schema.Array(Schema.String)),
+  readonly: Schema.optional(Schema.Boolean),
+  scope: Schema.optional(ScopeConfigSchema),
   prefetch: Schema.optional(Schema.Literals(["exports-only", "discoverable", "all-profiles"])),
   routing_hygiene: Schema.optional(Schema.Literals(["auto", "strict", "off"])),
   bundles: Schema.optional(SkillBundlesSchema),

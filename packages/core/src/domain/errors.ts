@@ -41,9 +41,11 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
     | "foreign_target"
     | "nested_skill_overlap"
     | "production_guard"
+    | "readonly_mode"
     | "readonly_upstream"
     | "reverse_reference"
     | "routing_hygiene"
+    | "scope_restricted"
     | "sensitive_files"
     | "unsafe_adopt_target";
   readonly details?: ReadonlyArray<string>;

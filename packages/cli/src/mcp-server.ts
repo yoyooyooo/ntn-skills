@@ -1,6 +1,7 @@
 import type { Readable, Writable } from "node:stream";
 import {
   type CatalogEntry,
+  ConflictError,
   type NotionPort,
   type SkillVisibility,
   type StorePort,
@@ -207,7 +208,10 @@ export function createMcpMessageHandler(options: McpServerOptions) {
         .runCore(syncCommand({ ...libOpt, dedupeWindowMs: 5_000 }))
         .catch(() => undefined);
       return await options.runCore(findSkillsCommand(queryArgs));
-    } catch {
+    } catch (err) {
+      if (err instanceof ConflictError) {
+        throw err;
+      }
       await options.runCore(syncCommand({ ...libOpt, dedupeWindowMs: 0 }));
       return await options.runCore(findSkillsCommand(queryArgs));
     }

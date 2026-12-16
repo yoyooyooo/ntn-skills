@@ -14,6 +14,7 @@ import {
 } from "../domain/models.ts";
 import {
   applyAuthoritativeFrontmatter,
+  assertWritableConfigOrFail,
   extractSubtreeDigestFromRevision,
   findSkillOrFail,
   formatQualifiedSkillCandidate,
@@ -230,10 +231,14 @@ export function reconcileLocalUpstreamsCommand(args: {
   NotionPort | StorePort | UpstreamPort
 > {
   return Effect.gen(function* () {
+    const store = yield* StorePort;
+    if (args.apply) {
+      const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+      yield* assertWritableConfigOrFail(preflightCfg, "reconcile-local");
+    }
     if (args.candidates.length === 0) return [];
     const normLibraryId = normalizeUuid(args.libraryId);
     const notion = yield* NotionPort;
-    const store = yield* StorePort;
     const cache = yield* Effect.tryPromise(() => readLocalUpstreamCache(store.paths.homeDir)).pipe(
       Effect.catch(() => Effect.succeed({} as LocalUpstreamCacheMap)),
     );
