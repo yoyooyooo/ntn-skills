@@ -375,8 +375,12 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
       // Mutating verbs fail closed locally with exitCode: 2, code: "readonly_mode" and ZERO Notion writes
       const reqsBeforeMut = twin.requestLog.length;
       for (const mutArgs of [
+        ["init", "--root", TEST_LIBRARY_ID],
         ["edit", "caveman"],
         ["push", "--pending"],
+        ["abort", "caveman"],
+        ["abort", "--unchanged"],
+        ["work", "clean"],
         ["new", secretDraftDir],
         ["rm", "caveman", "--force"],
         ["set", "caveman", "--description", "blocked"],
@@ -390,6 +394,8 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
         ["attach", "caveman", "--source", "my-skills"],
         ["detach", "caveman"],
         ["config", "ignore", "--add", "foo"],
+        ["schedule", "install"],
+        ["schedule", "uninstall"],
       ]) {
         const res = await invokeCliJson(mutArgs, vmLayer);
         expect(res.status).toBe(2);
