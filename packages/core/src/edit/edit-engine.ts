@@ -50,6 +50,7 @@ import {
   libShortHash,
   matchesProfiles,
   matchesSourceFilter,
+  matchesStrictScopeSeed,
   normalizeGitRemoteUrl,
   normalizeOverlayFiles,
   normalizeRootPrefixSpec,
@@ -912,6 +913,7 @@ export function loadTableMetadataLibrary(explicitLibraryId?: string) {
     const store = yield* StorePort;
     const notion = yield* NotionPort;
     const { config, libraryId, binding } = yield* loadResolvedLibrary(explicitLibraryId);
+    const strictScope = yield* resolveStrictScopeOrFail(config);
     const catalog = yield* store.readCatalog();
     const prevLib: LibrarySnapshotState = catalog.libraries[libraryId] ?? {
       watermark: null,
@@ -927,13 +929,99 @@ export function loadTableMetadataLibrary(explicitLibraryId?: string) {
       libraryId,
       binding,
       watermarkIso: isFull ? null : prevLib.watermark,
+      ...(strictScope
+        ? {
+            scopeFilter: {
+              profiles: strictScope.profiles,
+              bareSkillNames: strictScope.bareSkillNames,
+            },
+          }
+        : {}),
     });
     const sources: Record<string, SourceRecord> = isFull ? {} : { ...prevLib.sources };
     for (const s of delta.sources) sources[s.id] = s;
-    const skills: Record<string, SkillRecord> = isFull ? {} : { ...prevLib.skills };
+    const skills: Record<string, SkillRecord> = isFull || strictScope ? {} : { ...prevLib.skills };
     for (const sk of delta.skills) skills[sk.id] = sk;
-    const files: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
+    const files: Record<string, FileRecord> = isFull || strictScope ? {} : { ...prevLib.files };
     for (const f of delta.files) files[f.id] = f;
+
+    if (strictScope) {
+      const candidateSourcesMap = new Map<string, SourceRecord>(Object.entries(sources));
+      const seedCandidates = Object.values(skills).filter(
+        (sk) =>
+          sk.enabled &&
+          sk.status !== "retired" &&
+          matchesStrictScopeSeed(sk, strictScope, candidateSourcesMap),
+      );
+      const scopedSkillsMap = new Map<string, SkillRecord>(seedCandidates.map((s) => [s.id, s]));
+      const deltaSkillIdSet = new Set<string>(delta.skills.map((s) => s.id));
+      const newlyFetchedClosureIds: string[] = [];
+      const reqQueue: string[] = seedCandidates.flatMap((s) => s.requiresIds.map(normalizeUuid));
+      const visitedReqIds = new Set<string>(scopedSkillsMap.keys());
+      while (reqQueue.length > 0) {
+        const reqId = reqQueue.shift()!;
+        if (!reqId || visitedReqIds.has(reqId)) continue;
+        visitedReqIds.add(reqId);
+        const freshReqSk = deltaSkillIdSet.has(reqId)
+          ? skills[reqId]
+          : yield* notion.getSkillRecord(reqId);
+        if (!freshReqSk || !freshReqSk.enabled || freshReqSk.status === "retired") continue;
+        scopedSkillsMap.set(freshReqSk.id, freshReqSk);
+        if (!deltaSkillIdSet.has(freshReqSk.id)) newlyFetchedClosureIds.push(freshReqSk.id);
+        for (const childReq of freshReqSk.requiresIds) {
+          const normChild = normalizeUuid(childReq);
+          if (normChild && !visitedReqIds.has(normChild)) reqQueue.push(normChild);
+        }
+      }
+      for (const sk of [...scopedSkillsMap.values()]) {
+        if (!sk.originSourceId) continue;
+        let src = candidateSourcesMap.get(sk.originSourceId) ?? null;
+        if (!src) {
+          src = yield* notion.getSourceRecord(sk.originSourceId);
+          if (src) candidateSourcesMap.set(src.id, src);
+        }
+        if (!src || !src.enabled) scopedSkillsMap.delete(sk.id);
+      }
+      const validSeedIds = new Set<string>();
+      for (const sk of scopedSkillsMap.values()) {
+        if (matchesStrictScopeSeed(sk, strictScope, candidateSourcesMap)) validSeedIds.add(sk.id);
+      }
+      const reachableIds = new Set<string>();
+      const reachQueue = [...validSeedIds];
+      while (reachQueue.length > 0) {
+        const curId = reachQueue.shift()!;
+        if (!scopedSkillsMap.has(curId) || reachableIds.has(curId)) continue;
+        reachableIds.add(curId);
+        for (const rid of scopedSkillsMap.get(curId)!.requiresIds) {
+          const normRid = normalizeUuid(rid);
+          if (scopedSkillsMap.has(normRid) && !reachableIds.has(normRid)) reachQueue.push(normRid);
+        }
+      }
+      for (const cid of newlyFetchedClosureIds) {
+        if (!reachableIds.has(cid)) continue;
+        const closureFiles = yield* notion.getSkillFiles({
+          filesDs: binding.files_ds,
+          skillId: cid,
+        });
+        for (const cf of closureFiles) files[cf.id] = cf;
+      }
+      for (const sid of Object.keys(skills)) delete skills[sid];
+      const referencedSourceIds = new Set<string>();
+      for (const rid of reachableIds) {
+        const sk = scopedSkillsMap.get(rid)!;
+        skills[rid] = sk;
+        if (sk.originSourceId) referencedSourceIds.add(sk.originSourceId);
+      }
+      for (const srcId of Object.keys(sources)) delete sources[srcId];
+      for (const srcId of referencedSourceIds) {
+        const src = candidateSourcesMap.get(srcId);
+        if (src) sources[srcId] = src;
+      }
+      for (const [fid, fRec] of Object.entries(files)) {
+        if (!reachableIds.has(fRec.skillId)) delete files[fid];
+      }
+    }
+
     const libState: LibrarySnapshotState = {
       ...prevLib,
       sources,
@@ -4175,8 +4263,22 @@ export function infoSourceCommand(args: {
   NotionPort | StorePort | UpstreamPort
 > {
   return Effect.gen(function* () {
-    const { libState } = yield* loadTableMetadataLibrary(args.libraryId);
-    const src = yield* findSourceOrFail(libState, args.sourceQuery);
+    const { config, libState } = yield* loadTableMetadataLibrary(args.libraryId);
+    const strictScope = yield* resolveStrictScopeOrFail(config);
+    const src = yield* findSourceOrFail(libState, args.sourceQuery).pipe(
+      Effect.catchTag(
+        "NotFoundError",
+        (nfErr): Effect.Effect<never, ConflictError | NotFoundError> =>
+          strictScope
+            ? Effect.fail(
+                new ConflictError({
+                  kind: "scope_restricted",
+                  message: `Source '${args.sourceQuery}' is outside configured strict scope or does not exist.`,
+                }),
+              )
+            : Effect.fail(nfErr),
+      ),
+    );
     const slugMap = buildDisambiguatedSourceSlugMap(libState.sources);
     const sourceSlug = slugMap.get(src.id) ?? normalizeSourceSlug(src.name, src.repoUrl);
     const allSourceSkills = Object.values(libState.skills).filter(
@@ -5191,6 +5293,7 @@ export function upstreamCheckOrApplyCommand(
       const { config, libraryId, binding, libState } = yield* loadTableMetadataLibrary(
         args.libraryId,
       );
+      const strictScope = yield* resolveStrictScopeOrFail(config);
       progressState.libraryId = libraryId;
       const filesBySkillId = new Map<string, FileRecord[]>();
       for (const f of Object.values(libState.files)) {
@@ -5225,8 +5328,15 @@ export function upstreamCheckOrApplyCommand(
         })
         .sort((a, b) => a.name.localeCompare(b.name));
 
+      const scopedSkillNameLower = strictScope
+        ? new Set(Object.values(libState.skills).map((s) => s.name.trim().toLowerCase()))
+        : null;
       const rawLocalUpstreams = getConfiguredLocalUpstreams(config).filter(
-        (lu) => lu.enabled !== false && matchesLocalUpstreamQuery(lu, args.sourceQuery),
+        (lu) =>
+          lu.enabled !== false &&
+          matchesLocalUpstreamQuery(lu, args.sourceQuery) &&
+          (!scopedSkillNameLower ||
+            (Boolean(lu.to?.trim()) && scopedSkillNameLower.has(lu.to!.trim().toLowerCase()))),
       );
       const candidateLocalUpstreams =
         rawLocalUpstreams.length === 0
@@ -5246,6 +5356,14 @@ export function upstreamCheckOrApplyCommand(
         candidateSources.length === 0 &&
         candidateLocalUpstreams.length === 0
       ) {
+        if (strictScope) {
+          return yield* Effect.fail(
+            new ConflictError({
+              kind: "scope_restricted",
+              message: `Source '${args.sourceQuery}' is outside configured strict scope or does not exist in library ${libraryId}.`,
+            }),
+          );
+        }
         return yield* Effect.fail(
           new NotFoundError({
             entity: "source",

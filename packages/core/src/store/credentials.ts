@@ -22,9 +22,13 @@ const ALLOWED_KEYS = new Set(["NOTION_TOKEN", "NOTION_API_TOKEN", "GITHUB_TOKEN"
 function resolveVerifiedTmpfsCredentialsPath(configPath?: string): string | null {
   const explicitTmpfsDir = process.env.NTN_SKILLS_TMPFS_CREDENTIALS_DIR?.trim();
   if (!explicitTmpfsDir) {
+    const defaultConfigPath = resolveStorePaths().configPath;
+    const hasCustomConfigPath =
+      Boolean(configPath?.trim()) &&
+      nodePath.resolve(resolveHomePath(configPath!)) !== nodePath.resolve(defaultConfigPath);
     if (
       process.env.NTN_SKILLS_TEST_ONLY === "1" ||
-      Boolean(configPath?.trim()) ||
+      hasCustomConfigPath ||
       Boolean(process.env.NTN_SKILLS_CONFIG?.trim()) ||
       process.platform === "win32" ||
       typeof process.getuid !== "function"

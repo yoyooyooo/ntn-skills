@@ -3985,7 +3985,8 @@ export function syncCommand(
         isFull || strictScope ? {} : { ...prevLib.skills };
       for (const sk of delta.skills) mergedSkills[sk.id] = sk;
 
-      const mergedFiles: Record<string, FileRecord> = isFull ? {} : { ...prevLib.files };
+      const mergedFiles: Record<string, FileRecord> =
+        isFull || strictScope ? {} : { ...prevLib.files };
       for (const f of delta.files) mergedFiles[f.id] = f;
 
       // When a skill's `Revision` advances during an incremental sync (e.g. CLI archived an overlay/supporting file),
@@ -4193,18 +4194,11 @@ export function syncCommand(
         // Fetch supporting/overlay Files for any newly added Requires skills not covered by queryDelta
         for (const cid of newlyFetchedClosureSkillIds) {
           if (!reachableIds.has(cid)) continue;
-          const prevSk = prevLib.skills[cid];
-          const curSk = scopedSkillsMap.get(cid);
-          if (isFull || !prevSk || (curSk && prevSk.revision !== curSk.revision)) {
-            const closureFiles = yield* notion.getSkillFiles({
-              filesDs: binding.files_ds,
-              skillId: cid,
-            });
-            for (const fid of Object.keys(mergedFiles)) {
-              if (mergedFiles[fid]?.skillId === cid) delete mergedFiles[fid];
-            }
-            for (const cf of closureFiles) mergedFiles[cf.id] = cf;
-          }
+          const closureFiles = yield* notion.getSkillFiles({
+            filesDs: binding.files_ds,
+            skillId: cid,
+          });
+          for (const cf of closureFiles) mergedFiles[cf.id] = cf;
         }
 
         // Strictly prune mergedSkills, mergedSources, and mergedFiles to reachable scope closure
@@ -7248,9 +7242,27 @@ export function exportCommand(
       freshLib = freshCat.libraries[libraryId]!;
     }
     const sourcesById = new Map(Object.entries(freshLib.sources));
-    const effective = filterEffectiveSkills(Object.values(freshLib.skills), sourcesById);
+    const rawEffective = filterEffectiveSkills(Object.values(freshLib.skills), sourcesById);
+    const allowedExportIds = strictScope
+      ? computeAllowedStrictScopeSkillIds({
+          libState: freshLib,
+          entries: freshCat.entries,
+          libraryId,
+          scope: strictScope,
+        })
+      : null;
+    const effective = allowedExportIds
+      ? rawEffective.filter((sk) => allowedExportIds.has(sk.id))
+      : rawEffective;
     const effectiveById = new Map(effective.map((s) => [s.id, s]));
-    const catalogSkills = filterCatalogSkills(effective, config.profiles);
+    const baseExportProfileSkills = filterCatalogSkills(effective, config.profiles);
+    const baseExportProfileSet = new Set(baseExportProfileSkills.map((s) => s.id));
+    const catalogSkills = strictScope
+      ? effective.filter(
+          (sk) =>
+            baseExportProfileSet.has(sk.id) || matchesStrictScopeSeed(sk, strictScope, sourcesById),
+        )
+      : baseExportProfileSkills;
     const filesBySkillId = new Map<string, FileRecord[]>();
     for (const f of Object.values(freshLib.files)) {
       const arr = filesBySkillId.get(f.skillId) ?? [];
