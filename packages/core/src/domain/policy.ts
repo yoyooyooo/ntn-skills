@@ -3110,6 +3110,18 @@ export function formatSkillFindResults(args: {
   };
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escapeSupportingFileWrapperCollision(content: string): string {
+  return content.replace(/<\/(skill(?:-file)?)(?=[\s>])/gi, "&lt;/$1");
+}
+
 export function formatLoadedSkillBlock(args: {
   readonly name: string;
   readonly dir: string;
@@ -3150,7 +3162,7 @@ export function formatLoadedSkillBlock(args: {
       ? `\n\n${args.supportingFiles
           .map(
             (sf) =>
-              `<skill-file path="${sf.path.replace(/"/g, "'")}">\n${sf.content.trimEnd()}\n</skill-file>`,
+              `<skill-file path="${escapeXmlAttr(sf.path)}">\n${escapeSupportingFileWrapperCollision(sf.content.trimEnd())}\n</skill-file>`,
           )
           .join("\n\n")}`
       : "";

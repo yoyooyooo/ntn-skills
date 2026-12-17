@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "33fa70d3ee000babecd4a2b9dced2bc5fb481cb5",
+  "baseCommit": "2b28949dfa019bd836057e5cb58e9a9f6767e6f8",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -21,7 +21,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/sync/sync-engine.ts": "b8ded4f800db96488b642063fcffce35e1213695e2b777f7be74fed06f18c806",
-        "packages/core/src/domain/policy.ts": "a079b971b9ffe30d20f7f16e391855bcec5e52af5a9844ce0227920a82da957f",
+        "packages/core/src/domain/policy.ts": "c04b845512b39e8a6012c5ab3d58a4aeee62930f07f33100258a810f4a4ff7a2",
         "packages/core/src/notion/notion-client.ts": "99606c59f4ba14e6842d36105ef8d8f879a0ffa8b2cecc5ebc7e8015e28cae6a"
       }
     },
@@ -37,7 +37,7 @@
       },
       "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
       "coveredFileDigests": {
-        "packages/core/src/store/store.ts": "1f3917eb17530db211a757bcd0dcd91caa2ec84559109d318b63e4af951442b5",
+        "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
         "packages/core/src/sync/sync-engine.ts": "b8ded4f800db96488b642063fcffce35e1213695e2b777f7be74fed06f18c806"
       }
     },
@@ -93,7 +93,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/edit/provenance-migrate.ts": "b1295765607eb6277da8af4a94313e8aed6db529a819be1a719b45343a92d17c",
-        "packages/core/src/edit/edit-engine.ts": "895e7d3911f2d16be828f372fa2d21653ab45f5d0730b99c85391b0b666a2b69"
+        "packages/core/src/edit/edit-engine.ts": "4669874057d055b1f21868530ce7d3e6fb4c295dbd1b5d98d31f5251e26aa787"
       }
     },
     {
@@ -130,7 +130,7 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/edit-engine.ts": "895e7d3911f2d16be828f372fa2d21653ab45f5d0730b99c85391b0b666a2b69",
+        "packages/core/src/edit/edit-engine.ts": "4669874057d055b1f21868530ce7d3e6fb4c295dbd1b5d98d31f5251e26aa787",
         "packages/core/src/notion/notion-client.ts": "99606c59f4ba14e6842d36105ef8d8f879a0ffa8b2cecc5ebc7e8015e28cae6a"
       }
     },
@@ -172,7 +172,7 @@
       "coveredFileDigests": {
         "packages/core/src/sync/sync-engine.ts": "b8ded4f800db96488b642063fcffce35e1213695e2b777f7be74fed06f18c806",
         "packages/cli/src/bundled-skill.ts": "3cf3de240c25c07e72ac6bf1d105a04364f006041106089483de72377900ffc9",
-        "packages/core/src/store/store.ts": "1f3917eb17530db211a757bcd0dcd91caa2ec84559109d318b63e4af951442b5",
+        "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
         "packages/core/src/edit/batch-commands.ts": "9c2811970e5d4b2544c224da3c1db826a88405cc367f693e1e2fa4c3be6ced01"
       }
     }

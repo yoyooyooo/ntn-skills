@@ -1716,6 +1716,42 @@ export function makeStoreService(overrides?: {
               if (real) normalizedProtected.add(real);
             }
 
+            // Protect in-flight snapshots leased by active `ntn-skills run` child processes,
+            // and reap stale lease markers left behind by dead PIDs (e.g., after SIGKILL).
+            const activeRunsRoot = nodePath.join(paths.locksRoot, "active-runs");
+            for (const leaseName of await fsp.readdir(activeRunsRoot).catch(() => [] as string[])) {
+              if (!leaseName.endsWith(".json")) continue;
+              const leasePath = nodePath.join(activeRunsRoot, leaseName);
+              try {
+                const rawLease = JSON.parse(await fsp.readFile(leasePath, "utf8")) as {
+                  readonly pid?: unknown;
+                  readonly dirs?: unknown;
+                };
+                const holderPid = typeof rawLease.pid === "number" ? rawLease.pid : Number.NaN;
+                if (Number.isInteger(holderPid) && holderPid > 0 && isProcessAlive(holderPid)) {
+                  if (Array.isArray(rawLease.dirs)) {
+                    for (const d of rawLease.dirs) {
+                      if (typeof d === "string" && d.trim()) {
+                        normalizedProtected.add(nodePath.resolve(d));
+                        const real = await fsp.realpath(d).catch(() => null);
+                        if (real) normalizedProtected.add(real);
+                      }
+                    }
+                  }
+                } else if (!dryRun) {
+                  await removeContainedInternalCachePath(leasePath, activeRunsRoot).catch(
+                    () => undefined,
+                  );
+                }
+              } catch {
+                if (!dryRun) {
+                  await removeContainedInternalCachePath(leasePath, activeRunsRoot).catch(
+                    () => undefined,
+                  );
+                }
+              }
+            }
+
             const retentionMs = retentionDays * 86_400_000;
             const livePidStageGraceMs = Math.max(repoTreeGraceMs, STALE_LOCK_MAX_AGE_MS);
             const legacyStagingRoot = nodePath.join(paths.storeRoot, ".staging");

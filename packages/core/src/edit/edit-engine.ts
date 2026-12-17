@@ -2420,7 +2420,7 @@ export function pushSingleWorkdirInternal(args: {
               detectHardcodedStorePathsInFileMap({
                 skillName: meta.skillName,
                 skillId: meta.skillId,
-                files: Array.from(scan.files.entries(), ([p, f]) => [p, f.bytes] as const),
+                files: Array.from(local.currentFiles.entries(), ([p, f]) => [p, f.bytes] as const),
               }),
             );
             const merged = portWarn

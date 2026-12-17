@@ -1,22 +1,28 @@
 import { describe, expect, test } from "bun:test";
+import { spawn } from "node:child_process";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
 import {
+  StorePort,
   TEST_LIBRARY_ID,
   createNewSkillCommand,
   detectHardcodedStorePathsInText,
+  formatLoadedSkillBlock,
   inferInterpreterByExtension,
   initLibraryCommand,
   isExemptFromPortabilityPathScan,
+  isProcessAlive,
   normalizeRelativeSkillSubpath,
   parseShebangInvocation,
   removeInternalCachePath,
   resolveCredentialsEnvPath,
+  resolveSkillSubpathWithinDir,
+  runSkillScriptCommand,
   setSkillMetaCommand,
   writeStoredCredentials,
 } from "@ntn-skills/core";
-import { Effect, type Layer } from "effect";
+import { Effect, Fiber, type Layer } from "effect";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
 import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
@@ -119,10 +125,22 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       // Create a dependency skill + main skill with executable script, 0444 extension-only script, reference doc, binary asset, and an initial hardcoded by-name path
       const depSrcDir = nodePath.join(tmpRoot, "seed-base-helper");
       await fsp.mkdir(depSrcDir, { recursive: true });
+      await fsp.mkdir(nodePath.join(depSrcDir, "scripts"), { recursive: true });
       await fsp.writeFile(
         nodePath.join(depSrcDir, "SKILL.md"),
         '---\nname: "base-helper"\ndescription: "Base dependency skill"\n---\n# Base Helper\n',
         "utf8",
+      );
+      // Extensionless 0555 Python script on dependency skill (zero Requires) to verify PYTHONDONTWRITEBYTECODE=1 & NTN_SKILL_REQUIRES_JSON clearing
+      await fsp.writeFile(
+        nodePath.join(depSrcDir, "scripts", "extless-py"),
+        [
+          "#!/usr/bin/env python3",
+          "import json, os",
+          'print(json.dumps({"noBytecode": os.environ.get("PYTHONDONTWRITEBYTECODE"), "req": os.environ.get("NTN_SKILL_REQUIRES_JSON")}))',
+          "",
+        ].join("\n"),
+        { encoding: "utf8", mode: 0o755 },
       );
       await runCore(
         createNewSkillCommand({
@@ -194,8 +212,20 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       // 3) Non-executable (0644 -> sealed 0444) script WITH env -S shebang
       await fsp.writeFile(
         nodePath.join(mainSrcDir, "scripts", "shebang_0444.custom"),
-        '#!/usr/bin/env -S FOO=1 python3\nimport sys\nprint("SHEBANG_0444:" + ",".join(sys.argv[1:]))\n',
+        '#!/usr/bin/env -S FOO=1 python3\nimport os, sys\nprint("SHEBANG_0444:" + str(os.environ.get("FOO")) + ":" + ",".join(sys.argv[1:]))\n',
         { encoding: "utf8", mode: 0o644 },
+      );
+      // 4) Long-sleeping script writing child PID for fiber-interruption, SIGTERM forwarding, and GC lease tests
+      await fsp.writeFile(
+        nodePath.join(mainSrcDir, "scripts", "hold_pid.py"),
+        [
+          "#!/usr/bin/env python3",
+          "import os, pathlib, sys, time",
+          "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8')",
+          "time.sleep(30)",
+          "",
+        ].join("\n"),
+        { encoding: "utf8", mode: 0o755 },
       );
 
       await runCore(
@@ -237,6 +267,28 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       expect(rInfoFile.status).toBe(0);
       expect(rInfoFile.stdout).toBe(nodePath.join(storeDir, "references", "stream-spec.md"));
 
+      // Reject blank `--file ' '` and prevent cross-profile fallback when `--profile` is explicit
+      const rBlankFile = await invokeCliCapture(
+        ["info", "cron-tool", "--file", "   ", "--no-materialize", "--json"],
+        coreLayer,
+      );
+      expect(rBlankFile.status).toBe(2);
+
+      const rWrongProfileFile = await invokeCliCapture(
+        [
+          "info",
+          "cron-tool",
+          "--profile",
+          "other",
+          "--file",
+          "references/stream-spec.md",
+          "--json",
+        ],
+        coreLayer,
+      );
+      expect(rWrongProfileFile.status).toBe(2);
+      expect(JSON.parse(rWrongProfileFile.stdout).error.tag).toBe("NotFoundError");
+
       // Rejects `..` traversal and missing files with exit code 2
       const rTraversal = await invokeCliCapture(
         ["path", "cron-tool", "../escape.txt", "--json"],
@@ -266,6 +318,12 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       );
       expect(rInternalMeta.status).toBe(2);
 
+      const rInternalNestedSegment = await invokeCliCapture(
+        ["path", "cron-tool", ".ntn-internal/secret.json", "--json"],
+        coreLayer,
+      );
+      expect(rInternalNestedSegment.status).toBe(2);
+
       // 2) `ntn-skills load <skill> <file...>` & MCP `skill_load({ name, files })`
       const rLoadPathOnlyFiles = await invokeCliCapture(
         ["load", "cron-tool", "references/stream-spec.md", "--path-only"],
@@ -275,6 +333,16 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       expect(rLoadPathOnlyFiles.stdout).toBe(
         nodePath.join(storeDir, "references", "stream-spec.md"),
       );
+
+      // `load --path-only --json` succeeds on binary assets without reading/rejecting file contents
+      const rLoadPathOnlyBinaryJson = await invokeCliCapture(
+        ["load", "cron-tool", "assets/icon.bin", "--path-only", "--json"],
+        coreLayer,
+      );
+      expect(rLoadPathOnlyBinaryJson.status).toBe(0);
+      expect(JSON.parse(rLoadPathOnlyBinaryJson.stdout).paths).toEqual([
+        nodePath.join(storeDir, "assets", "icon.bin"),
+      ]);
 
       const rLoadWithRef = await invokeCliCapture(
         ["load", "cron-tool", "references/stream-spec.md", "SKILL.md", "references/stream-spec.md"],
@@ -322,6 +390,9 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       //    verbatim passthrough of `--help` and `--json` AFTER <script>, and `--json` BEFORE <script> for structured CLI capture!
       const prevCwd = process.cwd();
       const realCallerCwd = await fsp.realpath(callerWorkDir);
+      const prevNoBytecode = process.env.PYTHONDONTWRITEBYTECODE;
+      const prevOuterReq = process.env.NTN_SKILL_REQUIRES_JSON;
+      Reflect.deleteProperty(process.env, "PYTHONDONTWRITEBYTECODE");
       process.chdir(realCallerCwd);
       try {
         // `--json` BEFORE <script> enables structured CLI JSON output, while `--help` and `--json` AFTER <script> pass straight to Python!
@@ -372,7 +443,26 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
           coreLayer,
         );
         expect(rRunShebang0444.status).toBe(0);
-        expect(JSON.parse(rRunShebang0444.stdout).stdout.trim()).toBe("SHEBANG_0444:a,b");
+        expect(JSON.parse(rRunShebang0444.stdout).stdout.trim()).toBe("SHEBANG_0444:1:a,b");
+
+        // Separate boolean operand `--refresh false` before `<skill>` is not miscounted as positional
+        const rRunRefreshFalse = await invokeCliCapture(
+          ["run", "--json", "--refresh", "false", "cron-tool", "plain_ext.py", "after"],
+          coreLayer,
+        );
+        expect(rRunRefreshFalse.status).toBe(0);
+        expect(JSON.parse(rRunRefreshFalse.stdout).stdout.trim()).toBe("PLAIN_EXT:after");
+
+        // 0555 extensionless Python script gets PYTHONDONTWRITEBYTECODE=1 AND does NOT inherit outer NTN_SKILL_REQUIRES_JSON
+        process.env.NTN_SKILL_REQUIRES_JSON = '{"outer-leak":"/tmp/fake"}';
+        const rRunExtless = await invokeCliCapture(
+          ["run", "--json", "base-helper", "extless-py"],
+          coreLayer,
+        );
+        expect(rRunExtless.status).toBe(0);
+        const extlessOut = JSON.parse(JSON.parse(rRunExtless.stdout).stdout.trim());
+        expect(extlessOut.noBytecode).toBe("1");
+        expect(extlessOut.req).toBeNull();
 
         const rRunExplicitRunner = await invokeCliCapture(
           ["run", "--json", "--runner", "python3", "legacy-cron-tool", "plain_ext.py", "ok"],
@@ -396,9 +486,98 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
         );
         expect(rRunExit.status).toBe(17);
         expect(JSON.parse(rRunExit.stdout).ok).toBe(false);
+
+        // Programmatic Effect fiber interruption + active-run snapshot lease protection during pruneStore
+        const pidFile1 = nodePath.join(tmpRoot, "hold1.pid");
+        const listenersBefore = process.listenerCount("SIGINT") + process.listenerCount("SIGTERM");
+        const runFiber = Effect.runFork(
+          runSkillScriptCommand({
+            name: "cron-tool",
+            script: "hold_pid.py",
+            args: [pidFile1],
+            captureOutput: true,
+          }).pipe(Effect.provide(coreLayer)),
+        );
+        let childPid1 = 0;
+        for (let attempt = 0; attempt < 100; attempt++) {
+          const raw = await fsp.readFile(pidFile1, "utf8").catch(() => "");
+          if (raw.trim()) {
+            childPid1 = Number(raw.trim());
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(childPid1).toBeGreaterThan(0);
+
+        // While `hold_pid.py` is running, active-run lease protects `storeDir` even if pruneStore runs with protectedDirs=[] and retentionDays=0!
+        const prunedWhileRunning = await runCore(
+          Effect.gen(function* () {
+            const st = yield* StorePort;
+            return yield* st.pruneStore({
+              protectedDirs: [],
+              minKeepVersions: 0,
+              retentionDays: 0,
+              nowMs: Date.now() + 10 * 86_400_000,
+            });
+          }),
+        );
+        expect(prunedWhileRunning).not.toContain(await fsp.realpath(storeDir));
+        expect(await fsp.stat(storeDir).then((s) => s.isDirectory())).toBe(true);
+
+        await Effect.runPromise(Fiber.interrupt(runFiber));
+        const listenersAfter = process.listenerCount("SIGINT") + process.listenerCount("SIGTERM");
+        expect(listenersAfter).toBe(listenersBefore);
+        for (let attempt = 0; attempt < 60 && isProcessAlive(childPid1); attempt++) {
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        expect(isProcessAlive(childPid1)).toBe(false);
       } finally {
+        if (prevNoBytecode === undefined)
+          Reflect.deleteProperty(process.env, "PYTHONDONTWRITEBYTECODE");
+        else process.env.PYTHONDONTWRITEBYTECODE = prevNoBytecode;
+        if (prevOuterReq === undefined)
+          Reflect.deleteProperty(process.env, "NTN_SKILL_REQUIRES_JSON");
+        else process.env.NTN_SKILL_REQUIRES_JSON = prevOuterReq;
         process.chdir(prevCwd);
       }
+
+      // Real `bin.ts` subprocess SIGTERM forwarding test: parent exits 143 and child is terminated cleanly (not orphaned)
+      const pidFile2 = nodePath.join(tmpRoot, "hold2.pid");
+      const binEntry = nodePath.resolve(import.meta.dir, "../src/bin.ts");
+      const subProc = spawn(
+        process.execPath,
+        [binEntry, "run", "cron-tool", "hold_pid.py", pidFile2],
+        {
+          cwd: realCallerCwd,
+          env: {
+            ...process.env,
+            NTN_SKILLS_HOME: homeDir,
+            NTN_SKILLS_CONFIG: configPath,
+            NTN_SKILLS_TEST_ONLY: "1",
+            NTN_SKILLS_TEST_LIBRARY_ID: TEST_LIBRARY_ID,
+          },
+          stdio: "ignore",
+        },
+      );
+      let childPid2 = 0;
+      for (let attempt = 0; attempt < 150; attempt++) {
+        const raw = await fsp.readFile(pidFile2, "utf8").catch(() => "");
+        if (raw.trim()) {
+          childPid2 = Number(raw.trim());
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(childPid2).toBeGreaterThan(0);
+      const subExitCode = await new Promise<number | null>((resolve) => {
+        subProc.once("close", (code) => resolve(code));
+        subProc.kill("SIGTERM");
+      });
+      expect(subExitCode).toBe(143);
+      for (let attempt = 0; attempt < 60 && isProcessAlive(childPid2); attempt++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(isProcessAlive(childPid2)).toBe(false);
 
       // 4) `doctor` & `pack` report `path_portability` / `[hardcoded_store_path]` warning (without failing `doctor.ok`),
       //    and ignore auto-injected `Requires: base-helper=/.../store/...` once body hardcoded path is removed!
@@ -444,6 +623,27 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
         (c: any) => c.name === "path_portability",
       );
       expect(portCheckPass?.status).toBe("pass");
+
+      // `--with-requires` pack scans required dependency skills for hardcoded store paths too
+      const rEditDep = await invokeCliCapture(["edit", "base-helper"], coreLayer);
+      expect(rEditDep.status).toBe(0);
+      const depWorkdir = rEditDep.stdout.trim();
+      await fsp.writeFile(
+        nodePath.join(depWorkdir, "SKILL.md"),
+        '---\nname: "base-helper"\ndescription: "Base dependency skill"\n---\n# Base Helper\nBad path: ~/.local/share/ntn-skills/by-name/base-helper/SKILL.md\n',
+        "utf8",
+      );
+      const rPushDep = await invokeCliCapture(["push", depWorkdir, "--json"], coreLayer);
+      expect(rPushDep.status).toBe(0);
+      expect(JSON.parse(rPushDep.stdout).warnings?.[0]).toContain("SKILL.md:6");
+
+      const packWithReqPath = nodePath.join(tmpRoot, "cron-tool-with-req.zip");
+      const rPackWithReq = await invokeCliCapture(
+        ["pack", "cron-tool", "--with-requires", "--out", packWithReqPath, "--json"],
+        coreLayer,
+      );
+      expect(rPackWithReq.status).toBe(0);
+      expect(JSON.parse(rPackWithReq.stdout).warnings?.[0]).toContain("base-helper");
     } finally {
       await cleanupSandboxTrashBucket(tmpRoot);
       await removeInternalCachePath(tmpRoot);
@@ -451,9 +651,38 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
   });
 
   test("2. pure unit coverage for shebang/extension parsers, subpath normalizer, and portability exemptions", async () => {
+    // Verify in-tree symlink pointing to `.ntn-manifest.json` is blocked by resolveSkillSubpathWithinDir
+    const symTmp = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-sym-meta-"));
+    try {
+      await fsp.mkdir(nodePath.join(symTmp, "docs"), { recursive: true });
+      await fsp.writeFile(nodePath.join(symTmp, ".ntn-manifest.json"), '{"secret":1}', "utf8");
+      await fsp.symlink("../.ntn-manifest.json", nodePath.join(symTmp, "docs", "leak.json"));
+      const leakRes = await Effect.runPromise(
+        Effect.result(
+          resolveSkillSubpathWithinDir({
+            storeDir: symTmp,
+            qualifiedName: "demo",
+            subpath: "docs/leak.json",
+          }),
+        ),
+      );
+      expect(leakRes._tag).toBe("Failure");
+    } finally {
+      await removeInternalCachePath(symTmp);
+    }
+
     expect(parseShebangInvocation("#!/bin/sh\necho hi")).toEqual({
       command: "/bin/sh",
       prefixArgs: [],
+    });
+    expect(
+      parseShebangInvocation("#!/usr/bin/env -S -i -u OLD_KEY FOO=bar -- python3 -u\nprint(1)"),
+    ).toEqual({
+      command: "python3",
+      prefixArgs: ["-u"],
+      env: { FOO: "bar" },
+      unsetEnv: ["OLD_KEY"],
+      clearEnv: true,
     });
     expect(parseShebangInvocation("#!/usr/bin/python3 -u\nprint(1)")).toEqual({
       command: "/usr/bin/python3",
@@ -480,9 +709,32 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
     expect(isExemptFromPortabilityPathScan("normal-skill")).toBe(false);
 
     const envHits = detectHardcodedStorePathsInText(
-      "references/ops.md",
-      "Run python3 $NTN_SKILLS_HOME/by-name/foo/scripts/a.py and ${HOME}/.local/share/ntn-skills/store/abc/SKILL.md",
+      "SKILL.md",
+      [
+        "---",
+        "name: demo",
+        "description: demo",
+        "---",
+        "Requires: dep=/tmp/ntn-skills/store/abc/def/rev",
+        "# Demo",
+        "Line 7 bad: $NTN_SKILLS_HOME/by-name/foo/scripts/a.py",
+      ].join("\n"),
     );
-    expect(envHits.length).toBe(2);
+    expect(envHits.length).toBe(1);
+    expect(envHits[0]?.line).toBe(7);
+
+    const formattedBlock = formatLoadedSkillBlock({
+      name: "demo",
+      dir: "/tmp/demo",
+      markdown: "---\nname: demo\ndescription: demo\n---\n# Body",
+      supportingFiles: [
+        {
+          path: 'references/tag"doc.md',
+          content: "Literal closing </skill-file> and </skill> tags inside doc",
+        },
+      ],
+    });
+    expect(formattedBlock).toContain('<skill-file path="references/tag&quot;doc.md">');
+    expect(formattedBlock).toContain("&lt;/skill-file> and &lt;/skill>");
   });
 });

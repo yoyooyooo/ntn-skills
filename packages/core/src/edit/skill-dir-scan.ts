@@ -326,7 +326,7 @@ const HARDCODED_ENV_STORE_RE =
   /(?:\$NTN_SKILLS_HOME|\$\{NTN_SKILLS_HOME\})\/(?:by-name|by-source|store)\/[^\s"'`<>)]*/g;
 
 const INJECTED_LEADING_REQUIRES_RE =
-  /^(---\n[\s\S]*?\n---\n)(?:\n?Requires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)?([\s\S]*)$/;
+  /^(---\n[\s\S]*?\n---\n)(\n?Requires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)([\s\S]*)$/;
 
 export interface HardcodedStorePathHit {
   readonly file: string;
@@ -344,7 +344,8 @@ function stripInjectedRequiresHeader(rawText: string): string {
   const normalized = rawText.replace(/\r\n/g, "\n");
   const match = normalized.match(INJECTED_LEADING_REQUIRES_RE);
   if (!match) return normalized;
-  return `${match[1]!}${match[2]!}`;
+  const preservedNewlines = "\n".repeat((match[2]!.match(/\n/g) ?? []).length);
+  return `${match[1]!}${preservedNewlines}${match[3]!}`;
 }
 
 export function detectHardcodedStorePathsInText(

@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Effect } from "effect";
@@ -15,7 +16,12 @@ import type { CatalogEntry } from "../domain/models.ts";
 import { formatCatalogEntryQualifiedName } from "../domain/policy.ts";
 import { isBinaryPayload } from "../notion/markdown-blocks.ts";
 import type { NotionPort } from "../notion/notion-client.ts";
-import { type StorePort, isStrictDescendantPath } from "../store/store.ts";
+import {
+  StorePort,
+  assertTestModeSafeTargetPath,
+  isStrictDescendantPath,
+  removeContainedInternalCachePath,
+} from "../store/store.ts";
 import type { UpstreamPort } from "../upstream/upstream.ts";
 import { loadSkillCommand } from "./sync-engine.ts";
 
@@ -26,6 +32,16 @@ const INTERNAL_SNAPSHOT_METADATA_FILES = new Set([
   ".ntn-vendor-tamed.json",
   ".DS_Store",
 ]);
+
+function isInternalSnapshotMetadataName(segment: string): boolean {
+  return INTERNAL_SNAPSHOT_METADATA_FILES.has(segment) || segment.startsWith(".ntn-");
+}
+
+let activeSkillChildProcesses = 0;
+
+export function hasActiveSkillScriptProcess(): boolean {
+  return activeSkillChildProcesses > 0;
+}
 
 export function normalizeRelativeSkillSubpath(
   rawSubpath: string,
@@ -85,8 +101,7 @@ export function normalizeRelativeSkillSubpath(
   if (!joined) {
     return Effect.succeed("");
   }
-  const base = nodePath.posix.basename(joined);
-  if (INTERNAL_SNAPSHOT_METADATA_FILES.has(base) || base.startsWith(".ntn-")) {
+  if (cleanSegments.some(isInternalSnapshotMetadataName)) {
     return Effect.fail(
       new ConfigError({
         message: `Skill subpath '${rawSubpath}' points to internal metadata and cannot be accessed as a skill asset.`,
@@ -162,7 +177,18 @@ export function resolveSkillSubpathWithinDir(args: {
           message: `Invalid skill subpath '${rel}': symlink target escapes skill directory.`,
         });
       }
+      const realRelSegments = nodePath.relative(realRoot, realTarget).split(nodePath.sep);
+      if (realRelSegments.some(isInternalSnapshotMetadataName)) {
+        throw new ConfigError({
+          message: `Skill subpath '${rel}' points to internal metadata and cannot be accessed as a skill asset.`,
+        });
+      }
       const st = await fsp.stat(realTarget);
+      if (!st.isFile() && !st.isDirectory()) {
+        throw new ConfigError({
+          message: `Invalid skill subpath '${rel}': target is neither a regular file nor a directory.`,
+        });
+      }
       return {
         resolvedPath: candidateAbs,
         relativePath: rel,
@@ -361,6 +387,9 @@ export function loadSkillSupportingFilesEffect(
 export interface ParsedShebangInvocation {
   readonly command: string;
   readonly prefixArgs: ReadonlyArray<string>;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly unsetEnv?: ReadonlyArray<string>;
+  readonly clearEnv?: boolean;
 }
 
 export function parseShebangInvocation(headerText: string): ParsedShebangInvocation | null {
@@ -374,10 +403,49 @@ export function parseShebangInvocation(headerText: string): ParsedShebangInvocat
   const first = tokens[0]!;
   if (first === "/usr/bin/env" || first === "/bin/env") {
     let idx = 1;
-    if (tokens[idx] === "-S") {
-      idx++;
+    let clearEnv = false;
+    let sawDoubleDash = false;
+    const unsetEnv: string[] = [];
+    const envVars: Record<string, string> = {};
+    while (idx < tokens.length) {
+      const tok = tokens[idx]!;
+      if (tok === "-S" || tok === "--split-string") {
+        idx++;
+        continue;
+      }
+      if (tok === "-i" || tok === "-" || tok === "--ignore-environment") {
+        clearEnv = true;
+        idx++;
+        continue;
+      }
+      if ((tok === "-u" || tok === "--unset") && idx + 1 < tokens.length) {
+        unsetEnv.push(tokens[idx + 1]!);
+        idx += 2;
+        continue;
+      }
+      if (tok.startsWith("--unset=") && tok.length > "--unset=".length) {
+        unsetEnv.push(tok.slice("--unset=".length));
+        idx++;
+        continue;
+      }
+      if (tok === "--") {
+        sawDoubleDash = true;
+        idx++;
+        break;
+      }
+      if (tok.startsWith("-")) {
+        idx++;
+        continue;
+      }
+      break;
     }
     while (idx < tokens.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(tokens[idx]!)) {
+      const assign = tokens[idx]!;
+      const eqIdx = assign.indexOf("=");
+      envVars[assign.slice(0, eqIdx)] = assign.slice(eqIdx + 1);
+      idx++;
+    }
+    if (!sawDoubleDash && tokens[idx] === "--") {
       idx++;
     }
     const prog = tokens[idx];
@@ -385,6 +453,9 @@ export function parseShebangInvocation(headerText: string): ParsedShebangInvocat
     return {
       command: prog,
       prefixArgs: tokens.slice(idx + 1),
+      ...(Object.keys(envVars).length > 0 ? { env: envVars } : {}),
+      ...(unsetEnv.length > 0 ? { unsetEnv } : {}),
+      ...(clearEnv ? { clearEnv: true } : {}),
     };
   }
   const spaceIdx = body.search(/\s/);
@@ -438,10 +509,43 @@ function signalToExitCode(signal: NodeJS.Signals | null): number {
   return table[signal] ?? 1;
 }
 
-function isPythonCommandOrScript(command: string, scriptPath: string): boolean {
-  if (scriptPath.toLowerCase().endsWith(".py")) return true;
-  const base = nodePath.basename(command).toLowerCase();
+function isPythonBinaryName(bin: string | undefined): boolean {
+  if (!bin) return false;
+  const base = nodePath.basename(bin).toLowerCase();
   return base === "python" || base.startsWith("python3");
+}
+
+function isPythonCommandOrScript(
+  command: string,
+  scriptPath: string,
+  shebangCommand?: string,
+): boolean {
+  if (scriptPath.toLowerCase().endsWith(".py")) return true;
+  return isPythonBinaryName(command) || isPythonBinaryName(shebangCommand);
+}
+
+async function acquireActiveRunSnapshotLease(
+  locksRoot: string,
+  dirs: ReadonlyArray<string>,
+): Promise<{ readonly activeRunsDir: string; readonly leasePath: string } | null> {
+  try {
+    assertTestModeSafeTargetPath(locksRoot, "acquire-run-lease");
+    const activeRunsDir = nodePath.join(locksRoot, "active-runs");
+    await fsp.mkdir(activeRunsDir, { recursive: true });
+    const leasePath = nodePath.join(
+      activeRunsDir,
+      `run-${process.pid}-${randomUUID().slice(0, 12)}.json`,
+    );
+    const uniqueDirs = Array.from(new Set(dirs.map((d) => nodePath.resolve(d))));
+    await fsp.writeFile(
+      leasePath,
+      `${JSON.stringify({ pid: process.pid, startedAt: new Date().toISOString(), dirs: uniqueDirs })}\n`,
+      "utf8",
+    );
+    return { activeRunsDir, leasePath };
+  } catch {
+    return null;
+  }
 }
 
 export interface RunSkillScriptOptions {
@@ -485,6 +589,7 @@ export function runSkillScriptCommand(
   NotionPort | StorePort | UpstreamPort
 > {
   return Effect.gen(function* () {
+    const store = yield* StorePort;
     const trimmedScript = options.script.trim();
     if (!trimmedScript) {
       return yield* Effect.fail(
@@ -537,6 +642,7 @@ export function runSkillScriptCommand(
 
     const passthrough = options.args ?? [];
     const explicitRunner = options.runner?.trim();
+    const parsedShebang = explicitRunner ? null : parseShebangInvocation(headerText);
     let command: string;
     let commandArgs: string[];
 
@@ -544,8 +650,18 @@ export function runSkillScriptCommand(
       command = explicitRunner;
       commandArgs = [resolved.resolvedPath, ...passthrough];
     } else {
-      const parsedShebang = parseShebangInvocation(headerText);
-      if (process.platform !== "win32" && resolved.executable && parsedShebang !== null) {
+      const hasCustomShebangEnv = Boolean(
+        parsedShebang &&
+          (parsedShebang.clearEnv ||
+            (parsedShebang.unsetEnv && parsedShebang.unsetEnv.length > 0) ||
+            (parsedShebang.env && Object.keys(parsedShebang.env).length > 0)),
+      );
+      if (
+        process.platform !== "win32" &&
+        resolved.executable &&
+        parsedShebang !== null &&
+        !hasCustomShebangEnv
+      ) {
         command = resolved.resolvedPath;
         commandArgs = [...passthrough];
       } else if (parsedShebang !== null) {
@@ -553,20 +669,33 @@ export function runSkillScriptCommand(
         commandArgs = [...parsedShebang.prefixArgs, resolved.resolvedPath, ...passthrough];
       } else {
         const byExt = inferInterpreterByExtension(resolved.resolvedPath);
-        if (!byExt) {
+        if (byExt) {
+          command = byExt.command;
+          commandArgs = [...byExt.prefixArgs, resolved.resolvedPath, ...passthrough];
+        } else if (process.platform !== "win32" && resolved.executable) {
+          command = resolved.resolvedPath;
+          commandArgs = [...passthrough];
+        } else {
           return yield* Effect.fail(
             new ConfigError({
               message: `Cannot infer interpreter for '${relativePath}' in skill '${resolved.qualifiedName}' (file has neither a shebang nor a standard script extension); pass '--runner <program>' or mark it executable via 'ntn-skills edit'.`,
             }),
           );
         }
-        command = byExt.command;
-        commandArgs = [...byExt.prefixArgs, resolved.resolvedPath, ...passthrough];
       }
     }
 
+    const baseEnv: NodeJS.ProcessEnv = parsedShebang?.clearEnv ? {} : { ...process.env };
+    for (const k of parsedShebang?.unsetEnv ?? []) {
+      Reflect.deleteProperty(baseEnv, k);
+    }
+    if (parsedShebang?.env) {
+      Object.assign(baseEnv, parsedShebang.env);
+    }
+    Reflect.deleteProperty(baseEnv, "NTN_SKILL_REQUIRES_JSON");
+
     const childEnv: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...baseEnv,
       NTN_SKILL_DIR: resolved.storeDir,
       NTN_SKILL_NAME: resolved.entry.name,
       NTN_SKILL_QUALIFIED_NAME: resolved.qualifiedName,
@@ -576,15 +705,21 @@ export function runSkillScriptCommand(
       ...(Object.keys(resolved.requiresPaths).length > 0
         ? { NTN_SKILL_REQUIRES_JSON: JSON.stringify(resolved.requiresPaths) }
         : {}),
-      ...(isPythonCommandOrScript(command, resolved.resolvedPath) &&
-      process.env.PYTHONDONTWRITEBYTECODE === undefined
+      ...(isPythonCommandOrScript(command, resolved.resolvedPath, parsedShebang?.command) &&
+      baseEnv.PYTHONDONTWRITEBYTECODE === undefined
         ? { PYTHONDONTWRITEBYTECODE: "1" }
         : {}),
     };
 
+    const lease = yield* Effect.promise(() =>
+      acquireActiveRunSnapshotLease(store.paths.locksRoot, [
+        resolved.storeDir,
+        ...Object.values(resolved.requiresPaths),
+      ]),
+    );
     const capture = Boolean(options.captureOutput);
     const execRes = yield* Effect.tryPromise({
-      try: () =>
+      try: (abortSignal) =>
         new Promise<{
           readonly exitCode: number;
           readonly signal: string | null;
@@ -596,6 +731,8 @@ export function runSkillScriptCommand(
             env: childEnv,
             stdio: capture ? ["inherit", "pipe", "pipe"] : "inherit",
           });
+          activeSkillChildProcesses++;
+          let cleanedUp = false;
           const outChunks: Buffer[] = [];
           const errChunks: Buffer[] = [];
           if (capture) {
@@ -603,23 +740,42 @@ export function runSkillScriptCommand(
             child.stderr?.on("data", (d) => errChunks.push(Buffer.from(d)));
           }
           const forwardSigint = () => {
-            child.kill("SIGINT");
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGINT");
+            }
           };
           const forwardSigterm = () => {
-            child.kill("SIGTERM");
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGTERM");
+            }
           };
           process.on("SIGINT", forwardSigint);
           process.on("SIGTERM", forwardSigterm);
-          const cleanupListeners = () => {
+          const onAbort = () => {
+            cleanupAll();
+            if (child.exitCode === null && child.signalCode === null) {
+              child.kill("SIGTERM");
+            }
+          };
+          const cleanupAll = () => {
+            if (cleanedUp) return;
+            cleanedUp = true;
+            activeSkillChildProcesses = Math.max(0, activeSkillChildProcesses - 1);
             process.off("SIGINT", forwardSigint);
             process.off("SIGTERM", forwardSigterm);
+            abortSignal.removeEventListener("abort", onAbort);
           };
+          if (abortSignal.aborted) {
+            onAbort();
+          } else {
+            abortSignal.addEventListener("abort", onAbort, { once: true });
+          }
           child.once("error", (err) => {
-            cleanupListeners();
+            cleanupAll();
             reject(err);
           });
           child.once("close", (code, sig) => {
-            cleanupListeners();
+            cleanupAll();
             resolve({
               exitCode: code ?? signalToExitCode(sig),
               signal: sig ?? null,
@@ -636,7 +792,17 @@ export function runSkillScriptCommand(
         new ConfigError({
           message: `Failed launching '${command}' for '${relativePath}' in skill '${resolved.qualifiedName}': ${err instanceof Error ? err.message : String(err)}`,
         }),
-    });
+    }).pipe(
+      Effect.ensuring(
+        Effect.promise(async () => {
+          if (lease) {
+            await removeContainedInternalCachePath(lease.leasePath, lease.activeRunsDir).catch(
+              () => undefined,
+            );
+          }
+        }),
+      ),
+    );
 
     return {
       skillName: resolved.entry.name,

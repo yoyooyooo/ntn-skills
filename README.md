@@ -273,7 +273,7 @@ ntn-skills find [query] [--scene <scene>] [--source <source>] [--visibility alwa
 ntn-skills info <name-or-source/name> [--path] [--file <subpath>] [--no-materialize] [--profile <p> | --all-profiles] [--json]
 ntn-skills load <name-or-source/name> [<file...>] [--refresh] [--path-only] [--json]
 ntn-skills path <name-or-source/name> [<subpath>] [--refresh] [--json]
-ntn-skills run <name-or-source/name> <script> [--runner <program>] [--refresh] [--] [<arg...>]
+ntn-skills run [--runner <program>] [--refresh] [--json] <name-or-source/name> <script> [--] [<arg...>]
 ntn-skills pack <name-or-source/name> [-o <file-or-dir>] [--format zip|tar.gz] [--with-requires] [--path-only] [--refresh] [--json]
 ```
 

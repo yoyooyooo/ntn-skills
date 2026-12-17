@@ -722,19 +722,32 @@ const loadCmd = Command.make(
         );
       }
       const qualifiedName = formatCatalogEntryQualifiedName(res.entry);
-      if (cfg.pathOnly && !cfg.json) {
+      if (cfg.pathOnly) {
         if (cfg.files.length > 0) {
+          const resolvedFiles: string[] = [];
           for (const rawFile of cfg.files) {
             const sub = yield* resolveSkillSubpathWithinDir({
               storeDir: res.storeDir,
               qualifiedName,
               subpath: rawFile,
             });
-            yield* Console.log(sub.resolvedPath);
+            resolvedFiles.push(sub.resolvedPath);
           }
+          yield* printOut(
+            cfg.json,
+            {
+              ok: true,
+              skillName: res.entry.name,
+              qualifiedName,
+              storeDir: res.storeDir,
+              paths: resolvedFiles,
+              ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
+            },
+            resolvedFiles.join("\n"),
+          );
           return;
         }
-        yield* Console.log(res.storeDir);
+        yield* printOut(cfg.json, res, res.storeDir);
         return;
       }
       const supportingFiles =
@@ -928,6 +941,13 @@ const infoCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
+      if (Option.isSome(cfg.file) && !cfg.file.value.trim()) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Option '--file' requires a non-empty relative path.",
+          }),
+        );
+      }
       const fileOpt = Option.getOrUndefined(cfg.file)?.trim() || undefined;
       if ((cfg.path || fileOpt) && cfg.noMaterialize) {
         return yield* Effect.fail(
@@ -1039,7 +1059,7 @@ const infoCmd = Command.make(
           }
         }
       }
-      if (!foundExact && (cfg.path || fileOpt)) {
+      if (!foundExact && !prof && (cfg.path || fileOpt)) {
         const coldLoaded = yield* loadSkillCommand({
           name: cfg.name,
           ...(lib ? { libraryId: lib } : {}),
@@ -4325,6 +4345,7 @@ const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json
 
 const ROOT_VALUE_TAKING_FLAGS = new Set(["--log-level", "--completions"]);
 const RUN_PRE_SCRIPT_VALUE_FLAGS = new Set(["--runner", "--library", "--log-level"]);
+const RUN_PRE_SCRIPT_BOOL_FLAGS = new Set(["--refresh", "--json", "--no-json", "--wizard"]);
 
 export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
   readonly cliArgv: ReadonlyArray<string>;
@@ -4336,6 +4357,11 @@ export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
     if (tok === "--") return { cliArgv: argv, passthroughArgs: null };
     if (tok.startsWith("-") && tok !== "-") {
       if (ROOT_VALUE_TAKING_FLAGS.has(tok) && i + 1 < argv.length && argv[i + 1] !== "--") {
+        i++;
+      } else if (
+        RUN_PRE_SCRIPT_BOOL_FLAGS.has(tok) &&
+        (argv[i + 1] === "true" || argv[i + 1] === "false")
+      ) {
         i++;
       }
       continue;
@@ -4361,6 +4387,12 @@ export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
     if (!afterDoubleDash && tok.startsWith("-") && tok !== "-") {
       cliHead.push(tok);
       if (RUN_PRE_SCRIPT_VALUE_FLAGS.has(tok) && i + 1 < argv.length && argv[i + 1] !== "--") {
+        cliHead.push(argv[i + 1]!);
+        i++;
+      } else if (
+        RUN_PRE_SCRIPT_BOOL_FLAGS.has(tok) &&
+        (argv[i + 1] === "true" || argv[i + 1] === "false")
+      ) {
         cliHead.push(argv[i + 1]!);
         i++;
       }

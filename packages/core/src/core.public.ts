@@ -198,6 +198,7 @@ export {
   type ResolvedSkillSubpath,
   type RunSkillScriptOptions,
   type RunSkillScriptResult,
+  hasActiveSkillScriptProcess,
   inferInterpreterByExtension,
   listAvailableSkillFiles,
   loadSkillSupportingFilesEffect,

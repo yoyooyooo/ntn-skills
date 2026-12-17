@@ -503,7 +503,7 @@ export function packSkillCommand(
           formatCatalogEntryQualifiedName(loaded.entry),
           portabilityHits,
         );
-        const warnings = portabilityWarn ? [portabilityWarn] : [];
+        const warnings: string[] = portabilityWarn ? [portabilityWarn] : [];
 
         if (includeReqs) {
           const seenSlugDirs = new Map<string, string>([[rootSlug, loaded.storeDir]]);
@@ -523,6 +523,18 @@ export function packSkillCommand(
               topFolderSlug: req.slug,
             });
             allArchiveEntries.push(...reqFiles);
+            const reqWarn = formatHardcodedStorePathWarning(
+              req.name,
+              detectHardcodedStorePathsInFileMap({
+                skillName: req.name,
+                files: reqFiles.map(
+                  (f) => [f.archivePath.slice(req.slug.length + 1), f.bytes] as const,
+                ),
+              }),
+            );
+            if (reqWarn && !warnings.includes(reqWarn)) {
+              warnings.push(reqWarn);
+            }
           }
         }
 
