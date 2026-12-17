@@ -12,7 +12,16 @@ import {
   type UpstreamError,
 } from "../domain/errors.ts";
 import type { CatalogEntry } from "../domain/models.ts";
-import { normalizeSkillSlug, resolveEntrySourceInfo, sha256Hex } from "../domain/policy.ts";
+import {
+  formatCatalogEntryQualifiedName,
+  normalizeSkillSlug,
+  resolveEntrySourceInfo,
+  sha256Hex,
+} from "../domain/policy.ts";
+import {
+  detectHardcodedStorePathsInFileMap,
+  formatHardcodedStorePathWarning,
+} from "../edit/skill-dir-scan.ts";
 import type { NotionPort } from "../notion/notion-client.ts";
 import {
   type StorePaths,
@@ -50,6 +59,7 @@ export interface PackSkillResult {
   readonly byteSize: number;
   readonly sha256: string;
   readonly bundledSkills: ReadonlyArray<string>;
+  readonly warnings?: ReadonlyArray<string>;
 }
 
 interface ArchiveFileEntry {
@@ -484,6 +494,16 @@ export function packSkillCommand(
           ...(portableReqSlugs ? { portableRequireSlugs: portableReqSlugs } : {}),
         });
         allArchiveEntries.push(...rootFiles);
+        const portabilityHits = detectHardcodedStorePathsInFileMap({
+          skillName: loaded.entry.name,
+          skillId: loaded.entry.skillId,
+          files: rootFiles.map((f) => [f.archivePath.slice(rootSlug.length + 1), f.bytes] as const),
+        });
+        const portabilityWarn = formatHardcodedStorePathWarning(
+          formatCatalogEntryQualifiedName(loaded.entry),
+          portabilityHits,
+        );
+        const warnings: string[] = portabilityWarn ? [portabilityWarn] : [];
 
         if (includeReqs) {
           const seenSlugDirs = new Map<string, string>([[rootSlug, loaded.storeDir]]);
@@ -503,6 +523,18 @@ export function packSkillCommand(
               topFolderSlug: req.slug,
             });
             allArchiveEntries.push(...reqFiles);
+            const reqWarn = formatHardcodedStorePathWarning(
+              req.name,
+              detectHardcodedStorePathsInFileMap({
+                skillName: req.name,
+                files: reqFiles.map(
+                  (f) => [f.archivePath.slice(req.slug.length + 1), f.bytes] as const,
+                ),
+              }),
+            );
+            if (reqWarn && !warnings.includes(reqWarn)) {
+              warnings.push(reqWarn);
+            }
           }
         }
 
@@ -526,6 +558,7 @@ export function packSkillCommand(
           byteSize: archiveBuf.byteLength,
           sha256: sha256Hex(archiveBuf),
           bundledSkills,
+          ...(warnings.length > 0 ? { warnings } : {}),
         };
       },
       catch: (err) =>

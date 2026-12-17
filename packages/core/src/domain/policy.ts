@@ -3110,6 +3110,18 @@ export function formatSkillFindResults(args: {
   };
 }
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function escapeSupportingFileWrapperCollision(content: string): string {
+  return content.replace(/<\/(skill(?:-file)?)(?=[\s>])/gi, "&lt;/$1");
+}
+
 export function formatLoadedSkillBlock(args: {
   readonly name: string;
   readonly dir: string;
@@ -3117,6 +3129,10 @@ export function formatLoadedSkillBlock(args: {
   readonly requiresPaths?: Readonly<Record<string, string>>;
   readonly qualifiedName?: string;
   readonly resolvedFromAlias?: string;
+  readonly supportingFiles?: ReadonlyArray<{
+    readonly path: string;
+    readonly content: string;
+  }>;
 }): string {
   const parsed = parseSkillFrontmatter(args.markdown);
   let bodyText = parsed.hasFrontmatter ? parsed.body.replace(/^\n+/, "") : args.markdown;
@@ -3141,7 +3157,16 @@ export function formatLoadedSkillBlock(args: {
       ? `Deprecated alias '${args.resolvedFromAlias}' -> '${editTarget}'; update callers to '${editTarget}'.\n`
       : "";
   const cleanPayload = `${extraFrontmatter}${bodyText.trim()}`.trim();
-  return `<skill name="${args.name}" path="${args.dir}">\n${aliasLine}References are relative to ${args.dir}.${reqLine}${readOnlyLine}\n\n${cleanPayload}\n</skill>`;
+  const supportingSection =
+    args.supportingFiles && args.supportingFiles.length > 0
+      ? `\n\n${args.supportingFiles
+          .map(
+            (sf) =>
+              `<skill-file path="${escapeXmlAttr(sf.path)}">\n${escapeSupportingFileWrapperCollision(sf.content.trimEnd())}\n</skill-file>`,
+          )
+          .join("\n\n")}`
+      : "";
+  return `<skill name="${args.name}" path="${args.dir}">\n${aliasLine}References are relative to ${args.dir}.${reqLine}${readOnlyLine}\n\n${cleanPayload}${supportingSection}\n</skill>`;
 }
 
 export function formatLoadedSourceBlock(args: {

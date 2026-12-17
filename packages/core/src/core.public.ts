@@ -190,6 +190,25 @@ export {
   sanitizePackedSkillMarkdown,
 } from "./sync/pack.ts";
 export {
+  type LoadSkillSupportingFilesOptions,
+  type LoadedSupportingFile,
+  type ParsedShebangInvocation,
+  type ResolveSkillPathOptions,
+  type ResolveSkillPathResult,
+  type ResolvedSkillSubpath,
+  type RunSkillScriptOptions,
+  type RunSkillScriptResult,
+  hasActiveSkillScriptProcess,
+  inferInterpreterByExtension,
+  listAvailableSkillFiles,
+  loadSkillSupportingFilesEffect,
+  normalizeRelativeSkillSubpath,
+  parseShebangInvocation,
+  resolveSkillPathCommand,
+  resolveSkillSubpathWithinDir,
+  runSkillScriptCommand,
+} from "./sync/skill-exec.ts";
+export {
   type AbortWorkdirsBatchItem,
   type AbortWorkdirsBatchReport,
   type AdoptTargetSafetyContext,
@@ -245,11 +264,17 @@ export {
 } from "./edit/edit-engine.ts";
 export {
   type BlockedSkillFile,
+  type HardcodedStorePathHit,
   IGNORED_SKILL_DIR_NAMES,
   type SkillDirectoryScanResult,
   assertNoBlockedSkillFiles,
   classifySensitiveFile,
+  detectHardcodedStorePathsInFileMap,
+  detectHardcodedStorePathsInText,
   formatBlockedFilesMessage,
+  formatHardcodedStorePathWarning,
+  isExemptFromPortabilityPathScan,
+  scanDirectoryHardcodedStorePaths,
   scanLocalSkillDirectory,
 } from "./edit/skill-dir-scan.ts";
 export {

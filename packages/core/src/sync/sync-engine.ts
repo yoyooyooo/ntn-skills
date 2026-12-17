@@ -87,7 +87,10 @@ import {
   inspectAdoptTargetSafety,
   inspectLocalFileSourceUrl,
 } from "../edit/edit-engine.ts";
-import { scanLocalSkillDirectory } from "../edit/skill-dir-scan.ts";
+import {
+  scanDirectoryHardcodedStorePaths,
+  scanLocalSkillDirectory,
+} from "../edit/skill-dir-scan.ts";
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
 import { inspectCredentialsStatus } from "../store/credentials.ts";
@@ -1405,6 +1408,44 @@ export function doctorCommand(
           name: "catalog_warnings",
           status: "pass",
           detail: "0 active catalog, reverse-reference, or duplicate-slug warnings.",
+        });
+      }
+
+      const portabilityOffenders = yield* Effect.promise(async () => {
+        const found: string[] = [];
+        for (const entry of libEntries) {
+          if (!entry.materializedPath) continue;
+          const hits = await scanDirectoryHardcodedStorePaths({
+            dir: entry.materializedPath,
+            skillName: entry.name,
+            skillId: entry.skillId,
+          });
+          if (hits.length > 0) {
+            const qName = formatCatalogEntryQualifiedName(entry);
+            const locs = hits
+              .slice(0, 2)
+              .map((h) => `${h.file}:${h.line}`)
+              .join(", ");
+            found.push(`${qName} [${locs}${hits.length > 2 ? `, +${hits.length - 2}` : ""}]`);
+          }
+        }
+        return found.sort((a, b) => a.localeCompare(b));
+      });
+      if (portabilityOffenders.length > 0) {
+        const sample = portabilityOffenders.slice(0, 4).join("; ");
+        const more =
+          portabilityOffenders.length > 4 ? ` (+${portabilityOffenders.length - 4} more)` : "";
+        checks.push({
+          name: "path_portability",
+          status: "warn",
+          detail: `${portabilityOffenders.length} active skill(s) hardcode internal ntn-skills store/by-name path(s): ${sample}${more}.`,
+          hint: "Prefer 'ntn-skills run <skill> <script> -- ...', 'ntn-skills path <skill> <subpath>', or 'ntn-skills load <skill> <reference>' instead of '~/.local/share/ntn-skills/by-name/...'.",
+        });
+      } else {
+        checks.push({
+          name: "path_portability",
+          status: "pass",
+          detail: "0 active materialized skills hardcode internal ntn-skills store/by-name paths.",
         });
       }
     }

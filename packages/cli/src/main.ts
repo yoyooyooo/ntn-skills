@@ -43,6 +43,7 @@ import {
   listSourcesCommand,
   listWorkdirsCommand,
   loadSkillCommand,
+  loadSkillSupportingFilesEffect,
   makeCoreLiveLayer,
   migrateSkillsCommand,
   normalizeUuid,
@@ -57,8 +58,11 @@ import {
   resolveHomePath,
   resolveLibraryContext,
   resolveSkillLocalPaths,
+  resolveSkillPathCommand,
+  resolveSkillSubpathWithinDir,
   resolveStrictScopeOrFail,
   runScheduledJobCommand,
+  runSkillScriptCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
   splitScopedSkillTarget,
@@ -72,7 +76,7 @@ import {
   upstreamCheckOrApplyCommand,
   validateLocalPatchSyntax,
 } from "@ntn-skills/core";
-import { Cause, Console, Effect, Layer, Option } from "effect";
+import { Cause, Console, Context, Effect, Layer, Option } from "effect";
 import { Argument, CliError, CliOutput, Command, Flag } from "effect/cli";
 import {
   BUNDLED_SKILL_VERSION,
@@ -104,6 +108,11 @@ const libraryFlag = Flag.String("library").pipe(
 );
 
 const DEFAULT_SELF_SKILL_REPO = "https://github.com/yoyooyooo/ntn-skills.git";
+
+class RunPassthroughArgsPort extends Context.Service<
+  RunPassthroughArgsPort,
+  ReadonlyArray<string>
+>()("@ntn-skills/cli/RunPassthroughArgsPort") {}
 
 function fmtShortList(items: ReadonlyArray<string>, max = 6): string {
   return items.length <= max
@@ -688,6 +697,12 @@ const loadCmd = Command.make(
   "load",
   {
     name: Argument.String("name"),
+    files: Argument.String("file").pipe(
+      Argument.atLeast(0),
+      Argument.withDescription(
+        "Optional relative supporting file path(s) inside the skill (e.g. references/guide.md)",
+      ),
+    ),
     refresh: Flag.Boolean("refresh").pipe(Flag.withDefault(false)),
     pathOnly: Flag.Boolean("path-only").pipe(Flag.withDefault(false)),
     library: libraryFlag,
@@ -706,23 +721,185 @@ const loadCmd = Command.make(
           `[ntn-skills] Deprecated alias '${res.resolvedFromAlias}' -> '${res.entry.name}'; update callers to '${res.entry.name}'.`,
         );
       }
-      if (cfg.pathOnly && !cfg.json) {
-        yield* Console.log(res.storeDir);
+      const qualifiedName = formatCatalogEntryQualifiedName(res.entry);
+      if (cfg.pathOnly) {
+        if (cfg.files.length > 0) {
+          const resolvedFiles: string[] = [];
+          for (const rawFile of cfg.files) {
+            const sub = yield* resolveSkillSubpathWithinDir({
+              storeDir: res.storeDir,
+              qualifiedName,
+              subpath: rawFile,
+            });
+            resolvedFiles.push(sub.resolvedPath);
+          }
+          yield* printOut(
+            cfg.json,
+            {
+              ok: true,
+              skillName: res.entry.name,
+              qualifiedName,
+              storeDir: res.storeDir,
+              paths: resolvedFiles,
+              ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
+            },
+            resolvedFiles.join("\n"),
+          );
+          return;
+        }
+        yield* printOut(cfg.json, res, res.storeDir);
         return;
       }
+      const supportingFiles =
+        cfg.files.length > 0
+          ? yield* loadSkillSupportingFilesEffect({
+              storeDir: res.storeDir,
+              qualifiedName,
+              files: cfg.files,
+            })
+          : [];
       const loadedBlock = formatLoadedSkillBlock({
         name: res.entry.name,
-        qualifiedName: formatCatalogEntryQualifiedName(res.entry),
+        qualifiedName,
         dir: res.storeDir,
         markdown: res.skillMarkdown,
         requiresPaths: res.requiresPaths,
         ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
+        ...(supportingFiles.length > 0 ? { supportingFiles } : {}),
       });
-      yield* printOut(cfg.json, res, loadedBlock);
+      const jsonPayload = supportingFiles.length > 0 ? { ...res, supportingFiles } : res;
+      yield* printOut(cfg.json, jsonPayload, loadedBlock);
     }),
 ).pipe(
   Command.withDescription(
-    "Materialize a skill into immutable read-only store and print its real path & SKILL.md",
+    "Materialize a skill into immutable read-only store and print its real path, SKILL.md, and optional supporting files",
+  ),
+);
+
+// 4a. path
+const pathCmd = Command.make(
+  "path",
+  {
+    name: Argument.String("name"),
+    subpath: Argument.String("subpath").pipe(
+      Argument.optional,
+      Argument.withDescription(
+        "Optional relative file or directory path inside the skill snapshot (e.g. scripts/run.py)",
+      ),
+    ),
+    refresh: Flag.Boolean("refresh").pipe(
+      Flag.withDescription("Run an incremental sync before resolving the local snapshot path"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const subOpt = Option.getOrUndefined(cfg.subpath);
+      const res = yield* resolveSkillPathCommand({
+        name: cfg.name,
+        ...(subOpt !== undefined ? { subpath: subOpt } : {}),
+        ...(cfg.refresh ? { refresh: true } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+      });
+      if (res.resolvedFromAlias) {
+        yield* Console.error(
+          `[ntn-skills] Deprecated alias '${res.resolvedFromAlias}' -> '${res.entry.name}'; update callers to '${res.entry.name}'.`,
+        );
+      }
+      yield* printOut(
+        cfg.json,
+        {
+          ok: true,
+          skillName: res.entry.name,
+          qualifiedName: res.qualifiedName,
+          storeDir: res.storeDir,
+          path: res.resolvedPath,
+          relativePath: res.relativePath,
+          kind: res.kind,
+          executable: res.executable,
+          effectiveRev: res.entry.effectiveRev,
+          ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
+        },
+        res.resolvedPath,
+      );
+    }),
+).pipe(
+  Command.withDescription(
+    "Resolve the immutable local store path for a skill or a specific file inside it (auto-materializing on demand)",
+  ),
+);
+
+// 4b. run
+const runCmd = Command.make(
+  "run",
+  {
+    name: Argument.String("name"),
+    script: Argument.String("script").pipe(
+      Argument.withDescription(
+        "Relative script path inside the skill (or bare script filename under scripts/)",
+      ),
+    ),
+    args: Argument.String("arg").pipe(
+      Argument.atLeast(0),
+      Argument.withDescription("Arguments forwarded verbatim to the target script"),
+    ),
+    runner: Flag.String("runner").pipe(
+      Flag.withDescription(
+        "Explicit interpreter binary (overrides executable shebang and file-extension inference)",
+      ),
+      Flag.optional,
+    ),
+    refresh: Flag.Boolean("refresh").pipe(
+      Flag.withDescription("Run an incremental sync before executing the script"),
+      Flag.withDefault(false),
+    ),
+    library: libraryFlag,
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const lib = Option.getOrUndefined(cfg.library);
+      const runner = Option.getOrUndefined(cfg.runner);
+      const injectedArgs = yield* Effect.serviceOption(RunPassthroughArgsPort);
+      const forwardedArgs = Option.isSome(injectedArgs) ? injectedArgs.value : cfg.args;
+      const res = yield* runSkillScriptCommand({
+        name: cfg.name,
+        script: cfg.script,
+        args: forwardedArgs,
+        ...(runner ? { runner } : {}),
+        ...(cfg.refresh ? { refresh: true } : {}),
+        ...(lib ? { libraryId: lib } : {}),
+        captureOutput: cfg.json,
+        onResolved: (resolved) => {
+          if (resolved.resolvedFromAlias) {
+            process.stderr.write(
+              `[ntn-skills] Deprecated alias '${resolved.resolvedFromAlias}' -> '${resolved.entry.name}'; update callers to '${resolved.entry.name}'.\n`,
+            );
+          }
+        },
+      });
+      if (res.exitCode !== 0) {
+        process.exitCode = res.exitCode;
+      }
+      if (cfg.json) {
+        yield* Console.log(
+          JSON.stringify(
+            {
+              ok: res.exitCode === 0,
+              ...res,
+            },
+            null,
+            2,
+          ),
+        );
+      }
+    }),
+).pipe(
+  Command.withDescription(
+    "Execute a bundled script inside a materialized skill snapshot while preserving caller cwd and forwarding arguments verbatim",
   ),
 );
 
@@ -736,6 +913,12 @@ const infoCmd = Command.make(
         "Print only the real local directory path (auto-materializes manual skills on demand)",
       ),
       Flag.withDefault(false),
+    ),
+    file: Flag.String("file").pipe(
+      Flag.withDescription(
+        "Resolve a specific relative subpath inside the materialized skill directory",
+      ),
+      Flag.optional,
     ),
     noMaterialize: Flag.Boolean("no-materialize").pipe(
       Flag.withDescription(
@@ -758,10 +941,18 @@ const infoCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
-      if (cfg.path && cfg.noMaterialize) {
+      if (Option.isSome(cfg.file) && !cfg.file.value.trim()) {
         return yield* Effect.fail(
           new ConfigError({
-            message: "Cannot combine --path with --no-materialize.",
+            message: "Option '--file' requires a non-empty relative path.",
+          }),
+        );
+      }
+      const fileOpt = Option.getOrUndefined(cfg.file)?.trim() || undefined;
+      if ((cfg.path || fileOpt) && cfg.noMaterialize) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine --path or --file with --no-materialize.",
           }),
         );
       }
@@ -868,7 +1059,7 @@ const infoCmd = Command.make(
           }
         }
       }
-      if (!foundExact && cfg.path) {
+      if (!foundExact && !prof && (cfg.path || fileOpt)) {
         const coldLoaded = yield* loadSkillCommand({
           name: cfg.name,
           ...(lib ? { libraryId: lib } : {}),
@@ -919,13 +1110,13 @@ const infoCmd = Command.make(
       }
       let materializeWarn: string | null = null;
       let localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
-      if (!localPaths.storePath && (cfg.path || !cfg.noMaterialize)) {
+      if (!localPaths.storePath && (cfg.path || fileOpt || !cfg.noMaterialize)) {
         const loadEff = loadSkillCommand({
           name: exact.name,
           skillId: exact.skillId,
           ...(lib ? { libraryId: lib } : {}),
         });
-        if (cfg.path) {
+        if (cfg.path || fileOpt) {
           const loaded = yield* loadEff;
           exact = loaded.entry;
         } else {
@@ -939,8 +1130,16 @@ const infoCmd = Command.make(
         }
         localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
       }
+      const resolvedSubpath =
+        fileOpt && localPaths.storePath
+          ? yield* resolveSkillSubpathWithinDir({
+              storeDir: localPaths.storePath,
+              qualifiedName: formatCatalogEntryQualifiedName(exact),
+              subpath: fileOpt,
+            })
+          : null;
       if (cfg.path && !cfg.json) {
-        yield* Console.log(localPaths.storePath ?? "");
+        yield* Console.log(resolvedSubpath?.resolvedPath ?? localPaths.storePath ?? "");
         return;
       }
       const srcInfo = resolveEntrySourceInfo(exact);
@@ -966,6 +1165,7 @@ const infoCmd = Command.make(
         `Local Patch:    ${exact.localPatch?.trim() ? `active (${exact.localPatch.trim().split("\n").length} line(s))` : "none"}`,
         `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
         `Store Path:     ${localPaths.storePath ?? "(not materialized — --no-materialize specified)"}`,
+        ...(resolvedSubpath ? [`Resolved File:  ${resolvedSubpath.resolvedPath}`] : []),
         ...(localPaths.byNamePath ? [`By-Name Path:   ${localPaths.byNamePath}`] : []),
         ...(localPaths.bySourcePath ? [`By-Source Path: ${localPaths.bySourcePath}`] : []),
         ...(() => {
@@ -984,6 +1184,7 @@ const infoCmd = Command.make(
           ...exact,
           ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
           storePath: localPaths.storePath,
+          ...(resolvedSubpath ? { resolvedFilePath: resolvedSubpath.resolvedPath } : {}),
           byNamePath: localPaths.byNamePath,
           bySourcePath: localPaths.bySourcePath,
         },
@@ -1045,6 +1246,11 @@ const packCmd = Command.make(
         ...(cfg.refresh ? { refresh: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
       });
+      if (!cfg.json && res.warnings && res.warnings.length > 0) {
+        for (const w of res.warnings) {
+          yield* Console.error(`Warning: ${w}`);
+        }
+      }
       if (cfg.pathOnly && !cfg.json) {
         yield* Console.log(res.archivePath);
         return;
@@ -4024,6 +4230,8 @@ const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
     syncCmd,
     findCmd,
     loadCmd,
+    pathCmd,
+    runCmd,
     packCmd,
     exportCmd,
     infoCmd,
@@ -4127,9 +4335,80 @@ const VALUE_TAKING_CLI_FLAGS = new Set([
   "--target",
   "--add",
   "--rm",
+  "--file",
+  "--runner",
+  "--log-level",
+  "--completions",
 ]);
 
 const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json=false"]);
+
+const ROOT_VALUE_TAKING_FLAGS = new Set(["--log-level", "--completions"]);
+const RUN_PRE_SCRIPT_VALUE_FLAGS = new Set(["--runner", "--library", "--log-level"]);
+const RUN_PRE_SCRIPT_BOOL_FLAGS = new Set(["--refresh", "--json", "--wizard"]);
+
+export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
+  readonly cliArgv: ReadonlyArray<string>;
+  readonly passthroughArgs: ReadonlyArray<string> | null;
+} {
+  let subcmdIdx = -1;
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i]!;
+    if (tok === "--") return { cliArgv: argv, passthroughArgs: null };
+    if (tok.startsWith("-") && tok !== "-") {
+      if (ROOT_VALUE_TAKING_FLAGS.has(tok) && i + 1 < argv.length && argv[i + 1] !== "--") {
+        i++;
+      } else if (
+        RUN_PRE_SCRIPT_BOOL_FLAGS.has(tok) &&
+        (argv[i + 1] === "true" || argv[i + 1] === "false")
+      ) {
+        i++;
+      }
+      continue;
+    }
+    subcmdIdx = i;
+    break;
+  }
+  if (subcmdIdx === -1 || argv[subcmdIdx] !== "run") {
+    return { cliArgv: argv, passthroughArgs: null };
+  }
+
+  const cliHead: string[] = argv.slice(0, subcmdIdx + 1);
+  let positionalsSeen = 0;
+  let afterDoubleDash = false;
+
+  for (let i = subcmdIdx + 1; i < argv.length; i++) {
+    const tok = argv[i]!;
+    if (!afterDoubleDash && tok === "--") {
+      afterDoubleDash = true;
+      cliHead.push("--");
+      continue;
+    }
+    if (!afterDoubleDash && tok.startsWith("-") && tok !== "-") {
+      cliHead.push(tok);
+      if (RUN_PRE_SCRIPT_VALUE_FLAGS.has(tok) && i + 1 < argv.length && argv[i + 1] !== "--") {
+        cliHead.push(argv[i + 1]!);
+        i++;
+      } else if (
+        RUN_PRE_SCRIPT_BOOL_FLAGS.has(tok) &&
+        (argv[i + 1] === "true" || argv[i + 1] === "false")
+      ) {
+        cliHead.push(argv[i + 1]!);
+        i++;
+      }
+      continue;
+    }
+    cliHead.push(tok);
+    positionalsSeen++;
+    if (positionalsSeen === 2) {
+      const tail = argv.slice(i + 1);
+      const passthroughArgs = !afterDoubleDash && tail[0] === "--" ? tail.slice(1) : tail;
+      return { cliArgv: cliHead, passthroughArgs };
+    }
+  }
+
+  return { cliArgv: argv, passthroughArgs: null };
+}
 
 export function normalizeCliArgvForJson(argv: ReadonlyArray<string>): {
   readonly asJson: boolean;
@@ -4147,7 +4426,12 @@ export function normalizeCliArgvForJson(argv: ReadonlyArray<string>): {
       break;
     }
     if (arg === "--json" || arg === "--json=true") {
-      asJson = true;
+      if (arg === "--json" && (argv[i + 1] === "true" || argv[i + 1] === "false")) {
+        asJson = argv[i + 1] === "true";
+        i++;
+      } else {
+        asJson = true;
+      }
       sawJsonToggle = true;
       continue;
     }
@@ -4208,7 +4492,8 @@ function formatCliErrorItem(errItem: unknown): string {
 }
 
 export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
-  const { asJson, normalizedArgv } = normalizeCliArgvForJson(argv);
+  const { cliArgv, passthroughArgs } = extractRunPassthroughArgv(argv);
+  const { asJson, normalizedArgv } = normalizeCliArgvForJson(cliArgv);
   const capturedUsage = {
     commandPath: ["ntn-skills"] as ReadonlyArray<string>,
     errors: [] as string[],
@@ -4269,6 +4554,7 @@ export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
     NodeServices.layer,
     options?.coreLayer ?? makeCoreLiveLayer(),
     jsonPresenterLayer,
+    passthroughArgs !== null ? Layer.succeed(RunPassthroughArgsPort, passthroughArgs) : Layer.empty,
   );
 
   return Command.runWith(rootCommand, { version: BUNDLED_SKILL_VERSION })(normalizedArgv).pipe(

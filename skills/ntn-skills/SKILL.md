@@ -49,11 +49,17 @@ ntn-skills skill [--path] [--install [--dest ~/.agents/skills] [--force]] [--uni
 # 搜索本地目录缓存（零网络请求；默认严格按本机 config.profiles 过滤，显式传 --profile <p> 或 --all-profiles 可离线跨 Profile 检视全库启用技能）
 ntn-skills find [query] [--scene <scene>] [--source <source>] [--visibility always|discoverable|manual] [--profile <p> | --all-profiles] [--json] </dev/null
 
-# 查看单个 Skill 详情、真实 Store 路径与软链路径（支持跨 Profile 启用技能按精确名/slug 回退查询；未物化时默认自动物化到 store/ 与 by-name/，不污染宿主 exports；传 --no-materialize 纯离线只看元数据，传 --path 单行输出真实目录）
-ntn-skills info <name-or-source/name> [--path] [--no-materialize] [--profile <p> | --all-profiles] [--json] </dev/null
+# 查看单个 Skill 详情、真实 Store 路径与软链路径（支持跨 Profile 启用技能按精确名/slug 回退查询；未物化时默认自动物化到 store/ 与 by-name/，不污染宿主 exports；传 --no-materialize 纯离线只看元数据，传 --path [--file <subpath>] 单行输出真实目录或子文件路径）
+ntn-skills info <name-or-source/name> [--path] [--file <subpath>] [--no-materialize] [--profile <p> | --all-profiles] [--json] </dev/null
 
-# 按需物化单个 Skill（含非本机默认 Profile 的启用技能及其 Requires 闭包）到只读 store（同步建立 by-name/<name> 与 by-source/<source>/<name> 软链，绝不污染宿主 exports；仅拿目录路径可加 --path-only）
-ntn-skills load <name-or-source/name> [--refresh] [--path-only] [--json] </dev/null
+# 按需物化单个 Skill（含非本机默认 Profile 的启用技能及其 Requires 闭包）到只读 store（可附带一个或多个相对文本子文件如 references/guide.md 一并读取；仅拿路径可加 --path-only）
+ntn-skills load <name-or-source/name> [<file...>] [--refresh] [--path-only] [--json] </dev/null
+
+# 解析单个 Skill 根目录或指定附属文件（如 scripts/tool.py、references/spec.md）的真实只读快照绝对路径（按需自动物化，硬拦截 .. 越界与缺失文件）
+ntn-skills path <name-or-source/name> [<subpath>] [--refresh] [--json] </dev/null
+
+# 保持调用方当前 cwd 直接运行 Skill 内置脚本（支持省略 scripts/ 前缀简写、<script> 后的参数与 --help/--json 100% 原样透传、自动注入只读环境变量 NTN_SKILL_DIR/NTN_SKILL_NAME/NTN_SKILL_REV；禁止在 SKILL.md 硬编码 ~/.local/share/ntn-skills/by-name/...）
+ntn-skills run [--runner <program>] [--refresh] [--json] <name-or-source/name> <script> [--] [<arg...>] </dev/null
 
 # 一键打包单个 Skill（含非本机默认 Profile 的启用技能）为可分享压缩包（顶层目录自动规范化为 <slug>/，烘焙 Local Patch 并剥离本机路径；支持 .zip / .tar.gz 与 --with-requires）
 ntn-skills pack <name-or-source/name> [-o|--out <file-or-dir>] [--format zip|tar.gz] [--with-requires] [--path-only] [--refresh] [--json] </dev/null
@@ -76,7 +82,7 @@ ntn-skills init --root "<notion-page-url>" [--export ~/.agents/skills] [--export
 ntn-skills config show [--json] </dev/null
 ntn-skills config ignore [--add <pattern...>] [--rm <pattern...>] [--target <export-dir>] [--no-sync] [--dry-run] [--json] </dev/null
 
-# 全链路健康体检（凭据 0600 权限、Notion 连通性、路由卫生 routing_hygiene、4 平面反向引用与目录缓存、导出冲突、后台定时同步；--strict 强制非空 Profiles/Scenes 并将告警升级为失败 exit 1）
+# 全链路健康体检（凭据 0600 权限、Notion 连通性、路由卫生 routing_hygiene、4 平面反向引用与目录缓存、路径可移植性 path_portability、导出冲突、后台定时同步；--strict 强制非空 Profiles/Scenes 并将 routing_hygiene 与 catalog_warnings 升级为失败 exit 1，path_portability 保持软告警 warn）
 ntn-skills doctor [--strict] [--json] </dev/null
 
 # 纯离线演进池与工作台治理总览（零网络请求；支持 --profile <p> 或 --all-profiles 跨 Profile 检视 Visibility 分布、草稿池、活跃 Overlay、未关闭 work/ 工作区、导出目录冲突、store/ 与 repos/ 存储占用及待 GC 摘要、local_upstreams 状态、后台调度报告、目录冲突告警与近 30 天按需加载热度榜）
@@ -85,7 +91,7 @@ ntn-skills status [--days 30] [--profile <p> | --all-profiles] [--json] </dev/nu
 # 可达性驱动的本地存储垃圾回收（零网络请求；基于 catalog.json + by-name/ + by-source/ + exports/ 软链与 :copy 标记 + 默认 24h 宽限期保护活跃快照，回收孤儿 store/ 历史修订、淘汰过期 repos/{trees,subtrees} 解包树与退役 repos/git 缓存并执行离线 git gc --prune=14.days.ago；--dry-run 严格零磁盘写入）
 ntn-skills gc [--dry-run] [--grace-hours 24] [--no-git-gc] [--library <uuid>] [--json] </dev/null
 
-# 启动内置只读 stdio MCP Server（向 Claude Desktop / Cursor / Antigravity 等任意 MCP 宿主暴露 skill_find 与 skill_load，支持 profile / all_profiles 与多源同名消歧）
+# 启动内置只读 stdio MCP Server（向 Claude Desktop / Cursor / Antigravity 等任意 MCP 宿主暴露 skill_find 与 skill_load，支持 files 附属文档随载、profile / all_profiles 与多源同名消歧）
 ntn-skills mcp [--library <uuid>] [--scenes <a,b>] [--instructions "<text>"]
 
 # 查看上游源列表 / 单个源详情（含持久化 Root Prefix） / 孤儿编辑工作区 / 请求遥测统计
