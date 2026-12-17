@@ -115,6 +115,8 @@ import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
 import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
+  detectHardcodedStorePathsInFileMap,
+  formatHardcodedStorePathWarning,
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
@@ -2412,7 +2414,20 @@ export function pushSingleWorkdirInternal(args: {
           originSourceName,
           qualifiedName,
           ownedRepoDir,
-          ...(syncWarnings.length > 0 ? { warnings: syncWarnings } : {}),
+          ...(() => {
+            const portWarn = formatHardcodedStorePathWarning(
+              qualifiedName,
+              detectHardcodedStorePathsInFileMap({
+                skillName: meta.skillName,
+                skillId: meta.skillId,
+                files: Array.from(scan.files.entries(), ([p, f]) => [p, f.bytes] as const),
+              }),
+            );
+            const merged = portWarn
+              ? [...syncWarnings, ...(syncWarnings.includes(portWarn) ? [] : [portWarn])]
+              : syncWarnings;
+            return merged.length > 0 ? { warnings: merged } : {};
+          })(),
         },
         libraryId,
         skillId: meta.skillId,

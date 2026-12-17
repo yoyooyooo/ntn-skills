@@ -87,7 +87,9 @@ import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
 import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
+  detectHardcodedStorePathsInFileMap,
   formatBlockedFilesMessage,
+  formatHardcodedStorePathWarning,
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
@@ -2130,6 +2132,17 @@ export function pushOverwriteDirectoryCommand(
         !args.deferSync && adoptedSourceDir && isInExportRoot
           ? yield* Effect.promise(() => isManagedExportAtPath(absDir))
           : false;
+      const portWarn = formatHardcodedStorePathWarning(
+        qualifiedName,
+        detectHardcodedStorePathsInFileMap({
+          skillName: liveSkill.name,
+          skillId: liveSkill.id,
+          files: Array.from(scan.files.entries(), ([p, f]) => [p, f.bytes] as const),
+        }),
+      );
+      const combinedWarnings = portWarn
+        ? [...syncWarnings, ...(syncWarnings.includes(portWarn) ? [] : [portWarn])]
+        : syncWarnings;
 
       return {
         dir: absDir,
@@ -2164,7 +2177,7 @@ export function pushOverwriteDirectoryCommand(
         ownedRepoDir,
         touchedFileIds,
         archivedFileIds,
-        warnings: syncWarnings,
+        warnings: combinedWarnings,
         blocked: false,
         blockedFiles: [],
       };

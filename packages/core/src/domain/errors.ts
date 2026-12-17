@@ -54,7 +54,7 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
 
 export class NotFoundError extends Data.TaggedError("NotFoundError")<{
   readonly message: string;
-  readonly entity: "skill" | "source" | "workdir" | "library" | "export";
+  readonly entity: "skill" | "source" | "workdir" | "library" | "export" | "file";
   readonly target: string;
   readonly details?: ReadonlyArray<string>;
   readonly hints?: ReadonlyArray<string>;

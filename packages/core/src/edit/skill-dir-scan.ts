@@ -3,6 +3,8 @@ import * as nodePath from "node:path";
 import { Effect } from "effect";
 import { ConflictError } from "../domain/errors.ts";
 import type { MaterializedFile } from "../domain/models.ts";
+import { normalizeSkillSlug } from "../domain/policy.ts";
+import { isBinaryPayload } from "../notion/markdown-blocks.ts";
 
 export const IGNORED_SKILL_DIR_NAMES = new Set([
   ".ntn-skill.json",
@@ -315,4 +317,139 @@ export async function scanLocalSkillDirectory(rootDir: string): Promise<SkillDir
     fileCount: files.size,
     totalBytes,
   };
+}
+
+const HARDCODED_XDG_STORE_RE =
+  /(?:~|\$HOME|\$\{HOME\}|\$XDG_DATA_HOME|\$\{XDG_DATA_HOME\}|\/(?:Users|home)\/[^\s"'`/<>]+)\/(?:\.local\/share\/)?ntn-skills\/(?:by-name|by-source|store)\/[^\s"'`<>)]*/g;
+
+const HARDCODED_ENV_STORE_RE =
+  /(?:\$NTN_SKILLS_HOME|\$\{NTN_SKILLS_HOME\})\/(?:by-name|by-source|store)\/[^\s"'`<>)]*/g;
+
+const INJECTED_LEADING_REQUIRES_RE =
+  /^(---\n[\s\S]*?\n---\n)(?:\n?Requires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)?([\s\S]*)$/;
+
+export interface HardcodedStorePathHit {
+  readonly file: string;
+  readonly line: number;
+  readonly match: string;
+}
+
+export function isExemptFromPortabilityPathScan(skillName: string, skillId?: string): boolean {
+  if (skillId?.startsWith("_router-")) return true;
+  const slug = normalizeSkillSlug(skillName) || skillName.trim().toLowerCase();
+  return slug === "ntn-skills" || slug === "skill-catalog";
+}
+
+function stripInjectedRequiresHeader(rawText: string): string {
+  const normalized = rawText.replace(/\r\n/g, "\n");
+  const match = normalized.match(INJECTED_LEADING_REQUIRES_RE);
+  if (!match) return normalized;
+  return `${match[1]!}${match[2]!}`;
+}
+
+export function detectHardcodedStorePathsInText(
+  relPath: string,
+  rawText: string,
+): ReadonlyArray<HardcodedStorePathHit> {
+  const normalizedText =
+    relPath === "SKILL.md" ? stripInjectedRequiresHeader(rawText) : rawText.replace(/\r\n/g, "\n");
+  const lines = normalizedText.split("\n");
+  const hits: HardcodedStorePathHit[] = [];
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
+    for (const re of [HARDCODED_XDG_STORE_RE, HARDCODED_ENV_STORE_RE]) {
+      re.lastIndex = 0;
+      for (const m of line.matchAll(re)) {
+        const token = m[0]?.trim();
+        if (token) {
+          hits.push({
+            file: relPath,
+            line: idx + 1,
+            match: token,
+          });
+        }
+      }
+    }
+  }
+
+  return hits;
+}
+
+export function detectHardcodedStorePathsInFileMap(args: {
+  readonly skillName: string;
+  readonly skillId?: string;
+  readonly files: Iterable<readonly [string, Uint8Array]>;
+}): ReadonlyArray<HardcodedStorePathHit> {
+  if (isExemptFromPortabilityPathScan(args.skillName, args.skillId)) {
+    return [];
+  }
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const hits: HardcodedStorePathHit[] = [];
+  for (const [relPath, bytes] of args.files) {
+    const base = nodePath.posix.basename(relPath);
+    if (IGNORED_SKILL_DIR_NAMES.has(base) || base.startsWith(".ntn-")) {
+      continue;
+    }
+    if (bytes.byteLength === 0 || isBinaryPayload(bytes)) {
+      continue;
+    }
+    const slice = bytes.byteLength > 262_144 ? bytes.subarray(0, 262_144) : bytes;
+    const text = decoder.decode(slice);
+    hits.push(...detectHardcodedStorePathsInText(relPath, text));
+  }
+  return hits;
+}
+
+export async function scanDirectoryHardcodedStorePaths(args: {
+  readonly dir: string;
+  readonly skillName: string;
+  readonly skillId?: string;
+}): Promise<ReadonlyArray<HardcodedStorePathHit>> {
+  if (isExemptFromPortabilityPathScan(args.skillName, args.skillId)) {
+    return [];
+  }
+  const filePairs: Array<readonly [string, Uint8Array]> = [];
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of entries) {
+      if (IGNORED_SKILL_DIR_NAMES.has(d.name) || d.name.startsWith(".ntn-")) {
+        continue;
+      }
+      const absPath = nodePath.join(absDir, d.name);
+      const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      if (d.isSymbolicLink()) continue;
+      if (d.isDirectory()) {
+        await walk(absPath, relPath);
+        continue;
+      }
+      if (!d.isFile()) continue;
+      const st = await fsp.stat(absPath).catch(() => null);
+      if (!st || st.size === 0 || st.size > 524_288) continue;
+      const bytes = await fsp.readFile(absPath).catch(() => null);
+      if (bytes) {
+        filePairs.push([relPath, bytes]);
+      }
+    }
+  };
+  await walk(args.dir, "");
+  return detectHardcodedStorePathsInFileMap({
+    skillName: args.skillName,
+    ...(args.skillId ? { skillId: args.skillId } : {}),
+    files: filePairs,
+  });
+}
+
+export function formatHardcodedStorePathWarning(
+  qualifiedName: string,
+  hits: ReadonlyArray<HardcodedStorePathHit>,
+): string | null {
+  if (hits.length === 0) return null;
+  const sample = hits
+    .slice(0, 3)
+    .map((h) => `${h.file}:${h.line}`)
+    .join(", ");
+  const more = hits.length > 3 ? ` (+${hits.length - 3} more)` : "";
+  return `[hardcoded_store_path] Skill '${qualifiedName}' hardcodes internal ntn-skills store/by-name path(s) at ${sample}${more}; prefer 'ntn-skills run "${qualifiedName}" <script> -- ...', 'ntn-skills path "${qualifiedName}" <subpath>', or 'ntn-skills load "${qualifiedName}" <reference>'.`;
 }

@@ -12,6 +12,7 @@ import {
   formatSkillCatalogOverview,
   formatSkillFindResults,
   loadSkillCommand,
+  loadSkillSupportingFilesEffect,
   matchesAllowedScenes,
   resolveCatalogEntryWithLineageOrFail,
   syncCommand,
@@ -153,7 +154,7 @@ function buildToolDefinitions(allowedScenes: ReadonlyArray<string>) {
     },
     {
       name: "skill_load",
-      description: `Load one skill by canonical name, hyphenated slug, or '<source>/<skill>' and return its SKILL.md content, local directory path, and Requires paths.${scopeSuffix}`,
+      description: `Load one skill by canonical name, hyphenated slug, or '<source>/<skill>' and return its SKILL.md content, optional supporting text files, local directory path, and Requires paths.${scopeSuffix}`,
       inputSchema: {
         type: "object",
         properties: {
@@ -161,6 +162,13 @@ function buildToolDefinitions(allowedScenes: ReadonlyArray<string>) {
             type: "string",
             description:
               "Exact skill name, hyphenated slug, or '<source>/<skill>' to materialize and read",
+          },
+          files: {
+            type: "array",
+            items: { type: "string" },
+            maxItems: 20,
+            description:
+              "Optional relative supporting text file paths inside the skill (e.g. ['references/guide.md']) to append inside the loaded skill block",
           },
           refresh: {
             type: "boolean",
@@ -365,6 +373,20 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     if (rawArgs.refresh !== undefined && typeof rawArgs.refresh !== "boolean") {
       return makeToolResult("Invalid argument 'refresh': expected boolean.", true);
     }
+    let requestedFiles: string[] = [];
+    if (rawArgs.files !== undefined) {
+      if (
+        !Array.isArray(rawArgs.files) ||
+        rawArgs.files.length > 20 ||
+        !rawArgs.files.every((f) => typeof f === "string" && f.trim().length > 0)
+      ) {
+        return makeToolResult(
+          "Invalid argument 'files': expected an array of up to 20 non-empty relative file path strings.",
+          true,
+        );
+      }
+      requestedFiles = rawArgs.files.map((f) => (f as string).trim());
+    }
     const name = rawName.trim();
     const refresh = rawArgs.refresh === true;
 
@@ -421,13 +443,26 @@ export function createMcpMessageHandler(options: McpServerOptions) {
       );
     }
 
+    const qualifiedName = formatCatalogEntryQualifiedName(loaded.entry);
+    const supportingFiles =
+      requestedFiles.length > 0
+        ? await options.runCore(
+            loadSkillSupportingFilesEffect({
+              storeDir: loaded.storeDir,
+              qualifiedName,
+              files: requestedFiles,
+            }),
+          )
+        : [];
+
     const text = formatLoadedSkillBlock({
       name: loaded.entry.name,
-      qualifiedName: formatCatalogEntryQualifiedName(loaded.entry),
+      qualifiedName,
       dir: loaded.storeDir,
       markdown: loaded.skillMarkdown,
       requiresPaths: loaded.requiresPaths,
       ...(loaded.resolvedFromAlias ? { resolvedFromAlias: loaded.resolvedFromAlias } : {}),
+      ...(supportingFiles.length > 0 ? { supportingFiles } : {}),
     });
     return makeToolResult(text);
   };
