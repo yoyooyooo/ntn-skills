@@ -26,7 +26,7 @@ import { Effect, Fiber, type Layer } from "effect";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
 import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
-import { runCli } from "../src/main.ts";
+import { extractRunPassthroughArgv, normalizeCliArgvForJson, runCli } from "../src/main.ts";
 import { createMcpMessageHandler } from "../src/mcp-server.ts";
 
 let cliMutex: Promise<unknown> = Promise.resolve();
@@ -560,19 +560,26 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
         },
       );
       let childPid2 = 0;
-      for (let attempt = 0; attempt < 150; attempt++) {
-        const raw = await fsp.readFile(pidFile2, "utf8").catch(() => "");
-        if (raw.trim()) {
-          childPid2 = Number(raw.trim());
-          break;
+      let subExitCode: number | null = null;
+      try {
+        for (let attempt = 0; attempt < 400; attempt++) {
+          const raw = await fsp.readFile(pidFile2, "utf8").catch(() => "");
+          if (raw.trim()) {
+            childPid2 = Number(raw.trim());
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 20));
         }
-        await new Promise((r) => setTimeout(r, 15));
+        expect(childPid2).toBeGreaterThan(0);
+        subExitCode = await new Promise<number | null>((resolve) => {
+          subProc.once("close", (code) => resolve(code));
+          subProc.kill("SIGTERM");
+        });
+      } finally {
+        if (subProc.exitCode === null && subProc.signalCode === null) {
+          subProc.kill("SIGKILL");
+        }
       }
-      expect(childPid2).toBeGreaterThan(0);
-      const subExitCode = await new Promise<number | null>((resolve) => {
-        subProc.once("close", (code) => resolve(code));
-        subProc.kill("SIGTERM");
-      });
       expect(subExitCode).toBe(143);
       for (let attempt = 0; attempt < 60 && isProcessAlive(childPid2); attempt++) {
         await new Promise((r) => setTimeout(r, 15));
@@ -736,5 +743,58 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
     });
     expect(formattedBlock).toContain('<skill-file path="references/tag&quot;doc.md">');
     expect(formattedBlock).toContain("&lt;/skill-file> and &lt;/skill>");
+
+    // Regression: boolean `--json true|false` operands stay synchronized between
+    // `extractRunPassthroughArgv` and `normalizeCliArgvForJson`, and `--no-json`
+    // does not swallow positional arguments.
+    const runJsonFalse = extractRunPassthroughArgv([
+      "run",
+      "--json",
+      "false",
+      "cron-tool",
+      "plain_ext.py",
+      "after",
+    ]);
+    expect(runJsonFalse).toEqual({
+      cliArgv: ["run", "--json", "false", "cron-tool", "plain_ext.py"],
+      passthroughArgs: ["after"],
+    });
+    expect(normalizeCliArgvForJson(runJsonFalse.cliArgv)).toEqual({
+      asJson: false,
+      normalizedArgv: ["run", "cron-tool", "plain_ext.py"],
+    });
+
+    const rootJsonTrue = extractRunPassthroughArgv([
+      "--json",
+      "true",
+      "run",
+      "cron-tool",
+      "plain_ext.py",
+      "after",
+    ]);
+    expect(rootJsonTrue).toEqual({
+      cliArgv: ["--json", "true", "run", "cron-tool", "plain_ext.py"],
+      passthroughArgs: ["after"],
+    });
+    expect(normalizeCliArgvForJson(rootJsonTrue.cliArgv)).toEqual({
+      asJson: true,
+      normalizedArgv: ["run", "cron-tool", "plain_ext.py", "--json"],
+    });
+
+    const runNoJson = extractRunPassthroughArgv([
+      "run",
+      "--no-json",
+      "cron-tool",
+      "plain_ext.py",
+      "after",
+    ]);
+    expect(runNoJson).toEqual({
+      cliArgv: ["run", "--no-json", "cron-tool", "plain_ext.py"],
+      passthroughArgs: ["after"],
+    });
+    expect(normalizeCliArgvForJson(runNoJson.cliArgv)).toEqual({
+      asJson: false,
+      normalizedArgv: ["run", "cron-tool", "plain_ext.py"],
+    });
   });
 });

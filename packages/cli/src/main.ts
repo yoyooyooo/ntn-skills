@@ -4345,7 +4345,7 @@ const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json
 
 const ROOT_VALUE_TAKING_FLAGS = new Set(["--log-level", "--completions"]);
 const RUN_PRE_SCRIPT_VALUE_FLAGS = new Set(["--runner", "--library", "--log-level"]);
-const RUN_PRE_SCRIPT_BOOL_FLAGS = new Set(["--refresh", "--json", "--no-json", "--wizard"]);
+const RUN_PRE_SCRIPT_BOOL_FLAGS = new Set(["--refresh", "--json", "--wizard"]);
 
 export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
   readonly cliArgv: ReadonlyArray<string>;
@@ -4426,7 +4426,12 @@ export function normalizeCliArgvForJson(argv: ReadonlyArray<string>): {
       break;
     }
     if (arg === "--json" || arg === "--json=true") {
-      asJson = true;
+      if (arg === "--json" && (argv[i + 1] === "true" || argv[i + 1] === "false")) {
+        asJson = argv[i + 1] === "true";
+        i++;
+      } else {
+        asJson = true;
+      }
       sawJsonToggle = true;
       continue;
     }
