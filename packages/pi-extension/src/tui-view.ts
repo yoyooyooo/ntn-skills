@@ -529,16 +529,29 @@ export function renderLoadedSkillBox(
 
 export const skillLoadToolRenderers = {
   renderCall(
-    args: { name?: string } | undefined,
+    args: { name?: string; files?: ReadonlyArray<string> } | undefined,
     theme: PiTheme,
     context?: ToolRenderContext,
   ): PiComponent {
     const cleanedName = typeof args?.name === "string" ? sanitizePlainInlineText(args.name) : "";
     const rawName = cleanedName.trim().length > 0 ? cleanedName : "…";
+    const validFiles = Array.isArray(args?.files)
+      ? args.files
+          .filter((f): f is string => typeof f === "string")
+          .map((f) => sanitizePlainInlineText(f).trim())
+          .filter((f) => f.length > 0)
+      : [];
+    const filesSuffix =
+      validFiles.length === 1
+        ? ` (+${validFiles[0]})`
+        : validFiles.length > 1
+          ? ` (+${validFiles.length} files)`
+          : "";
+    const displayTarget = `${rawName}${filesSuffix}`;
     const expandKey = context?.keyText ? context.keyText("app.tools.expand") : "ctrl+o";
     const line = context?.expanded
-      ? `${theme.fg("toolTitle", theme.bold("read skill"))} ${theme.fg("accent", rawName)}`
-      : `${theme.fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ")}${theme.fg("customMessageText", rawName)}${theme.fg("dim", ` (${expandKey} to expand)`)}`;
+      ? `${theme.fg("toolTitle", theme.bold("read skill"))} ${theme.fg("accent", displayTarget)}`
+      : `${theme.fg("customMessageLabel", "\x1b[1m[skill]\x1b[22m ")}${theme.fg("customMessageText", displayTarget)}${theme.fg("dim", ` (${expandKey} to expand)`)}`;
     return {
       invalidate() {},
       render(width: number): string[] {
