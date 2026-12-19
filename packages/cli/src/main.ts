@@ -1,3 +1,4 @@
+import * as nodePath from "node:path";
 import { NodeServices } from "@effect/platform-node";
 import {
   ConfigError,
@@ -32,6 +33,7 @@ import {
   exportScheduleTemplateCommand,
   findRetiredSkillMatch,
   findSkillsCommand,
+  formatCatalogEntryInventoryBadge,
   formatCatalogEntryQualifiedName,
   formatInvalidSkillTargetMessage,
   formatLoadedSkillBlock,
@@ -54,9 +56,11 @@ import {
   removeSkillsBatchCommand,
   resetOverlayCommand,
   resolveCatalogEntryWithLineageOrFail,
+  resolveConfiguredExports,
   resolveEntrySourceInfo,
   resolveHomePath,
   resolveLibraryContext,
+  resolveLogicalSkillDisplayDir,
   resolveSkillLocalPaths,
   resolveSkillPathCommand,
   resolveSkillSubpathWithinDir,
@@ -113,6 +117,24 @@ class RunPassthroughArgsPort extends Context.Service<
   RunPassthroughArgsPort,
   ReadonlyArray<string>
 >()("@ntn-skills/cli/RunPassthroughArgsPort") {}
+
+export interface HiddenLegacyCliFlags {
+  readonly loadPathOnly: boolean;
+  readonly infoPath: boolean;
+  readonly infoFile: string | undefined;
+  readonly infoFileMissingValue: boolean;
+}
+
+const DEFAULT_HIDDEN_LEGACY_FLAGS: HiddenLegacyCliFlags = {
+  loadPathOnly: false,
+  infoPath: false,
+  infoFile: undefined,
+  infoFileMissingValue: false,
+};
+
+class HiddenLegacyFlagsPort extends Context.Service<HiddenLegacyFlagsPort, HiddenLegacyCliFlags>()(
+  "@ntn-skills/cli/HiddenLegacyFlagsPort",
+) {}
 
 function fmtShortList(items: ReadonlyArray<string>, max = 6): string {
   return items.length <= max
@@ -685,7 +707,9 @@ const findCmd = Command.make(
               .map((e) => {
                 const srcSlug = resolveEntrySourceInfo(e).sourceSlug;
                 const srcTag = srcSlug ? ` [src:${srcSlug}]` : "";
-                return `[${e.visibility}] ${e.name}${srcTag} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`;
+                const invBadge = formatCatalogEntryInventoryBadge(e);
+                const invTag = invBadge ? ` ${invBadge}` : "";
+                return `[${e.visibility}] ${e.name}${srcTag}${invTag} (${e.effectiveRev.slice(0, 8)}) — ${e.description.slice(0, 100)}`;
               })
               .join("\n");
       yield* printOut(cfg.json, items, lines);
@@ -704,12 +728,13 @@ const loadCmd = Command.make(
       ),
     ),
     refresh: Flag.Boolean("refresh").pipe(Flag.withDefault(false)),
-    pathOnly: Flag.Boolean("path-only").pipe(Flag.withDefault(false)),
     library: libraryFlag,
     json: jsonFlag,
   },
   (cfg) =>
     Effect.gen(function* () {
+      const legacyOpt = yield* Effect.serviceOption(HiddenLegacyFlagsPort);
+      const legacy = Option.getOrElse(legacyOpt, () => DEFAULT_HIDDEN_LEGACY_FLAGS);
       const lib = Option.getOrUndefined(cfg.library);
       const res = yield* loadSkillCommand({
         name: cfg.name,
@@ -722,7 +747,7 @@ const loadCmd = Command.make(
         );
       }
       const qualifiedName = formatCatalogEntryQualifiedName(res.entry);
-      if (cfg.pathOnly) {
+      if (legacy.loadPathOnly) {
         if (cfg.files.length > 0) {
           const resolvedFiles: string[] = [];
           for (const rawFile of cfg.files) {
@@ -731,7 +756,11 @@ const loadCmd = Command.make(
               qualifiedName,
               subpath: rawFile,
             });
-            resolvedFiles.push(sub.resolvedPath);
+            resolvedFiles.push(
+              sub.relativePath
+                ? nodePath.join(res.displayDir, ...sub.relativePath.split("/"))
+                : res.displayDir,
+            );
           }
           yield* printOut(
             cfg.json,
@@ -739,6 +768,7 @@ const loadCmd = Command.make(
               ok: true,
               skillName: res.entry.name,
               qualifiedName,
+              displayDir: res.displayDir,
               storeDir: res.storeDir,
               paths: resolvedFiles,
               ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
@@ -747,7 +777,7 @@ const loadCmd = Command.make(
           );
           return;
         }
-        yield* printOut(cfg.json, res, res.storeDir);
+        yield* printOut(cfg.json, res, res.displayDir);
         return;
       }
       const supportingFiles =
@@ -761,9 +791,11 @@ const loadCmd = Command.make(
       const loadedBlock = formatLoadedSkillBlock({
         name: res.entry.name,
         qualifiedName,
-        dir: res.storeDir,
+        dir: res.displayDir,
         markdown: res.skillMarkdown,
         requiresPaths: res.requiresPaths,
+        ...(res.packetFiles ? { packetFiles: res.packetFiles } : {}),
+        ...(res.entrypointResolution ? { entrypointResolution: res.entrypointResolution } : {}),
         ...(res.resolvedFromAlias ? { resolvedFromAlias: res.resolvedFromAlias } : {}),
         ...(supportingFiles.length > 0 ? { supportingFiles } : {}),
       });
@@ -772,7 +804,7 @@ const loadCmd = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "Materialize a skill into immutable read-only store and print its real path, SKILL.md, and optional supporting files",
+    "Load a skill packet (logical path, file/entrypoint inventory, SKILL.md, and optional supporting files), materializing on demand",
   ),
 );
 
@@ -815,6 +847,7 @@ const pathCmd = Command.make(
           ok: true,
           skillName: res.entry.name,
           qualifiedName: res.qualifiedName,
+          displayDir: res.displayDir,
           storeDir: res.storeDir,
           path: res.resolvedPath,
           relativePath: res.relativePath,
@@ -828,7 +861,7 @@ const pathCmd = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "Resolve the immutable local store path for a skill or a specific file inside it (auto-materializing on demand)",
+    "Resolve the local logical path for a skill or a specific file inside it (auto-materializing on demand)",
   ),
 );
 
@@ -838,8 +871,9 @@ const runCmd = Command.make(
   {
     name: Argument.String("name"),
     script: Argument.String("script").pipe(
+      Argument.optional,
       Argument.withDescription(
-        "Relative script path inside the skill (or bare script filename under scripts/)",
+        "Optional relative script path inside the skill (inferred automatically when unique or canonical)",
       ),
     ),
     args: Argument.String("arg").pipe(
@@ -852,6 +886,10 @@ const runCmd = Command.make(
       ),
       Flag.optional,
     ),
+    stdin: Flag.Boolean("stdin").pipe(
+      Flag.withDescription("Forward parent stdin into the child script process"),
+      Flag.withDefault(false),
+    ),
     refresh: Flag.Boolean("refresh").pipe(
       Flag.withDescription("Run an incremental sync before executing the script"),
       Flag.withDefault(false),
@@ -863,13 +901,15 @@ const runCmd = Command.make(
     Effect.gen(function* () {
       const lib = Option.getOrUndefined(cfg.library);
       const runner = Option.getOrUndefined(cfg.runner);
+      const scriptOpt = Option.getOrUndefined(cfg.script);
       const injectedArgs = yield* Effect.serviceOption(RunPassthroughArgsPort);
       const forwardedArgs = Option.isSome(injectedArgs) ? injectedArgs.value : cfg.args;
       const res = yield* runSkillScriptCommand({
         name: cfg.name,
-        script: cfg.script,
+        ...(scriptOpt !== undefined ? { script: scriptOpt } : {}),
         args: forwardedArgs,
         ...(runner ? { runner } : {}),
+        ...(cfg.stdin ? { passStdin: true } : {}),
         ...(cfg.refresh ? { refresh: true } : {}),
         ...(lib ? { libraryId: lib } : {}),
         captureOutput: cfg.json,
@@ -908,18 +948,6 @@ const infoCmd = Command.make(
   "info",
   {
     name: Argument.String("name"),
-    path: Flag.Boolean("path").pipe(
-      Flag.withDescription(
-        "Print only the real local directory path (auto-materializes manual skills on demand)",
-      ),
-      Flag.withDefault(false),
-    ),
-    file: Flag.String("file").pipe(
-      Flag.withDescription(
-        "Resolve a specific relative subpath inside the materialized skill directory",
-      ),
-      Flag.optional,
-    ),
     noMaterialize: Flag.Boolean("no-materialize").pipe(
       Flag.withDescription(
         "Inspect catalog metadata only without auto-materializing unmaterialized skills",
@@ -941,15 +969,20 @@ const infoCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
-      if (Option.isSome(cfg.file) && !cfg.file.value.trim()) {
+      const legacyOpt = yield* Effect.serviceOption(HiddenLegacyFlagsPort);
+      const legacy = Option.getOrElse(legacyOpt, () => DEFAULT_HIDDEN_LEGACY_FLAGS);
+      if (
+        legacy.infoFileMissingValue ||
+        (legacy.infoFile !== undefined && !legacy.infoFile.trim())
+      ) {
         return yield* Effect.fail(
           new ConfigError({
             message: "Option '--file' requires a non-empty relative path.",
           }),
         );
       }
-      const fileOpt = Option.getOrUndefined(cfg.file)?.trim() || undefined;
-      if ((cfg.path || fileOpt) && cfg.noMaterialize) {
+      const fileOpt = legacy.infoFile?.trim() || undefined;
+      if ((legacy.infoPath || fileOpt) && cfg.noMaterialize) {
         return yield* Effect.fail(
           new ConfigError({
             message: "Cannot combine --path or --file with --no-materialize.",
@@ -1059,7 +1092,7 @@ const infoCmd = Command.make(
           }
         }
       }
-      if (!foundExact && !prof && (cfg.path || fileOpt)) {
+      if (!foundExact && !prof && (legacy.infoPath || fileOpt)) {
         const coldLoaded = yield* loadSkillCommand({
           name: cfg.name,
           ...(lib ? { libraryId: lib } : {}),
@@ -1110,13 +1143,13 @@ const infoCmd = Command.make(
       }
       let materializeWarn: string | null = null;
       let localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
-      if (!localPaths.storePath && (cfg.path || fileOpt || !cfg.noMaterialize)) {
+      if (!localPaths.storePath && (legacy.infoPath || fileOpt || !cfg.noMaterialize)) {
         const loadEff = loadSkillCommand({
           name: exact.name,
           skillId: exact.skillId,
           ...(lib ? { libraryId: lib } : {}),
         });
-        if (cfg.path || fileOpt) {
+        if (legacy.infoPath || fileOpt) {
           const loaded = yield* loadEff;
           exact = loaded.entry;
         } else {
@@ -1130,6 +1163,23 @@ const infoCmd = Command.make(
         }
         localPaths = yield* Effect.promise(() => resolveSkillLocalPaths(store.paths, exact));
       }
+      const displayDir = localPaths.storePath
+        ? yield* Effect.gen(function* () {
+            const exps = cfgDoc
+              ? yield* resolveConfiguredExports(cfgDoc, store.paths.configPath).pipe(
+                  Effect.catch(() => Effect.succeed({ targets: [], warnings: [] })),
+                )
+              : { targets: [], warnings: [] };
+            return yield* Effect.promise(() =>
+              resolveLogicalSkillDisplayDir({
+                storePaths: store.paths,
+                entry: exact,
+                storeDir: localPaths.storePath!,
+                configuredExports: exps.targets.map((r) => r.target),
+              }),
+            );
+          })
+        : null;
       const resolvedSubpath =
         fileOpt && localPaths.storePath
           ? yield* resolveSkillSubpathWithinDir({
@@ -1138,8 +1188,14 @@ const infoCmd = Command.make(
               subpath: fileOpt,
             })
           : null;
-      if (cfg.path && !cfg.json) {
-        yield* Console.log(resolvedSubpath?.resolvedPath ?? localPaths.storePath ?? "");
+      const logicalResolvedFilePath =
+        resolvedSubpath && displayDir
+          ? resolvedSubpath.relativePath
+            ? nodePath.join(displayDir, ...resolvedSubpath.relativePath.split("/"))
+            : displayDir
+          : (resolvedSubpath?.resolvedPath ?? null);
+      if (legacy.infoPath && !cfg.json) {
+        yield* Console.log(logicalResolvedFilePath ?? displayDir ?? "");
         return;
       }
       const srcInfo = resolveEntrySourceInfo(exact);
@@ -1164,8 +1220,9 @@ const infoCmd = Command.make(
         `Custom Desc:    ${Boolean(exact.customDescription)}`,
         `Local Patch:    ${exact.localPatch?.trim() ? `active (${exact.localPatch.trim().split("\n").length} line(s))` : "none"}`,
         `Overlays:       ${exact.overlays.length === 0 ? "none" : exact.overlays.map((o) => `${o.path}[${o.status}]`).join(", ")}`,
+        ...(displayDir ? [`Display Path:   ${displayDir}`] : []),
         `Store Path:     ${localPaths.storePath ?? "(not materialized — --no-materialize specified)"}`,
-        ...(resolvedSubpath ? [`Resolved File:  ${resolvedSubpath.resolvedPath}`] : []),
+        ...(logicalResolvedFilePath ? [`Resolved File:  ${logicalResolvedFilePath}`] : []),
         ...(localPaths.byNamePath ? [`By-Name Path:   ${localPaths.byNamePath}`] : []),
         ...(localPaths.bySourcePath ? [`By-Source Path: ${localPaths.bySourcePath}`] : []),
         ...(() => {
@@ -1183,8 +1240,9 @@ const infoCmd = Command.make(
         {
           ...exact,
           ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
+          displayDir,
           storePath: localPaths.storePath,
-          ...(resolvedSubpath ? { resolvedFilePath: resolvedSubpath.resolvedPath } : {}),
+          ...(logicalResolvedFilePath ? { resolvedFilePath: logicalResolvedFilePath } : {}),
           byNamePath: localPaths.byNamePath,
           bySourcePath: localPaths.bySourcePath,
         },
@@ -1193,7 +1251,7 @@ const infoCmd = Command.make(
     }),
 ).pipe(
   Command.withDescription(
-    "Inspect skill provenance, effectiveRev, overlays, and local store/symlink paths (supports --path)",
+    "Inspect skill provenance, effectiveRev, overlays, and local symlink/store paths",
   ),
 );
 
@@ -4345,7 +4403,7 @@ const JSON_TOGGLE_FLAGS = new Set(["--json", "--json=true", "--no-json", "--json
 
 const ROOT_VALUE_TAKING_FLAGS = new Set(["--log-level", "--completions"]);
 const RUN_PRE_SCRIPT_VALUE_FLAGS = new Set(["--runner", "--library", "--log-level"]);
-const RUN_PRE_SCRIPT_BOOL_FLAGS = new Set(["--refresh", "--json", "--wizard"]);
+const RUN_PRE_SCRIPT_BOOL_FLAGS = new Set(["--refresh", "--stdin", "--json", "--wizard"]);
 
 export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
   readonly cliArgv: ReadonlyArray<string>;
@@ -4380,6 +4438,9 @@ export function extractRunPassthroughArgv(argv: ReadonlyArray<string>): {
   for (let i = subcmdIdx + 1; i < argv.length; i++) {
     const tok = argv[i]!;
     if (!afterDoubleDash && tok === "--") {
+      if (positionalsSeen >= 1) {
+        return { cliArgv: cliHead, passthroughArgs: argv.slice(i + 1) };
+      }
       afterDoubleDash = true;
       cliHead.push("--");
       continue;
@@ -4491,9 +4552,93 @@ function formatCliErrorItem(errItem: unknown): string {
   }
 }
 
+function extractHiddenLegacyFlags(argv: ReadonlyArray<string>): {
+  readonly strippedArgv: ReadonlyArray<string>;
+  readonly hiddenFlags: HiddenLegacyCliFlags;
+} {
+  let subcmd = "";
+  for (let i = 0; i < argv.length; i++) {
+    const t = argv[i]!;
+    if (t === "--") break;
+    if (t.startsWith("-") && t !== "-") {
+      if (ROOT_VALUE_TAKING_FLAGS.has(t) && i + 1 < argv.length && argv[i + 1] !== "--") {
+        i++;
+      }
+      continue;
+    }
+    subcmd = t;
+    break;
+  }
+  if (subcmd !== "load" && subcmd !== "info") {
+    return { strippedArgv: argv, hiddenFlags: DEFAULT_HIDDEN_LEGACY_FLAGS };
+  }
+  const stripped: string[] = [];
+  let loadPathOnly = false;
+  let infoPath = false;
+  let infoFile: string | undefined;
+  let infoFileMissingValue = false;
+  let afterDD = false;
+  for (let i = 0; i < argv.length; i++) {
+    const tok = argv[i]!;
+    if (tok === "--") {
+      afterDD = true;
+      stripped.push(tok);
+      continue;
+    }
+    if (!afterDD && subcmd === "load") {
+      if (tok === "--path-only" || tok === "--path-only=true") {
+        loadPathOnly = true;
+        if (argv[i + 1] === "true" || argv[i + 1] === "false") {
+          loadPathOnly = argv[i + 1] === "true";
+          i++;
+        }
+        continue;
+      }
+      if (tok === "--path-only=false" || tok === "--no-path-only") {
+        loadPathOnly = false;
+        continue;
+      }
+    }
+    if (!afterDD && subcmd === "info") {
+      if (tok === "--path" || tok === "--path=true") {
+        infoPath = true;
+        if (argv[i + 1] === "true" || argv[i + 1] === "false") {
+          infoPath = argv[i + 1] === "true";
+          i++;
+        }
+        continue;
+      }
+      if (tok === "--path=false" || tok === "--no-path") {
+        infoPath = false;
+        continue;
+      }
+      if (tok === "--file") {
+        const next = argv[i + 1];
+        if (next === undefined || next === "--" || next.startsWith("-")) {
+          infoFileMissingValue = true;
+        } else {
+          infoFile = next;
+          i++;
+        }
+        continue;
+      }
+      if (tok.startsWith("--file=")) {
+        infoFile = tok.slice("--file=".length);
+        continue;
+      }
+    }
+    stripped.push(tok);
+  }
+  return {
+    strippedArgv: stripped,
+    hiddenFlags: { loadPathOnly, infoPath, infoFile, infoFileMissingValue },
+  };
+}
+
 export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
   const { cliArgv, passthroughArgs } = extractRunPassthroughArgv(argv);
-  const { asJson, normalizedArgv } = normalizeCliArgvForJson(cliArgv);
+  const { strippedArgv, hiddenFlags } = extractHiddenLegacyFlags(cliArgv);
+  const { asJson, normalizedArgv } = normalizeCliArgvForJson(strippedArgv);
   const capturedUsage = {
     commandPath: ["ntn-skills"] as ReadonlyArray<string>,
     errors: [] as string[],
@@ -4555,6 +4700,7 @@ export function runCli(argv: ReadonlyArray<string>, options?: RunCliOptions) {
     options?.coreLayer ?? makeCoreLiveLayer(),
     jsonPresenterLayer,
     passthroughArgs !== null ? Layer.succeed(RunPassthroughArgsPort, passthroughArgs) : Layer.empty,
+    Layer.succeed(HiddenLegacyFlagsPort, hiddenFlags),
   );
 
   return Command.runWith(rootCommand, { version: BUNDLED_SKILL_VERSION })(normalizedArgv).pipe(

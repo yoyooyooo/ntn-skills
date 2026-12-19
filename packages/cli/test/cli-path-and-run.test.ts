@@ -24,6 +24,7 @@ import {
 } from "@ntn-skills/core";
 import { Effect, Fiber, type Layer } from "effect";
 import { FakeUpstreamBackend } from "../../core/test/fakes.ts";
+import { withProcessEnvLock } from "../../core/test/preload.ts";
 import { cleanupSandboxTrashBucket } from "../../core/test/preload.ts";
 import { WireNotionTransportTwin } from "../../core/test/wire-notion-twin.ts";
 import { extractRunPassthroughArgv, normalizeCliArgvForJson, runCli } from "../src/main.ts";
@@ -248,8 +249,10 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
       // 1) `ntn-skills path` resolves root and relative file, auto-materializing manual skill & preserving stdout purity on alias
       const rRootPath = await invokeCliCapture(["path", "cron-tool"], coreLayer);
       expect(rRootPath.status).toBe(0);
-      expect(rRootPath.stdout).toContain("/store/");
+      expect(rRootPath.stdout).not.toContain("/store/");
+      expect(rRootPath.stdout).toContain("/by-name/cron-tool");
       const storeDir = rRootPath.stdout;
+      const realPinnedStoreDir = await fsp.realpath(storeDir);
 
       const rAliasFilePath = await invokeCliCapture(
         ["path", "legacy-cron-tool", "scripts/echo_env.py"],
@@ -422,7 +425,7 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
           "2026-12-17T01:50:51-06:00",
         ]);
         expect(await fsp.realpath(scriptOut.cwd)).toBe(realCallerCwd);
-        expect(scriptOut.skillDir).toBe(storeDir);
+        expect(scriptOut.skillDir).toBe(realPinnedStoreDir);
         expect(scriptOut.skillName).toBe("cron-tool");
         expect(typeof scriptOut.requires["base-helper"]).toBe("string");
         expect(scriptOut.noBytecode).toBe("1");
@@ -799,6 +802,208 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
     expect(normalizeCliArgvForJson(runNoJson.cliArgv)).toEqual({
       asJson: false,
       normalizedArgv: ["run", "cron-tool", "plain_ext.py"],
+    });
+  });
+
+  test("3. Wave 1A (AH-1685): displayDir 4-tier priority, self-describing SkillPacket, find file counts, deterministic run inference, stdin detach/--stdin, and hidden legacy flags", async () => {
+    await withProcessEnvLock(async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-wave1a-ux-"));
+      const homeDir = nodePath.join(tmpRoot, "home");
+      const configPath = nodePath.join(tmpRoot, "config.json");
+      const exportDir = nodePath.join(tmpRoot, "export-agents");
+      const prevHome = process.env.NTN_SKILLS_HOME;
+      const prevCfg = process.env.NTN_SKILLS_CONFIG;
+      process.env.NTN_SKILLS_HOME = homeDir;
+      process.env.NTN_SKILLS_CONFIG = configPath;
+
+      try {
+        const twin = new WireNotionTransportTwin();
+        twin.seedRootPage(TEST_LIBRARY_ID);
+        const coreLayer = twin.makeCoreWireLayer({
+          homeDir,
+          configPath,
+          notionToken: "ntn_wave1a_tok",
+          fakeUpstream: new FakeUpstreamBackend(),
+        });
+        const runCore = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(coreLayer)));
+
+        await runCore(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir],
+            profiles: ["default"],
+          }),
+        );
+
+        // 1) Single-file `always` skill -> displayDir resolves to exportDir/<slug>, 0 extra Files:/Entrypoints: lines
+        const singleSrc = nodePath.join(tmpRoot, "src-single");
+        await fsp.mkdir(singleSrc, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(singleSrc, "SKILL.md"),
+          '---\nname: "always-doc"\ndescription: "Pure markdown guide"\n---\n# Always Doc\nKeep `${SKILL_DIR}` literal.\n',
+          "utf8",
+        );
+        await runCore(
+          createNewSkillCommand({ dir: singleSrc, visibility: "always", adopt: false }),
+        );
+
+        // 2) Multi-file `discoverable` skill with canonical `src/cli.py` + helper + stdin reader -> displayDir resolves to by-name/<slug>
+        const multiSrc = nodePath.join(tmpRoot, "src-multi");
+        await fsp.mkdir(nodePath.join(multiSrc, "src"), { recursive: true });
+        await fsp.mkdir(nodePath.join(multiSrc, "scripts"), { recursive: true });
+        await fsp.mkdir(nodePath.join(multiSrc, "tests"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(multiSrc, "SKILL.md"),
+          '---\nname: "multi-canon"\ndescription: "Canonical CLI entrypoint skill"\n---\n# Multi Canon\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(multiSrc, "src/cli.py"),
+          [
+            "import json, os, sys",
+            "data = sys.stdin.read() if '--read-stdin' in sys.argv else ''",
+            "print(json.dumps({",
+            "  'skill_dir': os.environ.get('SKILL_DIR'),",
+            "  'ntn_skill_dir': os.environ.get('NTN_SKILL_DIR'),",
+            "  'pycache': os.environ.get('PYTHONPYCACHEPREFIX'),",
+            "  'nobyte': os.environ.get('PYTHONDONTWRITEBYTECODE'),",
+            "  'stdin': data,",
+            "  'args': sys.argv[1:],",
+            "}))",
+          ].join("\n"),
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(multiSrc, "scripts/helper.py"),
+          "print('helper')\n",
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(multiSrc, "tests/test_cli.py"),
+          "print('ignored test')\n",
+          "utf8",
+        );
+        await runCore(
+          createNewSkillCommand({ dir: multiSrc, visibility: "discoverable", adopt: false }),
+        );
+
+        // 3) Ambiguous multi-script skill (`scripts/a.py` + `scripts/b.py`) + package.json#bin skill
+        const ambigSrc = nodePath.join(tmpRoot, "src-ambig");
+        await fsp.mkdir(nodePath.join(ambigSrc, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(ambigSrc, "SKILL.md"),
+          '---\nname: "ambig-tool"\ndescription: "Two scripts"\n---\n# Ambig\n',
+          "utf8",
+        );
+        await fsp.writeFile(nodePath.join(ambigSrc, "scripts/a.py"), "print('A')\n", "utf8");
+        await fsp.writeFile(nodePath.join(ambigSrc, "scripts/b.py"), "print('B')\n", "utf8");
+        await runCore(
+          createNewSkillCommand({ dir: ambigSrc, visibility: "discoverable", adopt: false }),
+        );
+
+        const binPkgSrc = nodePath.join(tmpRoot, "src-pkgbin");
+        await fsp.mkdir(nodePath.join(binPkgSrc, "tools"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(binPkgSrc, "SKILL.md"),
+          '---\nname: "pkg-bin-tool"\ndescription: "Package bin entrypoint"\n---\n# PkgBin\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(binPkgSrc, "package.json"),
+          JSON.stringify({ name: "pkg-bin-tool", bin: "./tools/entry.js" }),
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(binPkgSrc, "tools/entry.js"),
+          "console.log('PKGBIN:' + process.argv.slice(2).join(','));\n",
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(binPkgSrc, "tools/other.js"),
+          "console.log('OTHER');\n",
+          "utf8",
+        );
+        await runCore(
+          createNewSkillCommand({ dir: binPkgSrc, visibility: "discoverable", adopt: false }),
+        );
+
+        // Verify 4-tier displayDir & SkillPacket formatting
+        const loadAlways = await invokeCliCapture(["load", "always-doc"], coreLayer);
+        expect(loadAlways.status).toBe(0);
+        expect(loadAlways.stdout).toContain(`path="${nodePath.join(exportDir, "always-doc")}"`);
+        expect(loadAlways.stdout).not.toContain("/store/");
+        expect(loadAlways.stdout).not.toContain("Files:");
+        expect(loadAlways.stdout).not.toContain("Read-only snapshot");
+        expect(loadAlways.stdout).toContain("Keep `${SKILL_DIR}` literal.");
+
+        const loadMulti = await invokeCliCapture(["load", "multi-canon"], coreLayer);
+        expect(loadMulti.status).toBe(0);
+        expect(loadMulti.stdout).toContain(
+          `path="${nodePath.join(homeDir, "by-name", "multi-canon")}"`,
+        );
+        expect(loadMulti.stdout).not.toContain("/store/");
+        expect(loadMulti.stdout).toContain("Files:");
+        expect(loadMulti.stdout).toContain(
+          'Entrypoints: ntn-skills run "multi-canon" (runs src/cli.py)',
+        );
+
+        // `find` shows `[N files, M scripts]` badge for multi-file skills and 0 badge for single-file skills
+        const findOut = await invokeCliCapture(["find"], coreLayer);
+        expect(findOut.status).toBe(0);
+        expect(findOut.stdout).toContain("multi-canon [3 files, 2 scripts]");
+        expect(findOut.stdout).not.toContain("always-doc [");
+
+        // Hidden flags are omitted from `--help` while continuing to work silently and returning logical displayDir
+        const loadHelp = await invokeCliCapture(["load", "--help"], coreLayer);
+        expect(loadHelp.stdout).not.toContain("--path-only");
+        const infoHelp = await invokeCliCapture(["info", "--help"], coreLayer);
+        expect(infoHelp.stdout).not.toContain("--file");
+
+        const hiddenPathOnly = await invokeCliCapture(
+          ["load", "always-doc", "--path-only"],
+          coreLayer,
+        );
+        expect(hiddenPathOnly.status).toBe(0);
+        expect(hiddenPathOnly.stdout).toBe(nodePath.join(exportDir, "always-doc"));
+
+        // Deterministic `run` without `<script>`: canonical `src/cli.py` + `package.json#bin` + non-TTY stdin detached by default!
+        const runCanon = await invokeCliCapture(
+          ["run", "--json", "multi-canon", "--", "--read-stdin", "--ok"],
+          coreLayer,
+        );
+        expect(runCanon.status).toBe(0);
+        const canonEnv = JSON.parse(JSON.parse(runCanon.stdout).stdout.trim());
+        expect(canonEnv.skill_dir).toBe(canonEnv.ntn_skill_dir);
+        expect(canonEnv.skill_dir).toContain("/store/");
+        expect(canonEnv.nobyte).toBe("1");
+        expect(typeof canonEnv.pycache).toBe("string");
+        expect(canonEnv.stdin).toBe("");
+        expect(canonEnv.args).toEqual(["--read-stdin", "--ok"]);
+
+        const runPkgBin = await invokeCliCapture(
+          ["run", "--json", "pkg-bin-tool", "--", "x", "y"],
+          coreLayer,
+        );
+        expect(runPkgBin.status).toBe(0);
+        expect(JSON.parse(runPkgBin.stdout).stdout.trim()).toBe("PKGBIN:x,y");
+
+        // 0-script and ambiguous >1-script errors return exit code 2 with Entrypoints menu
+        const runNoScript = await invokeCliCapture(["run", "--json", "always-doc"], coreLayer);
+        expect(runNoScript.status).toBe(2);
+        expect(JSON.parse(runNoScript.stdout).error.message).toContain("no runnable script");
+
+        const runAmbig = await invokeCliCapture(["run", "--json", "ambig-tool"], coreLayer);
+        expect(runAmbig.status).toBe(2);
+        const ambigErr = JSON.parse(runAmbig.stdout).error;
+        expect(ambigErr.details).toEqual(["scripts/a.py", "scripts/b.py"]);
+      } finally {
+        if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+        else process.env.NTN_SKILLS_HOME = prevHome;
+        if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+        else process.env.NTN_SKILLS_CONFIG = prevCfg;
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
+      }
     });
   });
 });

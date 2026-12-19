@@ -643,7 +643,9 @@ describe("ntn-skills stdio MCP server contracts", () => {
       const r2 = responses[1]!.result as { content: Array<{ text: string }>; isError?: boolean };
       expect(r2.isError).toBeUndefined();
       expect(r2.content[0]!.text).toContain("# Beta Linter");
-      expect(r2.content[0]!.text).toContain('ntn-skills edit "source-beta/shared-linter"');
+      expect(r2.content[0]!.text).toContain("/by-source/source-beta/shared-linter");
+      expect(r2.content[0]!.text).not.toContain("/store/");
+      expect(r2.content[0]!.text).not.toContain("Read-only snapshot");
 
       const r3 = responses[2]!.result as { content: Array<{ text: string }>; isError?: boolean };
       expect(r3.content[0]!.text).toContain("No matching skills found");

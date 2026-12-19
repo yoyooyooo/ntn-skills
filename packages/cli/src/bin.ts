@@ -39,4 +39,16 @@ const runMain = Runtime.makeRunMain(({ fiber, teardown }) => {
   process.on("SIGTERM", onSigterm);
 });
 
-runMain(runCli(process.argv.slice(2)));
+const rawArgv = process.argv.slice(2);
+const needsStdin =
+  rawArgv[0] === "mcp" ||
+  rawArgv.includes("--wizard") ||
+  (rawArgv.includes("run") && (rawArgv.includes("--stdin") || rawArgv.includes("--stdin=true")));
+if (!needsStdin && !process.stdin.isTTY) {
+  process.stdin.pause();
+  if (typeof (process.stdin as { unref?: () => void }).unref === "function") {
+    (process.stdin as { unref: () => void }).unref();
+  }
+}
+
+runMain(runCli(rawArgv));

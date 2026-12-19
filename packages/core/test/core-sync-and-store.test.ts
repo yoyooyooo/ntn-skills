@@ -2320,18 +2320,23 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
     async () => {
       const { synthesizeSkillCatalogPackage } = await import("../src/core.public.ts");
 
-      // 1) formatLoadedSkillBlock injects read-only snapshot + canonical edit/diff/push boundary with qualifiedName
+      // 1) formatLoadedSkillBlock omits read-only control-plane lecture, keeps SKILL.md verbatim, and self-describes multi-file packets
       const blk = formatLoadedSkillBlock({
         name: "shared-linter",
         qualifiedName: "source-alpha/shared-linter",
-        dir: "/store/source-alpha/shared-linter",
+        dir: "/logical/by-source/source-alpha/shared-linter",
         markdown: '---\nname: "shared-linter"\ndescription: "Alpha"\n---\n# Alpha Linter\n',
+        packetFiles: [
+          { path: "scripts/lint.py", sizeBytes: 512, executable: true },
+          { path: "references/rules.md", sizeBytes: 2048, executable: false },
+        ],
       });
-      expect(blk).toContain("Read-only snapshot");
-      expect(blk).toContain("exports/:copy/store/");
-      expect(blk).toContain('ntn-skills edit "source-alpha/shared-linter"');
-      expect(blk).toContain("ntn-skills diff --remote");
-      expect(blk).toContain("ntn-skills push");
+      expect(blk).not.toContain("Read-only snapshot");
+      expect(blk).not.toContain("exports/:copy/store/");
+      expect(blk).toContain("Files: scripts/lint.py* (512B), references/rules.md (2KB)");
+      expect(blk).toContain(
+        'Entrypoints: ntn-skills run "source-alpha/shared-linter" (runs scripts/lint.py)',
+      );
 
       // 2) synthesizeSkillCatalogPackage uses <source>/<slug> & by-source/<source>/<slug> for cross-source colliding discoverable skills
       const mkEntry = (partial: Record<string, any>): any => ({

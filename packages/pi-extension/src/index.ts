@@ -1002,6 +1002,7 @@ export function registerNtnSkillsExtension(
     return {
       entry: ce,
       storeDir: realDir,
+      displayDir: realDir,
       skillMarkdownPath: mdPath,
       skillMarkdown: md,
       requiresPaths: {},

@@ -2726,7 +2726,7 @@ export function synthesizeSkillCatalogPackage(args: {
         ? ` *(path: \`${normalizedBySourceRoot}/${bucketSourceSlug}/${slug}/SKILL.md\`)*`
         : "";
     const unmaterializedSuffix = !e.materializedPath
-      ? ` *(load via \`${cliCmd} load "${loadTarget}" --path-only </dev/null\`)*`
+      ? ` *(load via \`${cliCmd} load "${loadTarget}"\`)*`
       : "";
     return `- **${bulletLabel}**: ${desc}${reqSuffix}${bySourcePathSuffix}${unmaterializedSuffix}`;
   };
@@ -2772,7 +2772,7 @@ export function synthesizeSkillCatalogPackage(args: {
   const sourceSummaryLines: string[] = [];
   const sceneLoadLine = normalizedByNameRoot
     ? `Load a skill by reading \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
-    : `Load a skill via \`${cliCmd} load "<name>" --path-only </dev/null\` then read \`<dir>/SKILL.md\`.`;
+    : `Load a skill via \`${cliCmd} load "<name>"\`.`;
 
   for (const gk of orderedGroupKeys) {
     const items = groups.get(gk)!;
@@ -2832,14 +2832,14 @@ export function synthesizeSkillCatalogPackage(args: {
   const unmaterializedCount = sorted.length - materializedCount;
   const topLoadInstruction = normalizedByNameRoot
     ? unmaterializedCount > 0
-      ? `Open the matching scene${hasSourcesSection ? " or source" : ""} file below: ${materializedCount} materialized skill(s) are ready at \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}, while ${unmaterializedCount} unmaterialized skill(s) marked *(load via ...)* must be fetched via \`${cliCmd} load "<name>" --path-only </dev/null\`.`
+      ? `Open the matching scene${hasSourcesSection ? " or source" : ""} file below: ${materializedCount} materialized skill(s) are ready at \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}, while ${unmaterializedCount} unmaterialized skill(s) marked *(load via ...)* must be fetched via \`${cliCmd} load "<name>"\`.`
       : hasSourcesSection
         ? `Open the matching scene or source file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`${normalizedBySourceRoot ? ` (or \`${normalizedBySourceRoot}/<source>/<name>/SKILL.md\`)` : ""}.`
         : `Open the matching scene file below, then read \`${normalizedByNameRoot}/<name>/SKILL.md\`.`
     : hasSourcesSection
-      ? `Open the matching scene or source file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`
-      : `Open the matching scene file below, then run \`${cliCmd} load "<name>" --path-only </dev/null\` and read \`<dir>/SKILL.md\`.`;
-  const cliSearchInstruction = `To search all skills (including manual skills) or materialize on demand, run \`${cliCmd} find "<query>" [--source <source>] </dev/null\` and \`${cliCmd} load "<name>" --path-only </dev/null\`.`;
+      ? `Open the matching scene or source file below, then run \`${cliCmd} load "<name>"\`.`
+      : `Open the matching scene file below, then run \`${cliCmd} load "<name>"\`.`;
+  const cliSearchInstruction = `To search all skills (including manual skills) or materialize on demand, run \`${cliCmd} find "<query>" [--source <source>]\` and \`${cliCmd} load "<name>"\`.`;
   const readOnlyBoundaryInstruction = `Read-only snapshot: never edit exports/\`:copy\`/\`store/\` in place or via generic Notion page tools; modify skills only via \`${cliCmd} edit "<qualifiedName>"\` -> local test -> \`${cliCmd} diff --remote\` -> \`${cliCmd} push\`.`;
 
   const byNameDescClause = normalizedByNameRoot
@@ -3089,7 +3089,9 @@ export function formatSkillFindResults(args: {
     const sceneTag = !args.hasSceneFilter && i.scenes.length > 0 ? ` (${i.scenes.join(",")})` : "";
     const flatDesc = i.description.replace(/\s+/g, " ").trim();
     const shortDesc = flatDesc.length > 200 ? `${flatDesc.slice(0, 197)}...` : flatDesc;
-    return `- ${i.name}${visTag}${srcTag}${sceneTag}: ${shortDesc}`;
+    const invBadge = formatCatalogEntryInventoryBadge(i);
+    const invTag = invBadge ? ` ${invBadge}` : "";
+    return `- ${i.name}${invTag}${visTag}${srcTag}${sceneTag}: ${shortDesc}`;
   };
 
   const lines = shown.length === 0 ? ["No matching skills found in catalog."] : shown.map(fmt);
@@ -3122,6 +3124,198 @@ function escapeSupportingFileWrapperCollision(content: string): string {
   return content.replace(/<\/(skill(?:-file)?)(?=[\s>])/gi, "&lt;/$1");
 }
 
+export interface SkillPacketFileSummary {
+  readonly path: string;
+  readonly sizeBytes: number;
+  readonly executable: boolean;
+}
+
+export interface SkillEntrypointResolution {
+  readonly kind: "none" | "single" | "ambiguous";
+  readonly defaultScript?: string;
+  readonly candidates: ReadonlyArray<string>;
+}
+
+const NON_ENTRYPOINT_TOP_DIRS = new Set([
+  "tests",
+  "test",
+  "__tests__",
+  "assets",
+  "references",
+  "docs",
+  "examples",
+  "templates",
+  "fixtures",
+]);
+
+const RUNNABLE_SCRIPT_EXTENSIONS = new Set([
+  ".py",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".ts",
+  ".mts",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ps1",
+]);
+
+const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
+  "src/cli.ts",
+  "src/cli.mts",
+  "src/cli.js",
+  "src/cli.mjs",
+  "src/cli.cjs",
+  "src/cli.py",
+  "src/cli.sh",
+  "scripts/main.py",
+  "scripts/main.ts",
+  "scripts/main.js",
+  "scripts/main.mjs",
+  "scripts/main.sh",
+  "scripts/run.py",
+  "scripts/run.ts",
+  "scripts/run.js",
+  "scripts/run.mjs",
+  "scripts/run.sh",
+  "scripts/cli.py",
+  "scripts/cli.ts",
+  "scripts/cli.js",
+  "scripts/cli.mjs",
+  "scripts/cli.sh",
+];
+
+export function isRunnableSkillFileCandidate(file: {
+  readonly path: string;
+  readonly executable: boolean;
+}): boolean {
+  const rel = file.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
+  if (!rel || rel === "SKILL.md") return false;
+  const parts = rel.split("/");
+  const topDir = parts.length > 1 ? parts[0]!.toLowerCase() : "";
+  if (topDir && NON_ENTRYPOINT_TOP_DIRS.has(topDir)) return false;
+  const baseLower = parts[parts.length - 1]!.toLowerCase();
+  if (
+    baseLower === "package.json" ||
+    baseLower === "bun.lock" ||
+    baseLower.startsWith("readme") ||
+    baseLower.startsWith("tsconfig") ||
+    baseLower.endsWith(".d.ts") ||
+    baseLower.endsWith(".test.ts") ||
+    baseLower.endsWith(".test.js") ||
+    baseLower.endsWith(".spec.ts") ||
+    baseLower.endsWith(".spec.js") ||
+    baseLower.startsWith("test_")
+  ) {
+    return false;
+  }
+  const dotIdx = baseLower.lastIndexOf(".");
+  const ext = dotIdx >= 0 ? baseLower.slice(dotIdx) : "";
+  if (ext && RUNNABLE_SCRIPT_EXTENSIONS.has(ext)) return true;
+  return file.executable && ext !== ".md" && ext !== ".json" && ext !== ".yaml" && ext !== ".yml";
+}
+
+export function inferSkillEntrypointFromFiles(args: {
+  readonly files: ReadonlyArray<SkillPacketFileSummary>;
+  readonly skillName?: string;
+  readonly packageJsonBin?: unknown;
+}): SkillEntrypointResolution {
+  const existingByPath = new Map(
+    args.files.map((f) => [f.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, ""), f]),
+  );
+
+  // 1. package.json#bin deterministic priority
+  const normalizeBinTarget = (val: unknown): string | null => {
+    if (typeof val !== "string" || !val.trim()) return null;
+    const cleaned = val
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/^(?:\.\/)+/, "");
+    const firstSeg = cleaned.includes("/") ? cleaned.split("/")[0]!.toLowerCase() : "";
+    if (firstSeg && NON_ENTRYPOINT_TOP_DIRS.has(firstSeg)) return null;
+    return existingByPath.has(cleaned) ? cleaned : null;
+  };
+  let binMatch: string | null = null;
+  if (typeof args.packageJsonBin === "string") {
+    binMatch = normalizeBinTarget(args.packageJsonBin);
+  } else if (args.packageJsonBin && typeof args.packageJsonBin === "object") {
+    const rec = args.packageJsonBin as Record<string, unknown>;
+    const slug = args.skillName ? normalizeSkillSlug(args.skillName) : "";
+    if (slug && rec[slug]) {
+      binMatch = normalizeBinTarget(rec[slug]);
+    } else if (args.skillName && rec[args.skillName]) {
+      binMatch = normalizeBinTarget(rec[args.skillName]);
+    } else {
+      const validTargets = [
+        ...new Set(
+          Object.values(rec)
+            .map(normalizeBinTarget)
+            .filter((v): v is string => Boolean(v)),
+        ),
+      ];
+      if (validTargets.length === 1) {
+        binMatch = validTargets[0]!;
+      }
+    }
+  }
+
+  const runnableCandidates = args.files
+    .filter((f) => isRunnableSkillFileCandidate(f))
+    .map((f) => f.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, ""))
+    .sort((a, b) => a.localeCompare(b));
+
+  if (binMatch) {
+    const allCands = runnableCandidates.includes(binMatch)
+      ? runnableCandidates
+      : [binMatch, ...runnableCandidates];
+    return { kind: "single", defaultScript: binMatch, candidates: allCands };
+  }
+
+  // 2. Unique runnable script
+  if (runnableCandidates.length === 0) {
+    return { kind: "none", candidates: [] };
+  }
+  if (runnableCandidates.length === 1) {
+    return {
+      kind: "single",
+      defaultScript: runnableCandidates[0]!,
+      candidates: runnableCandidates,
+    };
+  }
+
+  // 3. Canonical entrypoint whitelist (`src/cli.*` or `scripts/{main,run,cli}.*`)
+  const canonicalHits = CANONICAL_ENTRYPOINT_PATHS.filter((p) => existingByPath.has(p));
+  if (canonicalHits.length === 1) {
+    return {
+      kind: "single",
+      defaultScript: canonicalHits[0]!,
+      candidates: runnableCandidates,
+    };
+  }
+
+  return { kind: "ambiguous", candidates: runnableCandidates };
+}
+
+export function formatCompactByteSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 1024) return `${Math.max(0, Math.round(bytes || 0))}B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")}KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")}MB`;
+}
+
+export function formatCatalogEntryInventoryBadge(entry: {
+  readonly fileCount?: number;
+  readonly scriptCount?: number;
+}): string {
+  const fc = entry.fileCount ?? 0;
+  const sc = entry.scriptCount ?? 0;
+  if (fc <= 0 && sc <= 0) return "";
+  const parts: string[] = [];
+  if (fc > 0) parts.push(`${fc} ${fc === 1 ? "file" : "files"}`);
+  if (sc > 0) parts.push(`${sc} ${sc === 1 ? "script" : "scripts"}`);
+  return `[${parts.join(", ")}]`;
+}
+
 export function formatLoadedSkillBlock(args: {
   readonly name: string;
   readonly dir: string;
@@ -3129,6 +3323,8 @@ export function formatLoadedSkillBlock(args: {
   readonly requiresPaths?: Readonly<Record<string, string>>;
   readonly qualifiedName?: string;
   readonly resolvedFromAlias?: string;
+  readonly packetFiles?: ReadonlyArray<SkillPacketFileSummary>;
+  readonly entrypointResolution?: SkillEntrypointResolution;
   readonly supportingFiles?: ReadonlyArray<{
     readonly path: string;
     readonly content: string;
@@ -3146,7 +3342,29 @@ export function formatLoadedSkillBlock(args: {
   const mergedReq = pairs.length > 0 ? pairs.join(", ") : inlineReqLine;
   const reqLine = mergedReq ? `\nRequires: ${mergedReq}` : "";
   const editTarget = args.qualifiedName?.trim() || args.name;
-  const readOnlyLine = `\nRead-only snapshot (never edit exports/:copy/store/ in place or via generic Notion page tools); modify only via: ntn-skills edit "${editTarget}" -> test -> ntn-skills diff --remote -> ntn-skills push.`;
+  const supportingInventory = (args.packetFiles ?? []).filter((f) => f.path !== "SKILL.md");
+  let inventoryLines = "";
+  if (supportingInventory.length > 0) {
+    const MAX_SHOWN_FILES = 8;
+    const shown = supportingInventory
+      .slice(0, MAX_SHOWN_FILES)
+      .map((f) => `${f.path}${f.executable ? "*" : ""} (${formatCompactByteSize(f.sizeBytes)})`);
+    const moreSuffix =
+      supportingInventory.length > MAX_SHOWN_FILES
+        ? `, +${supportingInventory.length - MAX_SHOWN_FILES} more`
+        : "";
+    inventoryLines += `\nFiles: ${shown.join(", ")}${moreSuffix}`;
+    const ep =
+      args.entrypointResolution ??
+      inferSkillEntrypointFromFiles({ files: supportingInventory, skillName: args.name });
+    if (ep.kind === "single" && ep.defaultScript) {
+      inventoryLines += `\nEntrypoints: ntn-skills run "${editTarget}" (runs ${ep.defaultScript})`;
+    } else if (ep.candidates.length > 0) {
+      const shownEp = ep.candidates.slice(0, 4).map((c) => `ntn-skills run "${editTarget}" "${c}"`);
+      const epMore = ep.candidates.length > 4 ? ` (+${ep.candidates.length - 4} more)` : "";
+      inventoryLines += `\nEntrypoints: ${shownEp.join(" | ")}${epMore}`;
+    }
+  }
   const extraFrontmatter =
     parsed.hasFrontmatter && parsed.extraLines.length > 0
       ? `---\n${parsed.extraLines.join("\n")}\n---\n\n`
@@ -3166,7 +3384,7 @@ export function formatLoadedSkillBlock(args: {
           )
           .join("\n\n")}`
       : "";
-  return `<skill name="${args.name}" path="${args.dir}">\n${aliasLine}References are relative to ${args.dir}.${reqLine}${readOnlyLine}\n\n${cleanPayload}${supportingSection}\n</skill>`;
+  return `<skill name="${args.name}" path="${args.dir}">\n${aliasLine}References are relative to ${args.dir}.${reqLine}${inventoryLines}\n\n${cleanPayload}${supportingSection}\n</skill>`;
 }
 
 export function formatLoadedSourceBlock(args: {

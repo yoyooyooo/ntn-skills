@@ -278,11 +278,11 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
 
         const rInfoPath = await invokeCli(["info", "native-two", "--path"], layer);
         expect(rInfoPath.status).toBe(0);
-        expect(rInfoPath.stdout.trim()).toContain("store");
+        expect(rInfoPath.stdout.trim()).toContain("by-name/native-two");
 
         const rLoadPath = await invokeCli(["load", "native-two", "--path-only"], layer);
         expect(rLoadPath.status).toBe(0);
-        expect(rLoadPath.stdout.trim()).toContain("store");
+        expect(rLoadPath.stdout.trim()).toContain("by-name/native-two");
         expect(rInfoPath.stdout.trim()).toBe(rLoadPath.stdout.trim());
 
         const rLoadFull = await invokeCli(["load", "native-two"], layer);

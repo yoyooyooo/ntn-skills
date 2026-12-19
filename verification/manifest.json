@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "47d7d4efd294a1bdfc8aa1bc3f41fb3e1d79c722",
+  "baseCommit": "564221042264315c863b399f4bc0f58d5d0554c8",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -20,8 +20,8 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "b8ded4f800db96488b642063fcffce35e1213695e2b777f7be74fed06f18c806",
-        "packages/core/src/domain/policy.ts": "c04b845512b39e8a6012c5ab3d58a4aeee62930f07f33100258a810f4a4ff7a2",
+        "packages/core/src/sync/sync-engine.ts": "85e4d0cce674eff6736b378d7d4a2b526510beede2b21cd6120e387b70ea848e",
+        "packages/core/src/domain/policy.ts": "bbda3968c8d8258b1a897e615e654371ef1295d8c274a3f089166fc40a000d68",
         "packages/core/src/notion/notion-client.ts": "99606c59f4ba14e6842d36105ef8d8f879a0ffa8b2cecc5ebc7e8015e28cae6a"
       }
     },
@@ -38,7 +38,7 @@
       "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
       "coveredFileDigests": {
         "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
-        "packages/core/src/sync/sync-engine.ts": "b8ded4f800db96488b642063fcffce35e1213695e2b777f7be74fed06f18c806"
+        "packages/core/src/sync/sync-engine.ts": "85e4d0cce674eff6736b378d7d4a2b526510beede2b21cd6120e387b70ea848e"
       }
     },
     {
@@ -55,7 +55,7 @@
       },
       "coveredFiles": ["packages/pi-extension/src/index.ts"],
       "coveredFileDigests": {
-        "packages/pi-extension/src/index.ts": "8d63f83367c018fe06630f74b56ea89b247bf5a0d3bf1292a6e6a8122291f765"
+        "packages/pi-extension/src/index.ts": "99ce7abf435632685bd2c9976f97c299080e87a2634b6eb716aff870092c5139"
       }
     },
     {
@@ -170,7 +170,7 @@
         "packages/core/src/edit/batch-commands.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "b8ded4f800db96488b642063fcffce35e1213695e2b777f7be74fed06f18c806",
+        "packages/core/src/sync/sync-engine.ts": "85e4d0cce674eff6736b378d7d4a2b526510beede2b21cd6120e387b70ea848e",
         "packages/cli/src/bundled-skill.ts": "3cf3de240c25c07e72ac6bf1d105a04364f006041106089483de72377900ffc9",
         "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
         "packages/core/src/edit/batch-commands.ts": "9c2811970e5d4b2544c224da3c1db826a88405cc367f693e1e2fa4c3be6ced01"
