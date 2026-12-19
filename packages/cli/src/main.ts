@@ -10,6 +10,7 @@ import {
   type PackArchiveFormat,
   type ScheduleExportTarget,
   type ScheduledJobKind,
+  type SelfUpdateReport,
   type SkillVisibility,
   StoreError,
   StorePort,
@@ -21,6 +22,7 @@ import {
   addSourceCommand,
   assertWritableConfigOrFail,
   attachSkillsBatchCommand,
+  checkReleaseVersionSkew,
   cleanWorkdirsWithReportCommand,
   configShowCommand,
   createNewSkillCommand,
@@ -67,6 +69,7 @@ import {
   resolveStrictScopeOrFail,
   runScheduledJobCommand,
   runSkillScriptCommand,
+  selfUpdateCommand,
   setSkillMetaCommand,
   setSourceMetaCommand,
   splitScopedSkillTarget,
@@ -99,6 +102,104 @@ function splitMulti(values: ReadonlyArray<string>): string[] {
 
 function printOut(asJson: boolean, jsonPayload: unknown, humanText: string): Effect.Effect<void> {
   return Console.log(asJson ? JSON.stringify(jsonPayload, null, 2) : humanText);
+}
+
+function isQuietEnvActive(): boolean {
+  const q = process.env.NTN_SKILLS_QUIET?.trim().toLowerCase();
+  return Boolean(q && q !== "0" && q !== "false");
+}
+
+function emitPassiveVersionSkewHintEffect(): Effect.Effect<void, never, StorePort> {
+  if (isQuietEnvActive()) {
+    return Effect.void;
+  }
+  return checkReleaseVersionSkew({ passive: true }).pipe(
+    Effect.catch(() => Effect.succeed(null)),
+    Effect.flatMap((skew) => (skew?.hintLine ? Console.error(skew.hintLine) : Effect.void)),
+  );
+}
+
+async function refreshBundledSkillsAfterSelfUpdate(
+  storeRoot: string,
+  releaseDir: string,
+  cfg: ConfigFile | null,
+): Promise<boolean> {
+  const selfFilePath = nodePath.join(releaseDir, "packages", "cli", "src", "bundled-skill.ts");
+  const candidateDests =
+    cfg && cfg.exports.length > 0
+      ? cfg.exports.map((e) => ({ dir: e.dir, mode: e.mode, writable: e.writable }))
+      : [{ dir: "~/.agents/skills", mode: "symlink" as const, writable: false }];
+  let refreshed = false;
+  for (const dest of candidateDests) {
+    try {
+      const res = await installBundledSkill({
+        destDir: dest.dir,
+        storeRoot,
+        mode: dest.mode,
+        ...(dest.writable ? { writable: true } : {}),
+        selfFilePath,
+      });
+      if (res.status === "installed" || res.status === "up_to_date") {
+        refreshed = true;
+      }
+    } catch {
+      // non-fatal if target has unmanaged foreign entry
+    }
+  }
+  return refreshed;
+}
+
+function formatSelfUpdateHuman(rep: SelfUpdateReport): string {
+  if (rep.checkOnly) {
+    if (rep.updateAvailable) {
+      return `[self-update --check] Update available: ${rep.previousTag ?? rep.previousVersion ?? "untagged"} -> ${rep.targetTag ?? rep.targetVersion ?? "unknown"} (${rep.releaseDir})`;
+    }
+    return `[self-update --check] Up to date at ${rep.previousTag ?? rep.previousVersion ?? "current"} (${rep.releaseDir})`;
+  }
+  if (!rep.updated) {
+    return `ntn-skills is already up to date at ${rep.targetTag ?? rep.previousTag ?? "current"} (${rep.releaseDir}).`;
+  }
+  const extras = [
+    rep.commitSha ? `commit=${rep.commitSha}` : null,
+    `depsInstalled=${rep.dependenciesInstalled}`,
+    `bundledSkillRefreshed=${rep.bundledSkillRefreshed}`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  return `Updated ntn-skills ${rep.previousTag ?? rep.previousVersion ?? "previous"} -> ${rep.targetTag} (${extras}).`;
+}
+
+function formatNewLandingReceiptLines(args: {
+  readonly name: string;
+  readonly visibility: SkillVisibility;
+  readonly exportPaths: ReadonlyArray<string>;
+  readonly inSkillCatalog: boolean;
+  readonly byNameDir: string | null;
+  readonly displayDir: string | null;
+}): ReadonlyArray<string> {
+  const exportLine =
+    args.exportPaths.length > 0
+      ? args.exportPaths.join(", ")
+      : args.visibility === "discoverable"
+        ? `not projected directly into ~/.agents/skills (visibility=discoverable; indexed in skill-catalog — pass --always or 'ntn-skills set "${args.name}" --always' for a top-level symlink)`
+        : "not projected directly into ~/.agents/skills (visibility=manual; load on demand)";
+  const catalogLine = args.inSkillCatalog
+    ? "indexed (discoverable via skill-catalog / skill_find)"
+    : args.visibility === "always"
+      ? "skipped (visibility=always; directly exported)"
+      : args.visibility === "manual"
+        ? `skipped (visibility=manual; load via 'ntn-skills load "${args.name}"')`
+        : "skipped (inactive on current machine profiles)";
+  const byNameLine =
+    args.byNameDir ??
+    args.displayDir ??
+    `lazy (materializes on first 'ntn-skills load "${args.name}"')`;
+  return [
+    "Landing Receipt:",
+    `  - export roots:  ${exportLine}`,
+    `  - skill-catalog: ${catalogLine}`,
+    `  - by-name:       ${byNameLine}`,
+  ];
 }
 
 const jsonFlag = Flag.Boolean("json").pipe(
@@ -490,6 +591,7 @@ const doctorCmd = Command.make(
         }),
       ];
       yield* printOut(cfg.json, fullReport, lines.join("\n"));
+      yield* emitPassiveVersionSkewHintEffect();
     }),
 ).pipe(
   Command.withDescription(
@@ -552,6 +654,12 @@ const syncCmd = Command.make(
       Flag.withDescription("Coalesce if synced within the last 5s (for background cron/hooks)"),
       Flag.withDefault(false),
     ),
+    selfUpdate: Flag.Boolean("self-update").pipe(
+      Flag.withDescription(
+        "After sync finishes and releases the sync lock, atomically self-update release/.git to the latest vX.Y.Z tag if clean and no push lock is active",
+      ),
+      Flag.withDefault(false),
+    ),
     library: libraryFlag,
     json: jsonFlag,
   },
@@ -562,6 +670,13 @@ const syncCmd = Command.make(
       const maxS = Option.getOrUndefined(cfg.maxSources);
       const tSec = Option.getOrUndefined(cfg.timeoutSec);
       const repFile = Option.getOrUndefined(cfg.reportFile);
+      if (cfg.selfUpdate && cfg.dryRun) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine --self-update with --dry-run on 'ntn-skills sync'.",
+          }),
+        );
+      }
       if (
         !cfg.upstream &&
         (cfg.all ||
@@ -610,8 +725,25 @@ const syncCmd = Command.make(
             dedupeWindowMs: 0,
           }));
         const { localSync: _omitNestedSync, ...upstreamSummary } = upstreamRep;
+        if (cfg.selfUpdate) {
+          const currentCfg = yield* storeForSync
+            .readConfig()
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+          const selfUp = yield* selfUpdateCommand({
+            onReleaseUpdated: (relDir) =>
+              refreshBundledSkillsAfterSelfUpdate(storeForSync.paths.storeRoot, relDir, currentCfg),
+          });
+          const humanText = `${formatUpstreamReportHuman(upstreamSummary, false)}\n\n${formatSyncHuman(syncRep)}\n${formatSelfUpdateHuman(selfUp)}`;
+          yield* printOut(
+            cfg.json,
+            { ...syncRep, upstream: upstreamSummary, selfUpdate: selfUp },
+            humanText,
+          );
+          return;
+        }
         const humanText = `${formatUpstreamReportHuman(upstreamSummary, false)}\n\n${formatSyncHuman(syncRep)}`;
         yield* printOut(cfg.json, { ...syncRep, upstream: upstreamSummary }, humanText);
+        yield* emitPassiveVersionSkewHintEffect();
         return;
       }
 
@@ -621,7 +753,26 @@ const syncCmd = Command.make(
         dryRun: cfg.dryRun,
         dedupeWindowMs: cfg.dryRun || cfg.full || !cfg.coalesce ? 0 : 5_000,
       });
+      if (cfg.selfUpdate) {
+        const storeForSelfUp = yield* StorePort;
+        const currentCfg = yield* storeForSelfUp
+          .readConfig()
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        const selfUp = yield* selfUpdateCommand({
+          onReleaseUpdated: (relDir) =>
+            refreshBundledSkillsAfterSelfUpdate(storeForSelfUp.paths.storeRoot, relDir, currentCfg),
+        });
+        yield* printOut(
+          cfg.json,
+          { ...res, selfUpdate: selfUp },
+          `${formatSyncHuman(res)}\n${formatSelfUpdateHuman(selfUp)}`,
+        );
+        return;
+      }
       yield* printOut(cfg.json, res, formatSyncHuman(res));
+      if (!cfg.dryRun) {
+        yield* emitPassiveVersionSkewHintEffect();
+      }
     }),
 ).pipe(
   Command.withDescription(
@@ -2376,6 +2527,21 @@ const newCmd = Command.make(
               : ` [adopted local directory -> Trash; visibility=${res.visibility} is not exported directly into this export root — run 'ntn-skills set "${res.name}" --always' to keep it exported directly]`
             : " [adopted local directory -> Trash]"
           : "";
+        const singleLines: string[] = [
+          `Created native skill '${res.name}' (${res.skillId}, visibility=${res.visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
+          ...formatNewLandingReceiptLines({
+            name: res.name,
+            visibility: res.visibility,
+            exportPaths: res.exportPaths,
+            inSkillCatalog: res.inSkillCatalog,
+            byNameDir: res.byNameDir,
+            displayDir: res.displayDir,
+          }),
+        ];
+        if (res.warnings && res.warnings.length > 0) {
+          singleLines.push("Warnings:");
+          for (const w of res.warnings) singleLines.push(`  - ${w}`);
+        }
         yield* printOut(
           cfg.json,
           {
@@ -2392,14 +2558,20 @@ const newCmd = Command.make(
                 adoptedSourceDir: res.adoptedSourceDir,
                 adoptedFromExportRoot: res.adoptedFromExportRoot,
                 exportedAtSourcePath: res.exportedAtSourcePath,
+                materializedPath: res.materializedPath,
+                displayDir: res.displayDir,
+                byNameDir: res.byNameDir,
+                exportPaths: res.exportPaths,
+                inSkillCatalog: res.inSkillCatalog,
               },
             ],
             skipped: [],
             skippedExternal: [],
             failed: [],
             synced: true,
+            warnings: res.warnings ?? [],
           },
-          `Created native skill '${res.name}' (${res.skillId}, visibility=${res.visibility}), uploaded ${res.uploadedFiles} supporting file(s)${adoptNote}.`,
+          singleLines.join("\n"),
         );
         return;
       }
@@ -2436,6 +2608,15 @@ const newCmd = Command.make(
         lines.push(
           `  [${res.dryRun ? "plan" : "ok"}] ${item.name} (${item.visibility}, files=${item.fileCount}, bytes=${item.totalBytes}${adoptSummary}) <- ${item.dir}`,
         );
+        if (!res.dryRun) {
+          const expSummary =
+            item.exportPaths && item.exportPaths.length > 0 ? item.exportPaths.join(",") : "none";
+          const catSummary = item.inSkillCatalog ? "indexed" : "no";
+          const byNameSummary = item.byNameDir ?? item.displayDir ?? "lazy";
+          lines.push(
+            `       landing: export=${expSummary}, skill-catalog=${catSummary}, by-name=${byNameSummary}`,
+          );
+        }
       }
       for (const sk of res.skipped) {
         const tgt = sk.target ? ` -> ${sk.target}` : "";
@@ -4274,6 +4455,40 @@ const gcCmd = Command.make(
   ),
 );
 
+const selfUpdateCmd = Command.make(
+  "self-update",
+  {
+    check: Flag.Boolean("check").pipe(
+      Flag.withDescription(
+        "Check whether a newer release tag is available without modifying files",
+      ),
+      Flag.withDefault(false),
+    ),
+    target: Flag.String("target").pipe(
+      Flag.withDescription("Explicit stable semver tag to switch to (e.g. v2.14.0)"),
+      Flag.optional,
+    ),
+    json: jsonFlag,
+  },
+  (cfg) =>
+    Effect.gen(function* () {
+      const store = yield* StorePort;
+      const currentCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+      const targetOpt = Option.getOrUndefined(cfg.target);
+      const rep = yield* selfUpdateCommand({
+        checkOnly: cfg.check,
+        ...(targetOpt ? { targetTag: targetOpt } : {}),
+        onReleaseUpdated: (relDir) =>
+          refreshBundledSkillsAfterSelfUpdate(store.paths.storeRoot, relDir, currentCfg),
+      });
+      yield* printOut(cfg.json, { ok: true, ...rep }, formatSelfUpdateHuman(rep));
+    }),
+).pipe(
+  Command.withDescription(
+    "Check for or atomically install the latest vX.Y.Z release tag in release/.git and refresh the bundled guide",
+  ),
+);
+
 const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
   Command.withDescription(
     "Notion 3-table skill control-plane synchronizer & local-native CLI (v2)",
@@ -4284,6 +4499,7 @@ const rootCommand = Command.make("ntn-skills", { json: jsonFlag }).pipe(
     doctorCmd,
     gcCmd,
     skillCmd,
+    selfUpdateCmd,
     mcpCmd,
     syncCmd,
     findCmd,

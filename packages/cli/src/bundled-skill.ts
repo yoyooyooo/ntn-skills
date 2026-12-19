@@ -223,8 +223,11 @@ export async function installBundledSkill(args: {
   readonly mode?: ExportMode;
   readonly writable?: boolean;
   readonly force?: boolean;
+  readonly selfFilePath?: string;
 }): Promise<BundledSkillInstallResult> {
-  const payload = await readBundledSkill();
+  const payload = await readBundledSkill(
+    args.selfFilePath ? { selfFilePath: args.selfFilePath } : undefined,
+  );
   const parsedDest = parseExportDirSpec(
     args.destDir ?? "~/.agents/skills",
     args.mode ?? "symlink",

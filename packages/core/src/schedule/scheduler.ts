@@ -11,8 +11,9 @@ import {
   type NotFoundError,
   type NotionApiError,
   type PreviewDriftError,
+  ConflictError as RuntimeConflictError,
   StoreError,
-  type UpstreamError,
+  UpstreamError,
   classifyErrorExitCode,
   isStoreLockTimeoutError,
 } from "../domain/errors.ts";
@@ -39,6 +40,7 @@ import {
   currentXdgConfigHome,
   currentXdgDataHome,
   currentXdgStateHome,
+  inspectActiveDiskLocksReadOnly,
   moveToSystemTrash,
   removeContainedInternalCachePath,
   resolveHomePath,
@@ -49,7 +51,7 @@ import {
   loadResolvedLibrary,
   syncCommand,
 } from "../sync/sync-engine.ts";
-import type { UpstreamPort } from "../upstream/upstream.ts";
+import { type UpstreamPort, buildGitSubprocessEnv } from "../upstream/upstream.ts";
 
 export type ScheduledJobKind = "sync" | "sync-full" | "upstream";
 export type ScheduleExportTarget = "dagu" | "github-actions" | "crontab";
@@ -1654,5 +1656,636 @@ export function exportScheduleTemplateCommand(args: {
       "",
     ].join("\n");
     return { target: args.target, libraryId, content };
+  });
+}
+
+const DEFAULT_VERSION_CHECK_TTL_MS = 6 * 60 * 60 * 1000; // 6h passive TTL
+const STABLE_SEMVER_TAG_RE = /^v?(\d+)\.(\d+)\.(\d+)$/;
+
+export interface ParsedSemverTag {
+  readonly tag: string;
+  readonly version: string;
+  readonly major: number;
+  readonly minor: number;
+  readonly patch: number;
+}
+
+export function parseSemverTag(raw: string): ParsedSemverTag | null {
+  const m = raw.trim().match(STABLE_SEMVER_TAG_RE);
+  if (!m) return null;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = Number(m[3]);
+  if (
+    !Number.isSafeInteger(major) ||
+    !Number.isSafeInteger(minor) ||
+    !Number.isSafeInteger(patch)
+  ) {
+    return null;
+  }
+  const version = `${major}.${minor}.${patch}`;
+  return { tag: `v${version}`, version, major, minor, patch };
+}
+
+export function compareSemverTags(a: ParsedSemverTag, b: ParsedSemverTag): number {
+  if (a.major !== b.major) return a.major - b.major;
+  if (a.minor !== b.minor) return a.minor - b.minor;
+  return a.patch - b.patch;
+}
+
+export interface CheckReleaseVersionSkewOptions {
+  readonly releaseDir?: string;
+  readonly passive?: boolean;
+  readonly forceFetch?: boolean;
+  readonly ttlMs?: number;
+  readonly timeoutMs?: number;
+  readonly nowMs?: number;
+}
+
+export interface ReleaseVersionSkewReport {
+  readonly available: boolean;
+  readonly updateAvailable: boolean;
+  readonly releaseDir: string;
+  readonly currentVersion: string | null;
+  readonly currentTag: string | null;
+  readonly latestVersion: string | null;
+  readonly latestTag: string | null;
+  readonly fromCache: boolean;
+  readonly hintLine: string | null;
+  readonly reason?:
+    | "no_release_git"
+    | "dev_checkout"
+    | "no_remote_tags"
+    | "up_to_date"
+    | "update_available"
+    | "ahead_of_latest";
+}
+
+interface VersionCheckCacheDoc {
+  readonly checkedAtMs: number;
+  readonly releaseDir: string;
+  readonly latestTag: string | null;
+  readonly tags: ReadonlyArray<string>;
+}
+
+async function detectCurrentReleaseTag(
+  releaseDir: string,
+  gitEnv: NodeJS.ProcessEnv,
+): Promise<{ readonly rawVersion: string | null; readonly parsed: ParsedSemverTag | null }> {
+  const exactTagRes = await execSubprocess(
+    "git",
+    ["-C", releaseDir, "describe", "--tags", "--exact-match", "HEAD"],
+    { env: gitEnv, timeoutMs: 3_000 },
+  ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  if (exactTagRes.code === 0) {
+    const p = parseSemverTag(exactTagRes.stdout.trim());
+    if (p) return { rawVersion: p.version, parsed: p };
+  }
+
+  const pointsAtRes = await execSubprocess(
+    "git",
+    ["-C", releaseDir, "tag", "--points-at", "HEAD"],
+    {
+      env: gitEnv,
+      timeoutMs: 3_000,
+    },
+  ).catch(() => ({ code: 1, stdout: "", stderr: "" }));
+  if (pointsAtRes.code === 0) {
+    const candidates = pointsAtRes.stdout
+      .split(/\r?\n/)
+      .map((l) => parseSemverTag(l))
+      .filter((x): x is ParsedSemverTag => x !== null)
+      .sort(compareSemverTags);
+    const top = candidates.at(-1);
+    if (top) return { rawVersion: top.version, parsed: top };
+  }
+
+  const pkgRaw = await fsp
+    .readFile(nodePath.join(releaseDir, "package.json"), "utf8")
+    .catch(() => null);
+  if (pkgRaw) {
+    try {
+      const pkg = JSON.parse(pkgRaw) as { readonly version?: unknown };
+      if (typeof pkg.version === "string" && pkg.version.trim().length > 0) {
+        const rawVer = pkg.version.trim();
+        return { rawVersion: rawVer, parsed: parseSemverTag(rawVer) };
+      }
+    } catch {
+      // ignore malformed package.json
+    }
+  }
+  return { rawVersion: null, parsed: null };
+}
+
+function parseRemoteTagsOutput(stdout: string): ReadonlyArray<ParsedSemverTag> {
+  const out: ParsedSemverTag[] = [];
+  const seen = new Set<string>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const refMatch = trimmed.match(/refs\/tags\/(v?\d+\.\d+\.\d+)$/);
+    const token = refMatch ? refMatch[1]! : trimmed;
+    const parsed = parseSemverTag(token);
+    if (parsed && !seen.has(parsed.tag)) {
+      seen.add(parsed.tag);
+      out.push(parsed);
+    }
+  }
+  out.sort(compareSemverTags);
+  return out;
+}
+
+export function checkReleaseVersionSkew(
+  options?: CheckReleaseVersionSkewOptions,
+): Effect.Effect<ReleaseVersionSkewReport, UpstreamError | ConfigError, StorePort> {
+  return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const nowMs = options?.nowMs ?? (yield* Clock.currentTimeMillis);
+    const passive = options?.passive ?? true;
+    const ttlMs = options?.ttlMs ?? DEFAULT_VERSION_CHECK_TTL_MS;
+    const timeoutMs = options?.timeoutMs ?? (passive ? 3_500 : 30_000);
+    const rawReleaseDir =
+      options?.releaseDir ??
+      process.env.NTN_SKILLS_RELEASE_DIR ??
+      nodePath.join(store.paths.homeDir, "release");
+    const releaseDir = resolveHomePath(rawReleaseDir);
+    const cachePath = nodePath.join(store.paths.locksRoot, "version-check.json");
+    const gitEnv = buildGitSubprocessEnv(false);
+
+    const hasGitDir = yield* Effect.promise(() =>
+      fsp
+        .stat(nodePath.join(releaseDir, ".git"))
+        .then(() => true)
+        .catch(() => false),
+    );
+    if (!hasGitDir) {
+      if (!passive) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Release Git checkout not found at '${releaseDir}'. Reinstall via scripts/install.sh or set NTN_SKILLS_RELEASE_DIR.`,
+          }),
+        );
+      }
+      return {
+        available: false,
+        updateAvailable: false,
+        releaseDir,
+        currentVersion: null,
+        currentTag: null,
+        latestVersion: null,
+        latestTag: null,
+        fromCache: false,
+        hintLine: null,
+        reason: "no_release_git",
+      };
+    }
+
+    const currentInfo = yield* Effect.promise(() => detectCurrentReleaseTag(releaseDir, gitEnv));
+
+    const cachedDoc = yield* Effect.promise(async (): Promise<VersionCheckCacheDoc | null> => {
+      try {
+        const raw = await fsp.readFile(cachePath, "utf8");
+        const doc = JSON.parse(raw) as VersionCheckCacheDoc;
+        if (
+          doc &&
+          typeof doc.checkedAtMs === "number" &&
+          doc.releaseDir === releaseDir &&
+          Array.isArray(doc.tags)
+        ) {
+          return doc;
+        }
+      } catch {
+        // ignore missing or corrupt cache
+      }
+      return null;
+    });
+
+    let remoteTags: ReadonlyArray<ParsedSemverTag> = [];
+    let fromCache = false;
+    const canUseCache =
+      !options?.forceFetch && cachedDoc !== null && nowMs - cachedDoc.checkedAtMs < ttlMs;
+
+    if (canUseCache && cachedDoc) {
+      remoteTags = cachedDoc.tags
+        .map((t) => parseSemverTag(t))
+        .filter((x): x is ParsedSemverTag => x !== null)
+        .sort(compareSemverTags);
+      fromCache = true;
+    } else {
+      const lsRes = yield* Effect.promise(() =>
+        execSubprocess(
+          "git",
+          ["-C", releaseDir, "ls-remote", "--tags", "--refs", "origin", "v[0-9]*.[0-9]*.[0-9]*"],
+          { env: gitEnv, timeoutMs },
+        ).catch((err) => ({ code: 1, stdout: "", stderr: String(err) })),
+      );
+      if (lsRes.code === 0) {
+        remoteTags = parseRemoteTagsOutput(lsRes.stdout);
+        yield* Effect.promise(() =>
+          atomicWriteJson(cachePath, {
+            checkedAtMs: nowMs,
+            releaseDir,
+            latestTag: remoteTags.at(-1)?.tag ?? null,
+            tags: remoteTags.map((t) => t.tag),
+          } satisfies VersionCheckCacheDoc).catch(() => undefined),
+        );
+      } else if (!passive) {
+        return yield* Effect.fail(
+          new UpstreamError({
+            url: releaseDir,
+            message: `Failed querying remote release tags in '${releaseDir}': ${lsRes.stderr.trim() || `git ls-remote exited ${lsRes.code}`}`,
+          }),
+        );
+      } else if (cachedDoc) {
+        remoteTags = cachedDoc.tags
+          .map((t) => parseSemverTag(t))
+          .filter((x): x is ParsedSemverTag => x !== null)
+          .sort(compareSemverTags);
+        fromCache = true;
+      } else {
+        const localTagRes = yield* Effect.promise(() =>
+          execSubprocess("git", ["-C", releaseDir, "tag", "-l", "v[0-9]*.[0-9]*.[0-9]*"], {
+            env: gitEnv,
+            timeoutMs: 2_500,
+          }).catch(() => ({ code: 1, stdout: "", stderr: "" })),
+        );
+        if (localTagRes.code === 0) {
+          remoteTags = parseRemoteTagsOutput(localTagRes.stdout);
+        }
+      }
+    }
+
+    const latest = remoteTags.at(-1) ?? null;
+    if (!currentInfo.parsed) {
+      return {
+        available: true,
+        updateAvailable: false,
+        releaseDir,
+        currentVersion: currentInfo.rawVersion,
+        currentTag: null,
+        latestVersion: latest?.version ?? null,
+        latestTag: latest?.tag ?? null,
+        fromCache,
+        hintLine: null,
+        reason: "dev_checkout",
+      };
+    }
+
+    if (!latest) {
+      return {
+        available: true,
+        updateAvailable: false,
+        releaseDir,
+        currentVersion: currentInfo.parsed.version,
+        currentTag: currentInfo.parsed.tag,
+        latestVersion: null,
+        latestTag: null,
+        fromCache,
+        hintLine: null,
+        reason: "no_remote_tags",
+      };
+    }
+
+    const cmp = compareSemverTags(latest, currentInfo.parsed);
+    const updateAvailable = cmp > 0;
+    const hintLine = updateAvailable
+      ? `[ntn-skills] Update available: ${currentInfo.parsed.tag} -> ${latest.tag} (run 'ntn-skills self-update' to upgrade)`
+      : null;
+    return {
+      available: true,
+      updateAvailable,
+      releaseDir,
+      currentVersion: currentInfo.parsed.version,
+      currentTag: currentInfo.parsed.tag,
+      latestVersion: latest.version,
+      latestTag: latest.tag,
+      fromCache,
+      hintLine,
+      reason: cmp > 0 ? "update_available" : cmp === 0 ? "up_to_date" : "ahead_of_latest",
+    };
+  });
+}
+
+export interface SelfUpdateCommandOptions {
+  readonly checkOnly?: boolean;
+  readonly targetTag?: string;
+  readonly releaseDir?: string;
+  readonly bunBinary?: string;
+  readonly timeoutMs?: number;
+  readonly nowMs?: number;
+  readonly onReleaseUpdated?: (releaseDir: string) => Promise<boolean>;
+}
+
+export interface SelfUpdateReport {
+  readonly checkOnly: boolean;
+  readonly updated: boolean;
+  readonly updateAvailable: boolean;
+  readonly releaseDir: string;
+  readonly previousVersion: string | null;
+  readonly previousTag: string | null;
+  readonly targetVersion: string | null;
+  readonly targetTag: string | null;
+  readonly commitSha: string | null;
+  readonly dependenciesInstalled: boolean;
+  readonly bundledSkillRefreshed: boolean;
+}
+
+export function selfUpdateCommand(
+  options?: SelfUpdateCommandOptions,
+): Effect.Effect<
+  SelfUpdateReport,
+  ConfigError | ConflictError | UpstreamError | StoreError,
+  StorePort
+> {
+  return Effect.gen(function* () {
+    const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    if (!options?.checkOnly) {
+      yield* assertWritableConfigOrFail(preflightCfg, "self-update");
+    }
+
+    const skew = yield* checkReleaseVersionSkew({
+      ...(options?.releaseDir ? { releaseDir: options.releaseDir } : {}),
+      passive: false,
+      forceFetch: true,
+      ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options?.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+    });
+
+    const requestedTarget = options?.targetTag?.trim();
+    const parsedExplicitTarget = requestedTarget ? parseSemverTag(requestedTarget) : null;
+    if (requestedTarget && !parsedExplicitTarget) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Invalid --target tag '${requestedTarget}'. Expected a stable semver tag like 'v2.14.0'.`,
+        }),
+      );
+    }
+
+    const desiredTag = parsedExplicitTarget?.tag ?? skew.latestTag;
+    const desiredVersion = parsedExplicitTarget?.version ?? skew.latestVersion;
+
+    if (options?.checkOnly) {
+      const willUpdate = desiredTag
+        ? skew.currentTag !== desiredTag
+        : Boolean(skew.updateAvailable);
+      return {
+        checkOnly: true,
+        updated: false,
+        updateAvailable: willUpdate,
+        releaseDir: skew.releaseDir,
+        previousVersion: skew.currentVersion,
+        previousTag: skew.currentTag,
+        targetVersion: desiredVersion,
+        targetTag: desiredTag,
+        commitSha: null,
+        dependenciesInstalled: false,
+        bundledSkillRefreshed: false,
+      };
+    }
+
+    if (!desiredTag || !desiredVersion) {
+      return yield* Effect.fail(
+        new UpstreamError({
+          url: skew.releaseDir,
+          message: `No stable release tags (vX.Y.Z) found on origin for '${skew.releaseDir}'.`,
+        }),
+      );
+    }
+
+    return yield* store.withExclusiveLock(
+      "self-update",
+      Effect.gen(function* () {
+        const nowMs = options?.nowMs ?? (yield* Clock.currentTimeMillis);
+        const activeLocks = yield* Effect.promise(() =>
+          inspectActiveDiskLocksReadOnly(store.paths.locksRoot, nowMs),
+        );
+        const busyLocks = activeLocks.filter((l) => l.startsWith("push-") || l.startsWith("sync-"));
+        if (busyLocks.length > 0) {
+          return yield* Effect.fail(
+            new RuntimeConflictError({
+              kind: "lock_busy",
+              message: `Refusing self-update while active sync/push operation lock(s) are held (${busyLocks.join(", ")}). Retry after active operations complete.`,
+              details: busyLocks,
+            }),
+          );
+        }
+
+        const gitEnv = buildGitSubprocessEnv(false);
+        const releaseDir = skew.releaseDir;
+        assertTestModeSafeTargetPath(releaseDir, "self-update-release");
+
+        const statusRes = yield* Effect.promise(() =>
+          execSubprocess(
+            "git",
+            ["-C", releaseDir, "status", "--porcelain", "--untracked-files=no"],
+            { env: gitEnv, timeoutMs: 5_000 },
+          ),
+        );
+        if (statusRes.code !== 0) {
+          return yield* Effect.fail(
+            new StoreError({
+              path: releaseDir,
+              message: `Failed inspecting git worktree cleanliness in '${releaseDir}': ${statusRes.stderr.trim()}`,
+            }),
+          );
+        }
+        const dirtyLines = statusRes.stdout
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        if (dirtyLines.length > 0) {
+          return yield* Effect.fail(
+            new RuntimeConflictError({
+              kind: "dirty_worktree",
+              message: `Refusing self-update because '${releaseDir}' has uncommitted tracked modifications (${dirtyLines.slice(0, 4).join(", ")}). Clean or reinstall via scripts/install.sh.`,
+              details: dirtyLines,
+            }),
+          );
+        }
+
+        const freshCurrent = yield* Effect.promise(() =>
+          detectCurrentReleaseTag(releaseDir, gitEnv),
+        );
+        const lockFile = nodePath.join(releaseDir, "bun.lock");
+        const lockStamp = nodePath.join(releaseDir, ".bun-lock.sha256");
+        const alreadyAtTargetTag = freshCurrent.parsed?.tag === desiredTag;
+        const pendingDepSyncAtCurrentTag = alreadyAtTargetTag
+          ? yield* Effect.promise(async () => {
+              const lb = await fsp.readFile(lockFile).catch(() => null);
+              if (!lb) return false;
+              const curSha = sha256Hex(new Uint8Array(lb));
+              const prevSha = await fsp
+                .readFile(lockStamp, "utf8")
+                .then((s) => s.trim())
+                .catch(() => "");
+              const hasNm = await fsp
+                .stat(nodePath.join(releaseDir, "node_modules"))
+                .then((s) => s.isDirectory())
+                .catch(() => false);
+              return !hasNm || curSha !== prevSha;
+            })
+          : false;
+        if (alreadyAtTargetTag && !pendingDepSyncAtCurrentTag) {
+          const headRes = yield* Effect.promise(() =>
+            execSubprocess("git", ["-C", releaseDir, "rev-parse", "--short=12", "HEAD"], {
+              env: gitEnv,
+              timeoutMs: 3_000,
+            }),
+          );
+          return {
+            checkOnly: false,
+            updated: false,
+            updateAvailable: false,
+            releaseDir,
+            previousVersion: freshCurrent.parsed.version,
+            previousTag: freshCurrent.parsed.tag,
+            targetVersion: desiredVersion,
+            targetTag: desiredTag,
+            commitSha: headRes.code === 0 ? headRes.stdout.trim() : null,
+            dependenciesInstalled: false,
+            bundledSkillRefreshed: false,
+          };
+        }
+
+        if (!alreadyAtTargetTag) {
+          const timeoutMs = options?.timeoutMs ?? 60_000;
+          const fetchRes = yield* Effect.promise(() =>
+            execSubprocess(
+              "git",
+              [
+                "-C",
+                releaseDir,
+                "fetch",
+                "--quiet",
+                "--depth",
+                "1",
+                "--force",
+                "origin",
+                `refs/tags/${desiredTag}:refs/tags/${desiredTag}`,
+              ],
+              { env: gitEnv, timeoutMs },
+            ),
+          );
+          if (fetchRes.code !== 0) {
+            return yield* Effect.fail(
+              new UpstreamError({
+                url: releaseDir,
+                message: `Failed fetching tag '${desiredTag}' in '${releaseDir}': ${fetchRes.stderr.trim() || `git fetch exited ${fetchRes.code}`}`,
+              }),
+            );
+          }
+
+          const checkoutRes = yield* Effect.promise(() =>
+            execSubprocess(
+              "git",
+              ["-C", releaseDir, "checkout", "--detach", "--quiet", `refs/tags/${desiredTag}`],
+              { env: gitEnv, timeoutMs: 15_000 },
+            ),
+          );
+          if (checkoutRes.code !== 0) {
+            return yield* Effect.fail(
+              new StoreError({
+                path: releaseDir,
+                message: `Failed checking out tag '${desiredTag}' in '${releaseDir}': ${checkoutRes.stderr.trim() || `git checkout exited ${checkoutRes.code}`}`,
+              }),
+            );
+          }
+        }
+
+        let dependenciesInstalled = false;
+        const lockBytes = yield* Effect.promise(() => fsp.readFile(lockFile).catch(() => null));
+        if (lockBytes) {
+          const curLockSha = sha256Hex(new Uint8Array(lockBytes));
+          const prevLockSha = yield* Effect.promise(() =>
+            fsp
+              .readFile(lockStamp, "utf8")
+              .then((s) => s.trim())
+              .catch(() => ""),
+          );
+          const hasNodeModules = yield* Effect.promise(() =>
+            fsp
+              .stat(nodePath.join(releaseDir, "node_modules"))
+              .then((s) => s.isDirectory())
+              .catch(() => false),
+          );
+          if (!hasNodeModules || curLockSha !== prevLockSha) {
+            const bunBin =
+              options?.bunBinary ??
+              (nodePath.basename(process.execPath).startsWith("bun") ? process.execPath : "bun");
+            const installRes = yield* Effect.promise(() =>
+              execSubprocess(bunBin, ["install", "--frozen-lockfile", "--production"], {
+                cwd: releaseDir,
+                timeoutMs: 120_000,
+              }),
+            );
+            if (installRes.code !== 0) {
+              return yield* Effect.fail(
+                new StoreError({
+                  path: releaseDir,
+                  message: `Bun dependency sync failed during self-update to '${desiredTag}': ${installRes.stderr.trim() || installRes.stdout.trim()}`,
+                }),
+              );
+            }
+            const coreDir = nodePath.join(releaseDir, "packages", "core");
+            const hasCorePkg = yield* Effect.promise(() =>
+              fsp
+                .stat(coreDir)
+                .then((s) => s.isDirectory())
+                .catch(() => false),
+            );
+            if (hasCorePkg) {
+              const scopeDir = nodePath.join(releaseDir, "node_modules", "@ntn-skills");
+              yield* Effect.promise(async () => {
+                await fsp.mkdir(scopeDir, { recursive: true });
+                await atomicReplaceDirectorySymlink(
+                  "../../packages/core",
+                  nodePath.join(scopeDir, "core"),
+                );
+              });
+            }
+            dependenciesInstalled = true;
+          }
+          yield* Effect.promise(() => fsp.writeFile(lockStamp, `${curLockSha}\n`, "utf8"));
+        }
+
+        const cachePath = nodePath.join(store.paths.locksRoot, "version-check.json");
+        yield* Effect.promise(() =>
+          atomicWriteJson(cachePath, {
+            checkedAtMs: nowMs,
+            releaseDir,
+            latestTag: skew.latestTag ?? desiredTag,
+            tags:
+              skew.latestTag && skew.latestTag !== desiredTag
+                ? [desiredTag, skew.latestTag]
+                : [desiredTag],
+          } satisfies VersionCheckCacheDoc).catch(() => undefined),
+        );
+
+        const headRes = yield* Effect.promise(() =>
+          execSubprocess("git", ["-C", releaseDir, "rev-parse", "--short=12", "HEAD"], {
+            env: gitEnv,
+            timeoutMs: 3_000,
+          }),
+        );
+        const bundledSkillRefreshed = options?.onReleaseUpdated
+          ? yield* Effect.promise(() => options.onReleaseUpdated!(releaseDir).catch(() => false))
+          : false;
+
+        return {
+          checkOnly: false,
+          updated: true,
+          updateAvailable: false,
+          releaseDir,
+          previousVersion: freshCurrent.parsed?.version ?? freshCurrent.rawVersion,
+          previousTag: freshCurrent.parsed?.tag ?? null,
+          targetVersion: desiredVersion,
+          targetTag: desiredTag,
+          commitSha: headRes.code === 0 ? headRes.stdout.trim() : null,
+          dependenciesInstalled,
+          bundledSkillRefreshed,
+        };
+      }),
+    );
   });
 }

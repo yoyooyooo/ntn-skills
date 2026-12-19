@@ -50,7 +50,9 @@ import { StorePort, resolveHomePath, unsealDirectoryTreeWritable } from "../stor
 import {
   type ResolvedExportTarget,
   loadResolvedLibrary,
+  loadSkillCommand,
   resolveConfiguredExports,
+  resolveLogicalSkillDisplayDir,
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
@@ -88,8 +90,10 @@ import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
   detectHardcodedStorePathsInFileMap,
+  detectOwnedSkillAuthoringPortabilityInFileMap,
   formatBlockedFilesMessage,
   formatHardcodedStorePathWarning,
+  formatOwnedSkillAuthoringPortabilityWarning,
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
@@ -164,6 +168,11 @@ export interface NewSkillBatchCreatedItem {
   readonly exportedAtSourcePath: boolean;
   readonly willAdopt: boolean;
   readonly willExportAtSourcePath: boolean;
+  readonly materializedPath?: string | null;
+  readonly displayDir?: string | null;
+  readonly byNameDir?: string | null;
+  readonly exportPaths?: ReadonlyArray<string>;
+  readonly inSkillCatalog?: boolean;
 }
 
 export interface NewSkillBatchSkippedItem {
@@ -592,11 +601,22 @@ export function createNewSkillsBatchCommand(
     };
 
     const created: Array<
-      NewSkillBatchCreatedItem & { adoptedSourceDir: boolean; exportedAtSourcePath: boolean }
+      NewSkillBatchCreatedItem & {
+        adoptedSourceDir: boolean;
+        adoptedFromExportRoot: boolean;
+        exportedAtSourcePath: boolean;
+        materializedPath?: string | null;
+        displayDir?: string | null;
+        byNameDir?: string | null;
+        exportPaths?: ReadonlyArray<string>;
+        inSkillCatalog?: boolean;
+      }
     > = [];
     const failed: NewSkillBatchFailedItem[] = [];
     const createdSkillIds: string[] = [];
     const createdFileIds: string[] = [];
+    const createdInExportRootDirs = new Set<string>();
+    const batchPortabilityWarnings: string[] = [];
 
     for (const absDir of candidateDirs) {
       const fallbackName = nodePath.basename(absDir);
@@ -922,16 +942,33 @@ export function createNewSkillsBatchCommand(
       registerActiveSkill(skillId, skillName);
       createdSkillIds.push(skillId);
       createdFileIds.push(...fileIds);
+      if (isInExportRoot) {
+        createdInExportRootDirs.add(absDir);
+      }
 
-      // 5. Adopt BEFORE final coalesced syncCommand so sync can cleanly recreate managed symlinks/copies in-place
-      let adoptedSourceDir = false;
       if (willAdopt) {
         yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
-        const trashRes = yield* trashPathEffect(absDir).pipe(Effect.result);
-        if (trashRes._tag === "Success") {
-          adoptedSourceDir = true;
-        }
       }
+
+      const scannedEntries = Array.from(scan.files.entries(), ([p, f]) => [p, f.bytes] as const);
+      const pWarn = formatHardcodedStorePathWarning(
+        skillName,
+        detectHardcodedStorePathsInFileMap({
+          skillName,
+          skillId,
+          files: scannedEntries,
+        }),
+      );
+      const aWarn = formatOwnedSkillAuthoringPortabilityWarning(
+        skillName,
+        detectOwnedSkillAuthoringPortabilityInFileMap({
+          skillName,
+          skillId,
+          files: scannedEntries,
+        }),
+      );
+      if (pWarn && !batchPortabilityWarnings.includes(pWarn)) batchPortabilityWarnings.push(pWarn);
+      if (aWarn && !batchPortabilityWarnings.includes(aWarn)) batchPortabilityWarnings.push(aWarn);
 
       created.push({
         dir: absDir,
@@ -944,31 +981,151 @@ export function createNewSkillsBatchCommand(
         blocked: false,
         blockedFiles: [],
         conflict: false,
-        adoptedSourceDir,
-        adoptedFromExportRoot: adoptedSourceDir && isInExportRoot,
+        adoptedSourceDir: false,
+        adoptedFromExportRoot: false,
         exportedAtSourcePath: false,
         willAdopt,
         willExportAtSourcePath,
       });
     }
 
-    // 6. Run ONE coalesced syncCommand if at least one skill was created
+    // 5. Materialize newly created skills first (deferring export collision checks on pending-adopt dirs),
+    // verify store/ SKILL.md on disk BEFORE moving source dirs to Trash, then reconcile export symlinks/copies!
     let synced = false;
     const syncWarnings: string[] = [];
     if (!isDryRun && created.length > 0) {
+      const pendingAdoptDirs = created.filter((c) => c.willAdopt).map((c) => c.dir);
       const syncRep = yield* syncCommand({
         libraryId,
         dedupeWindowMs: 0,
         readYourWrites: { skillIds: createdSkillIds, fileIds: createdFileIds },
+        ...(pendingAdoptDirs.length > 0 ? { deferExportPaths: pendingAdoptDirs } : {}),
       });
       synced = true;
-      syncWarnings.push(...syncRep.warnings);
 
+      let catDoc = yield* store.readCatalog();
+      let trashedAnyInExportRoot = false;
+      for (const item of created) {
+        if (!item.willAdopt || !item.skillId) continue;
+        let catEntry = catDoc.entries.find(
+          (e) => e.libraryId === libraryId && e.skillId === item.skillId,
+        );
+        let storeDirToVerify = catEntry?.materializedPath ?? null;
+        if (!storeDirToVerify) {
+          const loadedRes = yield* loadSkillCommand({
+            name: item.name,
+            skillId: item.skillId,
+            libraryId,
+          }).pipe(Effect.result);
+          if (loadedRes._tag === "Success") {
+            storeDirToVerify = loadedRes.success.storeDir;
+            catDoc = yield* store.readCatalog();
+            catEntry =
+              catDoc.entries.find((e) => e.libraryId === libraryId && e.skillId === item.skillId) ??
+              loadedRes.success.entry;
+          }
+        }
+        const verifiedOnDisk = storeDirToVerify
+          ? yield* Effect.promise(() =>
+              fsp
+                .stat(nodePath.join(storeDirToVerify!, "SKILL.md"))
+                .then((st) => st.isFile())
+                .catch(() => false),
+            )
+          : false;
+        if (!verifiedOnDisk) {
+          syncWarnings.push(
+            `Skipped adopting '${item.dir}' because materialized SKILL.md was not verified in local store.`,
+          );
+          continue;
+        }
+        const trashRes = yield* trashPathEffect(item.dir).pipe(Effect.result);
+        if (trashRes._tag === "Success") {
+          item.adoptedSourceDir = true;
+          const inExp = createdInExportRootDirs.has(item.dir);
+          item.adoptedFromExportRoot = inExp;
+          if (inExp) trashedAnyInExportRoot = true;
+        }
+      }
+
+      if (trashedAnyInExportRoot) {
+        const secondSync = yield* syncCommand({
+          libraryId,
+          dedupeWindowMs: 0,
+          readYourWrites: { skillIds: createdSkillIds, fileIds: createdFileIds },
+        });
+        syncWarnings.push(...secondSync.warnings);
+        catDoc = yield* store.readCatalog();
+      } else {
+        syncWarnings.push(...syncRep.warnings);
+      }
+
+      const configuredExportTargets = resolvedExports.targets.map((r) => r.target);
+      const hostProfiles = config.profiles ?? [];
+      const profileMatchesHost =
+        hostProfiles.length === 0 || profiles.some((p) => hostProfiles.includes(p));
       for (const item of created) {
         if (item.adoptedSourceDir && item.adoptedFromExportRoot) {
           item.exportedAtSourcePath = yield* Effect.promise(() => isManagedExportAtPath(item.dir));
         }
+        const catEntry = item.skillId
+          ? catDoc.entries.find((e) => e.libraryId === libraryId && e.skillId === item.skillId)
+          : undefined;
+        const matPath = catEntry?.materializedPath ?? null;
+        item.materializedPath = matPath;
+        item.displayDir =
+          catEntry && matPath
+            ? yield* Effect.promise(() =>
+                resolveLogicalSkillDisplayDir({
+                  storePaths: store.paths,
+                  entry: catEntry,
+                  storeDir: matPath,
+                  configuredExports: configuredExportTargets,
+                }),
+              )
+            : null;
+        const slug = normalizeSkillSlug(item.name) || item.name;
+        const candByName = nodePath.join(store.paths.byNameRoot, slug);
+        item.byNameDir = matPath
+          ? yield* Effect.promise(() =>
+              fsp
+                .lstat(candByName)
+                .then((st) => (st.isSymbolicLink() ? candByName : null))
+                .catch(() => null),
+            )
+          : null;
+        item.exportPaths = yield* Effect.promise(async () => {
+          if (!matPath) return [] as string[];
+          const realStore = await fsp.realpath(matPath).catch(() => nodePath.resolve(matPath));
+          const out: string[] = [];
+          for (const exp of configuredExportTargets) {
+            const expSlot = nodePath.join(resolveHomePath(exp.dir), slug);
+            const lst = await fsp.lstat(expSlot).catch(() => null);
+            if (!lst) continue;
+            if (lst.isSymbolicLink()) {
+              const realSlot = await fsp.realpath(expSlot).catch(() => "");
+              if (realSlot === realStore) out.push(expSlot);
+            } else if (lst.isDirectory()) {
+              const rawMarker = await fsp
+                .readFile(nodePath.join(expSlot, ".ntn-managed-copy.json"), "utf8")
+                .catch(() => null);
+              if (rawMarker) {
+                try {
+                  const parsedMarker = JSON.parse(rawMarker) as { readonly skillId?: string };
+                  if (parsedMarker.skillId === item.skillId) out.push(expSlot);
+                } catch {
+                  // ignore
+                }
+              }
+            }
+          }
+          return out;
+        });
+        item.inSkillCatalog = item.visibility === "discoverable" && profileMatchesHost;
       }
+    }
+    for (const w of batchPortabilityWarnings) {
+      if (!syncWarnings.includes(w)) syncWarnings.push(w);
     }
 
     const recommendedExitCode: 0 | 2 | 75 =
@@ -2132,17 +2289,31 @@ export function pushOverwriteDirectoryCommand(
         !args.deferSync && adoptedSourceDir && isInExportRoot
           ? yield* Effect.promise(() => isManagedExportAtPath(absDir))
           : false;
+      const scannedEntries = Array.from(scan.files.entries(), ([p, f]) => [p, f.bytes] as const);
       const portWarn = formatHardcodedStorePathWarning(
         qualifiedName,
         detectHardcodedStorePathsInFileMap({
           skillName: liveSkill.name,
           skillId: liveSkill.id,
-          files: Array.from(scan.files.entries(), ([p, f]) => [p, f.bytes] as const),
+          files: scannedEntries,
         }),
       );
-      const combinedWarnings = portWarn
-        ? [...syncWarnings, ...(syncWarnings.includes(portWarn) ? [] : [portWarn])]
-        : syncWarnings;
+      const isOwnedSkill = !liveSkill.originSourceId || ownedRepoDir !== null;
+      const authoringWarn = isOwnedSkill
+        ? formatOwnedSkillAuthoringPortabilityWarning(
+            qualifiedName,
+            detectOwnedSkillAuthoringPortabilityInFileMap({
+              skillName: liveSkill.name,
+              skillId: liveSkill.id,
+              files: scannedEntries,
+            }),
+          )
+        : null;
+      const combinedWarnings = [...syncWarnings];
+      if (portWarn && !combinedWarnings.includes(portWarn)) combinedWarnings.push(portWarn);
+      if (authoringWarn && !combinedWarnings.includes(authoringWarn)) {
+        combinedWarnings.push(authoringWarn);
+      }
 
       return {
         dir: absDir,

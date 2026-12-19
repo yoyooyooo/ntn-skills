@@ -92,7 +92,9 @@ import { appendSkillUsageEvent } from "../store/telemetry.ts";
 import {
   type SyncReport,
   loadResolvedLibrary,
+  loadSkillCommand,
   resolveConfiguredExports,
+  resolveLogicalSkillDisplayDir,
   resolveOverlayBytes,
   syncCommand,
 } from "../sync/sync-engine.ts";
@@ -116,7 +118,10 @@ import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
   detectHardcodedStorePathsInFileMap,
+  detectOwnedSkillAuthoringPortabilityInFileMap,
+  formatBlockedFilesMessage,
   formatHardcodedStorePathWarning,
+  formatOwnedSkillAuthoringPortabilityWarning,
   scanLocalSkillDirectory,
 } from "./skill-dir-scan.ts";
 
@@ -2415,17 +2420,32 @@ export function pushSingleWorkdirInternal(args: {
           qualifiedName,
           ownedRepoDir,
           ...(() => {
+            const fileEntries = Array.from(
+              local.currentFiles.entries(),
+              ([p, f]) => [p, f.bytes] as const,
+            );
             const portWarn = formatHardcodedStorePathWarning(
               qualifiedName,
               detectHardcodedStorePathsInFileMap({
                 skillName: meta.skillName,
                 skillId: meta.skillId,
-                files: Array.from(local.currentFiles.entries(), ([p, f]) => [p, f.bytes] as const),
+                files: fileEntries,
               }),
             );
-            const merged = portWarn
-              ? [...syncWarnings, ...(syncWarnings.includes(portWarn) ? [] : [portWarn])]
-              : syncWarnings;
+            const isOwnedSkill = !meta.originSourceId || ownedRepoDir !== null;
+            const authoringWarn = isOwnedSkill
+              ? formatOwnedSkillAuthoringPortabilityWarning(
+                  qualifiedName,
+                  detectOwnedSkillAuthoringPortabilityInFileMap({
+                    skillName: meta.skillName,
+                    skillId: meta.skillId,
+                    files: fileEntries,
+                  }),
+                )
+              : null;
+            const merged = [...syncWarnings];
+            if (portWarn && !merged.includes(portWarn)) merged.push(portWarn);
+            if (authoringWarn && !merged.includes(authoringWarn)) merged.push(authoringWarn);
             return merged.length > 0 ? { warnings: merged } : {};
           })(),
         },
@@ -2813,6 +2833,12 @@ export function createNewSkillCommand(args: CreateNewSkillOptions): Effect.Effec
     readonly adoptedSourceDir: boolean;
     readonly adoptedFromExportRoot: boolean;
     readonly exportedAtSourcePath: boolean;
+    readonly materializedPath: string | null;
+    readonly displayDir: string | null;
+    readonly byNameDir: string | null;
+    readonly exportPaths: ReadonlyArray<string>;
+    readonly inSkillCatalog: boolean;
+    readonly warnings?: ReadonlyArray<string>;
   },
   | ConfigError
   | NotFoundError
@@ -3074,18 +3100,71 @@ export function createNewSkillCommand(args: CreateNewSkillOptions): Effect.Effec
     }).pipe(Effect.catch(() => Effect.succeed(false)));
 
     const shouldAdopt = args.adopt === undefined ? isInExportRoot && adoptSafety.safe : args.adopt;
-    let adoptedSourceDir = false;
     if (shouldAdopt) {
       yield* assertSafeAdoptTargetEffect(absDir, adoptSafetyCtx);
-      yield* trashPathEffect(absDir);
-      adoptedSourceDir = true;
     }
 
-    yield* syncCommand({
+    const firstSync = yield* syncCommand({
       libraryId,
       dedupeWindowMs: 0,
       readYourWrites: { skillIds: [created.id], fileIds: createdFileIds },
+      ...(shouldAdopt ? { deferExportPaths: [absDir] } : {}),
     });
+
+    let postSyncCatalog = yield* store.readCatalog();
+    let catEntry = postSyncCatalog.entries.find(
+      (e) => e.libraryId === libraryId && e.skillId === created.id,
+    );
+    if (shouldAdopt) {
+      let storeDirToVerify = catEntry?.materializedPath ?? null;
+      if (!storeDirToVerify) {
+        const loaded = yield* loadSkillCommand({
+          name: skillName,
+          skillId: created.id,
+          libraryId,
+        });
+        storeDirToVerify = loaded.storeDir;
+        postSyncCatalog = yield* store.readCatalog();
+        catEntry =
+          postSyncCatalog.entries.find(
+            (e) => e.libraryId === libraryId && e.skillId === created.id,
+          ) ?? loaded.entry;
+      }
+      const hasMaterializedMain = yield* Effect.promise(() =>
+        fsp
+          .stat(nodePath.join(storeDirToVerify!, "SKILL.md"))
+          .then((st) => st.isFile())
+          .catch(() => false),
+      );
+      if (!hasMaterializedMain) {
+        return yield* Effect.fail(
+          new StoreError({
+            path: storeDirToVerify ?? absDir,
+            message: `Refusing to trash '${absDir}' because materialized SKILL.md was not verified in local store.`,
+          }),
+        );
+      }
+    }
+
+    let adoptedSourceDir = false;
+    let syncWarnings: ReadonlyArray<string> = firstSync.warnings;
+    if (shouldAdopt) {
+      yield* trashPathEffect(absDir);
+      adoptedSourceDir = true;
+      if (isInExportRoot) {
+        const secondSync = yield* syncCommand({
+          libraryId,
+          dedupeWindowMs: 0,
+          readYourWrites: { skillIds: [created.id], fileIds: createdFileIds },
+        });
+        syncWarnings = secondSync.warnings;
+        postSyncCatalog = yield* store.readCatalog();
+        catEntry =
+          postSyncCatalog.entries.find(
+            (e) => e.libraryId === libraryId && e.skillId === created.id,
+          ) ?? catEntry;
+      }
+    }
 
     const exportedAtSourcePath =
       adoptedSourceDir && isInExportRoot
@@ -3103,6 +3182,85 @@ export function createNewSkillCommand(args: CreateNewSkillOptions): Effect.Effec
           }).pipe(Effect.catch(() => Effect.succeed(false)))
         : false;
 
+    const materializedPath = catEntry?.materializedPath ?? null;
+    const configuredExportTargets = resolvedExports.targets.map((r) => r.target);
+    const displayDir =
+      catEntry && materializedPath
+        ? yield* Effect.promise(() =>
+            resolveLogicalSkillDisplayDir({
+              storePaths: store.paths,
+              entry: catEntry!,
+              storeDir: materializedPath,
+              configuredExports: configuredExportTargets,
+            }),
+          )
+        : null;
+    const slug = normalizeSkillSlug(skillName) || skillName;
+    const candidateByName = nodePath.join(store.paths.byNameRoot, slug);
+    const byNameDir = materializedPath
+      ? yield* Effect.promise(() =>
+          fsp
+            .lstat(candidateByName)
+            .then((st) => (st.isSymbolicLink() ? candidateByName : null))
+            .catch(() => null),
+        )
+      : null;
+    const exportPaths = yield* Effect.promise(async () => {
+      if (!materializedPath) return [] as string[];
+      const realStore = await fsp
+        .realpath(materializedPath)
+        .catch(() => nodePath.resolve(materializedPath));
+      const out: string[] = [];
+      for (const exp of configuredExportTargets) {
+        const expSlot = nodePath.join(resolveHomePath(exp.dir), slug);
+        const lst = await fsp.lstat(expSlot).catch(() => null);
+        if (!lst) continue;
+        if (lst.isSymbolicLink()) {
+          const realSlot = await fsp.realpath(expSlot).catch(() => "");
+          if (realSlot === realStore) out.push(expSlot);
+        } else if (lst.isDirectory()) {
+          const rawMarker = await fsp
+            .readFile(nodePath.join(expSlot, ".ntn-managed-copy.json"), "utf8")
+            .catch(() => null);
+          if (rawMarker) {
+            try {
+              const parsedMarker = JSON.parse(rawMarker) as { readonly skillId?: string };
+              if (parsedMarker.skillId === created.id) out.push(expSlot);
+            } catch {
+              // ignore malformed marker
+            }
+          }
+        }
+      }
+      return out;
+    });
+    const effectiveProfiles = args.profiles?.length ? args.profiles : ["default"];
+    const hostProfiles = config.profiles ?? [];
+    const profileMatchesHost =
+      hostProfiles.length === 0 || effectiveProfiles.some((p) => hostProfiles.includes(p));
+    const inSkillCatalog = resolvedVisibility === "discoverable" && profileMatchesHost;
+
+    const fileEntries = Array.from(files.entries(), ([p, f]) => [p, f.bytes] as const);
+    const portWarn = formatHardcodedStorePathWarning(
+      skillName,
+      detectHardcodedStorePathsInFileMap({
+        skillName,
+        skillId: created.id,
+        files: fileEntries,
+      }),
+    );
+    const authoringWarn = formatOwnedSkillAuthoringPortabilityWarning(
+      skillName,
+      detectOwnedSkillAuthoringPortabilityInFileMap({
+        skillName,
+        skillId: created.id,
+        files: fileEntries,
+      }),
+    );
+    const warnings = [...syncWarnings];
+    if (portWarn && !warnings.includes(portWarn)) warnings.push(portWarn);
+    if (authoringWarn && !warnings.includes(authoringWarn)) warnings.push(authoringWarn);
+
     return {
       skillId: created.id,
       name: skillName,
@@ -3112,6 +3270,12 @@ export function createNewSkillCommand(args: CreateNewSkillOptions): Effect.Effec
       adoptedSourceDir,
       adoptedFromExportRoot: adoptedSourceDir && isInExportRoot,
       exportedAtSourcePath,
+      materializedPath,
+      displayDir,
+      byNameDir,
+      exportPaths,
+      inSkillCatalog,
+      ...(warnings.length > 0 ? { warnings } : {}),
     };
   });
 }

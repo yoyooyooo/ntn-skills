@@ -39,6 +39,7 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
     | "dirty_worktree"
     | "duplicate_name"
     | "foreign_target"
+    | "lock_busy"
     | "nested_skill_overlap"
     | "production_guard"
     | "readonly_mode"
