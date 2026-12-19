@@ -46,6 +46,7 @@ CHECKS=(
   "OK|PiPrefetchInFlight|PiPrefetchInFlight.cfg|"
   "BROKEN|PiPrefetchInFlight|PiPrefetchInFlight_Broken_StaleVersion.cfg|InvNoStaleVersionDelivered"
   "BROKEN|PiPrefetchInFlight|PiPrefetchInFlight_Broken_KillPeerWaiter.cfg|InvEscapeNeverKillsPeerWaiter"
+  "BROKEN|PiPrefetchInFlight|PiPrefetchInFlight_Broken_SubpathDropped.cfg|InvSupportingSubpathNeverDropped"
   "OK|ProvenanceCausalMigrate|ProvenanceCausalMigrate.cfg|"
   "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_CrossOrder.cfg|InvNoFalseRetireDuringCrossMigrate"
   "BROKEN|ProvenanceCausalMigrate|ProvenanceCausalMigrate_Broken_SameRepoGhost.cfg|InvNoDuplicateRepoSkillPaths"

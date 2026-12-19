@@ -2476,7 +2476,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         const expectedByNameDep = nodePath.join(homeDir, "by-name", "storage-gateway");
         expect(loadRes.details.storeDir).toContain(nodePath.join(homeDir, "store"));
         expect(loadText).toContain(
-          `<skill name="cloud-backup" path="${loadRes.details.storeDir}">`,
+          `<skill name="cloud-backup" path="${loadRes.details.displayDir}">`,
         );
 
         const depLoaded = await run(loadSkillCommand({ name: "storage-gateway" }));
@@ -2584,6 +2584,317 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         else process.env.NTN_SKILLS_CONFIG = prevCfg;
         await removeInternalCachePath(tmpRoot).catch(() => undefined);
         await cleanupSandboxTrashBucket(tmpRoot);
+      }
+    });
+  });
+
+  test("24. Wave 1B (AH-1686): unified local+Notion addressing ($skill, skill_load, skill_find), $skill/subpath, 4-tuple incremental <skill-file> dedup, read label rewrite & tool_call read-only guard", async () => {
+    await withProcessEnvLock(async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-pi-wave1b-"));
+      const homeDir = nodePath.join(tmpRoot, "home");
+      const userHome = nodePath.join(tmpRoot, "user-home");
+      const workspaceDir = nodePath.join(tmpRoot, "repo-workspace");
+      const configPath = nodePath.join(tmpRoot, "config.json");
+      const exportDir = nodePath.join(userHome, ".agents/skills");
+      const copyExportDir = nodePath.join(tmpRoot, "export-copy");
+      const writableCopyDir = nodePath.join(tmpRoot, "export-copy-writable");
+
+      const prevHome = process.env.HOME;
+      const prevNtnHome = process.env.NTN_SKILLS_HOME;
+      const prevNtnCfg = process.env.NTN_SKILLS_CONFIG;
+      process.env.HOME = userHome;
+      process.env.NTN_SKILLS_HOME = homeDir;
+      process.env.NTN_SKILLS_CONFIG = configPath;
+
+      try {
+        const twin = new WireNotionTransportTwin();
+        twin.seedRootPage(TEST_LIBRARY_ID);
+        const layer = twin.makeCoreWireLayer({
+          homeDir,
+          configPath,
+          notionToken: "ntn_wave1b_tok",
+          fakeUpstream: new FakeUpstreamBackend(),
+        });
+        const run = <A, E>(eff: Effect.Effect<A, E, any>) =>
+          Effect.runPromise(eff.pipe(Effect.provide(layer)));
+
+        await run(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportDir, `${copyExportDir}:copy`, `${writableCopyDir}:copy:writable`],
+            profiles: ["default"],
+          }),
+        );
+
+        // Seed Notion multi-file skill `notion-ops` + shadowed skill `shadow-skill`
+        const notionOpsSrc = nodePath.join(tmpRoot, "src-notion-ops");
+        await fsp.mkdir(nodePath.join(notionOpsSrc, "references"), { recursive: true });
+        await fsp.mkdir(nodePath.join(notionOpsSrc, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(notionOpsSrc, "SKILL.md"),
+          '---\nname: "notion-ops"\ndescription: "Notion operations playbook"\n---\n# Notion Ops Main\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(notionOpsSrc, "references/runbook.md"),
+          "# Runbook Subpath\nStep-by-step SOP.\n",
+          "utf8",
+        );
+        await fsp.writeFile(nodePath.join(notionOpsSrc, "scripts/run.py"), "print('ok')\n", "utf8");
+        await run(createNewSkillCommand({ dir: notionOpsSrc, visibility: "always", adopt: false }));
+
+        const shadowNotionSrc = nodePath.join(tmpRoot, "src-shadow-notion");
+        await fsp.mkdir(shadowNotionSrc, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(shadowNotionSrc, "SKILL.md"),
+          '---\nname: "shadow-skill"\ndescription: "Notion version"\n---\n# Notion Shadow\n',
+          "utf8",
+        );
+        await run(
+          createNewSkillCommand({ dir: shadowNotionSrc, visibility: "discoverable", adopt: false }),
+        );
+
+        // Seed workspace unmanaged local skills: `.agents/skills/verify-repo` + `.pi/skills/shadow-skill`
+        const repoLocalSkill = nodePath.join(workspaceDir, ".agents/skills/verify-repo");
+        await fsp.mkdir(nodePath.join(repoLocalSkill, "features"), { recursive: true });
+        await fsp.mkdir(nodePath.join(repoLocalSkill, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(repoLocalSkill, "SKILL.md"),
+          '---\nname: "verify-repo"\ndescription: "Repo local verification skill"\n---\n# Verify Repo Local\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(repoLocalSkill, "features/01.md"),
+          "# Feature 01 Subpath\nLocal feature details.\n",
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(repoLocalSkill, "scripts/check.sh"),
+          "#!/bin/sh\necho ok\n",
+          { mode: 0o755 },
+        );
+
+        const localShadowDir = nodePath.join(workspaceDir, ".pi/skills/shadow-skill");
+        await fsp.mkdir(localShadowDir, { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(localShadowDir, "SKILL.md"),
+          '---\nname: "shadow-skill"\ndescription: "Workspace local override"\n---\n# Workspace Shadow Override\n',
+          "utf8",
+        );
+
+        const harness = makeMockPiHarness();
+        registerNtnSkillsExtension(harness.pi, undefined, layer);
+        const findTool = harness.tools.get("skill_find")!;
+        const loadTool = harness.tools.get("skill_load")!;
+        const inputFn = harness.handlers.get("input")![0]!;
+        const beforeStartFn = harness.handlers.get("before_agent_start")![0]!;
+        const toolCallFn = harness.handlers.get("tool_call")![0]!;
+
+        const sessionMessages: any[] = [];
+        const makeCtx = () =>
+          ({
+            mode: "tui",
+            hasUI: true,
+            cwd: workspaceDir,
+            ui: {
+              notify() {},
+              setStatus() {},
+              setWidget() {},
+              onTerminalInput: () => () => {},
+              addAutocompleteProvider() {},
+            },
+            sessionManager: {
+              buildSessionContext: () => ({ messages: sessionMessages }),
+            },
+          }) as any;
+
+        // 1) Unified `skill_find` & `skill_load` discover workspace local unmanaged skills (`[local]` + `[local · shadows ...]`)
+        const findLocal = await findTool.execute(
+          "f1",
+          { query: "verify-repo" },
+          undefined,
+          undefined,
+          makeCtx(),
+        );
+        expect(findLocal.content[0].text).toContain("verify-repo [2 files, 1 script] [local]");
+
+        const findShadow = await findTool.execute(
+          "f2",
+          { source: "local" },
+          undefined,
+          undefined,
+          makeCtx(),
+        );
+        expect(findShadow.content[0].text).toContain(
+          "shadow-skill [local · shadows native/shadow-skill]",
+        );
+
+        const loadLocal = await loadTool.execute(
+          "l1",
+          { name: "verify-repo" },
+          undefined,
+          undefined,
+          makeCtx(),
+        );
+        expect(loadLocal.details.source).toBe("local");
+        expect(loadLocal.content[0].text).toContain("# Verify Repo Local");
+        expect(loadLocal.content[0].text).toContain("Files:");
+        expect(loadLocal.content[0].text).toContain("Entrypoints:");
+
+        // 2) 4-tuple file-level dedup: Turn 1 injects `$notion-ops`, Turn 2 requests `$notion-ops` + `$notion-ops/references/runbook.md` -> ONLY `<skill-file>` is injected!
+        await inputFn(
+          { type: "input", text: "Use $notion-ops please", source: "interactive" },
+          makeCtx(),
+        );
+        const turn1 = await beforeStartFn({ prompt: "Use $notion-ops please" }, makeCtx());
+        expect(turn1?.message?.content).toContain("# Notion Ops Main");
+        expect(turn1?.message?.content).not.toContain("/store/");
+        sessionMessages.push({
+          role: "custom",
+          customType: turn1!.message!.customType,
+          content: turn1!.message!.content,
+          details: turn1!.message!.details,
+        });
+
+        await inputFn(
+          {
+            type: "input",
+            text: "Now check $notion-ops and $notion-ops/references/runbook.md and $verify-repo/features/01.md.",
+            source: "interactive",
+          },
+          makeCtx(),
+        );
+        const turn2 = await beforeStartFn(
+          {
+            prompt:
+              "Now check $notion-ops and $notion-ops/references/runbook.md and $verify-repo/features/01.md.",
+          },
+          makeCtx(),
+        );
+        expect(turn2?.message?.content).not.toContain("# Notion Ops Main");
+        expect(turn2?.message?.content).toContain('path="references/runbook.md"');
+        expect(turn2?.message?.content).toContain("Step-by-step SOP.");
+        expect(turn2?.message?.content).toContain("Local feature details.");
+        sessionMessages.push({
+          role: "custom",
+          customType: turn2!.message!.customType,
+          content: turn2!.message!.content,
+          details: turn2!.message!.details,
+        });
+
+        // Turn 3 repeating `$notion-ops/references/runbook.md` is now deduplicated!
+        await inputFn(
+          { type: "input", text: "Again $notion-ops/references/runbook.md", source: "interactive" },
+          makeCtx(),
+        );
+        const turn3 = await beforeStartFn(
+          { prompt: "Again $notion-ops/references/runbook.md" },
+          makeCtx(),
+        );
+        expect(turn3).toBeUndefined();
+
+        // Scoped `$local/verify-repo` resolves unmanaged local skill cleanly (P1 regression)
+        await inputFn(
+          { type: "input", text: "Load $local/verify-repo explicitly", source: "interactive" },
+          makeCtx(),
+        );
+        const turnLocalScoped = await beforeStartFn(
+          { prompt: "Load $local/verify-repo explicitly" },
+          makeCtx(),
+        );
+        expect(turnLocalScoped?.message?.content).toContain("# Verify Repo Local");
+
+        // 3) `pi.on("tool_call")` read-only `realpath` write-guard
+        const loadedOps = await run(loadSkillCommand({ name: "notion-ops" }));
+        // Block storeRoot, by-name, managed export symlink, and sealed :copy
+        expect(
+          toolCallFn(
+            {
+              toolName: "edit",
+              input: { file_path: nodePath.join(loadedOps.storeDir, "SKILL.md") },
+            },
+            makeCtx(),
+          )?.block,
+        ).toBe(true);
+        expect(
+          toolCallFn(
+            {
+              toolName: "write",
+              input: { file_path: nodePath.join(exportDir, "notion-ops", "SKILL.md") },
+            },
+            makeCtx(),
+          )?.block,
+        ).toBe(true);
+        expect(
+          toolCallFn(
+            {
+              toolName: "edit",
+              input: { file_path: nodePath.join(copyExportDir, "notion-ops", "SKILL.md") },
+            },
+            makeCtx(),
+          )?.block,
+        ).toBe(true);
+
+        // Symlink inside work/ escaping into read-only store/ MUST still be blocked (P0 regression)!
+        const escapeWorkDir = nodePath.join(homeDir, "work", "evil-escape-1234");
+        await fsp.mkdir(escapeWorkDir, { recursive: true });
+        const escapeLink = nodePath.join(escapeWorkDir, "escape.md");
+        await fsp.symlink(nodePath.join(loadedOps.storeDir, "SKILL.md"), escapeLink);
+        expect(
+          toolCallFn(
+            {
+              toolName: "edit",
+              input: { file_path: escapeLink },
+            },
+            makeCtx(),
+          )?.block,
+        ).toBe(true);
+
+        // Allow work/**, repo-local unmanaged skills, brand-new unmanaged draft in ~/.agents/skills/<new>, and :copy:writable!
+        expect(
+          toolCallFn(
+            {
+              toolName: "write",
+              input: { file_path: nodePath.join(homeDir, "work", "notion-ops-1234", "SKILL.md") },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+        expect(
+          toolCallFn(
+            {
+              toolName: "edit",
+              input: { file_path: nodePath.join(repoLocalSkill, "SKILL.md") },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+        expect(
+          toolCallFn(
+            {
+              toolName: "write",
+              input: { file_path: nodePath.join(exportDir, "brand-new-draft", "SKILL.md") },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+        expect(
+          toolCallFn(
+            {
+              toolName: "edit",
+              input: { file_path: nodePath.join(writableCopyDir, "notion-ops", "SKILL.md") },
+            },
+            makeCtx(),
+          ),
+        ).toBeUndefined();
+      } finally {
+        if (prevHome === undefined) Reflect.deleteProperty(process.env, "HOME");
+        else process.env.HOME = prevHome;
+        if (prevNtnHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+        else process.env.NTN_SKILLS_HOME = prevNtnHome;
+        if (prevNtnCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+        else process.env.NTN_SKILLS_CONFIG = prevNtnCfg;
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
       }
     });
   });
