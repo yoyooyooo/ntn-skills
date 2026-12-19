@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "564221042264315c863b399f4bc0f58d5d0554c8",
+  "baseCommit": "83d43fcd42be016afae91fca9b42115cc2d089e7",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -46,16 +46,27 @@
       "specFile": "verification/PiPrefetchInFlight.tla",
       "configFile": "verification/PiPrefetchInFlight.cfg",
       "viewFile": "verification/views/PiPrefetchInFlight.view.mjs",
-      "invariants": ["InvNoStaleVersionDelivered", "InvEscapeNeverKillsPeerWaiter"],
+      "invariants": [
+        "InvNoStaleVersionDelivered",
+        "InvEscapeNeverKillsPeerWaiter",
+        "InvSupportingSubpathNeverDropped"
+      ],
       "brokenConfigs": {
         "InvNoStaleVersionDelivered": ["verification/PiPrefetchInFlight_Broken_StaleVersion.cfg"],
         "InvEscapeNeverKillsPeerWaiter": [
           "verification/PiPrefetchInFlight_Broken_KillPeerWaiter.cfg"
+        ],
+        "InvSupportingSubpathNeverDropped": [
+          "verification/PiPrefetchInFlight_Broken_SubpathDropped.cfg"
         ]
       },
-      "coveredFiles": ["packages/pi-extension/src/index.ts"],
+      "coveredFiles": [
+        "packages/pi-extension/src/index.ts",
+        "packages/pi-extension/src/local-and-guard.ts"
+      ],
       "coveredFileDigests": {
-        "packages/pi-extension/src/index.ts": "99ce7abf435632685bd2c9976f97c299080e87a2634b6eb716aff870092c5139"
+        "packages/pi-extension/src/index.ts": "af2e049566c0e9f66e598aebab731089b6364a696c5efaa276021bb0fca68260",
+        "packages/pi-extension/src/local-and-guard.ts": "856972b556315d385cf54096c25523f3ba0bdeb8c9af262af6cd93537a0712fd"
       }
     },
     {

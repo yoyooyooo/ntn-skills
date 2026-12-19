@@ -9,8 +9,11 @@ import {
   type LibrarySnapshotState,
   type LoadedSkillResult,
   type LoadedSupportingFile,
+  type SkillEntrypointResolution,
+  type SkillPacketFileSummary,
   type SkillVisibility,
   type SyncLocalPendingSummary,
+  collectSkillPacketInventory,
   disambiguateCatalogEntriesSourceSlugs,
   findSkillsCommand,
   formatCatalogEntryQualifiedName,
@@ -35,6 +38,20 @@ import {
 } from "@ntn-skills/core";
 import { Clock, Effect } from "effect";
 import { Type } from "typebox";
+import {
+  type UnmanagedLocalSkillEntry,
+  discoverUnmanagedLocalSkills,
+  formatLocalSkillFindLines,
+  formatStandaloneSupportingFileBlock,
+  hasActiveCatalogFileIdentity,
+  hasActiveLocalFileIdentity,
+  inspectManagedReadOnlyWriteGuard,
+  isManagedExportDirOrLink,
+  localSkillToLoadedResult,
+  makeFileIdentityKey,
+  makeLocalFileIdentityKey,
+  parseDollarSkillReference,
+} from "./local-and-guard.ts";
 import { renderLoadedSkillBox, renderPendingSkillBox, skillLoadToolRenderers } from "./tui-view.ts";
 
 const STALE_CATALOG_MS = 10 * 60 * 1000;
@@ -49,13 +66,13 @@ const STORE_LIB_SEG_RE = /^[0-9a-f]{8}$/i;
 const STORE_SKILL_UUID_RE = /^[0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12}$/i;
 const STORE_REV_SEG_RE = /^(?:[0-9a-f]{16,64}|effrev-[A-Za-z0-9._-]+)$/i;
 const CROSS_PLATFORM_STORE_SKILL_RE =
-  /(?:^|[/\\])ntn-skills[/\\]store[/\\]([0-9a-f]{8})[/\\]([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})[/\\]([0-9a-f]{16,64}|effrev-[A-Za-z0-9._-]+)[/\\]SKILL\.md$/i;
+  /(?:^|[/\\])ntn-skills[/\\]store[/\\]([0-9a-f]{8})[/\\]([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})[/\\]([0-9a-f]{16,64}|effrev-[A-Za-z0-9._-]+)[/\\](.+)$/i;
 
 const AUTOCOMPLETE_DOLLAR_RE =
   /(?:^|[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])\$([a-z0-9._/*-]*)$/iu;
 
 const EXTRACT_DOLLAR_TOKEN_RE =
-  /(?:^|(?<=[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]))\$(?![0-9]+(?:[kmbt]|yr|mo|wk|hr|ms|s)(?=$|[^a-z0-9/-]))((?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*(?:\/(?:\*|[a-z0-9]+(?:-[a-z0-9]+)*)?)?)(?=$|[\s.,;:!?)\]}>"'’”，。、；：！？）】》」』〉\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
+  /(?:^|(?<=[\s([{"'‘“（【《「『〈\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]))\$(?![0-9]+(?:[kmbt]|yr|mo|wk|hr|ms|s)(?=$|[^a-z0-9/-]))((?=[a-z0-9-]*[a-z])[a-z0-9]+(?:-[a-z0-9]+)*(?:\/(?:\*|(?:[A-Za-z0-9_]+(?:[._-][A-Za-z0-9_]+)*)(?:\/[A-Za-z0-9_]+(?:[._-][A-Za-z0-9_]+)*)*)?)?)(?=$|[\s.,;:!?)\]}>"'’”，。、；：！？）】》」』〉\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}])/gu;
 
 export class EscapeCancelledError extends Error {
   readonly _tag = "EscapeCancelledError";
@@ -495,6 +512,8 @@ function formatSkillBlock(
   qualifiedName?: string,
   resolvedFromAlias?: string,
   supportingFiles?: ReadonlyArray<LoadedSupportingFile>,
+  packetFiles?: ReadonlyArray<SkillPacketFileSummary>,
+  entrypointResolution?: SkillEntrypointResolution,
 ): string {
   return formatLoadedSkillBlock({
     name,
@@ -503,6 +522,8 @@ function formatSkillBlock(
     ...(reqs ? { requiresPaths: reqs } : {}),
     ...(qualifiedName ? { qualifiedName } : {}),
     ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
+    ...(packetFiles ? { packetFiles } : {}),
+    ...(entrypointResolution ? { entrypointResolution } : {}),
     ...(supportingFiles && supportingFiles.length > 0 ? { supportingFiles } : {}),
   });
 }
@@ -687,9 +708,10 @@ function getActiveLoadedIdentities(ctx: ExtensionContext): Set<string> {
     const det = m?.details as { identities?: unknown; identity?: unknown } | undefined;
     if (!det || typeof det !== "object") continue;
     const isCustom = m.role === "custom" && m.customType === SKILL_CONTEXT_CUSTOM_TYPE;
-    if (isCustom && Array.isArray(det.identities)) {
+    if ((isCustom || m.role === "toolResult") && Array.isArray(det.identities)) {
       for (const id of det.identities) if (typeof id === "string") out.add(id);
-    } else if (m.role === "toolResult" && typeof det.identity === "string") {
+    }
+    if (m.role === "toolResult" && typeof det.identity === "string") {
       out.add(det.identity);
     }
   }
@@ -701,18 +723,73 @@ async function resolveLocalDir(
   dir: string,
   active: Set<string>,
   reqs?: Record<string, string>,
+  subpath?: string,
 ): Promise<ResolvedItem | null> {
+  if (await isManagedExportDirOrLink(dir)) return null;
   const md = await fsp.readFile(nodePath.join(dir, "SKILL.md"), "utf8").catch(() => null);
   if (md === null) return null;
-  const real = await fsp.realpath(dir).catch(() => dir);
-  const filePath = nodePath.join(real, "SKILL.md");
-  const identity = `local:${real}:${sha256Hex(md).slice(0, 16)}`;
-  if (active.has(identity)) return { identity, name, filePath, alreadyLoaded: true };
+  const real = await fsp.realpath(dir).catch(() => nodePath.resolve(dir));
+  const inv = await collectSkillPacketInventory(real, name).catch(() => ({
+    packetFiles: [] as ReadonlyArray<SkillPacketFileSummary>,
+    entrypointResolution: { kind: "none" as const, candidates: [] as ReadonlyArray<string> },
+  }));
+  const revHash = sha256Hex(
+    `${md}\u0000${inv.packetFiles.map((f) => `${f.path}:${f.sizeBytes}:${f.executable}`).join("|")}`,
+  ).slice(0, 16);
+
+  if (subpath) {
+    const loadedFiles = await Effect.runPromise(
+      loadSkillSupportingFilesEffect({
+        storeDir: real,
+        qualifiedName: name,
+        files: [subpath],
+      }),
+    );
+    const sf = loadedFiles[0];
+    if (!sf) return null;
+    const identity = makeLocalFileIdentityKey(real, revHash, sf.path);
+    const already = hasActiveLocalFileIdentity(active, real, revHash, sf.path);
+    const fp = nodePath.join(dir, ...sf.path.split("/"));
+    return {
+      identity,
+      name: `${name}/${sf.path}`,
+      filePath: fp,
+      kind: "skill",
+      ...(already
+        ? {}
+        : {
+            block: formatStandaloneSupportingFileBlock({
+              skillName: name,
+              dir,
+              path: sf.path,
+              content: sf.content,
+            }),
+          }),
+      alreadyLoaded: already,
+    };
+  }
+
+  const filePath = nodePath.join(dir, "SKILL.md");
+  const identity = makeLocalFileIdentityKey(real, revHash, "SKILL.md");
+  if (hasActiveLocalFileIdentity(active, real, revHash, "SKILL.md")) {
+    return { identity, name, filePath, kind: "skill", alreadyLoaded: true };
+  }
   return {
     identity,
     name,
     filePath,
-    block: formatSkillBlock(name, real, md, reqs),
+    kind: "skill",
+    block: formatSkillBlock(
+      name,
+      dir,
+      md,
+      reqs,
+      undefined,
+      undefined,
+      undefined,
+      inv.packetFiles,
+      inv.entrypointResolution,
+    ),
     alreadyLoaded: false,
   };
 }
@@ -842,35 +919,63 @@ export function registerNtnSkillsExtension(
     let revSeg = "";
     let syntheticParentDir = "";
     let diskProbePath: string | null = null;
-    const configuredStoreRoot = nodePath.resolve(resolveStorePaths().storeRoot);
+    const storePaths = resolveStorePaths();
+    const configuredStoreRoot = nodePath.resolve(storePaths.storeRoot);
+    const configuredByNameRoot = nodePath.resolve(storePaths.byNameRoot);
+    const configuredBySourceRoot = nodePath.resolve(storePaths.bySourceRoot);
+    let relInsideRev = "SKILL.md";
 
-    if (absPath && nodePath.basename(absPath) === "SKILL.md") {
-      const revDir = nodePath.dirname(absPath);
-      const candRev = nodePath.basename(revDir);
-      const skillIdDir = nodePath.dirname(revDir);
-      const candSkillId = nodePath.basename(skillIdDir);
-      const libDir = nodePath.dirname(skillIdDir);
-      const libSeg = nodePath.basename(libDir);
-      const maybeStoreDir = nodePath.dirname(libDir);
-      const storeSeg = nodePath.basename(maybeStoreDir);
-      const storeParentSeg = nodePath.basename(nodePath.dirname(maybeStoreDir));
-      const matchesConfiguredStore =
-        maybeStoreDir === configuredStoreRoot ||
-        (() => {
-          const realStoreRoot = resolveRealStoreRootCached(configuredStoreRoot);
-          return realStoreRoot !== null && maybeStoreDir === realStoreRoot;
-        })();
-      const matchesNtnStoreAncestry = storeSeg === "store" && storeParentSeg === "ntn-skills";
-      if (
-        (matchesConfiguredStore || matchesNtnStoreAncestry) &&
-        STORE_LIB_SEG_RE.test(libSeg) &&
-        STORE_SKILL_UUID_RE.test(candSkillId) &&
-        STORE_REV_SEG_RE.test(candRev)
-      ) {
-        skillIdSeg = candSkillId;
-        revSeg = candRev;
-        syntheticParentDir = skillIdDir;
-        diskProbePath = absPath;
+    if (absPath) {
+      if (absPath.startsWith(`${configuredByNameRoot}${nodePath.sep}`)) {
+        const rel = nodePath.relative(configuredByNameRoot, absPath);
+        if (rel && !rel.startsWith("..")) {
+          const syntheticByName = nodePath.join(storePaths.homeDir, "skills", rel);
+          return hasFilePath
+            ? { ...argsObj, file_path: syntheticByName }
+            : { ...argsObj, path: syntheticByName };
+        }
+      }
+      if (absPath.startsWith(`${configuredBySourceRoot}${nodePath.sep}`)) {
+        const rel = nodePath.relative(configuredBySourceRoot, absPath);
+        if (rel && !rel.startsWith("..")) {
+          const syntheticBySource = nodePath.join(storePaths.homeDir, "skills", rel);
+          return hasFilePath
+            ? { ...argsObj, file_path: syntheticBySource }
+            : { ...argsObj, path: syntheticBySource };
+        }
+      }
+
+      const parts = absPath.split(nodePath.sep);
+      for (let i = 3; i < parts.length - 1; i++) {
+        const libSeg = parts[i - 2] ?? "";
+        const candSkillId = parts[i - 1] ?? "";
+        const candRev = parts[i] ?? "";
+        if (
+          STORE_LIB_SEG_RE.test(libSeg) &&
+          STORE_SKILL_UUID_RE.test(candSkillId) &&
+          STORE_REV_SEG_RE.test(candRev)
+        ) {
+          const maybeStoreDir = parts.slice(0, i - 2).join(nodePath.sep) || nodePath.sep;
+          const storeSeg = nodePath.basename(maybeStoreDir);
+          const storeParentSeg = nodePath.basename(nodePath.dirname(maybeStoreDir));
+          const matchesConfiguredStore =
+            maybeStoreDir === configuredStoreRoot ||
+            (() => {
+              const realStoreRoot = resolveRealStoreRootCached(configuredStoreRoot);
+              return realStoreRoot !== null && maybeStoreDir === realStoreRoot;
+            })();
+          const matchesNtnStoreAncestry = storeSeg === "store" && storeParentSeg === "ntn-skills";
+          if (matchesConfiguredStore || matchesNtnStoreAncestry) {
+            skillIdSeg = candSkillId;
+            revSeg = candRev;
+            relInsideRev = parts.slice(i + 1).join(nodePath.sep) || "SKILL.md";
+            syntheticParentDir = parts.slice(0, i).join(nodePath.sep);
+            const revRootDir = parts.slice(0, i + 1).join(nodePath.sep);
+            diskProbePath = nodePath.join(revRootDir, "SKILL.md");
+            cacheKey = `store:${maybeStoreDir}:${libSeg}:${candSkillId}:${candRev}`;
+            break;
+          }
+        }
       }
     }
 
@@ -879,6 +984,7 @@ export function registerNtnSkillsExtension(
       if (!crossMatch) return null;
       skillIdSeg = crossMatch[2]!;
       revSeg = crossMatch[3]!;
+      relInsideRev = crossMatch[4]!.replace(/[/\\]+/g, nodePath.sep);
       syntheticParentDir = nodePath.join(configuredStoreRoot, crossMatch[1]!, skillIdSeg);
       cacheKey = `xplat:${crossMatch[1]}:${skillIdSeg}:${revSeg}`;
     }
@@ -908,7 +1014,7 @@ export function registerNtnSkillsExtension(
     }
     if (!resolvedLabel || resolvedLabel === revSeg) return null;
 
-    const syntheticPath = nodePath.join(syntheticParentDir, resolvedLabel, "SKILL.md");
+    const syntheticPath = nodePath.join(syntheticParentDir, resolvedLabel, relInsideRev);
     return hasFilePath
       ? { ...argsObj, file_path: syntheticPath }
       : { ...argsObj, path: syntheticPath };
@@ -932,6 +1038,16 @@ export function registerNtnSkillsExtension(
       },
     };
   });
+
+  pi.on("tool_call", (event, ctx) =>
+    inspectManagedReadOnlyWriteGuard({
+      toolName: event.toolName,
+      input: event.input,
+      cwd: ctx.cwd,
+      lookupSkillNameById: (normId) =>
+        knownSkillNamesById.get(normId) ?? readCatalogSkillNamesFromDiskSync().get(normId),
+    }),
+  );
 
   const buildCustomInjectionMessage = (
     items: ReadonlyArray<ResolvedItem>,
@@ -1146,20 +1262,46 @@ export function registerNtnSkillsExtension(
       }
     };
 
+    let unmanagedLocals = await discoverUnmanagedLocalSkills(ctx.cwd);
+    const origRefreshViews = refreshViewsAfterSync;
+    const refreshAllViews = async () => {
+      await origRefreshViews();
+      unmanagedLocals = await discoverUnmanagedLocalSkills(ctx.cwd);
+    };
+
     const loadCatalogEntry = async (
       ce: CatalogEntry,
       rawTokenLabel: string,
       resolvedFromAlias?: string,
+      subpath?: string,
     ): Promise<ResolvedItem | null> => {
-      const identity = makeInFlightKey(ce.libraryId, ce.skillId, ce.effectiveRev);
-      if (activeIds.has(identity)) {
+      const targetRel = subpath
+        ? subpath.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "")
+        : "SKILL.md";
+      const preIdentity = makeFileIdentityKey(ce.libraryId, ce.skillId, ce.effectiveRev, targetRel);
+      if (
+        !subpath &&
+        hasActiveCatalogFileIdentity(
+          activeIds,
+          ce.libraryId,
+          ce.skillId,
+          ce.effectiveRev,
+          "SKILL.md",
+        )
+      ) {
         const fp = ce.materializedPath ? nodePath.join(ce.materializedPath, "SKILL.md") : "";
-        return { identity, name: ce.name, filePath: fp, kind: "skill", alreadyLoaded: true };
+        return {
+          identity: preIdentity,
+          name: ce.name,
+          filePath: fp,
+          kind: "skill",
+          alreadyLoaded: true,
+        };
       }
       const handle = coordinator.awaitSkill(ce, turnToken);
       let unsubEsc: (() => void) | undefined;
       if (isTui) {
-        showPending(ce.name, "fetching…", "skill");
+        showPending(subpath ? `${ce.name}/${subpath}` : ce.name, "fetching…", "skill");
         unsubEsc = ctx.ui.onTerminalInput((d) => {
           if (d !== "\x1b") return undefined;
           handle.cancelWaiter();
@@ -1173,24 +1315,84 @@ export function registerNtnSkillsExtension(
           if (offlineSnap) return offlineSnap;
           throw loadErr;
         });
-        const id = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
+        const dispDir = r.displayDir || r.storeDir;
+        const qName = formatCatalogEntryQualifiedName(r.entry);
+
+        if (subpath) {
+          const loadedFiles = await Effect.runPromise(
+            loadSkillSupportingFilesEffect({
+              storeDir: r.storeDir,
+              qualifiedName: qName,
+              files: [subpath],
+            }),
+          );
+          const sf = loadedFiles[0];
+          if (!sf) return null;
+          const subId = makeFileIdentityKey(
+            r.entry.libraryId,
+            r.entry.skillId,
+            r.entry.effectiveRev,
+            sf.path,
+          );
+          const already = hasActiveCatalogFileIdentity(
+            activeIds,
+            r.entry.libraryId,
+            r.entry.skillId,
+            r.entry.effectiveRev,
+            sf.path,
+          );
+          return {
+            identity: subId,
+            name: `${r.entry.name}/${sf.path}`,
+            filePath: nodePath.join(dispDir, ...sf.path.split("/")),
+            kind: "skill",
+            ...(already
+              ? {}
+              : {
+                  block: formatStandaloneSupportingFileBlock({
+                    skillName: qName,
+                    dir: dispDir,
+                    path: sf.path,
+                    content: sf.content,
+                  }),
+                }),
+            alreadyLoaded: already,
+          };
+        }
+
+        const id = makeFileIdentityKey(
+          r.entry.libraryId,
+          r.entry.skillId,
+          r.entry.effectiveRev,
+          "SKILL.md",
+        );
+        const already = hasActiveCatalogFileIdentity(
+          activeIds,
+          r.entry.libraryId,
+          r.entry.skillId,
+          r.entry.effectiveRev,
+          "SKILL.md",
+        );
         const reqs = r.requiresPaths as Record<string, string>;
         const effectiveAlias = resolvedFromAlias ?? r.resolvedFromAlias;
         const block = formatSkillBlock(
           r.entry.name,
-          r.storeDir,
+          dispDir,
           r.skillMarkdown,
           reqs,
-          formatCatalogEntryQualifiedName(r.entry),
+          qName,
           effectiveAlias,
+          undefined,
+          r.packetFiles,
+          r.entrypointResolution,
         );
         return {
           identity: id,
           name: r.entry.name,
           filePath: r.skillMarkdownPath,
           kind: "skill",
-          block,
-          alreadyLoaded: activeIds.has(id),
+          ...(already ? {} : { block }),
+          alreadyLoaded: already,
         };
       } catch (err) {
         clearPending();
@@ -1214,9 +1416,25 @@ export function registerNtnSkillsExtension(
 
     try {
       for (const name of names) {
-        // 1) Explicit Source reference: `$source/` or `$source/*`
-        if (name.endsWith("/") || name.endsWith("/*")) {
-          const srcKey = name.replace(/\/\*?$/, "");
+        const parsedRef = parseDollarSkillReference({
+          rawToken: name,
+          isKnownSource: (seg) =>
+            Boolean(
+              findSourceGroup(seg, sourceGroups) ?? findSourceGroup(seg, allProfileSourceGroups),
+            ),
+          isKnownLocalOrBareSkill: (seg) => {
+            const sl = normalizeSkillSlug(seg) || seg;
+            return (
+              unmanagedLocals.has(seg) ||
+              unmanagedLocals.has(sl) ||
+              snap.localSkillDirs.has(seg) ||
+              snap.localSkillDirs.has(sl)
+            );
+          },
+        });
+
+        if (parsedRef.kind === "source_index") {
+          const srcKey = parsedRef.sourceKey;
           const isNativeScope = srcKey.trim().toLowerCase() === "native";
           let group =
             findSourceGroup(srcKey, sourceGroups) ??
@@ -1224,7 +1442,7 @@ export function registerNtnSkillsExtension(
           if (!group && isTui) {
             showPending(srcKey, "syncing catalog…", "source");
             await runner.syncIncremental(true).catch(() => undefined);
-            await refreshViewsAfterSync();
+            await refreshAllViews();
             group =
               findSourceGroup(srcKey, sourceGroups) ??
               findSourceGroup(srcKey, allProfileSourceGroups);
@@ -1252,32 +1470,62 @@ export function registerNtnSkillsExtension(
           continue;
         }
 
-        // 2) Scoped member Skill reference: `$source/skill`
-        if (name.includes("/")) {
-          const { scopedSource: srcPart, skillName: skillPart } = splitScopedSkillTarget(name);
+        if (parsedRef.kind === "scoped_skill") {
+          const srcPart = parsedRef.sourceKey;
+          const skillPart = parsedRef.skillName;
+          const scopedTarget = `${srcPart}/${skillPart}`;
           const isNativeScope = srcPart.trim().toLowerCase() === "native";
-          const preKnownSrc =
-            findSourceGroup(srcPart, sourceGroups) ??
-            findSourceGroup(srcPart, allProfileSourceGroups);
-          const resolveScopedFourPass = async (targetName: string) => {
-            const activeCanon = await resolveEntryWithConflict(entriesView, targetName, true);
-            if (activeCanon.kind === "conflict" || activeCanon.entry) return activeCanon;
-            const crossCanon = await resolveEntryWithConflict(allProfileView, targetName, true);
-            if (crossCanon.kind === "conflict" || crossCanon.entry) return crossCanon;
-            const activeLin = await resolveEntryWithConflict(entriesView, targetName, false);
-            if (activeLin.kind === "conflict" || activeLin.entry) return activeLin;
-            return resolveEntryWithConflict(allProfileView, targetName, false);
+          if (srcPart.trim().toLowerCase() === "local") {
+            const loc =
+              unmanagedLocals.get(skillPart) ??
+              unmanagedLocals.get(normalizeSkillSlug(skillPart) || skillPart);
+            if (loc) {
+              try {
+                const locItem = await resolveLocalDir(
+                  loc.name,
+                  loc.dir,
+                  activeIds,
+                  undefined,
+                  parsedRef.subpath,
+                );
+                if (locItem) {
+                  pushUniqueItem(locItem);
+                  continue;
+                }
+              } catch (err) {
+                clearPending();
+                if (isTui) {
+                  ctx.ui.notify(`Failed loading '$${name}': ${String(err)}`, "error");
+                  return { ok: false as const };
+                }
+                emitNonTuiDiagnostic(name, String(err));
+                continue;
+              }
+            }
+          }
+
+          const resolveScopedFourPass = async (target: string) => {
+            const p1 = await resolveEntryWithConflict(entriesView, target, true);
+            if (p1.kind === "conflict" || p1.entry) return p1;
+            const p2 = await resolveEntryWithConflict(allProfileView, target, true);
+            if (p2.kind === "conflict" || p2.entry) return p2;
+            const p3 = await resolveEntryWithConflict(entriesView, target, false);
+            if (p3.kind === "conflict" || p3.entry) return p3;
+            return resolveEntryWithConflict(allProfileView, target, false);
           };
-          let scopedRes = await resolveScopedFourPass(name);
-          if (
-            scopedRes.kind === "ok" &&
-            !scopedRes.entry &&
-            (isTui || Boolean(preKnownSrc) || isNativeScope)
-          ) {
-            showPending(name, "syncing catalog…", "skill");
+
+          let scopedRes = await resolveScopedFourPass(scopedTarget);
+          const hasExplicitScopedSource =
+            isNativeScope ||
+            Boolean(
+              findSourceGroup(srcPart, sourceGroups) ??
+                findSourceGroup(srcPart, allProfileSourceGroups),
+            );
+          if (scopedRes.kind === "ok" && !scopedRes.entry && (isTui || hasExplicitScopedSource)) {
+            showPending(scopedTarget, "syncing catalog…");
             await runner.syncIncremental(true).catch(() => undefined);
-            await refreshViewsAfterSync();
-            scopedRes = await resolveScopedFourPass(name);
+            await refreshAllViews();
+            scopedRes = await resolveScopedFourPass(scopedTarget);
           }
           if (scopedRes.kind === "conflict") {
             clearPending();
@@ -1311,7 +1559,12 @@ export function registerNtnSkillsExtension(
             );
             return { ok: false as const };
           }
-          const loadedItem = await loadCatalogEntry(ce, name, scopedRes.resolvedFromAlias);
+          const loadedItem = await loadCatalogEntry(
+            ce,
+            name,
+            scopedRes.resolvedFromAlias,
+            parsedRef.subpath,
+          );
           if (!loadedItem) {
             if (isTui) return { ok: false as const };
             continue;
@@ -1320,26 +1573,49 @@ export function registerNtnSkillsExtension(
           continue;
         }
 
-        // 3) Bare `$name`: exact local/catalog Skill wins; falls back to Source index card if no same-name Skill exists
+        const targetSkillName = parsedRef.skillName;
+        const targetSubpath = parsedRef.subpath;
+        const targetSlug = normalizeSkillSlug(targetSkillName) || targetSkillName;
+
         const homeDir = process.env.HOME?.trim() || os.homedir();
         const includeCwdAgents = await isDistinctCwdAgentsRoot(ctx.cwd, homeDir);
-        const cwdAgentsCandidate = nodePath.join(ctx.cwd, ".agents/skills", name);
+        const cwdAgentsCandidate = nodePath.join(ctx.cwd, ".agents/skills", targetSkillName);
         const allowCwdAgentsOverride =
-          includeCwdAgents && !(await isManagedExportSkillDir(cwdAgentsCandidate));
+          includeCwdAgents && !(await isManagedExportDirOrLink(cwdAgentsCandidate));
+        const matchedUnmanaged =
+          unmanagedLocals.get(targetSkillName) ?? unmanagedLocals.get(targetSlug);
         const hiDirs = [
-          nodePath.join(ctx.cwd, ".pi/skills", name),
+          ...(matchedUnmanaged ? [matchedUnmanaged.dir] : []),
+          nodePath.join(ctx.cwd, ".pi/skills", targetSkillName),
           ...(allowCwdAgentsOverride ? [cwdAgentsCandidate] : []),
-          nodePath.join(homeDir, ".pi/agent/skills", name),
+          nodePath.join(ctx.cwd, ".claude/skills", targetSkillName),
+          nodePath.join(homeDir, ".pi/agent/skills", targetSkillName),
+          nodePath.join(homeDir, ".claude/skills", targetSkillName),
         ];
         let hi: ResolvedItem | null = null;
-        for (const hd of hiDirs) {
-          hi = await resolveLocalDir(name, hd, activeIds);
+        let localSubpathErr: unknown = null;
+        for (const hd of [...new Set(hiDirs)]) {
+          try {
+            hi = await resolveLocalDir(targetSkillName, hd, activeIds, undefined, targetSubpath);
+          } catch (err) {
+            localSubpathErr = err;
+          }
           if (hi) break;
+        }
+        if (localSubpathErr && !hi) {
+          clearPending();
+          if (isTui) {
+            ctx.ui.notify(`Failed loading '$${name}': ${String(localSubpathErr)}`, "error");
+            return { ok: false as const };
+          }
+          emitNonTuiDiagnostic(name, String(localSubpathErr));
+          continue;
         }
         if (hi) {
           pushUniqueItem(hi);
           continue;
         }
+
         const resolveBareAcrossPools = async (
           targetName: string,
         ): Promise<
@@ -1359,16 +1635,18 @@ export function registerNtnSkillsExtension(
           }
           const localDir = snap.localSkillDirs.get(targetName);
           const localItem = localDir
-            ? await resolveLocalDir(targetName, localDir, activeIds)
+            ? await resolveLocalDir(targetName, localDir, activeIds, undefined, targetSubpath)
             : null;
           if (localItem) {
             return { kind: "local", item: localItem };
           }
-          const groupMatch =
-            findSourceGroup(targetName, sourceGroups) ??
-            findSourceGroup(targetName, allProfileSourceGroups);
-          if (groupMatch) {
-            return { kind: "group", group: groupMatch };
+          if (!targetSubpath) {
+            const groupMatch =
+              findSourceGroup(targetName, sourceGroups) ??
+              findSourceGroup(targetName, allProfileSourceGroups);
+            if (groupMatch) {
+              return { kind: "group", group: groupMatch };
+            }
           }
           const crossCanon = await resolveEntryWithConflict(allProfileView, targetName, true);
           if (crossCanon.kind === "conflict") return crossCanon;
@@ -1397,12 +1675,12 @@ export function registerNtnSkillsExtension(
           };
         };
 
-        let bareOutcome = await resolveBareAcrossPools(name);
+        let bareOutcome = await resolveBareAcrossPools(targetSkillName);
         if (bareOutcome.kind === "entry" && !bareOutcome.entry && isTui) {
-          showPending(name, "syncing catalog…");
+          showPending(targetSkillName, "syncing catalog…");
           await runner.syncIncremental(true).catch(() => undefined);
-          await refreshViewsAfterSync();
-          bareOutcome = await resolveBareAcrossPools(name);
+          await refreshAllViews();
+          bareOutcome = await resolveBareAcrossPools(targetSkillName);
         }
         if (bareOutcome.kind === "conflict") {
           clearPending();
@@ -1433,7 +1711,7 @@ export function registerNtnSkillsExtension(
           }
           continue;
         }
-        const loadedItem = await loadCatalogEntry(ce, name, bareResolvedAlias);
+        const loadedItem = await loadCatalogEntry(ce, name, bareResolvedAlias, targetSubpath);
         if (!loadedItem) {
           if (isTui) return { ok: false as const };
           continue;
@@ -1488,10 +1766,12 @@ export function registerNtnSkillsExtension(
       ),
     }),
     annotations: { readOnlyHint: true },
-    async execute(_id, p) {
+    async execute(_id, p, _sig, _onUpdate, ctx) {
+      const effectiveCwd = ctx?.cwd || process.cwd();
       const hasQuery = Boolean(p.query?.trim());
       const hasScene = Boolean(p.scene?.trim());
       const hasSource = Boolean(p.source?.trim());
+      const isLocalOnlySource = p.source?.trim().toLowerCase() === "local";
       const hasVis = Boolean(p.visibility);
       const hasProfile = Boolean(p.profile?.trim());
       const allProfiles = p.all_profiles === true;
@@ -1502,6 +1782,25 @@ export function registerNtnSkillsExtension(
         ...(hasProfile ? { profile: p.profile!.trim() } : {}),
         ...(allProfiles ? { allProfiles: true } : {}),
       };
+
+      const unmanagedLocals = await discoverUnmanagedLocalSkills(effectiveCwd);
+      if (isLocalOnlySource) {
+        const catForShadow = await runCore(findSkillsCommand({ allProfiles: true })).catch(
+          () => [] as ReadonlyArray<CatalogEntry>,
+        );
+        const locLines = formatLocalSkillFindLines({
+          localSkills: unmanagedLocals,
+          ...(hasQuery ? { query: p.query!.trim() } : {}),
+          catalogEntries: catForShadow,
+        });
+        const shown = p.limit !== undefined ? locLines.slice(0, Math.max(1, p.limit)) : locLines;
+        const text =
+          shown.length > 0 ? shown.join("\n") : "No matching unmanaged local skills found.";
+        return {
+          content: [{ type: "text", text }],
+          details: { count: locLines.length, shown: shown.length },
+        };
+      }
 
       if (!hasQuery && !hasScene && !hasSource && !hasVis) {
         let all = await runCore(findSkillsCommand(profileArgs)).catch(async (err) => {
@@ -1514,9 +1813,16 @@ export function registerNtnSkillsExtension(
           all = await runCore(findSkillsCommand(profileArgs));
         }
         const overview = formatSkillCatalogOverview(all);
+        const locLines = !hasProfile
+          ? formatLocalSkillFindLines({ localSkills: unmanagedLocals, catalogEntries: all })
+          : [];
+        const overviewText =
+          locLines.length > 0
+            ? `${overview.text}\n\nLocal unmanaged skills (${locLines.length}):\n${locLines.join("\n")}`
+            : overview.text;
         return {
-          content: [{ type: "text", text: overview.text }],
-          details: { count: overview.discoverableCount, shown: 0 },
+          content: [{ type: "text", text: overviewText }],
+          details: { count: overview.discoverableCount + locLines.length, shown: locLines.length },
         };
       }
 
@@ -1537,6 +1843,15 @@ export function registerNtnSkillsExtension(
         return runCore(findSkillsCommand(q));
       });
 
+      const includeLocals = !hasSource && !hasScene && !hasVis && !hasProfile;
+      const locLines = includeLocals
+        ? formatLocalSkillFindLines({
+            localSkills: unmanagedLocals,
+            ...(hasQuery ? { query: p.query!.trim() } : {}),
+            catalogEntries: items,
+          })
+        : [];
+
       let omittedManualCount = 0;
       if (hasScene && !hasSource && !hasQuery && !hasVis) {
         const manualInScene = await runCore(
@@ -1553,8 +1868,13 @@ export function registerNtnSkillsExtension(
           ? { omittedManualCount, sceneName: p.scene!.trim() }
           : {}),
       });
-      let resultText = formatted.text;
-      if (items.length === 0 && !hasProfile && !allProfiles) {
+      let resultText =
+        locLines.length > 0
+          ? items.length > 0
+            ? `${locLines.join("\n")}\n${formatted.text}`
+            : locLines.join("\n")
+          : formatted.text;
+      if (items.length === 0 && locLines.length === 0 && !hasProfile && !allProfiles) {
         const crossItems = await runCore(
           findSkillsCommand({
             ...(hasQuery ? { query: p.query!.trim() } : {}),
@@ -1577,7 +1897,10 @@ export function registerNtnSkillsExtension(
       }
       return {
         content: [{ type: "text", text: resultText }],
-        details: { count: formatted.totalCount, shown: formatted.shownCount },
+        details: {
+          count: formatted.totalCount + locLines.length,
+          shown: formatted.shownCount + locLines.length,
+        },
       };
     },
   });
@@ -1604,7 +1927,9 @@ export function registerNtnSkillsExtension(
     }),
     annotations: { readOnlyHint: true },
     ...skillLoadToolRenderers,
-    async execute(_id, p) {
+    async execute(_id, p, _sig, _onUpdate, ctx) {
+      const effectiveCwd = ctx?.cwd || process.cwd();
+      const activeIds = ctx ? getActiveLoadedIdentities(ctx) : new Set<string>();
       let requestedFiles: string[] = [];
       if (p.files !== undefined) {
         if (
@@ -1618,12 +1943,102 @@ export function registerNtnSkillsExtension(
         }
         requestedFiles = p.files.map((f) => f.trim());
       }
+
+      const rawTarget = p.name.trim();
+      const {
+        scopedSource,
+        skillName: parsedSkillPart,
+        invalid,
+      } = splitScopedSkillTarget(rawTarget);
+      const unmanagedLocals = await discoverUnmanagedLocalSkills(effectiveCwd);
+      let matchedLocal: UnmanagedLocalSkillEntry | undefined;
+      if (!invalid && (!scopedSource || scopedSource.toLowerCase() === "local")) {
+        const lookupKey = scopedSource ? parsedSkillPart : rawTarget;
+        const lookupSlug = normalizeSkillSlug(lookupKey) || lookupKey;
+        matchedLocal = unmanagedLocals.get(lookupKey) ?? unmanagedLocals.get(lookupSlug);
+      }
+
+      if (matchedLocal) {
+        const rLocal = localSkillToLoadedResult(matchedLocal);
+        const supportingFiles =
+          requestedFiles.length > 0
+            ? await Effect.runPromise(
+                loadSkillSupportingFilesEffect({
+                  storeDir: matchedLocal.realDir,
+                  qualifiedName: matchedLocal.slug,
+                  files: requestedFiles,
+                }),
+              )
+            : [];
+        const baseAlready = hasActiveLocalFileIdentity(
+          activeIds,
+          matchedLocal.realDir,
+          matchedLocal.revHash,
+          "SKILL.md",
+        );
+        const freshSupporting = supportingFiles.filter(
+          (sf) =>
+            !hasActiveLocalFileIdentity(
+              activeIds,
+              matchedLocal.realDir,
+              matchedLocal.revHash,
+              sf.path,
+            ),
+        );
+        const baseId = makeLocalFileIdentityKey(
+          matchedLocal.realDir,
+          matchedLocal.revHash,
+          "SKILL.md",
+        );
+        const identities = [
+          baseId,
+          ...supportingFiles.map((sf) =>
+            makeLocalFileIdentityKey(matchedLocal.realDir, matchedLocal.revHash, sf.path),
+          ),
+        ];
+        const text =
+          baseAlready && requestedFiles.length > 0 && freshSupporting.length > 0
+            ? freshSupporting
+                .map((sf) =>
+                  formatStandaloneSupportingFileBlock({
+                    skillName: matchedLocal!.slug,
+                    dir: matchedLocal!.dir,
+                    path: sf.path,
+                    content: sf.content,
+                  }),
+                )
+                .join("\n\n")
+            : formatSkillBlock(
+                rLocal.entry.name,
+                rLocal.displayDir,
+                rLocal.skillMarkdown,
+                {},
+                matchedLocal.slug,
+                undefined,
+                supportingFiles,
+                rLocal.packetFiles,
+                rLocal.entrypointResolution,
+              );
+        return {
+          content: [{ type: "text", text }],
+          details: {
+            identity: baseId,
+            identities,
+            source: "local",
+            storeDir: matchedLocal.dir,
+            displayDir: matchedLocal.dir,
+            effectiveRev: matchedLocal.revHash,
+            ...(supportingFiles.length > 0 ? { files: supportingFiles.map((f) => f.path) } : {}),
+          },
+        };
+      }
+
       let r: LoadedSkillResult;
       let resolvedFromAlias: string | undefined;
       if (p.refresh) {
         r = await runCore(loadSkillCommand({ name: p.name, refresh: true }));
       } else {
-        const snap = await runner.readCatalogEntries(process.cwd());
+        const snap = await runner.readCatalogEntries(effectiveCwd);
         indexCatalogSkillNames(snap.catalogEntries);
         if (snap.allProfileEntries) indexCatalogSkillNames(snap.allProfileEntries);
         const activePool = disambiguateCatalogEntriesSourceSlugs(snap.catalogEntries);
@@ -1684,6 +2099,7 @@ export function registerNtnSkillsExtension(
       }
       const reqs = r.requiresPaths as Record<string, string>;
       const qualifiedName = formatCatalogEntryQualifiedName(r.entry);
+      const dispDir = r.displayDir || r.storeDir;
       const supportingFiles =
         requestedFiles.length > 0
           ? await Effect.runPromise(
@@ -1694,19 +2110,63 @@ export function registerNtnSkillsExtension(
               }),
             )
           : [];
-      const text = formatSkillBlock(
-        r.entry.name,
-        r.storeDir,
-        r.skillMarkdown,
-        reqs,
-        qualifiedName,
-        resolvedFromAlias ?? r.resolvedFromAlias,
-        supportingFiles,
+      const baseAlready = hasActiveCatalogFileIdentity(
+        activeIds,
+        r.entry.libraryId,
+        r.entry.skillId,
+        r.entry.effectiveRev,
+        "SKILL.md",
       );
-      const identity = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
+      const freshSupporting = supportingFiles.filter(
+        (sf) =>
+          !hasActiveCatalogFileIdentity(
+            activeIds,
+            r.entry.libraryId,
+            r.entry.skillId,
+            r.entry.effectiveRev,
+            sf.path,
+          ),
+      );
+      const baseId = makeFileIdentityKey(
+        r.entry.libraryId,
+        r.entry.skillId,
+        r.entry.effectiveRev,
+        "SKILL.md",
+      );
+      const identities = [
+        baseId,
+        ...supportingFiles.map((sf) =>
+          makeFileIdentityKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev, sf.path),
+        ),
+      ];
+      const text =
+        baseAlready && requestedFiles.length > 0 && freshSupporting.length > 0
+          ? freshSupporting
+              .map((sf) =>
+                formatStandaloneSupportingFileBlock({
+                  skillName: qualifiedName,
+                  dir: dispDir,
+                  path: sf.path,
+                  content: sf.content,
+                }),
+              )
+              .join("\n\n")
+          : formatSkillBlock(
+              r.entry.name,
+              dispDir,
+              r.skillMarkdown,
+              reqs,
+              qualifiedName,
+              resolvedFromAlias ?? r.resolvedFromAlias,
+              supportingFiles,
+              r.packetFiles,
+              r.entrypointResolution,
+            );
       const details = {
-        identity,
+        identity: baseId,
+        identities,
         storeDir: r.storeDir,
+        displayDir: dispDir,
         effectiveRev: r.entry.effectiveRev,
         ...(supportingFiles.length > 0 ? { files: supportingFiles.map((f) => f.path) } : {}),
       };

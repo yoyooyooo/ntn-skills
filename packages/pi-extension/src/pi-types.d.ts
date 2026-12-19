@@ -176,6 +176,18 @@ declare module "@earendil-works/pi-coding-agent" {
     ) => PiComponent;
   }
 
+  export interface ToolCallEvent {
+    type?: "tool_call";
+    toolCallId?: string;
+    toolName: string;
+    input: Record<string, unknown>;
+  }
+
+  export interface ToolCallEventResult {
+    block?: boolean;
+    reason?: string;
+  }
+
   export interface ExtensionAPI {
     on(
       event: "session_start",
@@ -204,6 +216,13 @@ declare module "@earendil-works/pi-coding-agent" {
         | Promise<{ messages?: SessionContextMessage[] } | undefined>
         | { messages?: SessionContextMessage[] }
         | undefined,
+    ): () => void;
+    on(
+      event: "tool_call",
+      handler: (
+        event: ToolCallEvent,
+        ctx: ExtensionContext,
+      ) => Promise<ToolCallEventResult | undefined> | ToolCallEventResult | undefined,
     ): () => void;
     on(
       event: "agent_end",

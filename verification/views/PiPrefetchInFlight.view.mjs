@@ -1,4 +1,5 @@
-export const title = "Pi Extension Skill Prefetch Version Keying and Ref-Counted Escape";
+export const title =
+  "Pi Extension Skill Prefetch Version Keying, Ref-Counted Escape & 4-Tuple File Dedup";
 
 export const colors = {
   Idle: "tan",
@@ -16,6 +17,18 @@ export const group = (v) => {
 };
 
 export const state = (v) => {
+  for (const t of [1, 2]) {
+    if (
+      v.turnState[t] === "already_in_context" &&
+      Array.isArray(v.activeContext) &&
+      !v.activeContext.some(
+        (pair) =>
+          Array.isArray(pair) && pair[0] === v.turnTargetRev[t] && pair[1] === v.turnTargetFile[t],
+      )
+    ) {
+      return "Supporting subpath dropped by coarse dedup";
+    }
+  }
   for (const t of [1, 2]) {
     if (v.turnState[t] === "delivered" && v.turnDeliveredRev[t] !== v.turnTargetRev[t]) {
       return "Delivered stale skill revision";
