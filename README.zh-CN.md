@@ -349,7 +349,7 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 
 仅暴露 2 个只读工具（`readOnlyHint: true`）：
 - **`skill_find`**：空调用返回各场景 `discoverable` 数量概览；支持 `query`、`scene`、`source`、`visibility`、`profile` 与 `all_profiles`（当前 Profile 0 命中但其他 Profile 有匹配时自动给出跨 Profile 提示）。
-- **`skill_load`**：支持按 `<name>`、slug 或 `<source>/<skill>` 加载，自动拦截多源同名歧义并返回候选清单，同时注入 `ntn-skills edit "<qualifiedName>"` 只读边界声明。
+- **`skill_load`**：支持按 `<name>`、slug 或 `<source>/<skill>` 加载及通过 `files`（如 `['references/guide.md']`）同次随载附属文本文件，自动拦截多源同名歧义并返回候选清单，同时注入 `ntn-skills edit "<qualifiedName>"` 只读边界声明。
 
 通用 `mcp_config.json` 配置示例（如需限定宿主仅可见特定场景，可将 `args` 设为 `["mcp", "--scenes", "ops,coding"]`）：
 
@@ -371,7 +371,7 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 
 安装时追加 `--with-pi`（或将 `packages/pi-extension` 软链至 `~/.pi/agent/extensions/ntn-skills`），即可在 Pi 中获得：
 - **`$skill`、`$source/skill` 与 `$native/skill` 内联自动物化**：多源同名自动消歧提示，支持离线回退读取未激活 Profile 在 `catalog.json` / `store/` 中的只读快照，对同名冲突或已知源下缺失子技能输出可操作诊断，同时在非 TUI（RPC/无头）模式下安静忽略普通 `$var` 变量不触发阻塞同步。
-- **`skill_find`、`skill_load` 与 `/skills` 巡检**：零网络跨 Profile 检索并记录 `Hot Loads` 热度；运行 `/skills` 即时展示 `localPending`（`unmanagedNewSkills`、`collidingExportDirs`、`dirtyManagedCopies`、`shadowingExportDirs`、`danglingLinks`）与同名冲突告警。
+- **`skill_find`、`skill_load` 与 `/skills` 巡检**：零网络跨 Profile 检索、`skill_load({ name, files })` 附属文档同次随载并记录 `Hot Loads` 热度；运行 `/skills` 即时展示 `localPending`（`unmanagedNewSkills`、`collidingExportDirs`、`dirtyManagedCopies`、`shadowingExportDirs`、`danglingLinks`）与同名冲突告警。
 
 ---
 

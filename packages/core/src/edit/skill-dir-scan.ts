@@ -320,10 +320,10 @@ export async function scanLocalSkillDirectory(rootDir: string): Promise<SkillDir
 }
 
 const HARDCODED_XDG_STORE_RE =
-  /(?:~|\$HOME|\$\{HOME\}|\$XDG_DATA_HOME|\$\{XDG_DATA_HOME\}|\/(?:Users|home)\/[^\s"'`/<>]+)\/(?:\.local\/share\/)?ntn-skills\/(?:by-name|by-source|store)\/[^\s"'`<>)]*/g;
+  /(?:~|\$HOME|\$\{HOME\}|\$XDG_DATA_HOME|\$\{XDG_DATA_HOME\}|\/(?:Users|home)\/[^\s"'`/<>]+)\/(?:\.local\/share\/)?ntn-skills\/(?:by-name|by-source|store)\/(?:<[^>\s"'`)]+>|[^\s"'`<>)/])[^\s"'`<>)]*/g;
 
 const HARDCODED_ENV_STORE_RE =
-  /(?:\$NTN_SKILLS_HOME|\$\{NTN_SKILLS_HOME\})\/(?:by-name|by-source|store)\/[^\s"'`<>)]*/g;
+  /(?:\$NTN_SKILLS_HOME|\$\{NTN_SKILLS_HOME\})\/(?:by-name|by-source|store)\/(?:<[^>\s"'`)]+>|[^\s"'`<>)/])[^\s"'`<>)]*/g;
 
 const INJECTED_LEADING_REQUIRES_RE =
   /^(---\n[\s\S]*?\n---\n)(\n?Requires: [^\n]*=(?:\/|[A-Za-z]:\\)[^\n]*\n)([\s\S]*)$/;

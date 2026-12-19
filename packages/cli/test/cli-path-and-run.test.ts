@@ -725,10 +725,14 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
         "Requires: dep=/tmp/ntn-skills/store/abc/def/rev",
         "# Demo",
         "Line 7 bad: $NTN_SKILLS_HOME/by-name/foo/scripts/a.py",
+        "Line 8 safe boundary doc: never edit `~/.local/share/ntn-skills/store/` or `~/.local/share/ntn-skills/by-name/` in place.",
+        "Line 9 placeholder bad: read `~/.local/share/ntn-skills/by-name/<name>/SKILL.md`.",
       ].join("\n"),
     );
-    expect(envHits.length).toBe(1);
+    expect(envHits.length).toBe(2);
     expect(envHits[0]?.line).toBe(7);
+    expect(envHits[1]?.line).toBe(9);
+    expect(envHits[1]?.match).toBe("~/.local/share/ntn-skills/by-name/<name>/SKILL.md");
 
     const formattedBlock = formatLoadedSkillBlock({
       name: "demo",

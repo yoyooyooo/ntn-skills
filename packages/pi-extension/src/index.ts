@@ -8,6 +8,7 @@ import {
   ConflictError,
   type LibrarySnapshotState,
   type LoadedSkillResult,
+  type LoadedSupportingFile,
   type SkillVisibility,
   type SyncLocalPendingSummary,
   disambiguateCatalogEntriesSourceSlugs,
@@ -18,6 +19,7 @@ import {
   formatSkillCatalogOverview,
   formatSkillFindResults,
   loadSkillCommand,
+  loadSkillSupportingFilesEffect,
   makeCoreLiveLayer,
   matchesSourceFilter,
   normalizeSkillSlug,
@@ -492,6 +494,7 @@ function formatSkillBlock(
   reqs?: Record<string, string>,
   qualifiedName?: string,
   resolvedFromAlias?: string,
+  supportingFiles?: ReadonlyArray<LoadedSupportingFile>,
 ): string {
   return formatLoadedSkillBlock({
     name,
@@ -500,6 +503,7 @@ function formatSkillBlock(
     ...(reqs ? { requiresPaths: reqs } : {}),
     ...(qualifiedName ? { qualifiedName } : {}),
     ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
+    ...(supportingFiles && supportingFiles.length > 0 ? { supportingFiles } : {}),
   });
 }
 
@@ -1581,17 +1585,38 @@ export function registerNtnSkillsExtension(
     name: "skill_load",
     label: "Load Skill",
     description:
-      "Load one skill by exact name, hyphenated slug, or '<source>/<skill>' and return its SKILL.md content and directory path.",
-    promptSnippet: "Load a skill by name and read its SKILL.md and directory path",
+      "Load one skill by exact name, hyphenated slug, or '<source>/<skill>' and return its SKILL.md content, optional supporting text files, and snapshot directory path (bundled scripts can also be run via 'ntn-skills run <name> <script> [<args...>]').",
+    promptSnippet:
+      "Load a skill by name (with optional supporting files) and read its SKILL.md and directory path",
     parameters: Type.Object({
       name: Type.String({
         description: "Exact skill name, hyphenated slug, or '<source>/<skill>' to materialize",
       }),
+      files: Type.Optional(
+        Type.Array(Type.String(), {
+          maxItems: 20,
+          description:
+            "Optional relative supporting text file paths inside the skill (e.g. ['references/guide.md']) to append inside the loaded skill block",
+        }),
+      ),
       refresh: Type.Optional(Type.Boolean({ description: "Force sync before loading" })),
     }),
     annotations: { readOnlyHint: true },
     ...skillLoadToolRenderers,
     async execute(_id, p) {
+      let requestedFiles: string[] = [];
+      if (p.files !== undefined) {
+        if (
+          !Array.isArray(p.files) ||
+          p.files.length > 20 ||
+          !p.files.every((f) => typeof f === "string" && f.trim().length > 0)
+        ) {
+          throw new Error(
+            "Invalid argument 'files': expected an array of up to 20 non-empty relative file path strings.",
+          );
+        }
+        requestedFiles = p.files.map((f) => f.trim());
+      }
       let r: LoadedSkillResult;
       let resolvedFromAlias: string | undefined;
       if (p.refresh) {
@@ -1657,16 +1682,33 @@ export function registerNtnSkillsExtension(
         }
       }
       const reqs = r.requiresPaths as Record<string, string>;
+      const qualifiedName = formatCatalogEntryQualifiedName(r.entry);
+      const supportingFiles =
+        requestedFiles.length > 0
+          ? await Effect.runPromise(
+              loadSkillSupportingFilesEffect({
+                storeDir: r.storeDir,
+                qualifiedName,
+                files: requestedFiles,
+              }),
+            )
+          : [];
       const text = formatSkillBlock(
         r.entry.name,
         r.storeDir,
         r.skillMarkdown,
         reqs,
-        formatCatalogEntryQualifiedName(r.entry),
+        qualifiedName,
         resolvedFromAlias ?? r.resolvedFromAlias,
+        supportingFiles,
       );
       const identity = makeInFlightKey(r.entry.libraryId, r.entry.skillId, r.entry.effectiveRev);
-      const details = { identity, storeDir: r.storeDir, effectiveRev: r.entry.effectiveRev };
+      const details = {
+        identity,
+        storeDir: r.storeDir,
+        effectiveRev: r.entry.effectiveRev,
+        ...(supportingFiles.length > 0 ? { files: supportingFiles.map((f) => f.path) } : {}),
+      };
       return { content: [{ type: "text", text }], details };
     },
   });

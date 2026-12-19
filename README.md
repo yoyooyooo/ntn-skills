@@ -348,7 +348,7 @@ ntn-skills mcp [--library <uuid>] [--scenes ops,coding] [--instructions "<text>"
 
 Exposes two read-only tools (`readOnlyHint: true`):
 - **`skill_find`**: Empty call returns a compact per-scene discoverable count overview; supports `query`, `scene`, `source`, `visibility`, `profile`, and `all_profiles` (emitting actionable cross-profile hints when active-profile search returns 0 matches while inactive profiles match).
-- **`skill_load`**: Loads by `<name>`, slug, or `<source>/<skill>`, enforces multi-source duplicate disambiguation, returns local `Requires` paths, and injects the read-only `ntn-skills edit "<qualifiedName>"` boundary declaration.
+- **`skill_load`**: Loads by `<name>`, slug, or `<source>/<skill>` with optional `files` (`['references/guide.md']`) to bundle supporting text docs in one call, enforces multi-source duplicate disambiguation, returns local `Requires` paths, and injects the read-only `ntn-skills edit "<qualifiedName>"` boundary declaration.
 
 Example `mcp_config.json` (pass `"args": ["mcp", "--scenes", "ops,coding"]` to scope a host to specific scenes):
 
@@ -370,7 +370,7 @@ Example `mcp_config.json` (pass `"args": ["mcp", "--scenes", "ops,coding"]` to s
 
 Install with `--with-pi` (or link `packages/pi-extension` into `~/.pi/agent/extensions/ntn-skills`) to unlock:
 - **Inline `$skill` & `$source/skill` triggers**: Type `$my-skill`, `$source/my-skill`, or `$native/my-skill` in any prompt — automatically disambiguates multi-source collisions, falls back offline to inactive-profile snapshots in `catalog.json` / `store/`, and emits actionable diagnostics on collisions or missing scoped skills while ignoring ordinary `$var` tokens in headless/RPC mode.
-- **`skill_find`, `skill_load` & `/skills`**: Zero-network catalog search with `profile` / `all_profiles` support and `Hot Loads` tracking, while `/skills` surfaces `localPending` (`unmanagedNewSkills`, `collidingExportDirs`, `dirtyManagedCopies`, `shadowingExportDirs`, `danglingLinks`) and duplicate-slug warnings.
+- **`skill_find`, `skill_load` & `/skills`**: Zero-network catalog search with `profile` / `all_profiles` support, `skill_load({ name, files })` supporting-file bundling, and `Hot Loads` tracking, while `/skills` surfaces `localPending` (`unmanagedNewSkills`, `collidingExportDirs`, `dirtyManagedCopies`, `shadowingExportDirs`, `danglingLinks`) and duplicate-slug warnings.
 
 ---
 

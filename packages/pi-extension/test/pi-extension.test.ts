@@ -737,10 +737,15 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         ["ops-manual", "manual"],
       ] as const) {
         const d = nodePath.join(tmpRoot, name);
-        await fsp.mkdir(d, { recursive: true });
+        await fsp.mkdir(nodePath.join(d, "references"), { recursive: true });
         await fsp.writeFile(
           nodePath.join(d, "SKILL.md"),
           `---\nname: "${name}"\ndescription: "Skill ${name}"\n---\n# ${name}\n`,
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(d, "references", "guide.md"),
+          `## Guide for ${name}\nFollow runbook step 1.\n`,
           "utf8",
         );
         await run(
@@ -791,6 +796,19 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
       // 4) skill_load (cached + refresh=true)
       const loaded1 = await loadTool.execute("t4", { name: "ops-manual" });
       expect(loaded1.content[0].text).toContain("# ops-manual");
+      const loadedWithFiles = await loadTool.execute("t4b", {
+        name: "ops-manual",
+        files: ["references/guide.md"],
+      });
+      expect(loadedWithFiles.content[0].text).toContain('<skill-file path="references/guide.md">');
+      expect(loadedWithFiles.content[0].text).toContain("## Guide for ops-manual");
+      expect(loadedWithFiles.details.files).toEqual(["references/guide.md"]);
+      await expect(loadTool.execute("t4c", { name: "ops-manual", files: ["   "] })).rejects.toThrow(
+        /Invalid argument 'files'/,
+      );
+      await expect(
+        loadTool.execute("t4d", { name: "ops-manual", files: ["../escape.md"] }),
+      ).rejects.toThrow(/escapes the skill directory|Invalid/i);
       const loaded2 = await loadTool.execute("t5", { name: "ops-manual", refresh: true });
       expect(loaded2.details.storeDir).toContain("store");
 
@@ -2244,6 +2262,11 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         undefined,
         {},
         { name: "ego-browser" },
+        { name: "radar-daily", files: ["references/stream-intel.md"] },
+        {
+          name: "radar-daily",
+          files: ["references/stream-intel.md", "references/stream-design.md"],
+        },
         { name: "bad\x1b[?25l\x08name" },
         { name: "long-upstream-source-namespace/very-long-skill-identifier-for-narrow-pane-check" },
       ]) {
