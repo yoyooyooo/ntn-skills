@@ -3224,6 +3224,7 @@ const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
   "scripts/main.tsx",
   "scripts/main.js",
   "scripts/main.mjs",
+  "scripts/main.cjs",
   "scripts/main.sh",
   "scripts/run.py",
   "scripts/run.ts",
@@ -3232,6 +3233,7 @@ const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
   "scripts/run.tsx",
   "scripts/run.js",
   "scripts/run.mjs",
+  "scripts/run.cjs",
   "scripts/run.sh",
   "scripts/cli.py",
   "scripts/cli.ts",
@@ -3240,6 +3242,7 @@ const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
   "scripts/cli.tsx",
   "scripts/cli.js",
   "scripts/cli.mjs",
+  "scripts/cli.cjs",
   "scripts/cli.sh",
 ];
 
@@ -3315,8 +3318,10 @@ export function inferSkillEntrypointFromFiles(args: {
       .trim()
       .replace(/\\/g, "/")
       .replace(/^(?:\.\/)+/, "");
-    const firstSeg = cleaned.includes("/") ? cleaned.split("/")[0]!.toLowerCase() : "";
-    if (firstSeg && NON_ENTRYPOINT_TOP_DIRS.has(firstSeg)) return null;
+    const segs = cleaned.split("/");
+    for (let i = 0; i < segs.length - 1; i++) {
+      if (NON_ENTRYPOINT_TOP_DIRS.has(segs[i]!.toLowerCase())) return null;
+    }
     return existingByPath.has(cleaned) ? cleaned : null;
   };
   let binMatch: string | null = null;

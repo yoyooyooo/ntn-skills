@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "0ceff288ae6f54fe19458641f84719d53f4a840f",
+  "baseCommit": "c1c3679d8a715d194d27e2e94322274daa19cac3",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -21,7 +21,7 @@
       ],
       "coveredFileDigests": {
         "packages/core/src/sync/sync-engine.ts": "b031dcabb165b5f6c2c845d61b0b4fc6a78101a531efe95c907c1696fa6b2bf2",
-        "packages/core/src/domain/policy.ts": "db8f702d882203b8ecaa855540882123da6922930db69fee17cbaa145903e6a0",
+        "packages/core/src/domain/policy.ts": "6a18b74f8aad274b985e939c47738b18dd56c21396a8e2fada9e6ca5cfd6a764",
         "packages/core/src/notion/notion-client.ts": "99606c59f4ba14e6842d36105ef8d8f879a0ffa8b2cecc5ebc7e8015e28cae6a"
       }
     },

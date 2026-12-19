@@ -1165,6 +1165,22 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
     });
     expect(dualSameNameAmbig.kind).toBe("ambiguous");
 
+    // P2-3 & P2-4 regressions: nested `scripts/fixtures/*` rejected in `packageJsonBin`, and `scripts/cli.cjs` wins canonical tie-break
+    const nestedFixtureBinRes = inferSkillEntrypointFromFiles({
+      skillName: "cjs-canon",
+      packageJsonBin: "scripts/fixtures/mock.js",
+      files: [
+        { path: "scripts/fixtures/mock.js", sizeBytes: 50, executable: true },
+        { path: "scripts/helper.cjs", sizeBytes: 60, executable: false },
+        { path: "scripts/cli.cjs", sizeBytes: 90, executable: false },
+      ],
+    });
+    expect(nestedFixtureBinRes).toEqual({
+      kind: "single",
+      defaultScript: "scripts/cli.cjs",
+      candidates: ["scripts/cli.cjs", "scripts/helper.cjs"],
+    });
+
     // 4c. End-to-end PATH-isolated execution & extensionless shebang discovery
     await withProcessEnvLock(async () => {
       const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-ah1689-"));
@@ -1188,6 +1204,9 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
         expect(resolveExecutableInPath("bun", `${pathDirA}:${pathDirB}`, "darwin")).toBe(
           fakeBunFile,
         );
+        // P2-2 regression: relative PATH entries (`.` / `./rel`) and relative command paths (`./bun`) are ignored
+        expect(resolveExecutableInPath("bun", `.:./rel:${pathDirA}`, "darwin")).toBeNull();
+        expect(resolveExecutableInPath("./bun", pathDirB, "darwin")).toBeNull();
         const winDir = nodePath.join(tmpRoot, "win-bin");
         await fsp.mkdir(winDir, { recursive: true });
         const fakePwshExe = nodePath.join(winDir, "pwsh.exe");
@@ -1258,6 +1277,16 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
           nodePath.join(polySrc, "scripts/view.tsx"),
           'console.log("tsx");\n',
           "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(polySrc, "scripts/env-i.mjs"),
+          '#!/usr/bin/env -S -i node\nconsole.log("ENV_I_OK", process.env.SECRET_OUTER ?? "CLEARED", Boolean(process.env.SKILL_DIR));\n',
+          { mode: 0o755 },
+        );
+        await fsp.writeFile(
+          nodePath.join(polySrc, "scripts/bash-flags.bash"),
+          '#!/nonexistent/bash -eu\necho "BASH_EU:$-"\n',
+          { mode: 0o755 },
         );
         await runCore(
           createNewSkillCommand({ dir: polySrc, visibility: "discoverable", adopt: false }),
@@ -1435,6 +1464,33 @@ describe("Skill subpath addressing (path / info --file), supporting-file load, z
         if (resPy2._tag === "Failure") {
           expect(resPy2.failure.message).toContain("no Python 3 interpreter");
         }
+
+        // (E) P1-1 regression: `#!/usr/bin/env -S -i node` resolves `node` from caller PATH while clearing inherited env vars!
+        const resEnvI = await runCore(
+          runSkillScriptCommand({
+            name: "poly-runner",
+            script: "scripts/env-i.mjs",
+            env: { PATH: nodeOnlyBin, SECRET_OUTER: "SHOULD_NOT_LEAK" },
+            captureOutput: true,
+          }),
+        );
+        expect(resEnvI.exitCode).toBe(0);
+        expect(resEnvI.stdout?.trim()).toBe("ENV_I_OK CLEARED true");
+
+        // (F) P1-2 regression: `#!/nonexistent/bash -eu` preserves `-eu` shebang flags when falling back to `bash` in PATH!
+        const resBashFlags = await runCore(
+          runSkillScriptCommand({
+            name: "poly-runner",
+            script: "scripts/bash-flags.bash",
+            env: { PATH: prevPath },
+            captureOutput: true,
+          }),
+        );
+        expect(resBashFlags.exitCode).toBe(0);
+        const bashFlagsLine = resBashFlags.stdout?.trim() ?? "";
+        expect(bashFlagsLine.startsWith("BASH_EU:")).toBe(true);
+        expect(bashFlagsLine).toContain("e");
+        expect(bashFlagsLine).toContain("u");
       } finally {
         process.env.PATH = prevPath;
         if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");

@@ -561,6 +561,26 @@ function isExecutableRegularFile(candidatePath: string, platform: NodeJS.Platfor
   }
 }
 
+function lookupEnvCaseInsensitive(
+  env: Readonly<Record<string, string | undefined>> | undefined,
+  targetKeyUpper: string,
+): string | undefined {
+  if (!env) return undefined;
+  const direct = env[targetKeyUpper];
+  if (direct !== undefined) return direct;
+  for (const [k, v] of Object.entries(env)) {
+    if (k.toUpperCase() === targetKeyUpper && v !== undefined) return v;
+  }
+  return undefined;
+}
+
+function isAbsoluteForPlatform(p: string, platform: NodeJS.Platform): boolean {
+  if (platform === "win32") {
+    return nodePath.win32.isAbsolute(p) || p.startsWith("/");
+  }
+  return nodePath.posix.isAbsolute(p);
+}
+
 export function resolveExecutableInPath(
   command: string,
   envPath?: string,
@@ -593,6 +613,9 @@ export function resolveExecutableInPath(
   };
 
   if (trimmed.includes("/") || (platform === "win32" && trimmed.includes("\\"))) {
+    if (!isAbsoluteForPlatform(trimmed, platform)) {
+      return null;
+    }
     if (platform === "win32") {
       for (const cand of buildWinCandidates(trimmed)) {
         if (isExecutableRegularFile(cand, platform)) return cand;
@@ -607,6 +630,7 @@ export function resolveExecutableInPath(
   const delimiter = platform === "win32" ? ";" : ":";
   const dirs = rawPath.split(delimiter).filter(Boolean);
   for (const dir of dirs) {
+    if (!isAbsoluteForPlatform(dir, platform)) continue;
     if (platform === "win32") {
       for (const candName of buildWinCandidates(trimmed)) {
         const full = nodePath.join(dir, candName);
@@ -620,15 +644,25 @@ export function resolveExecutableInPath(
   return null;
 }
 
+const MAX_PROBE_CACHE_ENTRIES = 64;
 const nodeTsProbeCache = new Map<string, NodeTypeScriptSupportInfo>();
 const python3ProbeCache = new Map<string, boolean>();
 
-function binaryCacheKey(binPath: string, suffix = ""): string {
+function binaryCacheKey(binPath: string, env: NodeJS.ProcessEnv, suffix = ""): string {
+  const shimSalt = [
+    lookupEnvCaseInsensitive(env, "PATH") ?? "",
+    env.PYENV_VERSION ?? "",
+    env.ASDF_NODEJS_VERSION ?? "",
+    env.ASDF_PYTHON_VERSION ?? "",
+    env.MISE_NODE_VERSION ?? "",
+    env.MISE_PYTHON_VERSION ?? "",
+    env.VOLTA_HOME ?? "",
+  ].join("|");
   try {
     const st = fs.statSync(binPath);
-    return `${binPath}:${st.mtimeMs}:${st.size}:${suffix}`;
+    return `${binPath}:${st.mtimeMs}:${st.size}:${suffix}:${shimSalt}`;
   } catch {
-    return `${binPath}:0:0:${suffix}`;
+    return `${binPath}:0:0:${suffix}:${shimSalt}`;
   }
 }
 
@@ -636,7 +670,7 @@ function probeNodeTypeScriptSupport(
   nodeBin: string,
   env: NodeJS.ProcessEnv,
 ): NodeTypeScriptSupportInfo {
-  const key = binaryCacheKey(nodeBin);
+  const key = binaryCacheKey(nodeBin, env);
   const cached = nodeTsProbeCache.get(key);
   if (cached) return cached;
   const res = spawnSync(nodeBin, ["--version"], {
@@ -649,6 +683,9 @@ function probeNodeTypeScriptSupport(
     return { supported: false, extraArgs: [], version: "unknown" };
   }
   const parsed = parseNodeVersionTypeScriptSupport(res.stdout ?? "");
+  if (nodeTsProbeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
+    nodeTsProbeCache.clear();
+  }
   nodeTsProbeCache.set(key, parsed);
   return parsed;
 }
@@ -658,7 +695,7 @@ function probeIsPython3Binary(
   prefixArgs: ReadonlyArray<string>,
   env: NodeJS.ProcessEnv,
 ): boolean {
-  const key = binaryCacheKey(pythonBin, prefixArgs.join(" "));
+  const key = binaryCacheKey(pythonBin, env, prefixArgs.join(" "));
   const cached = python3ProbeCache.get(key);
   if (cached !== undefined) return cached;
   const res = spawnSync(pythonBin, [...prefixArgs, "--version"], {
@@ -670,6 +707,9 @@ function probeIsPython3Binary(
   if (res.status !== 0) return false;
   const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
   const ok = /Python\s+3\./i.test(combined);
+  if (python3ProbeCache.size >= MAX_PROBE_CACHE_ENTRIES) {
+    python3ProbeCache.clear();
+  }
   python3ProbeCache.set(key, ok);
   return ok;
 }
@@ -684,6 +724,14 @@ type ScriptRuntimeFamily =
   | "zsh"
   | "powershell"
   | "unknown";
+
+function normalizeInterpreterBaseName(command: string | undefined): string {
+  if (!command) return "";
+  return nodePath
+    .basename(command)
+    .toLowerCase()
+    .replace(/\.(?:exe|cmd|bat)$/i, "");
+}
 
 function classifyScriptRuntimeFamily(
   shebangCommand: string | undefined,
@@ -700,10 +748,7 @@ function classifyScriptRuntimeFamily(
   if (ext === ".ps1") return "powershell";
 
   if (shebangCommand) {
-    const progBase = nodePath
-      .basename(shebangCommand)
-      .toLowerCase()
-      .replace(/\.(?:exe|cmd|bat)$/i, "");
+    const progBase = normalizeInterpreterBaseName(shebangCommand);
     if (progBase === "bun") return "js";
     if (progBase === "node" || progBase === "nodejs") return "js";
     if (progBase === "python" || progBase.startsWith("python3")) return "python";
@@ -724,6 +769,7 @@ function resolveAdaptiveScriptInvocation(args: {
   readonly parsedShebang: ParsedShebangInvocation | null;
   readonly passthrough: ReadonlyArray<string>;
   readonly baseEnv: NodeJS.ProcessEnv;
+  readonly sourceEnv: NodeJS.ProcessEnv;
 }): Effect.Effect<
   {
     readonly command: string;
@@ -742,6 +788,7 @@ function resolveAdaptiveScriptInvocation(args: {
       parsedShebang,
       passthrough,
       baseEnv,
+      sourceEnv,
     } = args;
 
     if (explicitRunner) {
@@ -752,8 +799,22 @@ function resolveAdaptiveScriptInvocation(args: {
       };
     }
 
-    const effectivePath = baseEnv.PATH ?? baseEnv.Path ?? "";
-    const pathext = baseEnv.PATHEXT;
+    // POSIX `/usr/bin/env -i <prog>` and `/usr/bin/env -u PATH <prog>` search the
+    // caller's inherited PATH unless an inline `PATH=...` assignment is supplied on
+    // the shebang line itself, while still spawning the child with cleared `baseEnv`.
+    const inlineShebangPath = lookupEnvCaseInsensitive(parsedShebang?.env, "PATH");
+    const effectivePath =
+      inlineShebangPath ??
+      lookupEnvCaseInsensitive(baseEnv, "PATH") ??
+      lookupEnvCaseInsensitive(sourceEnv, "PATH") ??
+      "";
+    const pathext =
+      lookupEnvCaseInsensitive(baseEnv, "PATHEXT") ??
+      lookupEnvCaseInsensitive(sourceEnv, "PATHEXT");
+    const probeEnv: NodeJS.ProcessEnv =
+      lookupEnvCaseInsensitive(baseEnv, "PATH") !== undefined
+        ? baseEnv
+        : { ...baseEnv, PATH: effectivePath };
     const hasCustomShebangEnv = Boolean(
       parsedShebang &&
         (parsedShebang.clearEnv ||
@@ -785,26 +846,23 @@ function resolveAdaptiveScriptInvocation(args: {
     }
 
     const family = classifyScriptRuntimeFamily(parsedShebang?.command, pinnedScriptPath);
-    const shebangAskedBun = Boolean(
-      parsedShebang &&
-        nodePath
-          .basename(parsedShebang.command)
-          .toLowerCase()
-          .replace(/\.(?:exe|cmd|bat)$/i, "") === "bun",
-    );
+    const shebangProgBase = normalizeInterpreterBaseName(parsedShebang?.command);
+    const shebangAskedBun = shebangProgBase === "bun";
+    const shebangAskedNode = shebangProgBase === "node" || shebangProgBase === "nodejs";
 
     if (family === "ts") {
       const bunBin = resolveExecutableInPath("bun", effectivePath, process.platform, pathext);
       if (bunBin) {
+        const bunFlags = shebangAskedBun && parsedShebang ? parsedShebang.prefixArgs : [];
         return {
           command: bunBin,
-          commandArgs: [pinnedScriptPath, ...passthrough],
+          commandArgs: [...bunFlags, pinnedScriptPath, ...passthrough],
           usedBunToNodeFallback: false,
         };
       }
       const nodeBin = resolveExecutableInPath("node", effectivePath, process.platform, pathext);
       if (nodeBin) {
-        const nodeCap = probeNodeTypeScriptSupport(nodeBin, baseEnv);
+        const nodeCap = probeNodeTypeScriptSupport(nodeBin, probeEnv);
         if (nodeCap.supported) {
           return {
             command: nodeBin,
@@ -828,9 +886,10 @@ function resolveAdaptiveScriptInvocation(args: {
     if (family === "tsx") {
       const bunBin = resolveExecutableInPath("bun", effectivePath, process.platform, pathext);
       if (bunBin) {
+        const bunFlags = shebangAskedBun && parsedShebang ? parsedShebang.prefixArgs : [];
         return {
           command: bunBin,
-          commandArgs: [pinnedScriptPath, ...passthrough],
+          commandArgs: [...bunFlags, pinnedScriptPath, ...passthrough],
           usedBunToNodeFallback: false,
         };
       }
@@ -844,17 +903,19 @@ function resolveAdaptiveScriptInvocation(args: {
     if (family === "js") {
       const nodeBin = resolveExecutableInPath("node", effectivePath, process.platform, pathext);
       if (nodeBin) {
+        const nodeFlags = shebangAskedNode && parsedShebang ? parsedShebang.prefixArgs : [];
         return {
           command: nodeBin,
-          commandArgs: [pinnedScriptPath, ...passthrough],
+          commandArgs: [...nodeFlags, pinnedScriptPath, ...passthrough],
           usedBunToNodeFallback: shebangAskedBun,
         };
       }
       const bunBin = resolveExecutableInPath("bun", effectivePath, process.platform, pathext);
       if (bunBin) {
+        const bunFlags = shebangAskedBun && parsedShebang ? parsedShebang.prefixArgs : [];
         return {
           command: bunBin,
-          commandArgs: [pinnedScriptPath, ...passthrough],
+          commandArgs: [...bunFlags, pinnedScriptPath, ...passthrough],
           usedBunToNodeFallback: false,
         };
       }
@@ -877,7 +938,7 @@ function resolveAdaptiveScriptInvocation(args: {
         };
       }
       const pyBin = resolveExecutableInPath("python", effectivePath, process.platform, pathext);
-      if (pyBin && probeIsPython3Binary(pyBin, [], baseEnv)) {
+      if (pyBin && probeIsPython3Binary(pyBin, [], probeEnv)) {
         return {
           command: pyBin,
           commandArgs: [...pyShebangFlags, pinnedScriptPath, ...passthrough],
@@ -886,7 +947,7 @@ function resolveAdaptiveScriptInvocation(args: {
       }
       if (process.platform === "win32") {
         const pyLauncher = resolveExecutableInPath("py", effectivePath, process.platform, pathext);
-        if (pyLauncher && probeIsPython3Binary(pyLauncher, ["-3"], baseEnv)) {
+        if (pyLauncher && probeIsPython3Binary(pyLauncher, ["-3"], probeEnv)) {
           return {
             command: pyLauncher,
             commandArgs: ["-3", ...pyShebangFlags, pinnedScriptPath, ...passthrough],
@@ -902,13 +963,17 @@ function resolveAdaptiveScriptInvocation(args: {
     }
 
     if (family === "sh") {
+      const shFlags =
+        parsedShebang && (shebangProgBase === "sh" || shebangProgBase === "bash")
+          ? parsedShebang.prefixArgs
+          : [];
       const shBin =
         resolveExecutableInPath("sh", effectivePath, process.platform, pathext) ??
         resolveExecutableInPath("bash", effectivePath, process.platform, pathext);
       if (shBin) {
         return {
           command: shBin,
-          commandArgs: [pinnedScriptPath, ...passthrough],
+          commandArgs: [...shFlags, pinnedScriptPath, ...passthrough],
           usedBunToNodeFallback: false,
         };
       }
@@ -920,11 +985,13 @@ function resolveAdaptiveScriptInvocation(args: {
     }
 
     if (family === "bash" || family === "zsh") {
+      const shellFlags =
+        parsedShebang && shebangProgBase === family ? parsedShebang.prefixArgs : [];
       const shellBin = resolveExecutableInPath(family, effectivePath, process.platform, pathext);
       if (shellBin) {
         return {
           command: shellBin,
-          commandArgs: [pinnedScriptPath, ...passthrough],
+          commandArgs: [...shellFlags, pinnedScriptPath, ...passthrough],
           usedBunToNodeFallback: false,
         };
       }
@@ -1179,6 +1246,7 @@ export function runSkillScriptCommand(
       parsedShebang,
       passthrough,
       baseEnv,
+      sourceEnv,
     });
     const command = invocation.command;
     const commandArgs = [...invocation.commandArgs];
