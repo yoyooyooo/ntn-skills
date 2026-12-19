@@ -454,3 +454,231 @@ export function formatHardcodedStorePathWarning(
   const more = hits.length > 3 ? ` (+${hits.length - 3} more)` : "";
   return `[hardcoded_store_path] Skill '${qualifiedName}' hardcodes internal ntn-skills store/by-name path(s) at ${sample}${more}; prefer 'ntn-skills run "${qualifiedName}" <script> -- ...', 'ntn-skills path "${qualifiedName}" <subpath>', or 'ntn-skills load "${qualifiedName}" <reference>'.`;
 }
+
+export type OwnedSkillPortabilityIssueKind =
+  | "unbound_skill_dir_placeholder"
+  | "bare_relative_script_invocation";
+
+export interface OwnedSkillPortabilityHit {
+  readonly file: string;
+  readonly line: number;
+  readonly kind: OwnedSkillPortabilityIssueKind;
+  readonly match: string;
+  readonly suggestion: string;
+}
+
+const UNBOUND_SKILL_DIR_PLACEHOLDER_RE =
+  /(?<![A-Za-z0-9_$])(?:<\s*(?:skill_dir|skill-dir|SKILL_DIR)\s*>|\{\{\s*(?:skill_dir|skill-dir|SKILL_DIR)\s*\}\}|(?<!\$)\{\s*(?:skill_dir|skill-dir|SKILL_DIR)\s*\})/g;
+
+const CODE_FENCE_TOGGLE_RE = /^\s*(?:```|~~~)/;
+
+const RUNNER_COMMAND_PREFIX_RE =
+  /(?:^|[;&|]\s*|\$\(\s*)(?:python3?|uv\s+run(?:\s+--script)?|bun(?:\s+run)?|node|npx|tsx|bash|sh|zsh|chmod\s+\+x)\s+(?:-[A-Za-z0-9-]+\s+)*(?:["'])?(?:\.\/)?([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+)/g;
+
+const BARE_DOT_SLASH_SCRIPT_RE =
+  /(?:^|[;&|]\s*|\$\(\s*)(?:["'])?\.\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)/g;
+
+function escapeRegexLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+export function detectOwnedSkillAuthoringPortabilityInText(args: {
+  readonly relPath: string;
+  readonly rawText: string;
+  readonly skillName: string;
+  readonly bundledScriptPaths: ReadonlySet<string>;
+}): ReadonlyArray<OwnedSkillPortabilityHit> {
+  const lowerRel = args.relPath.toLowerCase();
+  if (!lowerRel.endsWith(".md") && !lowerRel.endsWith(".mdx")) {
+    return [];
+  }
+  const normalizedText =
+    args.relPath === "SKILL.md"
+      ? stripInjectedRequiresHeader(args.rawText)
+      : args.rawText.replace(/\r\n/g, "\n");
+  const lines = normalizedText.split("\n");
+  const hits: OwnedSkillPortabilityHit[] = [];
+  let inCodeFence = false;
+
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx]!;
+    if (CODE_FENCE_TOGGLE_RE.test(line)) {
+      inCodeFence = !inCodeFence;
+      continue;
+    }
+
+    UNBOUND_SKILL_DIR_PLACEHOLDER_RE.lastIndex = 0;
+    for (const m of line.matchAll(UNBOUND_SKILL_DIR_PLACEHOLDER_RE)) {
+      const tok = m[0]?.trim();
+      if (tok) {
+        hits.push({
+          file: args.relPath,
+          line: idx + 1,
+          kind: "unbound_skill_dir_placeholder",
+          match: tok,
+          suggestion: `Replace '${tok}' with 'ntn-skills run ${args.skillName} <script> -- ...' or '$SKILL_DIR/<subpath>'`,
+        });
+      }
+    }
+
+    if (!inCodeFence || args.bundledScriptPaths.size === 0) {
+      continue;
+    }
+    if (
+      line.includes("ntn-skills run") ||
+      line.includes("$SKILL_DIR") ||
+      line.includes("${SKILL_DIR}") ||
+      line.includes("$NTN_SKILL_DIR") ||
+      line.includes("${NTN_SKILL_DIR}")
+    ) {
+      continue;
+    }
+
+    const seenOnLine = new Set<string>();
+    RUNNER_COMMAND_PREFIX_RE.lastIndex = 0;
+    for (const m of line.matchAll(RUNNER_COMMAND_PREFIX_RE)) {
+      const candidate = m[1]?.replace(/^\/+/, "");
+      if (candidate && args.bundledScriptPaths.has(candidate) && !seenOnLine.has(candidate)) {
+        seenOnLine.add(candidate);
+        hits.push({
+          file: args.relPath,
+          line: idx + 1,
+          kind: "bare_relative_script_invocation",
+          match: m[0].trim(),
+          suggestion: `Prefer 'ntn-skills run ${args.skillName} ${candidate} -- ...' so callers do not need to cd into the skill directory`,
+        });
+      }
+    }
+
+    BARE_DOT_SLASH_SCRIPT_RE.lastIndex = 0;
+    for (const m of line.matchAll(BARE_DOT_SLASH_SCRIPT_RE)) {
+      const candidate = m[1]?.replace(/^\/+/, "");
+      if (candidate && args.bundledScriptPaths.has(candidate) && !seenOnLine.has(candidate)) {
+        seenOnLine.add(candidate);
+        const exactRe = new RegExp(`\\.\\/${escapeRegexLiteral(candidate)}\\b`);
+        if (exactRe.test(line)) {
+          hits.push({
+            file: args.relPath,
+            line: idx + 1,
+            kind: "bare_relative_script_invocation",
+            match: m[0].trim(),
+            suggestion: `Prefer 'ntn-skills run ${args.skillName} ${candidate} -- ...' so callers do not need to cd into the skill directory`,
+          });
+        }
+      }
+    }
+  }
+
+  return hits;
+}
+
+const SCRIPT_LIKE_EXT_RE = /\.(?:py|sh|bash|zsh|ts|mts|cts|js|mjs|cjs|rb|pl)$/i;
+
+export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
+  readonly skillName: string;
+  readonly skillId?: string;
+  readonly files: Iterable<readonly [string, Uint8Array]>;
+}): ReadonlyArray<OwnedSkillPortabilityHit> {
+  if (isExemptFromPortabilityPathScan(args.skillName, args.skillId)) {
+    return [];
+  }
+  const entries = Array.from(args.files);
+  const bundledScriptPaths = new Set<string>();
+  for (const [relPath] of entries) {
+    const norm = relPath.split("\\").join("/").replace(/^\/+/, "");
+    if (norm === "SKILL.md") continue;
+    if (
+      norm.startsWith("scripts/") ||
+      norm.startsWith("bin/") ||
+      norm.startsWith("src/") ||
+      SCRIPT_LIKE_EXT_RE.test(norm)
+    ) {
+      bundledScriptPaths.add(norm);
+    }
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const hits: OwnedSkillPortabilityHit[] = [];
+  for (const [relPath, bytes] of entries) {
+    const norm = relPath.split("\\").join("/").replace(/^\/+/, "");
+    const base = nodePath.posix.basename(norm);
+    if (IGNORED_SKILL_DIR_NAMES.has(base) || base.startsWith(".ntn-")) {
+      continue;
+    }
+    if (!norm.toLowerCase().endsWith(".md") && !norm.toLowerCase().endsWith(".mdx")) {
+      continue;
+    }
+    if (bytes.byteLength === 0 || isBinaryPayload(bytes)) {
+      continue;
+    }
+    const slice = bytes.byteLength > 262_144 ? bytes.subarray(0, 262_144) : bytes;
+    const text = decoder.decode(slice);
+    hits.push(
+      ...detectOwnedSkillAuthoringPortabilityInText({
+        relPath: norm,
+        rawText: text,
+        skillName: args.skillName,
+        bundledScriptPaths,
+      }),
+    );
+  }
+  return hits;
+}
+
+export async function scanDirectoryOwnedAuthoringPortability(args: {
+  readonly dir: string;
+  readonly skillName: string;
+  readonly skillId?: string;
+}): Promise<ReadonlyArray<OwnedSkillPortabilityHit>> {
+  if (isExemptFromPortabilityPathScan(args.skillName, args.skillId)) {
+    return [];
+  }
+  const filePairs: Array<readonly [string, Uint8Array]> = [];
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of entries) {
+      if (IGNORED_SKILL_DIR_NAMES.has(d.name) || d.name.startsWith(".ntn-")) {
+        continue;
+      }
+      const absPath = nodePath.join(absDir, d.name);
+      const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      if (d.isSymbolicLink()) continue;
+      if (d.isDirectory()) {
+        await walk(absPath, relPath);
+        continue;
+      }
+      if (!d.isFile()) continue;
+      const lower = relPath.toLowerCase();
+      if (!lower.endsWith(".md") && !lower.endsWith(".mdx")) {
+        filePairs.push([relPath, new Uint8Array(0)]);
+        continue;
+      }
+      const st = await fsp.stat(absPath).catch(() => null);
+      if (!st || st.size === 0 || st.size > 524_288) continue;
+      const bytes = await fsp.readFile(absPath).catch(() => null);
+      if (bytes) {
+        filePairs.push([relPath, bytes]);
+      }
+    }
+  };
+  await walk(args.dir, "");
+  return detectOwnedSkillAuthoringPortabilityInFileMap({
+    skillName: args.skillName,
+    ...(args.skillId ? { skillId: args.skillId } : {}),
+    files: filePairs,
+  });
+}
+
+export function formatOwnedSkillAuthoringPortabilityWarning(
+  qualifiedName: string,
+  hits: ReadonlyArray<OwnedSkillPortabilityHit>,
+): string | null {
+  if (hits.length === 0) return null;
+  const sample = hits
+    .slice(0, 3)
+    .map((h) => `${h.file}:${h.line} (${h.kind}: '${h.match}')`)
+    .join(", ");
+  const more = hits.length > 3 ? ` (+${hits.length - 3} more)` : "";
+  return `[authoring_portability] Owned skill '${qualifiedName}' uses non-portable relative invocation or unbound <skill_dir> placeholder at ${sample}${more}; prefer 'ntn-skills run "${qualifiedName}" <script> -- ...' or '$SKILL_DIR/<subpath>'.`;
+}

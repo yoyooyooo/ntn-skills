@@ -91,8 +91,10 @@ import {
   inspectAdoptTargetSafety,
   inspectLocalFileSourceUrl,
 } from "../edit/edit-engine.ts";
+import { resolveOwnedRepoCheckoutForSource } from "../edit/provenance-migrate.ts";
 import {
   scanDirectoryHardcodedStorePaths,
+  scanDirectoryOwnedAuthoringPortability,
   scanLocalSkillDirectory,
 } from "../edit/skill-dir-scan.ts";
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
@@ -177,6 +179,7 @@ export interface SyncOptions {
   readonly lockTimeoutMs?: number;
   readonly coalesceOnLockContention?: boolean;
   readonly coalesceLockWaitMs?: number;
+  readonly deferExportPaths?: ReadonlyArray<string>;
 }
 
 export interface SyncPulledSummary {
@@ -806,7 +809,23 @@ async function inspectLocalPendingState(args: {
   readonly exportIgnore?: ReadonlyArray<string>;
   readonly extraAuditDirs?: ReadonlyArray<string>;
   readonly autoAuditHostDirs?: boolean;
+  readonly deferExportPaths?: ReadonlyArray<string>;
 }): Promise<SyncLocalPendingSummary> {
+  const deferredPathSet = new Set<string>();
+  for (const rawDef of args.deferExportPaths ?? []) {
+    const absDef = nodePath.resolve(resolveHomePath(rawDef));
+    deferredPathSet.add(absDef);
+    const realDef = await fsp.realpath(absDef).catch(() => absDef);
+    deferredPathSet.add(realDef);
+  }
+  const isDeferredPath = async (candidate: string): Promise<boolean> => {
+    if (deferredPathSet.size === 0) return false;
+    const absCand = nodePath.resolve(candidate);
+    if (deferredPathSet.has(absCand)) return true;
+    const realCand = await fsp.realpath(absCand).catch(() => absCand);
+    return deferredPathSet.has(realCand);
+  };
+
   // 1. Open unpushed edit workdirs belonging to this library
   const openWorkdirs: Array<{ skillName: string; workdir: string }> = [];
   const workEntries = await fsp.readdir(args.workRoot).catch(() => [] as string[]);
@@ -840,28 +859,44 @@ async function inspectLocalPendingState(args: {
     ...(args.extraAuditDirs ? { extraAuditDirs: args.extraAuditDirs } : {}),
     ...(args.autoAuditHostDirs !== undefined ? { autoAuditHostDirs: args.autoAuditHostDirs } : {}),
   });
-  const unmanagedNewSkills = exportAudit.unmanagedNewDirs.map((u) => ({
-    name: u.name,
-    path: u.path,
-    hasSkillMd: u.hasSkillMd,
-  }));
+  const unmanagedNewSkills = (
+    await Promise.all(
+      exportAudit.unmanagedNewDirs.map(async (u) =>
+        (await isDeferredPath(u.path))
+          ? null
+          : {
+              name: u.name,
+              path: u.path,
+              hasSkillMd: u.hasSkillMd,
+            },
+      ),
+    )
+  ).filter((u): u is NonNullable<typeof u> => u !== null);
   const unmanagedLocalSkills = unmanagedNewSkills.map((u) => ({
     name: u.name,
     path: u.path,
   }));
-  const collidingExportDirs = exportAudit.collidingDirs.map((c) => ({
-    name: c.name,
-    path: c.path,
-    qualifiedName: c.qualifiedName,
-    ...(c.candidates ? { candidates: c.candidates } : {}),
-    collisionClass: c.collisionClass,
-    kind: c.kind,
-    ...(c.frontmatterName !== undefined ? { frontmatterName: c.frontmatterName } : {}),
-    ...(c.externalFingerprint ? { externalFingerprint: c.externalFingerprint } : {}),
-    ...(c.linkTarget ? { linkTarget: c.linkTarget } : {}),
-    rescueCommand: c.rescueCommand,
-    remediation: c.remediation,
-  }));
+  const collidingExportDirs = (
+    await Promise.all(
+      exportAudit.collidingDirs.map(async (c) =>
+        (await isDeferredPath(c.path))
+          ? null
+          : {
+              name: c.name,
+              path: c.path,
+              qualifiedName: c.qualifiedName,
+              ...(c.candidates ? { candidates: c.candidates } : {}),
+              collisionClass: c.collisionClass,
+              kind: c.kind,
+              ...(c.frontmatterName !== undefined ? { frontmatterName: c.frontmatterName } : {}),
+              ...(c.externalFingerprint ? { externalFingerprint: c.externalFingerprint } : {}),
+              ...(c.linkTarget ? { linkTarget: c.linkTarget } : {}),
+              rescueCommand: c.rescueCommand,
+              remediation: c.remediation,
+            },
+      ),
+    )
+  ).filter((c): c is NonNullable<typeof c> => c !== null);
   const danglingLinks = [
     ...exportAudit.brokenManagedLinks.filter((l) => !l.isExtraAuditRoot),
     ...exportAudit.externalDanglingLinks,
@@ -1573,6 +1608,59 @@ export function doctorCommand(
           name: "path_portability",
           status: "pass",
           detail: "0 active materialized skills hardcode internal ntn-skills store/by-name paths.",
+        });
+      }
+
+      const authoringOffenders = yield* Effect.promise(async () => {
+        const found: string[] = [];
+        for (const entry of libEntries) {
+          if (!entry.materializedPath) continue;
+          let isOwned = !entry.originSourceId;
+          if (!isOwned && entry.originSourceId && libState) {
+            const src = libState.sources[entry.originSourceId];
+            if (src) {
+              const ownedMatch = await resolveOwnedRepoCheckoutForSource({
+                config: cfg,
+                source: src,
+                skillName: entry.name,
+                requireOwned: false,
+              }).catch(() => null);
+              isOwned = ownedMatch !== null;
+            }
+          }
+          if (!isOwned) continue;
+          const hits = await scanDirectoryOwnedAuthoringPortability({
+            dir: entry.materializedPath,
+            skillName: entry.name,
+            skillId: entry.skillId,
+          });
+          if (hits.length > 0) {
+            const qName = formatCatalogEntryQualifiedName(entry);
+            const locs = hits
+              .slice(0, 2)
+              .map((h) => `${h.file}:${h.line}`)
+              .join(", ");
+            found.push(`${qName} [${locs}${hits.length > 2 ? `, +${hits.length - 2}` : ""}]`);
+          }
+        }
+        return found.sort((a, b) => a.localeCompare(b));
+      });
+      if (authoringOffenders.length > 0) {
+        const sample = authoringOffenders.slice(0, 4).join("; ");
+        const more =
+          authoringOffenders.length > 4 ? ` (+${authoringOffenders.length - 4} more)` : "";
+        checks.push({
+          name: "authoring_portability",
+          status: "warn",
+          detail: `${authoringOffenders.length} owned skill(s) use non-portable bare script invocations or unbound <skill_dir> placeholders: ${sample}${more}.`,
+          hint: "Prefer 'ntn-skills run <skill> <script> -- ...' or '$SKILL_DIR/<subpath>' in owned skill docs.",
+        });
+      } else {
+        checks.push({
+          name: "authoring_portability",
+          status: "pass",
+          detail:
+            "0 owned materialized skills use unbound <skill_dir> placeholders or colliding bare relative script calls.",
         });
       }
     }
@@ -2647,6 +2735,7 @@ export function publishExportTarget(args: {
   readonly storeRoot: string;
   readonly onConflict?: ExportConflictPolicy;
   readonly force?: boolean;
+  readonly deferExportPaths?: ReadonlyArray<string>;
 }): Effect.Effect<
   {
     readonly exportedDirs: ReadonlyArray<string>;
@@ -2734,6 +2823,13 @@ export function publishExportTarget(args: {
         const exportedDirs: string[] = [];
         const activeStoreTargets = new Set<string>();
         const desiredNames = new Set<string>([...seenNames.keys(), ...duplicateEntries.keys()]);
+        const deferredSet = new Set<string>();
+        for (const rawDef of args.deferExportPaths ?? []) {
+          const absDef = nodePath.resolve(resolveHomePath(rawDef));
+          deferredSet.add(absDef);
+          const realDef = await fsp.realpath(absDef).catch(() => absDef);
+          deferredSet.add(realDef);
+        }
 
         const isManagedStoreLink = (linkTargetAbs: string, linkTargetReal?: string): boolean => {
           const prefixes = [
@@ -2766,6 +2862,13 @@ export function publishExportTarget(args: {
             duplicateEntries.has(skillName),
           );
           const entryPath = nodePath.join(destRoot, skillName);
+          if (deferredSet.size > 0) {
+            const absEntryPath = nodePath.resolve(entryPath);
+            const realEntryPath = await fsp.realpath(absEntryPath).catch(() => absEntryPath);
+            if (deferredSet.has(absEntryPath) || deferredSet.has(realEntryPath)) {
+              continue;
+            }
+          }
           const lst = await fsp.lstat(entryPath).catch(() => null);
           if (lst) {
             if (lst.isSymbolicLink()) {
@@ -5621,6 +5724,7 @@ export function syncCommand(
           selectedEntries: finalExportEntries,
           storeRoot: store.paths.storeRoot,
           onConflict: "skip",
+          ...(options.deferExportPaths ? { deferExportPaths: options.deferExportPaths } : {}),
         }).pipe(Effect.result);
 
         if (pubResult._tag === "Failure") {
@@ -5740,6 +5844,7 @@ export function syncCommand(
           ...(config.auto_audit_host_dirs !== undefined
             ? { autoAuditHostDirs: config.auto_audit_host_dirs }
             : {}),
+          ...(options.deferExportPaths ? { deferExportPaths: options.deferExportPaths } : {}),
         }),
       ).pipe(Effect.catch(() => Effect.succeed(makeEmptyLocalPendingSummary())));
       for (const sh of localPending.shadowingExportDirs) {
