@@ -1,5 +1,6 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as nodePath from "node:path";
 import { Effect } from "effect";
@@ -489,7 +490,12 @@ export function inferInterpreterByExtension(scriptPath: string): ParsedShebangIn
   if (lower.endsWith(".zsh")) {
     return { command: "zsh", prefixArgs: [] };
   }
-  if (lower.endsWith(".ts") || lower.endsWith(".mts") || lower.endsWith(".tsx")) {
+  if (
+    lower.endsWith(".ts") ||
+    lower.endsWith(".mts") ||
+    lower.endsWith(".cts") ||
+    lower.endsWith(".tsx")
+  ) {
     return { command: "bun", prefixArgs: [] };
   }
   if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
@@ -499,6 +505,476 @@ export function inferInterpreterByExtension(scriptPath: string): ParsedShebangIn
     return { command: "pwsh", prefixArgs: ["-NoProfile", "-File"] };
   }
   return null;
+}
+
+export interface NodeTypeScriptSupportInfo {
+  readonly supported: boolean;
+  readonly extraArgs: ReadonlyArray<string>;
+  readonly version: string;
+}
+
+export function parseNodeVersionTypeScriptSupport(
+  versionOutput: string,
+): NodeTypeScriptSupportInfo {
+  const trimmed = versionOutput.trim();
+  const m = trimmed.match(/^v?(\d+)\.(\d+)\.(\d+)/);
+  if (!m) {
+    return { supported: false, extraArgs: [], version: trimmed || "unknown" };
+  }
+  const major = Number.parseInt(m[1]!, 10);
+  const minor = Number.parseInt(m[2]!, 10);
+  const verLabel = trimmed.startsWith("v")
+    ? trimmed.split(/\s+/)[0]!
+    : `v${trimmed.split(/\s+/)[0]!}`;
+  if ((major === 22 && minor >= 18) || (major === 23 && minor >= 6) || major >= 24) {
+    return { supported: true, extraArgs: [], version: verLabel };
+  }
+  if ((major === 22 && minor >= 6) || (major === 23 && minor < 6)) {
+    return {
+      supported: true,
+      extraArgs: ["--experimental-strip-types"],
+      version: verLabel,
+    };
+  }
+  return { supported: false, extraArgs: [], version: verLabel };
+}
+
+export function detectBunSpecificRuntimeUsage(sourceText: string): boolean {
+  return (
+    /\bBun\.[A-Za-z_$]/.test(sourceText) ||
+    /(?:from|import)\s+["']bun(?::|["'])/.test(sourceText) ||
+    /(?:import|require)\s*\(\s*["']bun(?::|["'])/.test(sourceText) ||
+    /\bimport\.meta\.dir\b/.test(sourceText)
+  );
+}
+
+function isExecutableRegularFile(candidatePath: string, platform: NodeJS.Platform): boolean {
+  try {
+    const st = fs.statSync(candidatePath);
+    if (!st.isFile()) return false;
+    if (platform !== "win32") {
+      fs.accessSync(candidatePath, fs.constants.X_OK);
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function resolveExecutableInPath(
+  command: string,
+  envPath?: string,
+  platform: NodeJS.Platform = process.platform,
+  pathext?: string,
+): string | null {
+  const trimmed = command.trim();
+  if (!trimmed) return null;
+
+  const winExts =
+    platform === "win32"
+      ? (pathext ?? process.env.PATHEXT ?? ".COM;.EXE;.BAT;.CMD")
+          .split(";")
+          .map((e) => e.trim())
+          .filter(Boolean)
+      : [];
+
+  const buildWinCandidates = (base: string): ReadonlyArray<string> => {
+    const lower = base.toLowerCase();
+    if (winExts.some((ext) => lower.endsWith(ext.toLowerCase()))) {
+      return [base];
+    }
+    const out = [base];
+    for (const ext of winExts) {
+      const lowerExt = ext.toLowerCase();
+      out.push(`${base}${lowerExt}`);
+      if (lowerExt !== ext) out.push(`${base}${ext}`);
+    }
+    return out;
+  };
+
+  if (trimmed.includes("/") || (platform === "win32" && trimmed.includes("\\"))) {
+    if (platform === "win32") {
+      for (const cand of buildWinCandidates(trimmed)) {
+        if (isExecutableRegularFile(cand, platform)) return cand;
+      }
+      return null;
+    }
+    return isExecutableRegularFile(trimmed, platform) ? trimmed : null;
+  }
+
+  const rawPath = envPath ?? "";
+  if (!rawPath) return null;
+  const delimiter = platform === "win32" ? ";" : ":";
+  const dirs = rawPath.split(delimiter).filter(Boolean);
+  for (const dir of dirs) {
+    if (platform === "win32") {
+      for (const candName of buildWinCandidates(trimmed)) {
+        const full = nodePath.join(dir, candName);
+        if (isExecutableRegularFile(full, platform)) return full;
+      }
+    } else {
+      const full = nodePath.join(dir, trimmed);
+      if (isExecutableRegularFile(full, platform)) return full;
+    }
+  }
+  return null;
+}
+
+const nodeTsProbeCache = new Map<string, NodeTypeScriptSupportInfo>();
+const python3ProbeCache = new Map<string, boolean>();
+
+function binaryCacheKey(binPath: string, suffix = ""): string {
+  try {
+    const st = fs.statSync(binPath);
+    return `${binPath}:${st.mtimeMs}:${st.size}:${suffix}`;
+  } catch {
+    return `${binPath}:0:0:${suffix}`;
+  }
+}
+
+function probeNodeTypeScriptSupport(
+  nodeBin: string,
+  env: NodeJS.ProcessEnv,
+): NodeTypeScriptSupportInfo {
+  const key = binaryCacheKey(nodeBin);
+  const cached = nodeTsProbeCache.get(key);
+  if (cached) return cached;
+  const res = spawnSync(nodeBin, ["--version"], {
+    env,
+    stdio: ["ignore", "pipe", "ignore"],
+    encoding: "utf8",
+    timeout: 3_000,
+  });
+  if (res.status !== 0) {
+    return { supported: false, extraArgs: [], version: "unknown" };
+  }
+  const parsed = parseNodeVersionTypeScriptSupport(res.stdout ?? "");
+  nodeTsProbeCache.set(key, parsed);
+  return parsed;
+}
+
+function probeIsPython3Binary(
+  pythonBin: string,
+  prefixArgs: ReadonlyArray<string>,
+  env: NodeJS.ProcessEnv,
+): boolean {
+  const key = binaryCacheKey(pythonBin, prefixArgs.join(" "));
+  const cached = python3ProbeCache.get(key);
+  if (cached !== undefined) return cached;
+  const res = spawnSync(pythonBin, [...prefixArgs, "--version"], {
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    encoding: "utf8",
+    timeout: 3_000,
+  });
+  if (res.status !== 0) return false;
+  const combined = `${res.stdout ?? ""}\n${res.stderr ?? ""}`;
+  const ok = /Python\s+3\./i.test(combined);
+  python3ProbeCache.set(key, ok);
+  return ok;
+}
+
+type ScriptRuntimeFamily =
+  | "ts"
+  | "tsx"
+  | "js"
+  | "python"
+  | "sh"
+  | "bash"
+  | "zsh"
+  | "powershell"
+  | "unknown";
+
+function classifyScriptRuntimeFamily(
+  shebangCommand: string | undefined,
+  scriptPath: string,
+): ScriptRuntimeFamily {
+  const ext = nodePath.extname(scriptPath).toLowerCase();
+  if (ext === ".tsx") return "tsx";
+  if (ext === ".ts" || ext === ".mts" || ext === ".cts") return "ts";
+  if (ext === ".js" || ext === ".mjs" || ext === ".cjs") return "js";
+  if (ext === ".py") return "python";
+  if (ext === ".sh") return "sh";
+  if (ext === ".bash") return "bash";
+  if (ext === ".zsh") return "zsh";
+  if (ext === ".ps1") return "powershell";
+
+  if (shebangCommand) {
+    const progBase = nodePath
+      .basename(shebangCommand)
+      .toLowerCase()
+      .replace(/\.(?:exe|cmd|bat)$/i, "");
+    if (progBase === "bun") return "js";
+    if (progBase === "node" || progBase === "nodejs") return "js";
+    if (progBase === "python" || progBase.startsWith("python3")) return "python";
+    if (progBase === "sh") return "sh";
+    if (progBase === "bash") return "bash";
+    if (progBase === "zsh") return "zsh";
+    if (progBase === "pwsh" || progBase === "powershell") return "powershell";
+  }
+  return "unknown";
+}
+
+function resolveAdaptiveScriptInvocation(args: {
+  readonly pinnedScriptPath: string;
+  readonly relativePath: string;
+  readonly qualifiedName: string;
+  readonly executable: boolean;
+  readonly explicitRunner?: string;
+  readonly parsedShebang: ParsedShebangInvocation | null;
+  readonly passthrough: ReadonlyArray<string>;
+  readonly baseEnv: NodeJS.ProcessEnv;
+}): Effect.Effect<
+  {
+    readonly command: string;
+    readonly commandArgs: ReadonlyArray<string>;
+    readonly usedBunToNodeFallback: boolean;
+  },
+  ConfigError
+> {
+  return Effect.gen(function* () {
+    const {
+      pinnedScriptPath,
+      relativePath,
+      qualifiedName,
+      executable,
+      explicitRunner,
+      parsedShebang,
+      passthrough,
+      baseEnv,
+    } = args;
+
+    if (explicitRunner) {
+      return {
+        command: explicitRunner,
+        commandArgs: [pinnedScriptPath, ...passthrough],
+        usedBunToNodeFallback: false,
+      };
+    }
+
+    const effectivePath = baseEnv.PATH ?? baseEnv.Path ?? "";
+    const pathext = baseEnv.PATHEXT;
+    const hasCustomShebangEnv = Boolean(
+      parsedShebang &&
+        (parsedShebang.clearEnv ||
+          (parsedShebang.unsetEnv && parsedShebang.unsetEnv.length > 0) ||
+          (parsedShebang.env && Object.keys(parsedShebang.env).length > 0)),
+    );
+
+    if (parsedShebang !== null) {
+      const resolvedShebangBin = resolveExecutableInPath(
+        parsedShebang.command,
+        effectivePath,
+        process.platform,
+        pathext,
+      );
+      if (resolvedShebangBin !== null) {
+        if (process.platform !== "win32" && executable && !hasCustomShebangEnv) {
+          return {
+            command: pinnedScriptPath,
+            commandArgs: [...passthrough],
+            usedBunToNodeFallback: false,
+          };
+        }
+        return {
+          command: resolvedShebangBin,
+          commandArgs: [...parsedShebang.prefixArgs, pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+    }
+
+    const family = classifyScriptRuntimeFamily(parsedShebang?.command, pinnedScriptPath);
+    const shebangAskedBun = Boolean(
+      parsedShebang &&
+        nodePath
+          .basename(parsedShebang.command)
+          .toLowerCase()
+          .replace(/\.(?:exe|cmd|bat)$/i, "") === "bun",
+    );
+
+    if (family === "ts") {
+      const bunBin = resolveExecutableInPath("bun", effectivePath, process.platform, pathext);
+      if (bunBin) {
+        return {
+          command: bunBin,
+          commandArgs: [pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      const nodeBin = resolveExecutableInPath("node", effectivePath, process.platform, pathext);
+      if (nodeBin) {
+        const nodeCap = probeNodeTypeScriptSupport(nodeBin, baseEnv);
+        if (nodeCap.supported) {
+          return {
+            command: nodeBin,
+            commandArgs: [...nodeCap.extraArgs, pinnedScriptPath, ...passthrough],
+            usedBunToNodeFallback: true,
+          };
+        }
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Cannot run TypeScript entrypoint '${relativePath}' in skill '${qualifiedName}': 'bun' was not found in PATH and available 'node' (${nodeCap.version}) is older than Node v22.6 (TypeScript execution requires 'bun' or Node >= 22.6).`,
+          }),
+        );
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run TypeScript entrypoint '${relativePath}' in skill '${qualifiedName}': neither 'bun' nor 'node' (>= 22.6) was found in PATH.`,
+        }),
+      );
+    }
+
+    if (family === "tsx") {
+      const bunBin = resolveExecutableInPath("bun", effectivePath, process.platform, pathext);
+      if (bunBin) {
+        return {
+          command: bunBin,
+          commandArgs: [pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run TSX entrypoint '${relativePath}' in skill '${qualifiedName}': 'bun' was not found in PATH (Node built-in type stripping does not support JSX/.tsx; install 'bun' or pass '--runner <program>').`,
+        }),
+      );
+    }
+
+    if (family === "js") {
+      const nodeBin = resolveExecutableInPath("node", effectivePath, process.platform, pathext);
+      if (nodeBin) {
+        return {
+          command: nodeBin,
+          commandArgs: [pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: shebangAskedBun,
+        };
+      }
+      const bunBin = resolveExecutableInPath("bun", effectivePath, process.platform, pathext);
+      if (bunBin) {
+        return {
+          command: bunBin,
+          commandArgs: [pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run JavaScript entrypoint '${relativePath}' in skill '${qualifiedName}': neither 'node' nor 'bun' was found in PATH.`,
+        }),
+      );
+    }
+
+    if (family === "python") {
+      const pyShebangFlags =
+        parsedShebang && isPythonBinaryName(parsedShebang.command) ? parsedShebang.prefixArgs : [];
+      const py3Bin = resolveExecutableInPath("python3", effectivePath, process.platform, pathext);
+      if (py3Bin) {
+        return {
+          command: py3Bin,
+          commandArgs: [...pyShebangFlags, pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      const pyBin = resolveExecutableInPath("python", effectivePath, process.platform, pathext);
+      if (pyBin && probeIsPython3Binary(pyBin, [], baseEnv)) {
+        return {
+          command: pyBin,
+          commandArgs: [...pyShebangFlags, pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      if (process.platform === "win32") {
+        const pyLauncher = resolveExecutableInPath("py", effectivePath, process.platform, pathext);
+        if (pyLauncher && probeIsPython3Binary(pyLauncher, ["-3"], baseEnv)) {
+          return {
+            command: pyLauncher,
+            commandArgs: ["-3", ...pyShebangFlags, pinnedScriptPath, ...passthrough],
+            usedBunToNodeFallback: false,
+          };
+        }
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run Python entrypoint '${relativePath}' in skill '${qualifiedName}': no Python 3 interpreter ('python3' or 'python' 3.x) was found in PATH.`,
+        }),
+      );
+    }
+
+    if (family === "sh") {
+      const shBin =
+        resolveExecutableInPath("sh", effectivePath, process.platform, pathext) ??
+        resolveExecutableInPath("bash", effectivePath, process.platform, pathext);
+      if (shBin) {
+        return {
+          command: shBin,
+          commandArgs: [pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run shell entrypoint '${relativePath}' in skill '${qualifiedName}': neither 'sh' nor 'bash' was found in PATH.`,
+        }),
+      );
+    }
+
+    if (family === "bash" || family === "zsh") {
+      const shellBin = resolveExecutableInPath(family, effectivePath, process.platform, pathext);
+      if (shellBin) {
+        return {
+          command: shellBin,
+          commandArgs: [pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run '${family}' entrypoint '${relativePath}' in skill '${qualifiedName}': '${family}' was not found in PATH.`,
+        }),
+      );
+    }
+
+    if (family === "powershell") {
+      const pwshBin =
+        resolveExecutableInPath("pwsh", effectivePath, process.platform, pathext) ??
+        resolveExecutableInPath("powershell", effectivePath, process.platform, pathext);
+      if (pwshBin) {
+        return {
+          command: pwshBin,
+          commandArgs: ["-NoProfile", "-File", pinnedScriptPath, ...passthrough],
+          usedBunToNodeFallback: false,
+        };
+      }
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run PowerShell entrypoint '${relativePath}' in skill '${qualifiedName}': neither 'pwsh' nor 'powershell' was found in PATH.`,
+        }),
+      );
+    }
+
+    if (parsedShebang !== null) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `Cannot run '${relativePath}' in skill '${qualifiedName}': interpreter '${parsedShebang.command}' specified by shebang was not found in PATH.`,
+        }),
+      );
+    }
+
+    if (process.platform !== "win32" && executable) {
+      return {
+        command: pinnedScriptPath,
+        commandArgs: [...passthrough],
+        usedBunToNodeFallback: false,
+      };
+    }
+
+    return yield* Effect.fail(
+      new ConfigError({
+        message: `Cannot infer interpreter for '${relativePath}' in skill '${qualifiedName}' (file has neither a shebang nor a standard script extension); pass '--runner <program>' or mark it executable via 'ntn-skills edit'.`,
+      }),
+    );
+  });
 }
 
 function signalToExitCode(signal: NodeJS.Signals | null): number {
@@ -560,6 +1036,7 @@ export interface RunSkillScriptOptions {
   readonly args?: ReadonlyArray<string>;
   readonly runner?: string;
   readonly cwd?: string;
+  readonly env?: NodeJS.ProcessEnv;
   readonly passStdin?: boolean;
   readonly captureOutput?: boolean;
   readonly onResolved?: (resolved: ResolveSkillPathResult) => void;
@@ -682,49 +1159,9 @@ export function runSkillScriptCommand(
     const passthrough = options.args ?? [];
     const explicitRunner = options.runner?.trim();
     const parsedShebang = explicitRunner ? null : parseShebangInvocation(headerText);
-    let command: string;
-    let commandArgs: string[];
 
-    if (explicitRunner) {
-      command = explicitRunner;
-      commandArgs = [pinnedScriptPath, ...passthrough];
-    } else {
-      const hasCustomShebangEnv = Boolean(
-        parsedShebang &&
-          (parsedShebang.clearEnv ||
-            (parsedShebang.unsetEnv && parsedShebang.unsetEnv.length > 0) ||
-            (parsedShebang.env && Object.keys(parsedShebang.env).length > 0)),
-      );
-      if (
-        process.platform !== "win32" &&
-        resolved.executable &&
-        parsedShebang !== null &&
-        !hasCustomShebangEnv
-      ) {
-        command = pinnedScriptPath;
-        commandArgs = [...passthrough];
-      } else if (parsedShebang !== null) {
-        command = parsedShebang.command;
-        commandArgs = [...parsedShebang.prefixArgs, pinnedScriptPath, ...passthrough];
-      } else {
-        const byExt = inferInterpreterByExtension(pinnedScriptPath);
-        if (byExt) {
-          command = byExt.command;
-          commandArgs = [...byExt.prefixArgs, pinnedScriptPath, ...passthrough];
-        } else if (process.platform !== "win32" && resolved.executable) {
-          command = pinnedScriptPath;
-          commandArgs = [...passthrough];
-        } else {
-          return yield* Effect.fail(
-            new ConfigError({
-              message: `Cannot infer interpreter for '${relativePath}' in skill '${resolved.qualifiedName}' (file has neither a shebang nor a standard script extension); pass '--runner <program>' or mark it executable via 'ntn-skills edit'.`,
-            }),
-          );
-        }
-      }
-    }
-
-    const baseEnv: NodeJS.ProcessEnv = parsedShebang?.clearEnv ? {} : { ...process.env };
+    const sourceEnv = options.env ?? process.env;
+    const baseEnv: NodeJS.ProcessEnv = parsedShebang?.clearEnv ? {} : { ...sourceEnv };
     for (const k of parsedShebang?.unsetEnv ?? []) {
       Reflect.deleteProperty(baseEnv, k);
     }
@@ -732,6 +1169,19 @@ export function runSkillScriptCommand(
       Object.assign(baseEnv, parsedShebang.env);
     }
     Reflect.deleteProperty(baseEnv, "NTN_SKILL_REQUIRES_JSON");
+
+    const invocation = yield* resolveAdaptiveScriptInvocation({
+      pinnedScriptPath,
+      relativePath,
+      qualifiedName: resolved.qualifiedName,
+      executable: resolved.executable,
+      ...(explicitRunner ? { explicitRunner } : {}),
+      parsedShebang,
+      passthrough,
+      baseEnv,
+    });
+    const command = invocation.command;
+    const commandArgs = [...invocation.commandArgs];
 
     const pycacheDir = yield* Effect.promise(async () => {
       if (baseEnv.PYTHONPYCACHEPREFIX?.trim()) return baseEnv.PYTHONPYCACHEPREFIX.trim();
@@ -865,6 +1315,35 @@ export function runSkillScriptCommand(
       ),
     );
 
+    let finalStderr = execRes.stderr;
+    if (invocation.usedBunToNodeFallback && execRes.exitCode !== 0) {
+      const usesBunApis = yield* Effect.promise(async () => {
+        let fh: fsp.FileHandle | null = null;
+        try {
+          fh = await fsp.open(pinnedScriptPath, "r");
+          const buf = Buffer.alloc(256 * 1024);
+          const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+          return detectBunSpecificRuntimeUsage(buf.subarray(0, bytesRead).toString("utf8"));
+        } catch {
+          return false;
+        } finally {
+          if (fh) {
+            await fh.close().catch(() => undefined);
+          }
+        }
+      });
+      if (usesBunApis) {
+        const hintLine = `[ntn-skills] Hint: '${relativePath}' ran under Node fallback because 'bun' was not found in PATH, and this script references Bun-specific runtime APIs (e.g. Bun.*, bun:*, or import.meta.dir).\n`;
+        if (capture) {
+          const prev = finalStderr ?? "";
+          finalStderr =
+            prev.endsWith("\n") || !prev ? `${prev}${hintLine}` : `${prev}\n${hintLine}`;
+        } else {
+          process.stderr.write(hintLine);
+        }
+      }
+    }
+
     return {
       skillName: resolved.entry.name,
       qualifiedName: resolved.qualifiedName,
@@ -876,7 +1355,7 @@ export function runSkillScriptCommand(
       exitCode: execRes.exitCode,
       signal: execRes.signal,
       ...(execRes.stdout !== undefined ? { stdout: execRes.stdout } : {}),
-      ...(execRes.stderr !== undefined ? { stderr: execRes.stderr } : {}),
+      ...(finalStderr !== undefined ? { stderr: finalStderr } : {}),
       ...(resolved.resolvedFromAlias ? { resolvedFromAlias: resolved.resolvedFromAlias } : {}),
     };
   });

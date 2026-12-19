@@ -3128,6 +3128,7 @@ export interface SkillPacketFileSummary {
   readonly path: string;
   readonly sizeBytes: number;
   readonly executable: boolean;
+  readonly hasShebang?: boolean;
 }
 
 export interface SkillEntrypointResolution {
@@ -3146,6 +3147,8 @@ const NON_ENTRYPOINT_TOP_DIRS = new Set([
   "examples",
   "templates",
   "fixtures",
+  "demo",
+  "demos",
 ]);
 
 const RUNNABLE_SCRIPT_EXTENSIONS = new Set([
@@ -3155,15 +3158,60 @@ const RUNNABLE_SCRIPT_EXTENSIONS = new Set([
   ".zsh",
   ".ts",
   ".mts",
+  ".cts",
+  ".tsx",
   ".js",
   ".mjs",
   ".cjs",
   ".ps1",
 ]);
 
+const NON_EXECUTABLE_DATA_EXTENSIONS = new Set([
+  ".md",
+  ".markdown",
+  ".mdx",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".cfg",
+  ".conf",
+  ".txt",
+  ".log",
+  ".out",
+  ".exit",
+  ".lock",
+  ".lockb",
+  ".tla",
+  ".mmd",
+  ".dot",
+  ".csv",
+  ".tsv",
+  ".sql",
+  ".html",
+  ".css",
+  ".svg",
+  ".png",
+  ".jpg",
+  ".jpeg",
+  ".gif",
+  ".webp",
+  ".ico",
+  ".pdf",
+  ".zip",
+  ".tar",
+  ".gz",
+  ".zst",
+  ".wasm",
+]);
+
 const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
   "src/cli.ts",
   "src/cli.mts",
+  "src/cli.cts",
+  "src/cli.tsx",
   "src/cli.js",
   "src/cli.mjs",
   "src/cli.cjs",
@@ -3171,16 +3219,25 @@ const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
   "src/cli.sh",
   "scripts/main.py",
   "scripts/main.ts",
+  "scripts/main.mts",
+  "scripts/main.cts",
+  "scripts/main.tsx",
   "scripts/main.js",
   "scripts/main.mjs",
   "scripts/main.sh",
   "scripts/run.py",
   "scripts/run.ts",
+  "scripts/run.mts",
+  "scripts/run.cts",
+  "scripts/run.tsx",
   "scripts/run.js",
   "scripts/run.mjs",
   "scripts/run.sh",
   "scripts/cli.py",
   "scripts/cli.ts",
+  "scripts/cli.mts",
+  "scripts/cli.cts",
+  "scripts/cli.tsx",
   "scripts/cli.js",
   "scripts/cli.mjs",
   "scripts/cli.sh",
@@ -3189,31 +3246,57 @@ const CANONICAL_ENTRYPOINT_PATHS: ReadonlyArray<string> = [
 export function isRunnableSkillFileCandidate(file: {
   readonly path: string;
   readonly executable: boolean;
+  readonly hasShebang?: boolean;
 }): boolean {
   const rel = file.path.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "");
   if (!rel || rel === "SKILL.md") return false;
   const parts = rel.split("/");
-  const topDir = parts.length > 1 ? parts[0]!.toLowerCase() : "";
-  if (topDir && NON_ENTRYPOINT_TOP_DIRS.has(topDir)) return false;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const dirSeg = parts[i]!.toLowerCase();
+    if (NON_ENTRYPOINT_TOP_DIRS.has(dirSeg)) return false;
+  }
   const baseLower = parts[parts.length - 1]!.toLowerCase();
   if (
     baseLower === "package.json" ||
+    baseLower === "package-lock.json" ||
     baseLower === "bun.lock" ||
+    baseLower === "bun.lockb" ||
+    baseLower === "__init__.py" ||
+    baseLower === "conftest.py" ||
+    baseLower === "setup.py" ||
     baseLower.startsWith("readme") ||
     baseLower.startsWith("tsconfig") ||
+    baseLower.startsWith("vitest.config.") ||
+    baseLower.startsWith("jest.config.") ||
+    baseLower.startsWith("eslint.config.") ||
+    baseLower.startsWith("biome.") ||
+    baseLower.startsWith("test_") ||
     baseLower.endsWith(".d.ts") ||
-    baseLower.endsWith(".test.ts") ||
-    baseLower.endsWith(".test.js") ||
-    baseLower.endsWith(".spec.ts") ||
-    baseLower.endsWith(".spec.js") ||
-    baseLower.startsWith("test_")
+    baseLower.endsWith(".d.mts") ||
+    baseLower.endsWith(".d.cts") ||
+    baseLower.endsWith(".min.js") ||
+    baseLower.endsWith(".min.mjs") ||
+    baseLower.endsWith(".min.cjs") ||
+    baseLower.endsWith("_test.py") ||
+    /\.(?:test|spec)\.[a-z0-9]+$/i.test(baseLower)
   ) {
     return false;
   }
   const dotIdx = baseLower.lastIndexOf(".");
   const ext = dotIdx >= 0 ? baseLower.slice(dotIdx) : "";
   if (ext && RUNNABLE_SCRIPT_EXTENSIONS.has(ext)) return true;
-  return file.executable && ext !== ".md" && ext !== ".json" && ext !== ".yaml" && ext !== ".yml";
+  return (file.executable || Boolean(file.hasShebang)) && !NON_EXECUTABLE_DATA_EXTENSIONS.has(ext);
+}
+
+function extractCandidateStemLower(relPath: string): string {
+  const base = relPath.split("/").pop()!.toLowerCase();
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0) return base;
+  const ext = base.slice(dotIdx);
+  if (RUNNABLE_SCRIPT_EXTENSIONS.has(ext)) {
+    return base.slice(0, dotIdx);
+  }
+  return base;
 }
 
 export function inferSkillEntrypointFromFiles(args: {
@@ -3284,8 +3367,42 @@ export function inferSkillEntrypointFromFiles(args: {
     };
   }
 
-  // 3. Canonical entrypoint whitelist (`src/cli.*` or `scripts/{main,run,cli}.*`)
-  const canonicalHits = CANONICAL_ENTRYPOINT_PATHS.filter((p) => existingByPath.has(p));
+  // 3. Same-name main entrypoint (`scripts/<skill-slug>[.<ext>]` or `bin/<skill-slug>[.<ext>]`)
+  const skillSlug = args.skillName ? normalizeSkillSlug(args.skillName) : "";
+  if (skillSlug) {
+    const skillNames = new Set([skillSlug, skillSlug.replace(/-/g, "_")]);
+    const directScriptHits = runnableCandidates.filter((rel) => {
+      const segs = rel.split("/");
+      if (segs.length !== 2) return false;
+      const dir = segs[0]!.toLowerCase();
+      if (dir !== "scripts" && dir !== "bin") return false;
+      return skillNames.has(extractCandidateStemLower(rel));
+    });
+    if (directScriptHits.length === 1) {
+      return {
+        kind: "single",
+        defaultScript: directScriptHits[0]!,
+        candidates: runnableCandidates,
+      };
+    }
+    if (directScriptHits.length === 0) {
+      const rootHits = runnableCandidates.filter((rel) => {
+        if (rel.includes("/")) return false;
+        return skillNames.has(extractCandidateStemLower(rel));
+      });
+      if (rootHits.length === 1) {
+        return {
+          kind: "single",
+          defaultScript: rootHits[0]!,
+          candidates: runnableCandidates,
+        };
+      }
+    }
+  }
+
+  // 4. Canonical entrypoint whitelist (`src/cli.*` or `scripts/{main,run,cli}.*`)
+  const runnableSet = new Set(runnableCandidates);
+  const canonicalHits = CANONICAL_ENTRYPOINT_PATHS.filter((p) => runnableSet.has(p));
   if (canonicalHits.length === 1) {
     return {
       kind: "single",

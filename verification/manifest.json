@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "5afb4296fc07724ca93ef31208351a474baee7f8",
+  "baseCommit": "0ceff288ae6f54fe19458641f84719d53f4a840f",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -20,8 +20,8 @@
         "packages/core/src/notion/notion-client.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "7262c52d71a39c706361fd19d75c6d484cc99f4acdaf1c2ab9eb4cd6649e83d1",
-        "packages/core/src/domain/policy.ts": "bbda3968c8d8258b1a897e615e654371ef1295d8c274a3f089166fc40a000d68",
+        "packages/core/src/sync/sync-engine.ts": "b031dcabb165b5f6c2c845d61b0b4fc6a78101a531efe95c907c1696fa6b2bf2",
+        "packages/core/src/domain/policy.ts": "db8f702d882203b8ecaa855540882123da6922930db69fee17cbaa145903e6a0",
         "packages/core/src/notion/notion-client.ts": "99606c59f4ba14e6842d36105ef8d8f879a0ffa8b2cecc5ebc7e8015e28cae6a"
       }
     },
@@ -38,7 +38,7 @@
       "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
       "coveredFileDigests": {
         "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
-        "packages/core/src/sync/sync-engine.ts": "7262c52d71a39c706361fd19d75c6d484cc99f4acdaf1c2ab9eb4cd6649e83d1"
+        "packages/core/src/sync/sync-engine.ts": "b031dcabb165b5f6c2c845d61b0b4fc6a78101a531efe95c907c1696fa6b2bf2"
       }
     },
     {
@@ -181,7 +181,7 @@
         "packages/core/src/edit/batch-commands.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/sync/sync-engine.ts": "7262c52d71a39c706361fd19d75c6d484cc99f4acdaf1c2ab9eb4cd6649e83d1",
+        "packages/core/src/sync/sync-engine.ts": "b031dcabb165b5f6c2c845d61b0b4fc6a78101a531efe95c907c1696fa6b2bf2",
         "packages/cli/src/bundled-skill.ts": "abc43db3050512b562bd28b09d7f615a011cb7a4ad0bc50436fba5ad704b3847",
         "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
         "packages/core/src/edit/batch-commands.ts": "8c1a7a9c620b66f350eb2c6a8809462f72dc84806868601ed2ce112fd4aa6332"

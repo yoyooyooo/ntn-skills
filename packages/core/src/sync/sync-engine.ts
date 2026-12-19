@@ -1027,6 +1027,23 @@ const PACKET_INVENTORY_SKIP_NAMES = new Set([
   ".state",
 ]);
 
+async function sniffLeadingShebang(absPath: string, sizeBytes: number): Promise<boolean> {
+  if (sizeBytes < 2 || sizeBytes > 1024 * 1024) return false;
+  let fh: fsp.FileHandle | null = null;
+  try {
+    fh = await fsp.open(absPath, "r");
+    const buf = Buffer.alloc(2);
+    const { bytesRead } = await fh.read(buf, 0, 2, 0);
+    return bytesRead === 2 && buf[0] === 0x23 && buf[1] === 0x21;
+  } catch {
+    return false;
+  } finally {
+    if (fh) {
+      await fh.close().catch(() => undefined);
+    }
+  }
+}
+
 export async function collectSkillPacketInventory(
   skillDir: string,
   skillName?: string,
@@ -1047,10 +1064,18 @@ export async function collectSkillPacketInventory(
         if (relPath === "SKILL.md") continue;
         const st = await fsp.stat(absPath).catch(() => null);
         if (!st) continue;
+        const executable = (st.mode & 0o111) !== 0;
+        const topSeg = relPrefix ? relPrefix.split("/")[0]!.toLowerCase() : "";
+        const shouldSniffShebang =
+          !executable &&
+          !nodePath.extname(d.name) &&
+          (topSeg === "" || topSeg === "scripts" || topSeg === "bin" || topSeg === "src");
+        const hasShebang = shouldSniffShebang ? await sniffLeadingShebang(absPath, st.size) : false;
         files.push({
           path: relPath,
           sizeBytes: st.size,
-          executable: (st.mode & 0o111) !== 0,
+          executable,
+          ...(hasShebang ? { hasShebang: true } : {}),
         });
         if (relPath === "package.json" && st.size <= 256 * 1024) {
           try {

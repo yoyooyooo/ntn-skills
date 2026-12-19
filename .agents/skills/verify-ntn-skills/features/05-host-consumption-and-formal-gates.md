@@ -5,7 +5,7 @@ Covers read-only agent consumption surfaces (`find` inventory badges, self-descr
 ## Sub-features
 
 - `ntn-skills find [<query>]` (`[N files, M scripts]` badges), `ntn-skills load <name> [<file...>]` (`Files:` + `Entrypoints:`, verbatim `SKILL.md`, zero `store/` physical path leaks, zero lecture noise)
-- `ntn-skills path <name> [<subpath>]` & `ntn-skills run <name> [<script>] [-- <args...>]` (deterministic single-entrypoint inference, `SKILL_DIR`/`NTN_SKILL_DIR` `realpath` + GC lease, `PYTHONDONTWRITEBYTECODE=1`)
+- `ntn-skills path <name> [<subpath>]` & `ntn-skills run <name> [<script>] [-- <args...>]` (deterministic single-entrypoint inference across `package.json#bin` -> unique script -> `scripts/<slug>.*` same-name tie-breaker -> `src/cli.*` / `scripts/{main,run,cli}.*`, test/demo/bundle filtering, extensionless shebang discovery, adaptive runtime cascade `bun -> node (>=22.6)` / `node -> bun` / `python3 -> python` / `sh -> bash` / `pwsh -> powershell`, `SKILL_DIR`/`NTN_SKILL_DIR` `realpath` + GC lease, `PYTHONDONTWRITEBYTECODE=1`)
 - Hidden backward-compatible CLI aliases (`load --path-only`, `info --path`, `info --file`) returning single-line logical `displayDir`
 - `ntn-skills mcp` (`initialize`, `tools/list`, `skill_find`, `skill_load` with `files`)
 - Pi extension (`packages/pi-extension`: unified unmanaged local + Notion `$skill`/`skill_load`/`skill_find`, `$skill/subpath` 4-tuple active-context dedup, `read` path normalization, and `tool_call` `realpath` read-only write-guard)
