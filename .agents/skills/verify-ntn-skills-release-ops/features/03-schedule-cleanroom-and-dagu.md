@@ -12,7 +12,7 @@ Operators running `ntn-skills schedule install` from `~/Documents/...` on macOS 
 ## Driving it with Test harness
 
 ```bash
-bun test packages/core/test/scheduler-and-release-sync.test.ts </dev/null
+bun test packages/core/test/scheduler-and-release-sync.test.ts
 ```
 
 ## Gotchas
