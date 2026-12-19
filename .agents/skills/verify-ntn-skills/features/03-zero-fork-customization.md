@@ -20,15 +20,15 @@ source "$VERIFY_ROOT/env.sh"
 
 # 1. Malformed directive must fail fast with exit code 2
 set +e
-$NTN_BIN set verify-flow --patch '@repalce "a" => "b"' </dev/null 2>"$EVIDENCE_DIR/03-bad-patch.err"
+$NTN_BIN set verify-flow --patch '@repalce "a" => "b"' 2>"$EVIDENCE_DIR/03-bad-patch.err"
 RC=$?
 set -e
 test "$RC" -eq 2
 
 # 2. 0-match rule emits warning on set AND surfaces warn in doctor local_patches
-$NTN_BIN set verify-flow --patch '@replace "PhraseThatDoesNotExist" => "X"' </dev/null >"$EVIDENCE_DIR/03-zero-match.out"
+$NTN_BIN set verify-flow --patch '@replace "PhraseThatDoesNotExist" => "X"' >"$EVIDENCE_DIR/03-zero-match.out"
 grep -q "PhraseThatDoesNotExist" "$EVIDENCE_DIR/03-zero-match.out"
-$NTN_BIN doctor --json </dev/null > "$EVIDENCE_DIR/03-doctor-warn.json"
+$NTN_BIN doctor --json > "$EVIDENCE_DIR/03-doctor-warn.json"
 node -e '
   const d = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
   const lp = d.checks.find((c) => c.name === "local_patches");
@@ -36,7 +36,7 @@ node -e '
 ' "$EVIDENCE_DIR/03-doctor-warn.json"
 
 # 3. Clear patch -> doctor returns local_patches=pass
-$NTN_BIN set verify-flow --clear-patch </dev/null
+$NTN_BIN set verify-flow --clear-patch
 ```
 
 ## Gotchas

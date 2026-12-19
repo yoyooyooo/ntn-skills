@@ -275,6 +275,11 @@ try {
         const lockContent = "lock-probe-v1\n";
         const crypto = await import("node:crypto");
         const lockSha = crypto.createHash("sha256").update(lockContent).digest("hex");
+        fs.writeFileSync(
+          path.join(fakeOriginWork, "package.json"),
+          '{"name":"ntn-skills","version":"2.7.0"}\n',
+          "utf8",
+        );
         fs.writeFileSync(path.join(fakeOriginWork, "bun.lock"), lockContent, "utf8");
         fs.copyFileSync(
           path.join(repoRoot, "skills/ntn-skills/SKILL.md"),
@@ -481,7 +486,77 @@ try {
             `install.sh did not slim legacy dev node_modules: ${slimInst.stderr || slimInst.stdout}`,
           );
         }
-        return "install.sh(fresh+idempotent+prod-slim+pi)";
+
+        // 2e) Publish v2.8.0 tag on bare origin, verify passive stderr version-skew hint (zero code mutation)
+        // and atomic 'self-update --check' + 'self-update' checkout + bundled skill refresh!
+        fs.writeFileSync(
+          path.join(fakeOriginWork, "package.json"),
+          '{"name":"ntn-skills","version":"2.8.0"}\n',
+          "utf8",
+        );
+        fs.appendFileSync(
+          path.join(fakeOriginWork, "skills/ntn-skills/SKILL.md"),
+          "\n<!-- probe v2.8.0 -->\n",
+          "utf8",
+        );
+        await runAsync("git", ["add", "-A"], { cwd: fakeOriginWork, env: gitEnv });
+        await runAsync("git", ["commit", "-q", "-m", "release v2.8.0"], {
+          cwd: fakeOriginWork,
+          env: gitEnv,
+        });
+        await runAsync("git", ["tag", "v2.8.0"], { cwd: fakeOriginWork, env: gitEnv });
+        await runAsync("git", ["push", "-q", "origin", "main", "--tags"], {
+          cwd: fakeOriginWork,
+          env: gitEnv,
+        });
+
+        const { NTN_SKILLS_QUIET: _ignoredQuiet, ...skewBaseEnv } = baseInstEnv;
+        const skewEnv: NodeJS.ProcessEnv = {
+          ...skewBaseEnv,
+          NTN_SKILLS_CONFIG: path.join(fakeUserHome, ".config/ntn-skills/config.json"),
+        };
+        const docSkewRes = await runAsync("node", [binPath, "doctor", "--json"], { env: skewEnv });
+        if (!docSkewRes.stderr.includes("Update available: v2.7.0 -> v2.8.0")) {
+          throw new Error(
+            `Expected passive stderr skew hint on doctor, got stderr='${docSkewRes.stderr}'`,
+          );
+        }
+        JSON.parse(docSkewRes.stdout);
+        const prePkgVer = JSON.parse(
+          fs.readFileSync(path.join(fakeNtnHome, "release/package.json"), "utf8"),
+        ).version;
+        if (prePkgVer !== "2.7.0") {
+          throw new Error(`doctor unexpectedly mutated release checkout version to ${prePkgVer}`);
+        }
+
+        const checkUpRes = await runAsync("node", [binPath, "self-update", "--check", "--json"], {
+          env: skewEnv,
+        });
+        const checkUpJson = JSON.parse(checkUpRes.stdout);
+        if (
+          checkUpRes.code !== 0 ||
+          !checkUpJson.updateAvailable ||
+          checkUpJson.targetTag !== "v2.8.0"
+        ) {
+          throw new Error(`self-update --check failed: ${checkUpRes.stdout || checkUpRes.stderr}`);
+        }
+
+        const applyUpRes = await runAsync("node", [binPath, "self-update", "--json"], {
+          env: skewEnv,
+        });
+        const applyUpJson = JSON.parse(applyUpRes.stdout);
+        if (applyUpRes.code !== 0 || !applyUpJson.updated || applyUpJson.targetTag !== "v2.8.0") {
+          throw new Error(`self-update failed: ${applyUpRes.stdout || applyUpRes.stderr}`);
+        }
+        const postPkgVer = JSON.parse(
+          fs.readFileSync(path.join(fakeNtnHome, "release/package.json"), "utf8"),
+        ).version;
+        if (postPkgVer !== "2.8.0") {
+          throw new Error(
+            `Expected release/package.json version 2.8.0 after self-update, got ${postPkgVer}`,
+          );
+        }
+        return "install.sh(fresh+idempotent+prod-slim+pi+self-update)";
       })(),
       (async () => {
         const sandboxTmp = path.join(tmpPackDir, "sandbox-tmp");

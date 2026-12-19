@@ -8,6 +8,7 @@ Covers self-bootstrapping the built-in `ntn-skills` maintenance skill (`skill --
 - `ntn-skills schedule run <sync | sync-full | upstream> [--all]`
 - `ntn-skills schedule export <dagu | github-actions | crontab> [--track-only]`
 - `ntn-skills schedule install | status | uninstall`
+- `ntn-skills self-update [--check] [--target <vX.Y.Z>]` & `ntn-skills sync --self-update`
 
 ## How to get to it (user POV)
 
@@ -19,16 +20,16 @@ On a new machine, `install.sh` links the bundled `ntn-skills` guide into `~/.age
 source "$VERIFY_ROOT/env.sh"
 
 # 1. Built-in guide path, install into isolated export dir, and uninstall
-$NTN_BIN skill --path </dev/null > "$EVIDENCE_DIR/07-skill-path.txt"
-$NTN_BIN skill --install --dest "$VERIFY_ROOT/export-bundled" --json </dev/null > "$EVIDENCE_DIR/07-skill-install.json"
+$NTN_BIN skill --path > "$EVIDENCE_DIR/07-skill-path.txt"
+$NTN_BIN skill --install --dest "$VERIFY_ROOT/export-bundled" --json > "$EVIDENCE_DIR/07-skill-install.json"
 test -L "$VERIFY_ROOT/export-bundled/ntn-skills"
-$NTN_BIN skill --uninstall --dest "$VERIFY_ROOT/export-bundled" --json </dev/null > "$EVIDENCE_DIR/07-skill-uninstall.json"
+$NTN_BIN skill --uninstall --dest "$VERIFY_ROOT/export-bundled" --json > "$EVIDENCE_DIR/07-skill-uninstall.json"
 
 # 2. Execute managed scheduled jobs & export external scheduler templates
-$NTN_BIN schedule run sync --json </dev/null > "$EVIDENCE_DIR/07-sched-run-sync.json"
-$NTN_BIN schedule export dagu </dev/null > "$EVIDENCE_DIR/07-dagu.yaml"
-$NTN_BIN schedule export crontab </dev/null > "$EVIDENCE_DIR/07-crontab.txt"
-$NTN_BIN schedule status --json </dev/null > "$EVIDENCE_DIR/07-sched-status.json"
+$NTN_BIN schedule run sync --json > "$EVIDENCE_DIR/07-sched-run-sync.json"
+$NTN_BIN schedule export dagu > "$EVIDENCE_DIR/07-dagu.yaml"
+$NTN_BIN schedule export crontab > "$EVIDENCE_DIR/07-crontab.txt"
+$NTN_BIN schedule status --json > "$EVIDENCE_DIR/07-sched-status.json"
 ```
 
 ## Gotchas

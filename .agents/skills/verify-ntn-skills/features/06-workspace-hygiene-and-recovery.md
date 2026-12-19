@@ -22,26 +22,31 @@ During multi-day skill maintenance, operators inspect pending edit directories, 
 source "$VERIFY_ROOT/env.sh"
 
 # 1. Open edit workdir, inspect via work list, then abort cleanly
-WDIR="$($NTN_BIN edit verify-dep </dev/null | tail -n 1)"
-$NTN_BIN work list --json </dev/null > "$EVIDENCE_DIR/06-work-list.json"
-$NTN_BIN abort "$WDIR" </dev/null
-$NTN_BIN work clean --days 7 --json </dev/null > "$EVIDENCE_DIR/06-work-clean.json"
+WDIR="$($NTN_BIN edit verify-dep)"
+$NTN_BIN work list --json > "$EVIDENCE_DIR/06-work-list.json"
+$NTN_BIN abort "$WDIR"
+$NTN_BIN work clean --days 7 --json > "$EVIDENCE_DIR/06-work-clean.json"
 
 # 2. Pull clean snapshot to external folder
-$NTN_BIN pull verify-dep "$VERIFY_ROOT/pulled-dep" --clean </dev/null
+$NTN_BIN pull verify-dep "$VERIFY_ROOT/pulled-dep" --clean
 test -f "$VERIFY_ROOT/pulled-dep/SKILL.md"
 
 # 3. Source lifecycle + soft rm + source sync --include-retired + reset-overlay + status + telemetry
-$NTN_BIN source list --json </dev/null > "$EVIDENCE_DIR/06-sources.json"
-$NTN_BIN source info repo-a --json </dev/null > "$EVIDENCE_DIR/06-source-info.json"
-$NTN_BIN source set repo-a --policy track </dev/null
-$NTN_BIN status --days 30 --json </dev/null > "$EVIDENCE_DIR/06-status.json"
-$NTN_BIN gc --dry-run --json </dev/null > "$EVIDENCE_DIR/06-gc-dry-run.json"
-$NTN_BIN gc --json </dev/null > "$EVIDENCE_DIR/06-gc.json"
-$NTN_BIN telemetry --hours 24 --json </dev/null > "$EVIDENCE_DIR/06-telemetry.json"
+$NTN_BIN source list --json > "$EVIDENCE_DIR/06-sources.json"
+$NTN_BIN source info repo-a --json > "$EVIDENCE_DIR/06-source-info.json"
+$NTN_BIN source set repo-a --policy track
+$NTN_BIN status --days 30 --json > "$EVIDENCE_DIR/06-status.json"
+$NTN_BIN gc --dry-run --json > "$EVIDENCE_DIR/06-gc-dry-run.json"
+$NTN_BIN gc --json > "$EVIDENCE_DIR/06-gc.json"
+$NTN_BIN telemetry --hours 24 --json > "$EVIDENCE_DIR/06-telemetry.json"
 
-# Soft-retire verify-dep and prove withdrawal from exports
-$NTN_BIN rm verify-dep --json </dev/null > "$EVIDENCE_DIR/06-rm.json"
+# Reverse-reference guard blocks bare rm verify-dep (exit 2), then rm --into verify-flow rewires lineage cleanly (exit 0)
+set +e
+$NTN_BIN rm verify-dep --json > "$EVIDENCE_DIR/06-rm-blocked.json"
+RM_RC=$?
+set -e
+test "$RM_RC" -eq 2
+$NTN_BIN rm verify-dep --into verify-flow --json > "$EVIDENCE_DIR/06-rm.json"
 ```
 
 ## Gotchas

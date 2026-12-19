@@ -19,30 +19,30 @@ When a skill outgrows a monorepo (`my-skills`) into its own standalone repositor
 source "$VERIFY_ROOT/env.sh"
 
 # Prerequisite: 'verify-flow' is attached to 'repo-a' at skills/ops/verify-flow (from Feature 01)
-ORIG_ID="$($NTN_BIN info verify-flow --json </dev/null | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).skillId)')"
+ORIG_ID="$($NTN_BIN info verify-flow --json | node -e 'console.log(JSON.parse(require("node:fs").readFileSync(0,"utf8")).skillId)')"
 
 # 1. Cross-repo migrate: repo-a -> repo-b, cleaning work-a AFTER Notion Origin flips to repo-b
 $NTN_BIN migrate verify-flow \
   --to-repo "$VERIFY_ROOT/work-b" \
   --source repo-b \
   --from-repo "$VERIFY_ROOT/work-a" \
-  --push --json </dev/null > "$EVIDENCE_DIR/02-cross-migrate.json"
+  --push --json > "$EVIDENCE_DIR/02-cross-migrate.json"
 
 # 2. Run upstream apply across all tracked sources -> verify-flow MUST stay active!
-$NTN_BIN upstream apply --json </dev/null > "$EVIDENCE_DIR/02-upstream-after-cross.json"
+$NTN_BIN upstream apply --json > "$EVIDENCE_DIR/02-upstream-after-cross.json"
 
 # 3. Detach from repo-b back to pure Notion-native + remove from work-b
 $NTN_BIN set verify-flow --patch '@append
-Detached note baked into Notion.' </dev/null
-$NTN_BIN detach verify-flow --rm-from-repo "$VERIFY_ROOT/work-b" --push --json </dev/null > "$EVIDENCE_DIR/02-detach.json"
+Detached note baked into Notion.'
+$NTN_BIN detach verify-flow --rm-from-repo "$VERIFY_ROOT/work-b" --push --json > "$EVIDENCE_DIR/02-detach.json"
 
-$NTN_BIN info verify-flow --json </dev/null > "$EVIDENCE_DIR/02-info-after-detach.json"
+$NTN_BIN info verify-flow --json > "$EVIDENCE_DIR/02-info-after-detach.json"
 node -e '
   const fs = require("node:fs");
   const info = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
   if (info.skillId !== process.argv[2]) throw new Error("Skill ID broke across Repo A -> Repo B -> Notion!");
   if (info.originSourceId !== null) throw new Error("Expected originSourceId === null after detach!");
-  if (info.overlays.length !== 1) throw new Error("Expected supporting script persisted in Files table!");
+  if (info.overlays.length !== 2) throw new Error("Expected 2 supporting files persisted in Files table!");
   const mat = fs.readFileSync(process.argv[3], "utf8");
   if (!mat.includes("Detached note baked into Notion.")) throw new Error("Expected baked Local Patch after detach!");
 ' "$EVIDENCE_DIR/02-info-after-detach.json" "$ORIG_ID" "$VERIFY_ROOT/export-agents/verify-flow/SKILL.md"

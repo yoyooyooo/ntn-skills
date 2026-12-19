@@ -16,11 +16,11 @@ For formal TLA+ state-machine proofs and `/statechart` projections, use [`verify
 `ntn-skills` is a short-lived CLI (plus on-demand `mcp` stdio mode). Build the standalone bundle once, then provision a fresh isolated sandbox per verification pass:
 
 ```bash
-bun run build </dev/null
+bun run build
 
 EVIDENCE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/ntn-verify-evidence.XXXXXX")"
 # Pass --twin for instant offline loopback twin mode, or omit to use ~/.config/ntn-skills/credentials.env (auto-falls back to --twin if token absent)
-VERIFY_ROOT="$(scripts/sandbox/setup-sandbox.sh --twin "$EVIDENCE_DIR" </dev/null)"
+VERIFY_ROOT="$(scripts/sandbox/setup-sandbox.sh --twin "$EVIDENCE_DIR")"
 # shellcheck source=/dev/null
 source "$VERIFY_ROOT/env.sh"
 ```
@@ -34,7 +34,7 @@ source "$VERIFY_ROOT/env.sh"
 Teardown is mandatory after every run (including failed runs):
 
 ```bash
-scripts/sandbox/cleanup-sandbox.sh "$VERIFY_ROOT" "$EVIDENCE_DIR" </dev/null
+scripts/sandbox/cleanup-sandbox.sh "$VERIFY_ROOT" "$EVIDENCE_DIR"
 ```
 
 ## Doctor
@@ -42,25 +42,25 @@ scripts/sandbox/cleanup-sandbox.sh "$VERIFY_ROOT" "$EVIDENCE_DIR" </dev/null
 Run the read-only health & isolation preflight before driving any feature, and again after any unexpected failure:
 
 ```bash
-scripts/sandbox/doctor-sandbox.sh "$VERIFY_ROOT" </dev/null
+scripts/sandbox/doctor-sandbox.sh "$VERIFY_ROOT"
 ```
 
 `scripts/sandbox/doctor-sandbox.sh` verifies:
 1. `packages/cli/dist/bin.js` exists and reports the current `packages/cli/package.json` version;
 2. Attempting a mutating command against the protected production library ID (`$NTN_SKILLS_PROTECTED_LIBRARY_IDS`, default `00000000-0000-4000-8000-000000000001`) fails closed with `[ConflictError] Blocked write to production library` (exit code `2`);
-3. `$NTN_BIN doctor --json </dev/null` against `$NTN_SKILLS_TEST_LIBRARY_ID` returns `"ok": true` with `0` failed checks;
+3. `$NTN_BIN doctor --json` against `$NTN_SKILLS_TEST_LIBRARY_ID` returns `"ok": true` with `0` failed checks;
 4. Both local Git checkouts (`work-a`, `work-b`) push cleanly to their bare remotes.
 
 When `--twin` is active (or `NOTION_TOKEN` is absent), `scripts/sandbox/setup-sandbox.sh` launches `scripts/sandbox/wire-twin-server.ts` on `127.0.0.1` (recording its PID in `$VERIFY_ROOT/twin.pid`) so all 7 feature journeys run end-to-end against `dist/bin.js` offline without `verified-unreachable` skips.
 
 ## Drive
 
-Always source `$VERIFY_ROOT/env.sh` and invoke `$NTN_BIN` with `</dev/null` on non-interactive commands so subprocesses never hang on stdin:
+Always source `$VERIFY_ROOT/env.sh` before driving (`$NTN_BIN` automatically detaches non-TTY stdin; use `run --stdin` only when piping input into a skill script):
 
 ```bash
 source "$VERIFY_ROOT/env.sh"
-$NTN_BIN status --json </dev/null | tee "$EVIDENCE_DIR/status.json"
-$NTN_BIN doctor --json </dev/null | tee "$EVIDENCE_DIR/doctor.json"
+$NTN_BIN status --json | tee "$EVIDENCE_DIR/status.json"
+$NTN_BIN doctor --json | tee "$EVIDENCE_DIR/doctor.json"
 ```
 
 Drive mapped user journeys in [`features/README.md`](features/README.md). Never mutate `$VERIFY_ROOT/home/store/` in place (snapshots are `0444/0555` immutable), and never bypass `$NTN_BIN` with internal TypeScript setters when proving CLI journeys.
@@ -77,7 +77,7 @@ All proof artifacts are written to `$EVIDENCE_DIR` (outside `$VERIFY_ROOT` so `c
 ## Cleanup
 
 ```bash
-scripts/sandbox/cleanup-sandbox.sh "$VERIFY_ROOT" "$EVIDENCE_DIR" </dev/null
+scripts/sandbox/cleanup-sandbox.sh "$VERIFY_ROOT" "$EVIDENCE_DIR"
 ```
 
 `scripts/sandbox/cleanup-sandbox.sh`:
@@ -91,4 +91,4 @@ scripts/sandbox/cleanup-sandbox.sh "$VERIFY_ROOT" "$EVIDENCE_DIR" </dev/null
 - `scripts/sandbox/wire-twin-server.ts <url-out-file> [<root-page-id>]` — ephemeral `127.0.0.1` Notion REST protocol twin backing `--twin` mode.
 - `scripts/sandbox/doctor-sandbox.sh <verify-root>` — verifies binary build, production write-block guard, test library health, and Git remotes.
 - `scripts/sandbox/cleanup-sandbox.sh <verify-root> <evidence-dir>` — stops any `twin.pid` started by setup (or archives live Notion test rows), trashes `$VERIFY_ROOT`, and confirms `$EVIDENCE_DIR` survived.
-- `verification/run-tlc.sh` — runs TLC formal model checking across the 6 safety + 21 single-fault counterexample TLA+ specs when `TLA2TOOLS_JAR` is available.
+- `verification/run-tlc.sh` — runs TLC formal model checking across the 6 safety + 22 single-fault counterexample TLA+ specs when `TLA2TOOLS_JAR` is available.
