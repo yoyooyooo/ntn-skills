@@ -2298,7 +2298,7 @@ export function auditSkillReverseReferencesOffline(
         !agentsExportWhitelistedSlugs.has(ref.slug)
       ) {
         const vis = activeMatches[0]!.visibility;
-        const detail = `${referentLabel} references '~/.agents/skills/${ref.slug}/', but '${ref.slug}' has visibility='${vis}' (not exported directly to ~/.agents/skills unless visibility='always'; use 'by-name/${ref.slug}/' or 'ntn-skills load "${ref.slug}" --path-only').`;
+        const detail = `${referentLabel} references '~/.agents/skills/${ref.slug}/', but '${ref.slug}' has visibility='${vis}' (not exported directly to ~/.agents/skills unless visibility='always'; use 'by-name/${ref.slug}/', 'ntn-skills load "${ref.slug}"', or 'ntn-skills path "${ref.slug}"').`;
         hits.push({
           plane,
           kind: "non_always_export_path_ref",

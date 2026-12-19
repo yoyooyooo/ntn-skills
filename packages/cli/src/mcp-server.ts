@@ -458,9 +458,11 @@ export function createMcpMessageHandler(options: McpServerOptions) {
     const text = formatLoadedSkillBlock({
       name: loaded.entry.name,
       qualifiedName,
-      dir: loaded.storeDir,
+      dir: loaded.displayDir,
       markdown: loaded.skillMarkdown,
       requiresPaths: loaded.requiresPaths,
+      ...(loaded.packetFiles ? { packetFiles: loaded.packetFiles } : {}),
+      ...(loaded.entrypointResolution ? { entrypointResolution: loaded.entrypointResolution } : {}),
       ...(loaded.resolvedFromAlias ? { resolvedFromAlias: loaded.resolvedFromAlias } : {}),
       ...(supportingFiles.length > 0 ? { supportingFiles } : {}),
     });

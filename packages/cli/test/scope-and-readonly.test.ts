@@ -285,7 +285,9 @@ describe("Strict scope ceiling, server-side pushdown, readonly lock & tmpfs cred
         "utf8",
       );
       expect(routerMd).toContain("unmaterialized skill(s)");
-      expect(routerMd).toContain('load "<name>" --path-only </dev/null');
+      expect(routerMd).toContain('load "<name>"');
+      expect(routerMd).not.toContain("--path-only");
+      expect(routerMd).not.toContain("</dev/null");
 
       // In-scope find / info / load work cleanly (including internal cross-profile probe catching scope_restricted)
       const findInScope = await invokeCliJson(["find", "caveman"], vmLayer);

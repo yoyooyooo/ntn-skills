@@ -22,8 +22,9 @@ import {
   isStrictDescendantPath,
   removeContainedInternalCachePath,
 } from "../store/store.ts";
+import { currentXdgCacheHome } from "../store/store.ts";
 import type { UpstreamPort } from "../upstream/upstream.ts";
-import { loadSkillCommand } from "./sync-engine.ts";
+import { collectSkillPacketInventory, loadSkillCommand } from "./sync-engine.ts";
 
 const INTERNAL_SNAPSHOT_METADATA_FILES = new Set([
   ".ntn-manifest.json",
@@ -255,6 +256,7 @@ export interface ResolveSkillPathResult {
   readonly entry: CatalogEntry;
   readonly qualifiedName: string;
   readonly storeDir: string;
+  readonly displayDir: string;
   readonly resolvedPath: string;
   readonly relativePath: string | null;
   readonly kind: "directory" | "file";
@@ -295,11 +297,15 @@ export function resolveSkillPathCommand(
       ...(options.subpath !== undefined ? { subpath: options.subpath } : {}),
       ...(options.allowScriptShorthand ? { allowScriptShorthand: true } : {}),
     });
+    const logicalResolvedPath = sub.relativePath
+      ? nodePath.join(loaded.displayDir, ...sub.relativePath.split("/"))
+      : loaded.displayDir;
     return {
       entry: loaded.entry,
       qualifiedName,
       storeDir: loaded.storeDir,
-      resolvedPath: sub.resolvedPath,
+      displayDir: loaded.displayDir,
+      resolvedPath: logicalResolvedPath,
       relativePath: sub.relativePath,
       kind: sub.kind,
       executable: sub.executable,
@@ -550,10 +556,11 @@ async function acquireActiveRunSnapshotLease(
 
 export interface RunSkillScriptOptions {
   readonly name: string;
-  readonly script: string;
+  readonly script?: string;
   readonly args?: ReadonlyArray<string>;
   readonly runner?: string;
   readonly cwd?: string;
+  readonly passStdin?: boolean;
   readonly captureOutput?: boolean;
   readonly onResolved?: (resolved: ResolveSkillPathResult) => void;
   readonly refresh?: boolean;
@@ -590,13 +597,40 @@ export function runSkillScriptCommand(
 > {
   return Effect.gen(function* () {
     const store = yield* StorePort;
-    const trimmedScript = options.script.trim();
+    let trimmedScript = (options.script ?? "").trim();
     if (!trimmedScript) {
-      return yield* Effect.fail(
-        new ConfigError({
-          message: "Script path is required for 'ntn-skills run <name> <script>'.",
-        }),
-      );
+      const baseLoaded = yield* loadSkillCommand({
+        name: options.name.trim(),
+        ...(options.refresh ? { refresh: true } : {}),
+        ...(options.libraryId ? { libraryId: options.libraryId } : {}),
+      });
+      const qn = formatCatalogEntryQualifiedName(baseLoaded.entry);
+      const inv =
+        baseLoaded.entrypointResolution !== undefined
+          ? { entrypointResolution: baseLoaded.entrypointResolution }
+          : yield* Effect.promise(() =>
+              collectSkillPacketInventory(baseLoaded.storeDir, baseLoaded.entry.name),
+            );
+      const ep = inv.entrypointResolution;
+      if (ep.kind === "single" && ep.defaultScript) {
+        trimmedScript = ep.defaultScript;
+      } else if (ep.kind === "none") {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Skill '${qn}' has no runnable script entrypoints.`,
+            hints: [`ntn-skills load "${qn}"`],
+          }),
+        );
+      } else {
+        const menu = ep.candidates.map((c) => `ntn-skills run "${qn}" "${c}"`);
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `Skill '${qn}' has ${ep.candidates.length} script entrypoints (${ep.candidates.join(", ")}); specify <script> explicitly.`,
+            details: ep.candidates,
+            hints: menu.slice(0, 6),
+          }),
+        );
+      }
     }
 
     const resolved = yield* resolveSkillPathCommand({
@@ -620,11 +654,16 @@ export function runSkillScriptCommand(
       );
     }
     const relativePath = resolved.relativePath;
+    const pinnedStoreDir = yield* Effect.tryPromise({
+      try: () => fsp.realpath(resolved.storeDir),
+      catch: () => resolved.storeDir,
+    }).pipe(Effect.catch(() => Effect.succeed(resolved.storeDir)));
+    const pinnedScriptPath = nodePath.join(pinnedStoreDir, ...relativePath.split("/"));
     options.onResolved?.(resolved);
 
     const headerText = yield* Effect.tryPromise({
       try: async () => {
-        const fh = await fsp.open(resolved.resolvedPath, "r");
+        const fh = await fsp.open(pinnedScriptPath, "r");
         try {
           const buf = Buffer.alloc(256);
           const { bytesRead } = await fh.read(buf, 0, 256, 0);
@@ -648,7 +687,7 @@ export function runSkillScriptCommand(
 
     if (explicitRunner) {
       command = explicitRunner;
-      commandArgs = [resolved.resolvedPath, ...passthrough];
+      commandArgs = [pinnedScriptPath, ...passthrough];
     } else {
       const hasCustomShebangEnv = Boolean(
         parsedShebang &&
@@ -662,18 +701,18 @@ export function runSkillScriptCommand(
         parsedShebang !== null &&
         !hasCustomShebangEnv
       ) {
-        command = resolved.resolvedPath;
+        command = pinnedScriptPath;
         commandArgs = [...passthrough];
       } else if (parsedShebang !== null) {
         command = parsedShebang.command;
-        commandArgs = [...parsedShebang.prefixArgs, resolved.resolvedPath, ...passthrough];
+        commandArgs = [...parsedShebang.prefixArgs, pinnedScriptPath, ...passthrough];
       } else {
-        const byExt = inferInterpreterByExtension(resolved.resolvedPath);
+        const byExt = inferInterpreterByExtension(pinnedScriptPath);
         if (byExt) {
           command = byExt.command;
-          commandArgs = [...byExt.prefixArgs, resolved.resolvedPath, ...passthrough];
+          commandArgs = [...byExt.prefixArgs, pinnedScriptPath, ...passthrough];
         } else if (process.platform !== "win32" && resolved.executable) {
-          command = resolved.resolvedPath;
+          command = pinnedScriptPath;
           commandArgs = [...passthrough];
         } else {
           return yield* Effect.fail(
@@ -694,27 +733,47 @@ export function runSkillScriptCommand(
     }
     Reflect.deleteProperty(baseEnv, "NTN_SKILL_REQUIRES_JSON");
 
+    const pycacheDir = yield* Effect.promise(async () => {
+      if (baseEnv.PYTHONPYCACHEPREFIX?.trim()) return baseEnv.PYTHONPYCACHEPREFIX.trim();
+      const candidate = nodePath.join(currentXdgCacheHome(), "ntn-skills", "pycache");
+      try {
+        assertTestModeSafeTargetPath(candidate, "pycache");
+        await fsp.mkdir(candidate, { recursive: true });
+        return candidate;
+      } catch {
+        return null;
+      }
+    });
+    const pinnedRequiresEntries = yield* Effect.promise(() =>
+      Promise.all(
+        Object.entries(resolved.requiresPaths).map(async ([k, v]) => {
+          const rp = await fsp.realpath(v).catch(() => v);
+          return [k, rp] as const;
+        }),
+      ),
+    );
+    const pinnedRequiresPaths = Object.fromEntries(pinnedRequiresEntries);
+
     const childEnv: NodeJS.ProcessEnv = {
       ...baseEnv,
-      NTN_SKILL_DIR: resolved.storeDir,
+      SKILL_DIR: pinnedStoreDir,
+      NTN_SKILL_DIR: pinnedStoreDir,
       NTN_SKILL_NAME: resolved.entry.name,
       NTN_SKILL_QUALIFIED_NAME: resolved.qualifiedName,
       NTN_SKILL_ID: resolved.entry.skillId,
       NTN_SKILL_REV: resolved.entry.effectiveRev,
-      NTN_SKILL_SCRIPT: resolved.resolvedPath,
-      ...(Object.keys(resolved.requiresPaths).length > 0
-        ? { NTN_SKILL_REQUIRES_JSON: JSON.stringify(resolved.requiresPaths) }
-        : {}),
-      ...(isPythonCommandOrScript(command, resolved.resolvedPath, parsedShebang?.command) &&
-      baseEnv.PYTHONDONTWRITEBYTECODE === undefined
-        ? { PYTHONDONTWRITEBYTECODE: "1" }
+      NTN_SKILL_SCRIPT: pinnedScriptPath,
+      PYTHONDONTWRITEBYTECODE: baseEnv.PYTHONDONTWRITEBYTECODE ?? "1",
+      ...(pycacheDir ? { PYTHONPYCACHEPREFIX: pycacheDir } : {}),
+      ...(Object.keys(pinnedRequiresPaths).length > 0
+        ? { NTN_SKILL_REQUIRES_JSON: JSON.stringify(pinnedRequiresPaths) }
         : {}),
     };
 
     const lease = yield* Effect.promise(() =>
       acquireActiveRunSnapshotLease(store.paths.locksRoot, [
-        resolved.storeDir,
-        ...Object.values(resolved.requiresPaths),
+        pinnedStoreDir,
+        ...Object.values(pinnedRequiresPaths),
       ]),
     );
     const capture = Boolean(options.captureOutput);
@@ -729,7 +788,9 @@ export function runSkillScriptCommand(
           const child = spawn(command, commandArgs, {
             cwd: options.cwd ?? process.cwd(),
             env: childEnv,
-            stdio: capture ? ["inherit", "pipe", "pipe"] : "inherit",
+            stdio: capture
+              ? [options.passStdin ? "inherit" : "ignore", "pipe", "pipe"]
+              : [options.passStdin ? "inherit" : "ignore", "inherit", "inherit"],
           });
           activeSkillChildProcesses++;
           let cleanedUp = false;
@@ -807,8 +868,8 @@ export function runSkillScriptCommand(
     return {
       skillName: resolved.entry.name,
       qualifiedName: resolved.qualifiedName,
-      storeDir: resolved.storeDir,
-      scriptPath: resolved.resolvedPath,
+      storeDir: pinnedStoreDir,
+      scriptPath: pinnedScriptPath,
       relativePath,
       command,
       commandArgs,

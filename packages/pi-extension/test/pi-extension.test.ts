@@ -1613,7 +1613,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
           );
           const scopedLoaded = await loadTool.execute("l2", { name: "beta-kit/shared-check" });
           expect(scopedLoaded.content[0].text).toContain("# Beta Check Body");
-          expect(scopedLoaded.content[0].text).toContain('ntn-skills edit "beta-kit/shared-check"');
+          expect(scopedLoaded.content[0].text).not.toContain("Read-only snapshot");
 
           // 2) skill_find cross-profile hint + profile / all_profiles flags
           const findDefaultMiss = await findTool.execute("f1", { query: "vault-deploy" });
@@ -1716,9 +1716,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
             tuiCtx,
           );
           expect(offlineScoped?.message?.content).toContain("# Vault Deploy Offline Body");
-          expect(offlineScoped?.message?.content).toContain(
-            'ntn-skills edit "team-vault/vault-deploy"',
-          );
+          expect(offlineScoped?.message?.content).not.toContain("Read-only snapshot");
 
           await inputFn(
             { type: "input", text: "Or bare unique $vault-deploy", source: "interactive" },
@@ -2482,7 +2480,7 @@ describe("pi-extension v2 invariants, multi-host branching, and gray-to-green TU
         );
 
         const depLoaded = await run(loadSkillCommand({ name: "storage-gateway" }));
-        expect(loadText).toContain(`Requires: storage-gateway=${depLoaded.storeDir}`);
+        expect(loadText).toContain(`Requires: storage-gateway=${expectedByNameDep}`);
         const rawStoreSkillMd = depLoaded.skillMarkdownPath;
         expect(nodePath.basename(nodePath.dirname(rawStoreSkillMd))).toMatch(/^[0-9a-f]{64}$/);
 

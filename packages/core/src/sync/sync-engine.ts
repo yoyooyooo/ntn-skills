@@ -38,6 +38,8 @@ import {
   IGNORED_MANAGED_COPY_BASENAMES,
   type LocalPatchIssue,
   type ResolvedStrictScope,
+  type SkillEntrypointResolution,
+  type SkillPacketFileSummary,
   VENDOR_TAMED_SENTINEL_FILE,
   applyAuthoritativeFrontmatter,
   applyAuthoritativeFrontmatterWithDiagnostics,
@@ -51,9 +53,11 @@ import {
   filterCatalogSkills,
   filterEffectiveSkills,
   findRetiredSkillMatch,
+  formatCatalogEntryInventoryBadge,
   formatCatalogEntryQualifiedName,
   formatInvalidSkillTargetMessage,
   hydrateCatalogEntrySource,
+  inferSkillEntrypointFromFiles,
   isProfileAllowedInStrictScope,
   isSkillAndSourceEnabled,
   isValidSkillSlug,
@@ -99,6 +103,7 @@ import {
   LIVE_PID_STAGE_MAX_AGE_MS,
   STORE_STAGE_DIR_RE,
   type StorePackageExpectation,
+  type StorePaths,
   StorePort,
   type StoreService,
   assertTestModeSafeTargetPath,
@@ -904,10 +909,132 @@ async function inspectLocalPendingState(args: {
 export interface LoadedSkillResult {
   readonly entry: CatalogEntry;
   readonly storeDir: string;
+  readonly displayDir: string;
   readonly skillMarkdownPath: string;
   readonly skillMarkdown: string;
   readonly requiresPaths: Readonly<Record<string, string>>;
+  readonly packetFiles?: ReadonlyArray<SkillPacketFileSummary>;
+  readonly entrypointResolution?: SkillEntrypointResolution;
   readonly resolvedFromAlias?: string;
+}
+
+export interface ResolveLogicalDisplayDirOptions {
+  readonly storePaths: StorePaths;
+  readonly entry: CatalogEntry;
+  readonly storeDir: string;
+  readonly configuredExports?: ReadonlyArray<ExportTarget>;
+}
+
+async function isSymlinkMatchingRealStore(
+  candidatePath: string,
+  expectedRealStore: string,
+): Promise<boolean> {
+  try {
+    const lst = await fsp.lstat(candidatePath);
+    if (!lst.isSymbolicLink()) return false;
+    const targetReal = await fsp.realpath(candidatePath);
+    return targetReal === expectedRealStore;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveLogicalSkillDisplayDir(
+  options: ResolveLogicalDisplayDirOptions,
+): Promise<string> {
+  const realStore = await fsp
+    .realpath(options.storeDir)
+    .catch(() => nodePath.resolve(options.storeDir));
+  const slug = normalizeSkillSlug(options.entry.name) || options.entry.name.trim();
+
+  for (const exp of options.configuredExports ?? []) {
+    if (exp.mode !== "symlink") continue;
+    const expRoot = resolveHomePath(exp.dir);
+    const expCandidate = nodePath.join(expRoot, slug);
+    if (await isSymlinkMatchingRealStore(expCandidate, realStore)) {
+      return expCandidate;
+    }
+  }
+
+  const candidateByName = nodePath.join(options.storePaths.byNameRoot, slug);
+  if (await isSymlinkMatchingRealStore(candidateByName, realStore)) {
+    return candidateByName;
+  }
+
+  if (!options.entry.skillId.startsWith("_router-")) {
+    const srcInfo = resolveEntrySourceInfo(options.entry);
+    const bucketSlug = srcInfo.sourceSlug ?? "native";
+    const candidateBySource = nodePath.join(options.storePaths.bySourceRoot, bucketSlug, slug);
+    if (await isSymlinkMatchingRealStore(candidateBySource, realStore)) {
+      return candidateBySource;
+    }
+  }
+
+  return options.storeDir;
+}
+
+export interface SkillPacketInventory {
+  readonly packetFiles: ReadonlyArray<SkillPacketFileSummary>;
+  readonly entrypointResolution: SkillEntrypointResolution;
+}
+
+const PACKET_INVENTORY_SKIP_NAMES = new Set([
+  ".ntn-manifest.json",
+  ".ntn-skill.json",
+  ".ntn-managed-copy.json",
+  ".ntn-vendor-tamed.json",
+  ".DS_Store",
+  ".git",
+  "node_modules",
+  "__pycache__",
+  ".venv",
+  ".cache",
+  ".state",
+]);
+
+export async function collectSkillPacketInventory(
+  skillDir: string,
+  skillName?: string,
+): Promise<SkillPacketInventory> {
+  const files: SkillPacketFileSummary[] = [];
+  let packageJsonBin: unknown = undefined;
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of entries) {
+      if (PACKET_INVENTORY_SKIP_NAMES.has(d.name) || d.name.startsWith(".ntn-")) continue;
+      if (d.isSymbolicLink()) continue;
+      const absPath = nodePath.join(absDir, d.name);
+      const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      if (d.isDirectory()) {
+        await walk(absPath, relPath);
+      } else if (d.isFile()) {
+        if (relPath === "SKILL.md") continue;
+        const st = await fsp.stat(absPath).catch(() => null);
+        if (!st) continue;
+        files.push({
+          path: relPath,
+          sizeBytes: st.size,
+          executable: (st.mode & 0o111) !== 0,
+        });
+        if (relPath === "package.json" && st.size <= 256 * 1024) {
+          try {
+            const rawPkg = JSON.parse(await fsp.readFile(absPath, "utf8")) as { bin?: unknown };
+            packageJsonBin = rawPkg.bin;
+          } catch {
+            // ignore malformed package.json
+          }
+        }
+      }
+    }
+  };
+  await walk(skillDir, "");
+  const entrypointResolution = inferSkillEntrypointFromFiles({
+    files,
+    ...(skillName ? { skillName } : {}),
+    ...(packageJsonBin !== undefined ? { packageJsonBin } : {}),
+  });
+  return { packetFiles: files, entrypointResolution };
 }
 
 export function resolveLibraryContext(
@@ -5193,6 +5320,16 @@ export function syncCommand(
             previewHash: sk.previewHash,
             effectiveRev: rev,
             materializedPath: matPath,
+            ...(matPath
+              ? yield* Effect.promise(() =>
+                  collectSkillPacketInventory(matPath, sk.name)
+                    .then((inv) => ({
+                      fileCount: inv.packetFiles.length,
+                      scriptCount: inv.entrypointResolution.candidates.length,
+                    }))
+                    .catch(() => ({})),
+                )
+              : {}),
             warnings: skillWarnings.get(sk.id) ?? [],
             overlays: normalizeOverlayFiles(filesBySkillId.get(sk.id) ?? []).map((ov) => ({
               id: ov.id,
@@ -6190,8 +6327,46 @@ export function findSkillsCommand(args: {
       return true;
     });
 
+    const enrichInventoryCounts = (items: ReadonlyArray<CatalogEntry>) =>
+      Effect.promise(() =>
+        Promise.all(
+          items.map(async (item) => {
+            if (item.fileCount !== undefined && item.scriptCount !== undefined) return item;
+            if (item.materializedPath) {
+              const inv = await collectSkillPacketInventory(item.materializedPath, item.name).catch(
+                () => null,
+              );
+              if (inv) {
+                return {
+                  ...item,
+                  fileCount: inv.packetFiles.length,
+                  scriptCount: inv.entrypointResolution.candidates.length,
+                };
+              }
+            }
+            const activeOverlays = item.overlays.filter((o) => o.status !== "delete");
+            if (activeOverlays.length > 0) {
+              const ep = inferSkillEntrypointFromFiles({
+                files: activeOverlays.map((o) => ({
+                  path: o.path,
+                  sizeBytes: 0,
+                  executable: o.executable,
+                })),
+                skillName: item.name,
+              });
+              return {
+                ...item,
+                fileCount: activeOverlays.length,
+                scriptCount: ep.candidates.length,
+              };
+            }
+            return item;
+          }),
+        ),
+      );
+
     if (!q) {
-      return candidates.sort((a, b) => a.name.localeCompare(b.name));
+      return yield* enrichInventoryCounts(candidates.sort((a, b) => a.name.localeCompare(b.name)));
     }
 
     const qSlug = normalizeSkillSlug(q);
@@ -6212,7 +6387,7 @@ export function findSkillsCommand(args: {
       return a.entry.name.localeCompare(b.entry.name);
     });
 
-    return scored.map((s) => s.entry);
+    return yield* enrichInventoryCounts(scored.map((s) => s.entry));
   });
 }
 
@@ -6571,12 +6746,52 @@ export function loadSkillCommand(args: {
           store.paths.homeDir,
         ),
       ).pipe(Effect.catch(() => Effect.void));
+      const resolvedExps = yield* resolveConfiguredExports(config, store.paths.configPath).pipe(
+        Effect.catch(() =>
+          Effect.succeed({ targets: [] as ReadonlyArray<ResolvedExportTarget>, warnings: [] }),
+        ),
+      );
+      const exportTargets = resolvedExps.targets.map((r) => r.target);
+      const [displayDir, inventory, logicalReqEntries] = yield* Effect.promise(async () => {
+        const disp = await resolveLogicalSkillDisplayDir({
+          storePaths: store.paths,
+          entry: { ...entry!, materializedPath: storeDir },
+          storeDir,
+          configuredExports: exportTargets,
+        });
+        const inv = await collectSkillPacketInventory(storeDir, entry!.name);
+        const reqEntries = await Promise.all(
+          [...closureIds]
+            .filter((cid) => cid !== entry!.skillId)
+            .map(async (cid) => {
+              const reqCe = entryById.get(cid)!;
+              const reqStore = realDirByCid.get(cid)!;
+              const reqDisp = await resolveLogicalSkillDisplayDir({
+                storePaths: store.paths,
+                entry: { ...reqCe, materializedPath: reqStore },
+                storeDir: reqStore,
+                configuredExports: exportTargets,
+              });
+              return [reqCe.name, reqDisp] as const;
+            }),
+        );
+        return [disp, inv, reqEntries] as const;
+      });
+      const logicalReqPaths: Record<string, string> = Object.fromEntries(logicalReqEntries);
       return {
-        entry: { ...entry, materializedPath: storeDir },
+        entry: {
+          ...entry,
+          materializedPath: storeDir,
+          fileCount: inventory.packetFiles.length,
+          scriptCount: inventory.entrypointResolution.candidates.length,
+        },
         storeDir,
+        displayDir,
         skillMarkdownPath: mdPath,
         skillMarkdown: md,
-        requiresPaths: reqPaths,
+        requiresPaths: logicalReqPaths,
+        packetFiles: inventory.packetFiles,
+        entrypointResolution: inventory.entrypointResolution,
         ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
       };
     }
@@ -6798,12 +7013,56 @@ export function loadSkillCommand(args: {
           ),
         ).pipe(Effect.catch(() => Effect.void));
 
+        const resolvedExps = yield* resolveConfiguredExports(config, store.paths.configPath).pipe(
+          Effect.catch(() =>
+            Effect.succeed({ targets: [] as ReadonlyArray<ResolvedExportTarget>, warnings: [] }),
+          ),
+        );
+        const exportTargets = resolvedExps.targets.map((r) => r.target);
+        const [displayDir, inventory, logicalReqEntries] = yield* Effect.promise(async () => {
+          const disp = await resolveLogicalSkillDisplayDir({
+            storePaths: store.paths,
+            entry: finalEntry,
+            storeDir: finalStoreDir,
+            configuredExports: exportTargets,
+          });
+          const inv = await collectSkillPacketInventory(finalStoreDir, finalEntry.name);
+          const reqEntries = await Promise.all(
+            [...closureIds]
+              .filter((cid) => cid !== entry!.skillId)
+              .map(async (cid) => {
+                const sk = effectiveById.get(cid)!;
+                const reqStore = matDirs.get(cid)!;
+                const reqCe =
+                  updatedEntries.find((e) => e.libraryId === libraryId && e.skillId === cid) ??
+                  entryById.get(cid);
+                const reqDisp = reqCe
+                  ? await resolveLogicalSkillDisplayDir({
+                      storePaths: store.paths,
+                      entry: { ...reqCe, materializedPath: reqStore },
+                      storeDir: reqStore,
+                      configuredExports: exportTargets,
+                    })
+                  : reqStore;
+                return [sk.name, reqDisp] as const;
+              }),
+          );
+          return [disp, inv, reqEntries] as const;
+        });
+        const logicalReqPaths: Record<string, string> = Object.fromEntries(logicalReqEntries);
         return {
-          entry: finalEntry,
+          entry: {
+            ...finalEntry,
+            fileCount: inventory.packetFiles.length,
+            scriptCount: inventory.entrypointResolution.candidates.length,
+          },
           storeDir: finalStoreDir,
+          displayDir,
           skillMarkdownPath: mdPath,
           skillMarkdown: md,
-          requiresPaths: reqPaths,
+          requiresPaths: logicalReqPaths,
+          packetFiles: inventory.packetFiles,
+          entrypointResolution: inventory.entrypointResolution,
           ...(resolvedFromAlias ? { resolvedFromAlias } : {}),
         };
       }),

@@ -215,6 +215,8 @@ export const CatalogEntrySchema = Schema.Struct({
   previewHash: Schema.String,
   effectiveRev: Schema.String,
   materializedPath: Schema.NullOr(Schema.String),
+  fileCount: Schema.optional(Schema.Number),
+  scriptCount: Schema.optional(Schema.Number),
   warnings: Schema.Array(Schema.String),
   overlays: Schema.Array(CatalogFileOverlaySchema),
   lastEditedTime: Schema.String,
