@@ -58,7 +58,7 @@ ntn-skills load <name-or-source/name> [<file...>] [--refresh] [--json]
 # 解析单个 Skill 逻辑根目录或指定附属文件（如 scripts/tool.py、references/spec.md）的本地路径（按需自动物化，硬拦截 .. 越界与缺失文件）
 ntn-skills path <name-or-source/name> [<subpath>] [--refresh] [--json]
 
-# 保持调用方当前 cwd 直接运行 Skill 内置入口或脚本（单入口技能支持省略 <script> 按 package.json#bin -> 唯一脚本 -> src/cli.* / scripts/{main,run,cli}.* 确定性推断；自动注入 SKILL_DIR/NTN_SKILL_DIR/NTN_SKILL_NAME/NTN_SKILL_REV 并隔离 Python 字节码缓存；需要管道输入时传 --stdin）
+# 保持调用方当前 cwd 直接运行 Skill 内置入口或脚本（单入口支持省略 <script> 按 package.json#bin -> 唯一脚本 -> scripts/<slug>.* 同名主入口 -> src/cli.* / scripts/{main,run,cli}.* 确定性推断；运行时自适应级联兜底 bun -> node(>=22.6) / node -> bun / python3 -> python / sh -> bash / pwsh -> powershell；自动注入 SKILL_DIR/NTN_SKILL_DIR/NTN_SKILL_NAME/NTN_SKILL_REV 并隔离 Python 字节码缓存；需要管道输入时传 --stdin）
 ntn-skills run [--runner <program>] [--stdin] [--refresh] [--json] <name-or-source/name> [<script>] [--] [<arg...>]
 
 # 一键打包单个 Skill（含非本机默认 Profile 的启用技能）为可分享压缩包（顶层目录自动规范化为 <slug>/，烘焙 Local Patch 并剥离本机路径；支持 .zip / .tar.gz 与 --with-requires）
