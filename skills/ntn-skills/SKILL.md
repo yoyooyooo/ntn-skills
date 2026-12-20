@@ -33,7 +33,9 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 3. **极简 3 表（`Sources` / `Skills` / `Files`）正本规则**
    - `Skills` 页面正文是自有 `SKILL.md` 唯一住处；`Skills.Name` 与 `Skills.Description` 是落盘 frontmatter `name/description` 的唯一权威（其余合法 frontmatter 字段原样保留）。
    - 上游 Git 导入的 Skill 页面第 1 行固定挂载只读子页 `Upstream Files`；当 `Custom Main = false` 时消费端以 Git 正本为准，当 `edit -> push` 修改了 `SKILL.md` 后自动置 `Custom Main = true`。
-   - `Files` 表仅存放非 `SKILL.md` 的自有附属文件与局部覆盖（`Status = override` 或屏蔽上游文件的 `Status = delete` 墓碑）。支持 `<= 200 KB` 小二进制文件（如 PNG 图标）Base64 字节无损往返；超出 `200 KB` 二进制或 `512 KB` 文本请挂载 Git Source 或设置 `External URL + SHA256`。
+   - `Files` 表仅存放非 `SKILL.md` 的自有附属文件与局部覆盖（`Status = override` 或屏蔽上游文件的 `Status = delete` 墓碑）。支持 `<= 200 KB` 小二进制文件（如 PNG 图标）Base64 字节无损往返；**严禁将音频、压缩包或编译产物编码为 `.b85` / `.b64` 或 `>= 32 KB` Base64/Base85 字符串伪装成文本塞入 Notion 代码块**（会触发 `encoded_binary_payload` 软告警并膨胀 Notion 块分片与 `catalog.json` 缓存）：
+     - **整包已成熟**：直接 `ntn-skills graduate <name> --to-repo <owned-skills-repo> --push` 沉淀入自有 Git Source（原生存放二进制与多文件源码，`Files` 行自动归零）；
+     - **草稿期或局部单文件大资产**：将非文本/大文件存入自有技能仓顶层 `assets/<skill-slug>/<file>`（无 `SKILL.md`，不会被误扫为独立技能）推送后，在对应 Notion `Files` 行填写 `External URL`（推荐带精确 commit SHA 的 GitHub Raw URL，私有仓自动复用本机 `GITHUB_TOKEN` / `gh` 鉴权拉取）与 `SHA256`，正文保持留空。
 4. **安全删除与环境隔离**
    - **第三方开源仓保留墓碑 vs 自有仓双边彻底移除**：对外部第三方开源仓不想用的子技能，统一走 `ntn-skills rm <name-or-source/name>`（软标记 `Status=retired, Enabled=false, Visibility=manual`，保留 `Origin` 墓碑防回流并撤回本地导出）；对**自有 Git 仓库**（已在 `config.json` `local_upstreams` 绑定 `{"dir": "<repo-dir>", "source": "<source-name>"}` 或显式传 `--from-repo <repo-dir>` 且远端 URL 严格匹配 `Source.repoUrl`），支持一步到位双边清理 `ntn-skills rm <name-or-source/name...> --rm-from-repo --push`（在校验 Git 工作区干净与 realpath 边界后直接删除本地仓子目录、提交推送远端、推进 `Pinned Commit` 并自动将 Notion 页面与附属 `Files` 移入 Notion 回收站 `archived/in_trash=true`；第三方未注册开源仓误传 `--rm-from-repo` 会被内核硬拦截；纯原生或上游已删无回流风险页面亦可显式传 `--archive` 移入 Notion 回收站）。
    - 环境变量 `NTN_SKILLS_CONFIG` / `NTN_SKILLS_HOME`（或 `--library <uuid>`）可切换目标库；开启 `NTN_SKILLS_TEST_ONLY=1`（配合 `NTN_SKILLS_PROTECTED_LIBRARY_IDS` / `NTN_SKILLS_TEST_LIBRARY_ID`）时内核硬拒绝写入受保护生产库。

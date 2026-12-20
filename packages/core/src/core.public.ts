@@ -279,6 +279,7 @@ export {
   type SkillDirectoryScanResult,
   assertNoBlockedSkillFiles,
   classifySensitiveFile,
+  detectEncodedBinaryPayloadInFile,
   detectHardcodedStorePathsInFileMap,
   detectHardcodedStorePathsInText,
   detectOwnedSkillAuthoringPortabilityInFileMap,
