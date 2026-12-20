@@ -246,6 +246,24 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
               headers: { "content-type": "application/json" },
             });
           }
+          if (
+            u ===
+            `https://api.github.com/repos/acme/priv/git/trees/${tarSha}:skills/tar-skill?recursive=1`
+          ) {
+            // >24 blobs skips Stage-1 HTTP per-file fetch -> Stage-2 git fetch (fails without HTTPS git credential helper) -> MUST fall back to Stage-3 authenticated API tarball!
+            return new Response(
+              JSON.stringify({
+                truncated: false,
+                tree: Array.from({ length: 26 }, (_, idx) => ({
+                  path: idx === 0 ? "SKILL.md" : `f_${idx}.txt`,
+                  type: "blob",
+                  sha: `b_${idx}`,
+                  mode: "100644",
+                })),
+              }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            );
+          }
           if (u === `https://codeload.github.com/acme/priv/tar.gz/${tarSha}`) {
             // Private repo returns 404 on unauthenticated codeload
             return new Response("Not Found", { status: 404 });
@@ -325,6 +343,25 @@ describe("UpstreamLiveLayer multi-stage Git & HTTP fallback waterfall", () => {
           ).toContain("via-blob-api");
 
           // Truncated tree scan exercises authenticated api.github.com/tarball -> cross-origin 302 codeload without leaking Authorization!
+          const prevAskPass = process.env.GIT_ASKPASS;
+          process.env.GIT_ASKPASS = "/usr/bin/false";
+          try {
+            const largePrivateSub = await runInjected(
+              Effect.gen(function* () {
+                const up = yield* UpstreamPort;
+                return yield* up.fetchSubtree({
+                  repoUrl: "https://github.com/acme/priv.git",
+                  commitSha: tarSha,
+                  sourcePath: "skills/tar-skill",
+                });
+              }),
+            );
+            expect(largePrivateSub.map((f) => f.path)).toEqual(["SKILL.md"]);
+          } finally {
+            if (prevAskPass !== undefined) process.env.GIT_ASKPASS = prevAskPass;
+            else Reflect.deleteProperty(process.env, "GIT_ASKPASS");
+          }
+
           const tarScanned = await runInjected(
             Effect.gen(function* () {
               const up = yield* UpstreamPort;

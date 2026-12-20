@@ -644,6 +644,13 @@ function isSparseProtocolFallbackCandidate(errText: string): boolean {
   );
 }
 
+function isGitCredentialPromptDisabledError(errText: string): boolean {
+  if (!errText) return false;
+  return /could not read Username|terminal prompts disabled|Authentication failed for/i.test(
+    errText,
+  );
+}
+
 function isNonGitHubHttpRemote(rawUrl: string): boolean {
   const norm = normalizeGitRemoteUrl(rawUrl);
   if (!/^https?:\/\//i.test(norm)) return false;
@@ -1907,7 +1914,11 @@ export function makeUpstreamLiveLayer(options?: {
                             : fetchRes?.stderr.trim() ||
                               fetchRes?.stdout.trim() ||
                               `git fetch exited ${fetchRes?.code ?? 1}`;
-                          if (!fetchThrown && isSparseProtocolFallbackCandidate(errDetail)) {
+                          if (
+                            !fetchThrown &&
+                            (isSparseProtocolFallbackCandidate(errDetail) ||
+                              (Boolean(gh) && isGitCredentialPromptDisabledError(errDetail)))
+                          ) {
                             return null;
                           }
                           const msg = redactUrlCredentials(
@@ -1990,7 +2001,11 @@ export function makeUpstreamLiveLayer(options?: {
                             `Subpath '${sourcePath || "."}' not found in ${repoUrl}@${commitSha.slice(0, 12)}`,
                           );
                         }
-                        if (coThrown || !isSparseProtocolFallbackCandidate(coDetail)) {
+                        if (
+                          coThrown ||
+                          (!isSparseProtocolFallbackCandidate(coDetail) &&
+                            !(Boolean(gh) && isGitCredentialPromptDisabledError(coDetail)))
+                        ) {
                           const msg = redactUrlCredentials(
                             `Failed checking out '${cleanSub}' for ${repoUrl}@${commitSha}: ${coDetail}`,
                           );
