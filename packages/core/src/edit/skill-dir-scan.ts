@@ -679,6 +679,7 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
   readonly skillName: string;
   readonly skillId?: string;
   readonly files: Iterable<readonly [string, Uint8Array]>;
+  readonly skipEncodedBinaryPayloadScan?: boolean;
 }): ReadonlyArray<OwnedSkillPortabilityHit> {
   if (isExemptFromPortabilityPathScan(args.skillName, args.skillId)) {
     return [];
@@ -707,7 +708,8 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
       continue;
     }
     const isMarkdown = norm.toLowerCase().endsWith(".md") || norm.toLowerCase().endsWith(".mdx");
-    if (ENCODED_BINARY_EXT_RE.test(norm)) {
+    const checkEncoded = !args.skipEncodedBinaryPayloadScan;
+    if (checkEncoded && ENCODED_BINARY_EXT_RE.test(norm)) {
       hits.push(
         ...detectEncodedBinaryPayloadInFile({
           relPath: norm,
@@ -717,7 +719,7 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
       );
       continue;
     }
-    if (!isMarkdown && bytes.byteLength < MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
+    if (!isMarkdown && (!checkEncoded || bytes.byteLength < MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS)) {
       continue;
     }
     const boundedBytes =
@@ -728,13 +730,15 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
       continue;
     }
     const text = decoder.decode(boundedBytes);
-    hits.push(
-      ...detectEncodedBinaryPayloadInFile({
-        relPath: norm,
-        rawText: text,
-        skillName: args.skillName,
-      }),
-    );
+    if (checkEncoded) {
+      hits.push(
+        ...detectEncodedBinaryPayloadInFile({
+          relPath: norm,
+          rawText: text,
+          skillName: args.skillName,
+        }),
+      );
+    }
     if (isMarkdown) {
       const mdText = text.length > 262_144 ? text.slice(0, 262_144) : text;
       hits.push(
@@ -754,6 +758,7 @@ export async function scanDirectoryOwnedAuthoringPortability(args: {
   readonly dir: string;
   readonly skillName: string;
   readonly skillId?: string;
+  readonly skipEncodedBinaryPayloadScan?: boolean;
 }): Promise<ReadonlyArray<OwnedSkillPortabilityHit>> {
   if (isExemptFromPortabilityPathScan(args.skillName, args.skillId)) {
     return [];
@@ -778,10 +783,11 @@ export async function scanDirectoryOwnedAuthoringPortability(args: {
       const st = await fsp.stat(absPath).catch(() => null);
       if (!st) continue;
       const isMarkdown = lower.endsWith(".md") || lower.endsWith(".mdx");
+      const checkEncoded = !args.skipEncodedBinaryPayloadScan;
       const needsContentScan =
         isMarkdown ||
-        ENCODED_BINARY_EXT_RE.test(lower) ||
-        st.size >= MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS;
+        (checkEncoded &&
+          (ENCODED_BINARY_EXT_RE.test(lower) || st.size >= MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS));
       if (!needsContentScan) {
         filePairs.push([relPath, new Uint8Array(0)]);
         continue;
@@ -818,6 +824,7 @@ export async function scanDirectoryOwnedAuthoringPortability(args: {
   return detectOwnedSkillAuthoringPortabilityInFileMap({
     skillName: args.skillName,
     ...(args.skillId ? { skillId: args.skillId } : {}),
+    ...(args.skipEncodedBinaryPayloadScan ? { skipEncodedBinaryPayloadScan: true } : {}),
     files: filePairs,
   });
 }
@@ -837,4 +844,74 @@ export function formatOwnedSkillAuthoringPortabilityWarning(
     ? `prefer 'ntn-skills run "${qualifiedName}" <script> -- ...' / '$SKILL_DIR/<subpath>', and host binary or >=32 KB encoded assets in a Git Source or '<owned-skills-repo>/assets/${qualifiedName}/' via Files 'External URL + SHA256'.`
     : `prefer 'ntn-skills run "${qualifiedName}" <script> -- ...' or '$SKILL_DIR/<subpath>'.`;
   return `[authoring_portability] Owned skill '${qualifiedName}' has authoring portability/storage issue(s) at ${sample}${more}; ${guidance}`;
+}
+
+export interface RetainedResourceStubHit {
+  readonly file: string;
+  readonly line: number;
+  readonly sha256?: string;
+}
+
+const RETAINED_RESOURCE_STUB_HEADER_RE =
+  /^This page manages an exact(?: retained|-byte) resource\./m;
+const RETAINED_RESOURCE_STUB_SHA_RE = /^SHA-256:\s*([0-9a-fA-F]{64})\b/m;
+const MAX_RETAINED_RESOURCE_STUB_SCAN_BYTES = 4096;
+
+export function detectRetainedResourceStubInText(args: {
+  readonly relPath: string;
+  readonly rawText: string;
+}): ReadonlyArray<RetainedResourceStubHit> {
+  const normPath = args.relPath.split("\\").join("/").replace(/^\/+/, "");
+  const lower = normPath.toLowerCase();
+  if (!normPath || lower.endsWith(".md") || lower.endsWith(".mdx")) {
+    return [];
+  }
+  const match = RETAINED_RESOURCE_STUB_HEADER_RE.exec(args.rawText);
+  if (!match || match.index === undefined) {
+    return [];
+  }
+  const line = countLinesUpTo(args.rawText, match.index);
+  const shaMatch = RETAINED_RESOURCE_STUB_SHA_RE.exec(args.rawText);
+  const sha256 = shaMatch?.[1]?.toLowerCase();
+  return [
+    {
+      file: normPath,
+      line,
+      ...(sha256 ? { sha256 } : {}),
+    },
+  ];
+}
+
+export async function scanDirectoryRetainedResourceStubs(args: {
+  readonly dir: string;
+}): Promise<ReadonlyArray<RetainedResourceStubHit>> {
+  const hits: RetainedResourceStubHit[] = [];
+  const decoder = new TextDecoder("utf-8", { fatal: false });
+  const walk = async (absDir: string, relPrefix: string): Promise<void> => {
+    const entries = await fsp.readdir(absDir, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const d of entries) {
+      if (IGNORED_SKILL_DIR_NAMES.has(d.name) || d.name.startsWith(".ntn-")) {
+        continue;
+      }
+      const absPath = nodePath.join(absDir, d.name);
+      const relPath = relPrefix ? `${relPrefix}/${d.name}` : d.name;
+      if (d.isSymbolicLink()) continue;
+      if (d.isDirectory()) {
+        await walk(absPath, relPath);
+        continue;
+      }
+      if (!d.isFile()) continue;
+      const lower = relPath.toLowerCase();
+      if (lower.endsWith(".md") || lower.endsWith(".mdx")) continue;
+      const st = await fsp.stat(absPath).catch(() => null);
+      if (!st || st.size === 0 || st.size > MAX_RETAINED_RESOURCE_STUB_SCAN_BYTES) continue;
+      const bytes = await fsp.readFile(absPath).catch(() => null);
+      if (!bytes || bytes.byteLength === 0 || isBinaryPayload(bytes)) continue;
+      const text = decoder.decode(bytes);
+      hits.push(...detectRetainedResourceStubInText({ relPath, rawText: text }));
+    }
+  };
+  await walk(args.dir, "");
+  return hits;
 }

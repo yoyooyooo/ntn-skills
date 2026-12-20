@@ -282,14 +282,17 @@ export {
   detectEncodedBinaryPayloadInFile,
   detectHardcodedStorePathsInFileMap,
   detectHardcodedStorePathsInText,
+  type RetainedResourceStubHit,
   detectOwnedSkillAuthoringPortabilityInFileMap,
   detectOwnedSkillAuthoringPortabilityInText,
+  detectRetainedResourceStubInText,
   formatBlockedFilesMessage,
   formatHardcodedStorePathWarning,
   formatOwnedSkillAuthoringPortabilityWarning,
   isExemptFromPortabilityPathScan,
   scanDirectoryHardcodedStorePaths,
   scanDirectoryOwnedAuthoringPortability,
+  scanDirectoryRetainedResourceStubs,
   scanLocalSkillDirectory,
 } from "./edit/skill-dir-scan.ts";
 export {
