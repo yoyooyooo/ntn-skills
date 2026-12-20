@@ -1248,6 +1248,113 @@ describe("Wire-level Notion REST protocol twin, resilience & UpstreamLiveLayer c
             async () => [],
           ),
         ).toBe("const a = 1;\nconst b = 2;\n");
+
+        // (f) Interrupted upsertFilePage mid-block-replacement (exhausted 503 after DELETE before PATCH properties):
+        //     Files.SHA256 stays at baseline until replacement blocks commit, cold sync refuses to seal a 0-byte
+        //     torn file into store/, and retrying `ntn-skills push` (without --force) never self-deadlocks.
+        const workRetry = await runWire(editOrPullSkillCommand({ name: "lossless-files-skill" }));
+        const targetMdFilePage = [...twin.pages.values()].find(
+          (p) =>
+            p.parent?.type === "data_source_id" &&
+            p.parent.data_source_id === init.binding.files_ds &&
+            !p.in_trash &&
+            (p.properties?.Path?.rich_text ?? []).map((x: any) => x.plain_text ?? "").join("") ===
+              "references/deep_prompt.md",
+        )!;
+        expect(targetMdFilePage).toBeDefined();
+        const baselinePropSha = (targetMdFilePage.properties?.SHA256?.rich_text ?? [])
+          .map((x: any) => x.plain_text ?? "")
+          .join("");
+        expect(baselinePropSha).toBe(sha256Hex(new TextEncoder().encode(updatedMd)));
+
+        const crashUpdateMd = `${updatedMd}\n- Crash recovery verification bullet\n`;
+        await fsp.writeFile(
+          nodePath.join(workRetry.workdir, "references/deep_prompt.md"),
+          crashUpdateMd,
+          "utf8",
+        );
+
+        twin.faults.push({
+          method: "PATCH",
+          pathIncludes: `/v1/blocks/${targetMdFilePage.id}/children`,
+          mode: {
+            kind: "http",
+            status: 503,
+            code: "service_unavailable",
+            message: "Simulated mid-replace failure after block DELETE",
+          },
+          remaining: 12,
+        });
+
+        await expect(runWire(pushWorkdirCommand({ workdir: workRetry.workdir }))).rejects.toThrow(
+          /Simulated mid-replace failure/,
+        );
+
+        // Old block was deleted, new block failed to append, and SHA256 property MUST remain at baselinePropSha!
+        const activeRemainingBlocks = (twin.childrenByParent.get(targetMdFilePage.id) ?? []).filter(
+          (cid) => !twin.blocksById.get(cid)?.in_trash,
+        );
+        expect(activeRemainingBlocks.length).toBe(0);
+        const postCrashPropSha = (targetMdFilePage.properties?.SHA256?.rich_text ?? [])
+          .map((x: any) => x.plain_text ?? "")
+          .join("");
+        expect(postCrashPropSha).toBe(baselinePropSha);
+
+        // Warm consumer sync hits existing baseline store package without touching empty blocks;
+        // cold consumer sync refuses to seal a torn 0-byte file into immutable store/!
+        const coldHomeDir = nodePath.join(tmpRoot, "cold-home");
+        const coldConfigPath = nodePath.join(tmpRoot, "cold-config", "config.json");
+        const coldExportDir = nodePath.join(tmpRoot, "cold-exports");
+        const coldFakeUpstream = new FakeUpstreamBackend();
+        const coldLayer = twin.makeCoreWireLayer({
+          homeDir: coldHomeDir,
+          configPath: coldConfigPath,
+          fakeUpstream: coldFakeUpstream,
+          minIntervalMs: 1,
+        });
+        const runCold = <A, E>(eff: Effect.Effect<A, E, any>): Promise<A> =>
+          Effect.runPromise(eff.pipe(Effect.provide(coldLayer)));
+        await writeStoredCredentials({
+          configPath: coldConfigPath,
+          notionToken: "ntn_wire_twin_token",
+        });
+        await runCold(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [coldExportDir],
+          }),
+        );
+        await expect(
+          fsp.stat(nodePath.join(coldExportDir, "lossless-files-skill/references/deep_prompt.md")),
+        ).rejects.toThrow();
+
+        // Clear fault and retry `ntn-skills push` WITHOUT --force: zero false drift self-lock, full convergence!
+        twin.faults = [];
+        const retriedPush = await runWire(pushWorkdirCommand({ workdir: workRetry.workdir }));
+        expect(retriedPush.updatedFiles).toBe(1);
+
+        twin.advanceMinutes(3);
+        await runWire(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        await runCold(syncCommand({ full: true, dedupeWindowMs: 0 }));
+        const expectedCrashUpdateSha = sha256Hex(new TextEncoder().encode(crashUpdateMd));
+        expect(
+          sha256Hex(
+            new Uint8Array(
+              await fsp.readFile(
+                nodePath.join(exportDir, "lossless-files-skill/references/deep_prompt.md"),
+              ),
+            ),
+          ),
+        ).toBe(expectedCrashUpdateSha);
+        expect(
+          sha256Hex(
+            new Uint8Array(
+              await fsp.readFile(
+                nodePath.join(coldExportDir, "lossless-files-skill/references/deep_prompt.md"),
+              ),
+            ),
+          ),
+        ).toBe(expectedCrashUpdateSha);
       });
     },
   );

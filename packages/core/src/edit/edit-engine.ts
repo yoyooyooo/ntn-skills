@@ -1230,7 +1230,10 @@ export function editOrPullSkillCommand(args: {
     }
 
     const deletedUpstreamShaByPath: Record<string, string> = {};
-    for (const ov of normalizeOverlayFiles(liveFiles)) {
+    const winningLiveOverlays = [
+      ...new Map(normalizeOverlayFiles(liveFiles).map((item) => [item.path, item])).values(),
+    ];
+    for (const ov of winningLiveOverlays) {
       if (ov.status === "delete") {
         const tombSha = ov.baseSha256 ?? upstreamShaByPath.get(ov.path);
         if (tombSha) deletedUpstreamShaByPath[ov.path] = tombSha;
