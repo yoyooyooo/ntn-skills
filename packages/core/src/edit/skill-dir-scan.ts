@@ -481,8 +481,29 @@ const BARE_DOT_SLASH_SCRIPT_RE =
 
 const ENCODED_BINARY_EXT_RE = /\.(?:b85|b64|base64|base85|ascii85)$/i;
 const MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS = 32 * 1024;
-const LARGE_BASE64_BLOB_RE = /[A-Za-z0-9+/=_-]{32768,}/;
+const MAX_ENCODED_PAYLOAD_SCAN_BYTES = 1024 * 1024;
+const MIN_ENCODED_DISTINCT_CHARS = 16;
+const LARGE_BASE64_BLOB_RE = /[A-Za-z0-9+/=_-]{32768,}/g;
 const BASE85_DENSE_LINE_RE = /^[0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]{60,}$/;
+
+function countLinesUpTo(text: string, endIndex: number): number {
+  let lines = 1;
+  const limit = Math.min(text.length, endIndex);
+  for (let i = 0; i < limit; i++) {
+    if (text.charCodeAt(i) === 10) lines++;
+  }
+  return lines;
+}
+
+function hasEncodedSymbolDiversity(sample: string): boolean {
+  const seen = new Set<number>();
+  const step = Math.max(1, Math.floor(sample.length / 4096));
+  for (let i = 0; i < sample.length; i += step) {
+    seen.add(sample.charCodeAt(i));
+    if (seen.size >= MIN_ENCODED_DISTINCT_CHARS) return true;
+  }
+  return false;
+}
 
 export function detectEncodedBinaryPayloadInFile(args: {
   readonly relPath: string;
@@ -504,30 +525,42 @@ export function detectEncodedBinaryPayloadInFile(args: {
   if (args.rawText.length < MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
     return [];
   }
-  const b64Match = LARGE_BASE64_BLOB_RE.exec(args.rawText);
-  if (b64Match && b64Match.index !== undefined) {
-    const line = args.rawText.slice(0, b64Match.index).split("\n").length;
-    const preview = `${b64Match[0].slice(0, 24)}... (${b64Match[0].length} chars)`;
-    return [
-      {
-        file: normPath,
-        line,
-        kind: "encoded_binary_payload",
-        match: preview,
-        suggestion: `Host large compiled bundles or binary assets in an owned Git Source or '<owned-skills-repo>/assets/${args.skillName}/' with Files 'External URL + SHA256' instead of inlining >=32 KB Base64/Base85 payloads in Notion blocks`,
-      },
-    ];
+  LARGE_BASE64_BLOB_RE.lastIndex = 0;
+  for (const b64Match of args.rawText.matchAll(LARGE_BASE64_BLOB_RE)) {
+    if (b64Match.index !== undefined && hasEncodedSymbolDiversity(b64Match[0])) {
+      const line = countLinesUpTo(args.rawText, b64Match.index);
+      const preview = `${b64Match[0].slice(0, 24)}... (${b64Match[0].length} chars)`;
+      return [
+        {
+          file: normPath,
+          line,
+          kind: "encoded_binary_payload",
+          match: preview,
+          suggestion: `Host large compiled bundles or binary assets in an owned Git Source or '<owned-skills-repo>/assets/${args.skillName}/' with Files 'External URL + SHA256' instead of inlining >=32 KB Base64/Base85 payloads in Notion blocks`,
+        },
+      ];
+    }
   }
 
   const lines = args.rawText.replace(/\r\n/g, "\n").split("\n");
   let consecutiveB85Chars = 0;
+  let runSample = "";
   let runStartLine = 1;
   for (let i = 0; i < lines.length; i++) {
     const ln = lines[i]!;
     if (BASE85_DENSE_LINE_RE.test(ln)) {
-      if (consecutiveB85Chars === 0) runStartLine = i + 1;
+      if (consecutiveB85Chars === 0) {
+        runStartLine = i + 1;
+        runSample = "";
+      }
       consecutiveB85Chars += ln.length;
-      if (consecutiveB85Chars >= MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
+      if (runSample.length < 4096) {
+        runSample += ln;
+      }
+      if (
+        consecutiveB85Chars >= MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS &&
+        hasEncodedSymbolDiversity(runSample)
+      ) {
         return [
           {
             file: normPath,
@@ -540,6 +573,7 @@ export function detectEncodedBinaryPayloadInFile(args: {
       }
     } else {
       consecutiveB85Chars = 0;
+      runSample = "";
     }
   }
   return [];
@@ -686,10 +720,14 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
     if (!isMarkdown && bytes.byteLength < MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
       continue;
     }
-    if (bytes.byteLength === 0 || isBinaryPayload(bytes)) {
+    const boundedBytes =
+      bytes.byteLength > MAX_ENCODED_PAYLOAD_SCAN_BYTES
+        ? bytes.subarray(0, MAX_ENCODED_PAYLOAD_SCAN_BYTES)
+        : bytes;
+    if (boundedBytes.byteLength === 0 || isBinaryPayload(boundedBytes)) {
       continue;
     }
-    const text = decoder.decode(bytes);
+    const text = decoder.decode(boundedBytes);
     hits.push(
       ...detectEncodedBinaryPayloadInFile({
         relPath: norm,
@@ -698,7 +736,7 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
       }),
     );
     if (isMarkdown) {
-      const mdText = bytes.byteLength > 262_144 ? decoder.decode(bytes.subarray(0, 262_144)) : text;
+      const mdText = text.length > 262_144 ? text.slice(0, 262_144) : text;
       hits.push(
         ...detectOwnedSkillAuthoringPortabilityInText({
           relPath: norm,
@@ -748,9 +786,25 @@ export async function scanDirectoryOwnedAuthoringPortability(args: {
         filePairs.push([relPath, new Uint8Array(0)]);
         continue;
       }
-      if (st.size === 0 || st.size > 524_288) {
-        if (ENCODED_BINARY_EXT_RE.test(lower)) {
-          filePairs.push([relPath, new Uint8Array(0)]);
+      if (ENCODED_BINARY_EXT_RE.test(lower)) {
+        filePairs.push([relPath, new Uint8Array(0)]);
+        continue;
+      }
+      if (st.size === 0) {
+        continue;
+      }
+      if (st.size > MAX_ENCODED_PAYLOAD_SCAN_BYTES) {
+        const fh = await fsp.open(absPath, "r").catch(() => null);
+        if (fh) {
+          try {
+            const buf = new Uint8Array(MAX_ENCODED_PAYLOAD_SCAN_BYTES);
+            const { bytesRead } = await fh.read(buf, 0, MAX_ENCODED_PAYLOAD_SCAN_BYTES, 0);
+            if (bytesRead > 0) {
+              filePairs.push([relPath, buf.subarray(0, bytesRead)]);
+            }
+          } finally {
+            await fh.close().catch(() => undefined);
+          }
         }
         continue;
       }
