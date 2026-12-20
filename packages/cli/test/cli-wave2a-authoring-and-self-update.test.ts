@@ -12,6 +12,7 @@ import {
   checkReleaseVersionSkew,
   compareSemverTags,
   detectEncodedBinaryPayloadInFile,
+  detectRetainedResourceStubInText,
   initLibraryCommand,
   makeNotionServiceFromTransport,
   parseSemverTag,
@@ -803,6 +804,170 @@ describe("Wave 2A (AH-1687): post-materialize new adoption + Landing Receipt, ow
         const docCleanJson = JSON.parse(docCleanRes.stdout);
         const authClean = docCleanJson.checks.find((c: any) => c.name === "authoring_portability");
         expect(authClean.status).toBe("pass");
+      } finally {
+        if (prevConfigEnv === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+        else process.env.NTN_SKILLS_CONFIG = prevConfigEnv;
+        if (prevHomeEnv === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+        else process.env.NTN_SKILLS_HOME = prevHomeEnv;
+        if (prevQuiet === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_QUIET");
+        else process.env.NTN_SKILLS_QUIET = prevQuiet;
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
+        await cleanupSandboxTrashBucket(tmpRoot);
+      }
+    });
+  });
+
+  test("4. retained_resource_stub doctor check flags retained & exact-byte non-md stubs and skips encoded_binary_payload on pure Git-backed owned skills", async () => {
+    const sampleSha = "a".repeat(64);
+    expect(
+      detectRetainedResourceStubInText({
+        relPath: "references/notes.md",
+        rawText: `This page manages an exact retained resource. Its description is editable.\nSHA-256: ${sampleSha}\nBytes: 512\n`,
+      }),
+    ).toHaveLength(0);
+    const retainedHit = detectRetainedResourceStubInText({
+      relPath: "evals/evals.json",
+      rawText: `This page manages an exact retained resource. Its description is editable; the file bytes are retained separately.\nSHA-256: ${sampleSha}\nBytes: 1839\n`,
+    });
+    expect(retainedHit).toEqual([{ file: "evals/evals.json", line: 1, sha256: sampleSha }]);
+    const exactByteHit = detectRetainedResourceStubInText({
+      relPath: "scripts/notion_write.sh",
+      rawText: `This page manages an exact-byte resource. Its description is editable; the file bytes are retained separately.\nSHA-256: ${sampleSha}\nBytes: 3930\n`,
+    });
+    expect(exactByteHit).toEqual([{ file: "scripts/notion_write.sh", line: 1, sha256: sampleSha }]);
+
+    await withProcessEnvLock(async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-retstub-"));
+      const homeDir = nodePath.join(tmpRoot, "home");
+      const configPath = nodePath.join(tmpRoot, "config", "config.json");
+      const exportRoot = nodePath.join(tmpRoot, "exports");
+      const ownedRepoDir = nodePath.join(tmpRoot, "owned-repo");
+      await fsp.mkdir(exportRoot, { recursive: true });
+      await fsp.mkdir(ownedRepoDir, { recursive: true });
+      execFileSync("git", ["init", "-q"], { cwd: ownedRepoDir });
+      const ownedRepoUrl = "https://github.com/example/my-owned-skills.git";
+      execFileSync("git", ["remote", "add", "origin", ownedRepoUrl], { cwd: ownedRepoDir });
+
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const fakeUpstream = new FakeUpstreamBackend();
+      const coreLayer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        fakeUpstream,
+        minIntervalMs: 1,
+      });
+      const runCore = <A, E>(eff: Effect.Effect<A, E, any>) =>
+        Effect.runPromise(eff.pipe(Effect.provide(coreLayer)));
+
+      const prevConfigEnv = process.env.NTN_SKILLS_CONFIG;
+      const prevHomeEnv = process.env.NTN_SKILLS_HOME;
+      const prevQuiet = process.env.NTN_SKILLS_QUIET;
+      try {
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_QUIET = "1";
+
+        await writeStoredCredentials({
+          configPath,
+          notionToken: "ntn_test_fake_token",
+        });
+
+        await runCore(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportRoot],
+            addDefaultExports: false,
+            profiles: ["default"],
+          }),
+        );
+        const cfgJson = JSON.parse(await fsp.readFile(configPath, "utf8"));
+        cfgJson.local_upstreams = [{ dir: ownedRepoDir, source: "my-owned" }];
+        await fsp.writeFile(configPath, `${JSON.stringify(cfgJson, null, 2)}\n`, "utf8");
+
+        // Owned Git-backed skill carrying a >=32 KB self-contained Base64 bundle (not stored in Notion blocks)
+        const bigB64 = Buffer.from(
+          Array.from({ length: 26_000 }, (_, idx) => (idx * 59 + 11) & 0xff),
+        ).toString("base64");
+        const enc = new TextEncoder();
+        fakeUpstream.setRepo(ownedRepoUrl, "main", "b".repeat(40), [
+          {
+            path: "skills/bundled-cli/SKILL.md",
+            bytes: enc.encode(
+              '---\nname: "bundled-cli"\ndescription: "Owned Git-backed bundled CLI"\n---\n# Bundled CLI\n',
+            ),
+          },
+          {
+            path: "skills/bundled-cli/scripts/cli",
+            bytes: enc.encode(`const BUNDLE_B64 = "${bigB64}";\nconsole.log(BUNDLE_B64.length);\n`),
+          },
+        ]);
+        await runCore(
+          addSourceCommand({
+            repoUrl: ownedRepoUrl,
+            name: "my-owned",
+            visibility: "discoverable",
+            profiles: ["default"],
+            scenes: ["ops"],
+          }),
+        );
+
+        // Native skill containing a 9-line retained-resource placeholder stub
+        const stubDir = nodePath.join(tmpRoot, "legacy-stub-skill");
+        await fsp.mkdir(nodePath.join(stubDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(stubDir, "SKILL.md"),
+          '---\nname: "legacy-stub-skill"\ndescription: "Skill with retained stub"\n---\n# Legacy Stub\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(stubDir, "scripts", "smoke.sh"),
+          [
+            "This page manages an exact retained resource. Its description is editable; the file bytes are retained separately.",
+            `SHA-256: ${sampleSha}`,
+            "Bytes: 1368",
+            "",
+          ].join("\n"),
+          "utf8",
+        );
+        const newStubRes = await invokeCliCaptured(
+          ["new", stubDir, "--no-adopt", "--discoverable", "--scenes", "ops", "--json"],
+          coreLayer,
+        );
+        expect(newStubRes.status).toBe(0);
+
+        const docWarnRes = await invokeCliCaptured(["doctor", "--json"], coreLayer);
+        expect(docWarnRes.status).toBe(0);
+        const docWarnJson = JSON.parse(docWarnRes.stdout);
+        const stubCheck = docWarnJson.checks.find((c: any) => c.name === "retained_resource_stub");
+        expect(stubCheck).toBeDefined();
+        expect(stubCheck.status).toBe("warn");
+        expect(stubCheck.detail).toContain("legacy-stub-skill [scripts/smoke.sh:1]");
+
+        // Pure Git-backed owned skill without Notion file overlays passes authoring_portability!
+        const authCheck = docWarnJson.checks.find((c: any) => c.name === "authoring_portability");
+        expect(authCheck).toBeDefined();
+        expect(authCheck.status).toBe("pass");
+
+        // Hydrating the stub transitions retained_resource_stub to pass
+        const editRes = await invokeCliCaptured(["edit", "legacy-stub-skill"], coreLayer);
+        expect(editRes.status).toBe(0);
+        const workdir = editRes.stdout.trim();
+        await fsp.writeFile(
+          nodePath.join(workdir, "scripts", "smoke.sh"),
+          "#!/usr/bin/env bash\necho hydrated\n",
+          "utf8",
+        );
+        const pushRes = await invokeCliCaptured(["push", "legacy-stub-skill", "--json"], coreLayer);
+        expect(pushRes.status).toBe(0);
+
+        const docPassRes = await invokeCliCaptured(["doctor", "--json"], coreLayer);
+        const docPassJson = JSON.parse(docPassRes.stdout);
+        const stubPassCheck = docPassJson.checks.find(
+          (c: any) => c.name === "retained_resource_stub",
+        );
+        expect(stubPassCheck).toBeDefined();
+        expect(stubPassCheck.status).toBe("pass");
       } finally {
         if (prevConfigEnv === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
         else process.env.NTN_SKILLS_CONFIG = prevConfigEnv;

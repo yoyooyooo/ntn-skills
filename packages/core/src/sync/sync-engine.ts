@@ -93,8 +93,11 @@ import {
 } from "../edit/edit-engine.ts";
 import { resolveOwnedRepoCheckoutForSource } from "../edit/provenance-migrate.ts";
 import {
+  type RetainedResourceStubHit,
+  detectRetainedResourceStubInText,
   scanDirectoryHardcodedStorePaths,
   scanDirectoryOwnedAuthoringPortability,
+  scanDirectoryRetainedResourceStubs,
   scanLocalSkillDirectory,
 } from "../edit/skill-dir-scan.ts";
 import { decodeSupportingFilePayload } from "../notion/markdown-blocks.ts";
@@ -1681,10 +1684,15 @@ export function doctorCommand(
             }
           }
           if (!isOwned) continue;
+          const hasNotionFileOverlays = Boolean(entry.overlays && entry.overlays.length > 0);
+          const skipEncodedBinaryPayloadScan = Boolean(
+            entry.originSourceId && !hasNotionFileOverlays,
+          );
           const hits = await scanDirectoryOwnedAuthoringPortability({
             dir: entry.materializedPath,
             skillName: entry.name,
             skillId: entry.skillId,
+            skipEncodedBinaryPayloadScan,
           });
           if (hits.length > 0) {
             const qName = formatCatalogEntryQualifiedName(entry);
@@ -1713,6 +1721,74 @@ export function doctorCommand(
           status: "pass",
           detail:
             "0 owned materialized skills use unbound <skill_dir> placeholders, colliding bare relative script calls, or inline encoded binary payloads.",
+        });
+      }
+
+      const retainedStubOffenders = yield* Effect.promise(async () => {
+        const found: string[] = [];
+        const filesBySkillId = new Map<string, Array<{ id: string; path: string }>>();
+        if (libState) {
+          for (const fRec of Object.values(libState.files)) {
+            if (fRec.status !== "override") continue;
+            const list = filesBySkillId.get(fRec.skillId) ?? [];
+            list.push({ id: fRec.id, path: fRec.path });
+            filesBySkillId.set(fRec.skillId, list);
+          }
+        }
+        for (const entry of libEntries) {
+          const byFile = new Map<string, RetainedResourceStubHit>();
+          if (entry.materializedPath) {
+            const diskHits = await scanDirectoryRetainedResourceStubs({
+              dir: entry.materializedPath,
+            });
+            for (const h of diskHits) {
+              byFile.set(h.file, h);
+            }
+          }
+          if (libState) {
+            const skillFiles = filesBySkillId.get(entry.skillId) ?? [];
+            for (const sf of skillFiles) {
+              const norm = sf.path.split("\\").join("/").replace(/^\/+/, "");
+              if (byFile.has(norm)) continue;
+              const cached = libState.fileBodyCache[sf.id];
+              if (!cached?.contentBase64 || cached.contentBase64.length > 8192) continue;
+              const rawBytes = Buffer.from(cached.contentBase64, "base64");
+              if (rawBytes.byteLength === 0 || rawBytes.byteLength > 4096) continue;
+              const rawText = rawBytes.toString("utf8");
+              for (const h of detectRetainedResourceStubInText({ relPath: norm, rawText })) {
+                byFile.set(h.file, h);
+              }
+            }
+          }
+          if (byFile.size > 0) {
+            const qName = formatCatalogEntryQualifiedName(entry);
+            const sortedHits = [...byFile.values()].sort((a, b) => a.file.localeCompare(b.file));
+            const locs = sortedHits
+              .slice(0, 2)
+              .map((h) => `${h.file}:${h.line}`)
+              .join(", ");
+            found.push(
+              `${qName} [${locs}${sortedHits.length > 2 ? `, +${sortedHits.length - 2}` : ""}]`,
+            );
+          }
+        }
+        return found.sort((a, b) => a.localeCompare(b));
+      });
+      if (retainedStubOffenders.length > 0) {
+        const sample = retainedStubOffenders.slice(0, 4).join("; ");
+        const more =
+          retainedStubOffenders.length > 4 ? ` (+${retainedStubOffenders.length - 4} more)` : "";
+        checks.push({
+          name: "retained_resource_stub",
+          status: "warn",
+          detail: `${retainedStubOffenders.length} active skill(s) contain unhydrated retained-resource placeholder stub(s): ${sample}${more}.`,
+          hint: "Restore real file bytes matching the stub's SHA-256 via 'ntn-skills edit <skill>' -> 'ntn-skills push <skill>' or remove obsolete stub files.",
+        });
+      } else {
+        checks.push({
+          name: "retained_resource_stub",
+          status: "pass",
+          detail: "0 active skills contain unhydrated retained-resource placeholder stubs.",
         });
       }
     }

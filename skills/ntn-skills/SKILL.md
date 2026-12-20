@@ -87,7 +87,7 @@ ntn-skills init --root "<notion-page-url>" [--export ~/.agents/skills] [--export
 ntn-skills config show [--json]
 ntn-skills config ignore [--add <pattern...>] [--rm <pattern...>] [--target <export-dir>] [--no-sync] [--dry-run] [--json]
 
-# 全链路健康体检（凭据 0600 权限、Notion 连通性、路由卫生 routing_hygiene、4 平面反向引用与目录缓存、路径可移植性 path_portability、自有技能编写便携性 authoring_portability、导出冲突、后台定时同步；--strict 强制非空 Profiles/Scenes 并将 routing_hygiene 与 catalog_warnings 升级为失败 exit 1，path_portability 与 authoring_portability 保持软告警 warn）
+# 全链路健康体检（凭据 0600 权限、Notion 连通性、路由卫生 routing_hygiene、4 平面反向引用与目录缓存、路径可移植性 path_portability、自有技能编写便携性 authoring_portability、占位残片 retained_resource_stub、导出冲突、后台定时同步；--strict 强制非空 Profiles/Scenes 并将 routing_hygiene 与 catalog_warnings 升级为失败 exit 1，path_portability、authoring_portability 与 retained_resource_stub 保持软告警 warn）
 ntn-skills doctor [--strict] [--json]
 
 # 纯离线演进池与工作台治理总览（零网络请求；支持 --profile <p> 或 --all-profiles 跨 Profile 检视 Visibility 分布、草稿池、活跃 Overlay、未关闭 work/ 工作区、导出目录冲突、store/ 与 repos/ 存储占用及待 GC 摘要、local_upstreams 状态、后台调度报告、目录冲突告警与近 30 天按需加载热度榜）
