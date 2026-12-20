@@ -1532,14 +1532,24 @@ export function makeNotionServiceFromTransport(transport: LowLevelNotionTranspor
             return { pageId: newId };
           }
 
-          await transport.requestJson("PATCH", `/v1/pages/${targetPageId}`, { properties });
-          if (input.textContent !== null || input.status === "delete") {
+          if (input.textContent !== null && input.status !== "delete") {
+            // Commit replacement blocks BEFORE updating Files.SHA256 metadata so concurrent syncs
+            // and crashed-push retries never observe a new SHA256 pointing at old or half-deleted blocks.
             const oldBlocks = await listAllBlockChildren(targetPageId);
             for (const b of oldBlocks) {
               await transport.requestJson("DELETE", `/v1/blocks/${normalizeUuid(b.id)}`);
             }
             if (bodyBlocks.length > 0) {
               await appendBlockBatches(targetPageId, bodyBlocks);
+            }
+            await transport.requestJson("PATCH", `/v1/pages/${targetPageId}`, { properties });
+          } else {
+            await transport.requestJson("PATCH", `/v1/pages/${targetPageId}`, { properties });
+            if (input.status === "delete") {
+              const oldBlocks = await listAllBlockChildren(targetPageId);
+              for (const b of oldBlocks) {
+                await transport.requestJson("DELETE", `/v1/blocks/${normalizeUuid(b.id)}`);
+              }
             }
           }
           return { pageId: targetPageId };

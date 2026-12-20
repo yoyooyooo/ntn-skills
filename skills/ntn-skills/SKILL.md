@@ -33,7 +33,7 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
 3. **极简 3 表（`Sources` / `Skills` / `Files`）正本规则**
    - `Skills` 页面正文是自有 `SKILL.md` 唯一住处；`Skills.Name` 与 `Skills.Description` 是落盘 frontmatter `name/description` 的唯一权威（其余合法 frontmatter 字段原样保留）。
    - 上游 Git 导入的 Skill 页面第 1 行固定挂载只读子页 `Upstream Files`；当 `Custom Main = false` 时消费端以 Git 正本为准，当 `edit -> push` 修改了 `SKILL.md` 后自动置 `Custom Main = true`。
-   - `Files` 表仅存放非 `SKILL.md` 的自有附属文件与局部覆盖（`Status = override` 或屏蔽上游文件的 `Status = delete` 墓碑）。支持 `<= 200 KB` 小二进制文件（如 PNG 图标）Base64 字节无损往返；**严禁将音频、压缩包或编译产物编码为 `.b85` / `.b64` 或 `>= 32 KB` Base64/Base85 字符串伪装成文本塞入 Notion 代码块**（会触发 `encoded_binary_payload` 软告警并膨胀 Notion 块分片与 `catalog.json` 缓存）：
+   - `Files` 表仅存放非 `SKILL.md` 的自有附属文件与局部覆盖（`Status = override` 或屏蔽上游文件的 `Status = delete` 墓碑）：仅 `Skills` 主文渲染为 Notion 原生富文本 Block 供在线阅读，所有 UTF-8 附属文本（含 `.md`、脚本与配置）统一以 `ntn-text` 代码块存储以保证 `Files.SHA256` 100% 字节无损与低传输体积（多文件长篇参考文档需原生 GFM/公式阅读时直接 `graduate` 入 Git Source，由 `Upstream Files` 直跳）；支持 `<= 200 KB` 小二进制文件（如 PNG 图标）Base64 字节无损往返；**严禁将音频、压缩包或编译产物编码为 `.b85` / `.b64` 或 `>= 32 KB` Base64/Base85 字符串伪装成文本塞入 Notion 代码块**（会触发 `encoded_binary_payload` 软告警并膨胀 Notion 块分片与 `catalog.json` 缓存）：
      - **整包已成熟**：直接 `ntn-skills graduate <name> --to-repo <owned-skills-repo> --push` 沉淀入自有 Git Source（原生存放二进制与多文件源码，`Files` 行自动归零）；
      - **草稿期或局部单文件大资产**：将非文本/大文件存入自有技能仓顶层 `assets/<skill-slug>/<file>`（无 `SKILL.md`，不会被误扫为独立技能）推送后，在对应 Notion `Files` 行填写 `External URL`（推荐带精确 commit SHA 的 GitHub Raw URL，私有仓自动复用本机 `GITHUB_TOKEN` / `gh` 鉴权拉取）与 `SHA256`，正文保持留空。
 4. **安全删除与环境隔离**

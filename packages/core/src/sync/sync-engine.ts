@@ -2,13 +2,13 @@ import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
 import * as os from "node:os";
 import * as nodePath from "node:path";
-import { Clock, Effect, Schema } from "effect";
+import { Clock, Duration, Effect, Schema } from "effect";
 import {
   type AuthError,
   ConfigError,
   ConflictError,
   NotFoundError,
-  type NotionApiError,
+  NotionApiError,
   StoreError,
   UpstreamError,
 } from "../domain/errors.ts";
@@ -1132,6 +1132,35 @@ export function loadResolvedLibrary(
   });
 }
 
+const EMPTY_PAYLOAD_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+
+function readInlineFileBytesGuarded(
+  ov: Pick<FileRecord, "id" | "path" | "sha256">,
+): Effect.Effect<Uint8Array, NotionApiError | AuthError | StoreError, NotionPort> {
+  return Effect.gen(function* () {
+    const notion = yield* NotionPort;
+    const expectedSha = ov.sha256.trim().toLowerCase();
+    const expectsNonEmpty = expectedSha.length > 0 && expectedSha !== EMPTY_PAYLOAD_SHA256;
+    const firstTxt = yield* notion.readFileBody({ filePageId: ov.id, filePath: ov.path });
+    const firstBytes = decodeSupportingFilePayload(firstTxt);
+    if (!expectsNonEmpty || firstBytes.byteLength > 0) {
+      return firstBytes;
+    }
+    yield* Effect.sleep(Duration.millis(150));
+    const retryTxt = yield* notion.readFileBody({ filePageId: ov.id, filePath: ov.path });
+    const retryBytes = decodeSupportingFilePayload(retryTxt);
+    if (retryBytes.byteLength > 0) {
+      return retryBytes;
+    }
+    return yield* Effect.fail(
+      new NotionApiError({
+        message: `Notion Files page '${ov.path}' (${ov.id}) returned empty blocks while SHA256=${expectedSha.slice(0, 12)} expects non-empty content.`,
+        retryable: true,
+      }),
+    );
+  });
+}
+
 export function resolveOverlayBytes(
   ov: FileRecord,
 ): Effect.Effect<
@@ -1140,7 +1169,6 @@ export function resolveOverlayBytes(
   NotionPort | UpstreamPort
 > {
   return Effect.gen(function* () {
-    const notion = yield* NotionPort;
     const upstream = yield* UpstreamPort;
     if (ov.externalUrl) {
       return yield* upstream.downloadExternalAsset({
@@ -1154,8 +1182,7 @@ export function resolveOverlayBytes(
         ...(ov.sha256 ? { expectedSha256: ov.sha256 } : {}),
       });
     }
-    const txt = yield* notion.readFileBody({ filePageId: ov.id, filePath: ov.path });
-    return decodeSupportingFilePayload(txt);
+    return yield* readInlineFileBytesGuarded(ov);
   });
 }
 
@@ -2121,14 +2148,32 @@ export function doctorCommand(
 
 function buildSkillStoreExpectation(
   skill: Pick<SkillRecord, "originSourceId" | "revision">,
-  overlayFiles?: ReadonlyArray<Pick<FileRecord, "path" | "status">>,
+  overlayFiles?: ReadonlyArray<{
+    readonly id?: string;
+    readonly path: string;
+    readonly status: FileRecord["status"];
+    readonly lastEditedTime?: string;
+  }>,
   hasActiveSource = Boolean(skill.originSourceId),
 ): StorePackageExpectation {
+  const sorted = (overlayFiles ?? [])
+    .filter((ov) => Boolean(ov.path) && ov.path !== "SKILL.md")
+    .slice()
+    .sort(
+      (a, b) =>
+        a.path.localeCompare(b.path) ||
+        (a.lastEditedTime ?? "").localeCompare(b.lastEditedTime ?? "") ||
+        (a.id ?? "").localeCompare(b.id ?? ""),
+    );
+  const winningByPath = new Map<string, (typeof sorted)[number]>();
+  for (const ov of sorted) {
+    winningByPath.set(ov.path, ov);
+  }
   const requiredOverlayPaths: string[] = [];
   const deletedOverlayPaths: string[] = [];
-  for (const ov of overlayFiles ?? []) {
+  for (const ov of winningByPath.values()) {
     if (ov.status === "delete") {
-      if (ov.path !== "SKILL.md") deletedOverlayPaths.push(ov.path);
+      deletedOverlayPaths.push(ov.path);
     } else {
       requiredOverlayPaths.push(ov.path);
     }
@@ -2309,7 +2354,10 @@ export function materializeOneSkill(args: {
     });
 
     // 3. Apply Files table Overlays using the 3-tier deterministic waterfall
-    for (const ov of normalizedOverlays) {
+    const winningOverlays = [
+      ...new Map(normalizedOverlays.map((item) => [item.path, item])).values(),
+    ];
+    for (const ov of winningOverlays) {
       if (ov.status === "delete") {
         fileMap.delete(ov.path);
         continue;
@@ -2329,8 +2377,7 @@ export function materializeOneSkill(args: {
         ) {
           bytes = new Uint8Array(Buffer.from(cachedBody.contentBase64, "base64"));
         } else {
-          const text = yield* notion.readFileBody({ filePageId: ov.id, filePath: ov.path });
-          bytes = decodeSupportingFilePayload(text);
+          bytes = yield* readInlineFileBytesGuarded(ov);
           nextFileBodyCache[ov.id] = {
             lastEditedTime: ov.lastEditedTime,
             contentBase64: Buffer.from(bytes).toString("base64"),
