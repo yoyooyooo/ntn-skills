@@ -11,6 +11,7 @@ import {
   addSourceCommand,
   checkReleaseVersionSkew,
   compareSemverTags,
+  detectEncodedBinaryPayloadInFile,
   initLibraryCommand,
   makeNotionServiceFromTransport,
   parseSemverTag,
@@ -657,6 +658,147 @@ describe("Wave 2A (AH-1687): post-materialize new adoption + Landing Receipt, ow
         if (prevReleaseEnv === undefined)
           Reflect.deleteProperty(process.env, "NTN_SKILLS_RELEASE_DIR");
         else process.env.NTN_SKILLS_RELEASE_DIR = prevReleaseEnv;
+        if (prevQuiet === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_QUIET");
+        else process.env.NTN_SKILLS_QUIET = prevQuiet;
+        await removeInternalCachePath(tmpRoot).catch(() => undefined);
+        await cleanupSandboxTrashBucket(tmpRoot);
+      }
+    });
+  });
+
+  test("3. encoded_binary_payload soft warnings (.b85/.b64, >=32KB embedded Base64 & multi-line Base85) and fileBodyCache eviction after archive/full-sync", async () => {
+    expect(
+      detectEncodedBinaryPayloadInFile({
+        relPath: "scripts/normal.ts",
+        rawText: "export const x = 'small-token';\n",
+        skillName: "demo",
+      }),
+    ).toHaveLength(0);
+
+    const b85Lines = Array.from(
+      { length: 420 },
+      () => "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz!#$%&()*+-;<=>?@^_",
+    ).join("\n");
+    const b85InlineHits = detectEncodedBinaryPayloadInFile({
+      relPath: "references/audio_dump.txt",
+      rawText: `Header note\n${b85Lines}\nFooter\n`,
+      skillName: "demo",
+    });
+    expect(b85InlineHits).toHaveLength(1);
+    expect(b85InlineHits[0]!.kind).toBe("encoded_binary_payload");
+    expect(b85InlineHits[0]!.line).toBe(2);
+
+    await withProcessEnvLock(async () => {
+      const tmpRoot = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-encbin-"));
+      const homeDir = nodePath.join(tmpRoot, "home");
+      const configPath = nodePath.join(tmpRoot, "config", "config.json");
+      const exportRoot = nodePath.join(tmpRoot, "exports");
+      await fsp.mkdir(exportRoot, { recursive: true });
+
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID);
+      const fakeUpstream = new FakeUpstreamBackend();
+      const coreLayer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        fakeUpstream,
+        minIntervalMs: 1,
+      });
+      const runCore = <A, E>(eff: Effect.Effect<A, E, any>) =>
+        Effect.runPromise(eff.pipe(Effect.provide(coreLayer)));
+
+      const prevConfigEnv = process.env.NTN_SKILLS_CONFIG;
+      const prevHomeEnv = process.env.NTN_SKILLS_HOME;
+      const prevQuiet = process.env.NTN_SKILLS_QUIET;
+      try {
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_QUIET = "1";
+
+        await writeStoredCredentials({
+          configPath,
+          notionToken: "ntn_test_fake_token",
+        });
+
+        await runCore(
+          initLibraryCommand({
+            rootPageId: TEST_LIBRARY_ID,
+            exportDirs: [exportRoot],
+            addDefaultExports: false,
+            profiles: ["default"],
+          }),
+        );
+
+        const draftDir = nodePath.join(tmpRoot, "voice-draft");
+        await fsp.mkdir(nodePath.join(draftDir, "references"), { recursive: true });
+        await fsp.mkdir(nodePath.join(draftDir, "scripts"), { recursive: true });
+        await fsp.writeFile(
+          nodePath.join(draftDir, "SKILL.md"),
+          '---\nname: "voice-draft"\ndescription: "Voice draft skill"\n---\n# Voice Draft\n',
+          "utf8",
+        );
+        await fsp.writeFile(
+          nodePath.join(draftDir, "references", "ref_sample.wav.gz.b85"),
+          "ABzY8|3M;a0{@(P1$Y!!\n",
+          "utf8",
+        );
+        const bigB64 = "A".repeat(34_000);
+        await fsp.writeFile(
+          nodePath.join(draftDir, "scripts", "runner.mjs"),
+          `const PAYLOAD_GZ_B64 = "${bigB64}";\nconsole.log(PAYLOAD_GZ_B64.length);\n`,
+          "utf8",
+        );
+
+        const newRes = await invokeCliCaptured(
+          ["new", draftDir, "--no-adopt", "--discoverable", "--json"],
+          coreLayer,
+        );
+        expect(newRes.status).toBe(0);
+        const newJson = JSON.parse(newRes.stdout);
+        expect(newJson.warnings.some((w: string) => w.includes("encoded_binary_payload"))).toBe(
+          true,
+        );
+
+        const docRes = await invokeCliCaptured(["doctor", "--json"], coreLayer);
+        expect(docRes.status).toBe(0);
+        const docJson = JSON.parse(docRes.stdout);
+        const authCheck = docJson.checks.find((c: any) => c.name === "authoring_portability");
+        expect(authCheck.status).toBe("warn");
+        expect(authCheck.detail).toContain("voice-draft");
+
+        const storePaths = resolveStorePaths({ homeDir, configPath });
+        const catBefore = JSON.parse(await fsp.readFile(storePaths.catalogPath, "utf8"));
+        const libBefore = catBefore.libraries[TEST_LIBRARY_ID];
+        expect(Object.keys(libBefore.fileBodyCache).length).toBe(2);
+
+        // Removing the encoded files via edit -> push archives the Files rows and immediately evicts their fileBodyCache entries!
+        const editRes = await invokeCliCaptured(["edit", "voice-draft"], coreLayer);
+        expect(editRes.status).toBe(0);
+        const workdir = editRes.stdout.trim();
+        await fsp.unlink(nodePath.join(workdir, "references", "ref_sample.wav.gz.b85"));
+        await fsp.writeFile(
+          nodePath.join(workdir, "scripts", "runner.mjs"),
+          "console.log('clean runner');\n",
+          "utf8",
+        );
+        const pushRes = await invokeCliCaptured(["push", "voice-draft", "--json"], coreLayer);
+        expect(pushRes.status).toBe(0);
+        const pushJson = JSON.parse(pushRes.stdout);
+        expect(pushJson.warnings ?? []).toHaveLength(0);
+
+        const catAfter = JSON.parse(await fsp.readFile(storePaths.catalogPath, "utf8"));
+        const libAfter = catAfter.libraries[TEST_LIBRARY_ID];
+        expect(Object.keys(libAfter.fileBodyCache).length).toBe(1);
+
+        const docCleanRes = await invokeCliCaptured(["doctor", "--json"], coreLayer);
+        const docCleanJson = JSON.parse(docCleanRes.stdout);
+        const authClean = docCleanJson.checks.find((c: any) => c.name === "authoring_portability");
+        expect(authClean.status).toBe("pass");
+      } finally {
+        if (prevConfigEnv === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+        else process.env.NTN_SKILLS_CONFIG = prevConfigEnv;
+        if (prevHomeEnv === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+        else process.env.NTN_SKILLS_HOME = prevHomeEnv;
         if (prevQuiet === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_QUIET");
         else process.env.NTN_SKILLS_QUIET = prevQuiet;
         await removeInternalCachePath(tmpRoot).catch(() => undefined);

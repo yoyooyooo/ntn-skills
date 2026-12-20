@@ -457,7 +457,8 @@ export function formatHardcodedStorePathWarning(
 
 export type OwnedSkillPortabilityIssueKind =
   | "unbound_skill_dir_placeholder"
-  | "bare_relative_script_invocation";
+  | "bare_relative_script_invocation"
+  | "encoded_binary_payload";
 
 export interface OwnedSkillPortabilityHit {
   readonly file: string;
@@ -477,6 +478,72 @@ const RUNNER_COMMAND_PREFIX_RE =
 
 const BARE_DOT_SLASH_SCRIPT_RE =
   /(?:^|[;&|]\s*|\$\(\s*)(?:["'])?\.\/([A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*)/g;
+
+const ENCODED_BINARY_EXT_RE = /\.(?:b85|b64|base64|base85|ascii85)$/i;
+const MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS = 32 * 1024;
+const LARGE_BASE64_BLOB_RE = /[A-Za-z0-9+/=_-]{32768,}/;
+const BASE85_DENSE_LINE_RE = /^[0-9A-Za-z!#$%&()*+\-;<=>?@^_`{|}~]{60,}$/;
+
+export function detectEncodedBinaryPayloadInFile(args: {
+  readonly relPath: string;
+  readonly rawText: string;
+  readonly skillName: string;
+}): ReadonlyArray<OwnedSkillPortabilityHit> {
+  const normPath = args.relPath.split("\\").join("/").replace(/^\/+/, "");
+  if (ENCODED_BINARY_EXT_RE.test(normPath)) {
+    return [
+      {
+        file: normPath,
+        line: 1,
+        kind: "encoded_binary_payload",
+        match: nodePath.posix.basename(normPath),
+        suggestion: `Store binary/large assets in an owned Git Source (e.g. 'ntn-skills graduate ${args.skillName} --to-repo <repo> --push') or under '<owned-skills-repo>/assets/${args.skillName}/' via Files 'External URL + SHA256' instead of Base64/Base85 text encoding`,
+      },
+    ];
+  }
+  if (args.rawText.length < MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
+    return [];
+  }
+  const b64Match = LARGE_BASE64_BLOB_RE.exec(args.rawText);
+  if (b64Match && b64Match.index !== undefined) {
+    const line = args.rawText.slice(0, b64Match.index).split("\n").length;
+    const preview = `${b64Match[0].slice(0, 24)}... (${b64Match[0].length} chars)`;
+    return [
+      {
+        file: normPath,
+        line,
+        kind: "encoded_binary_payload",
+        match: preview,
+        suggestion: `Host large compiled bundles or binary assets in an owned Git Source or '<owned-skills-repo>/assets/${args.skillName}/' with Files 'External URL + SHA256' instead of inlining >=32 KB Base64/Base85 payloads in Notion blocks`,
+      },
+    ];
+  }
+
+  const lines = args.rawText.replace(/\r\n/g, "\n").split("\n");
+  let consecutiveB85Chars = 0;
+  let runStartLine = 1;
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i]!;
+    if (BASE85_DENSE_LINE_RE.test(ln)) {
+      if (consecutiveB85Chars === 0) runStartLine = i + 1;
+      consecutiveB85Chars += ln.length;
+      if (consecutiveB85Chars >= MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
+        return [
+          {
+            file: normPath,
+            line: runStartLine,
+            kind: "encoded_binary_payload",
+            match: `base85-block (${consecutiveB85Chars}+ chars)`,
+            suggestion: `Host binary assets in an owned Git Source or '<owned-skills-repo>/assets/${args.skillName}/' with Files 'External URL + SHA256' instead of multi-line Base85 text blocks`,
+          },
+        ];
+      }
+    } else {
+      consecutiveB85Chars = 0;
+    }
+  }
+  return [];
+}
 
 function escapeRegexLiteral(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -605,22 +672,42 @@ export function detectOwnedSkillAuthoringPortabilityInFileMap(args: {
     if (IGNORED_SKILL_DIR_NAMES.has(base) || base.startsWith(".ntn-")) {
       continue;
     }
-    if (!norm.toLowerCase().endsWith(".md") && !norm.toLowerCase().endsWith(".mdx")) {
+    const isMarkdown = norm.toLowerCase().endsWith(".md") || norm.toLowerCase().endsWith(".mdx");
+    if (ENCODED_BINARY_EXT_RE.test(norm)) {
+      hits.push(
+        ...detectEncodedBinaryPayloadInFile({
+          relPath: norm,
+          rawText: "",
+          skillName: args.skillName,
+        }),
+      );
+      continue;
+    }
+    if (!isMarkdown && bytes.byteLength < MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS) {
       continue;
     }
     if (bytes.byteLength === 0 || isBinaryPayload(bytes)) {
       continue;
     }
-    const slice = bytes.byteLength > 262_144 ? bytes.subarray(0, 262_144) : bytes;
-    const text = decoder.decode(slice);
+    const text = decoder.decode(bytes);
     hits.push(
-      ...detectOwnedSkillAuthoringPortabilityInText({
+      ...detectEncodedBinaryPayloadInFile({
         relPath: norm,
         rawText: text,
         skillName: args.skillName,
-        bundledScriptPaths,
       }),
     );
+    if (isMarkdown) {
+      const mdText = bytes.byteLength > 262_144 ? decoder.decode(bytes.subarray(0, 262_144)) : text;
+      hits.push(
+        ...detectOwnedSkillAuthoringPortabilityInText({
+          relPath: norm,
+          rawText: mdText,
+          skillName: args.skillName,
+          bundledScriptPaths,
+        }),
+      );
+    }
   }
   return hits;
 }
@@ -650,12 +737,23 @@ export async function scanDirectoryOwnedAuthoringPortability(args: {
       }
       if (!d.isFile()) continue;
       const lower = relPath.toLowerCase();
-      if (!lower.endsWith(".md") && !lower.endsWith(".mdx")) {
+      const st = await fsp.stat(absPath).catch(() => null);
+      if (!st) continue;
+      const isMarkdown = lower.endsWith(".md") || lower.endsWith(".mdx");
+      const needsContentScan =
+        isMarkdown ||
+        ENCODED_BINARY_EXT_RE.test(lower) ||
+        st.size >= MIN_EMBEDDED_ENCODED_PAYLOAD_CHARS;
+      if (!needsContentScan) {
         filePairs.push([relPath, new Uint8Array(0)]);
         continue;
       }
-      const st = await fsp.stat(absPath).catch(() => null);
-      if (!st || st.size === 0 || st.size > 524_288) continue;
+      if (st.size === 0 || st.size > 524_288) {
+        if (ENCODED_BINARY_EXT_RE.test(lower)) {
+          filePairs.push([relPath, new Uint8Array(0)]);
+        }
+        continue;
+      }
       const bytes = await fsp.readFile(absPath).catch(() => null);
       if (bytes) {
         filePairs.push([relPath, bytes]);
@@ -680,5 +778,9 @@ export function formatOwnedSkillAuthoringPortabilityWarning(
     .map((h) => `${h.file}:${h.line} (${h.kind}: '${h.match}')`)
     .join(", ");
   const more = hits.length > 3 ? ` (+${hits.length - 3} more)` : "";
-  return `[authoring_portability] Owned skill '${qualifiedName}' uses non-portable relative invocation or unbound <skill_dir> placeholder at ${sample}${more}; prefer 'ntn-skills run "${qualifiedName}" <script> -- ...' or '$SKILL_DIR/<subpath>'.`;
+  const hasEncoded = hits.some((h) => h.kind === "encoded_binary_payload");
+  const guidance = hasEncoded
+    ? `prefer 'ntn-skills run "${qualifiedName}" <script> -- ...' / '$SKILL_DIR/<subpath>', and host binary or >=32 KB encoded assets in a Git Source or '<owned-skills-repo>/assets/${qualifiedName}/' via Files 'External URL + SHA256'.`
+    : `prefer 'ntn-skills run "${qualifiedName}" <script> -- ...' or '$SKILL_DIR/<subpath>'.`;
+  return `[authoring_portability] Owned skill '${qualifiedName}' has authoring portability/storage issue(s) at ${sample}${more}; ${guidance}`;
 }

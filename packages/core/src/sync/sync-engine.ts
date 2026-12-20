@@ -1677,15 +1677,15 @@ export function doctorCommand(
         checks.push({
           name: "authoring_portability",
           status: "warn",
-          detail: `${authoringOffenders.length} owned skill(s) use non-portable bare script invocations or unbound <skill_dir> placeholders: ${sample}${more}.`,
-          hint: "Prefer 'ntn-skills run <skill> <script> -- ...' or '$SKILL_DIR/<subpath>' in owned skill docs.",
+          detail: `${authoringOffenders.length} owned skill(s) have authoring portability or inline encoded-payload warnings: ${sample}${more}.`,
+          hint: "Prefer 'ntn-skills run <skill> <script> -- ...' / '$SKILL_DIR/<subpath>', and host binary or >=32 KB encoded assets in a Git Source or '<owned-skills-repo>/assets/<skill>/' via Files 'External URL + SHA256'.",
         });
       } else {
         checks.push({
           name: "authoring_portability",
           status: "pass",
           detail:
-            "0 owned materialized skills use unbound <skill_dir> placeholders or colliding bare relative script calls.",
+            "0 owned materialized skills use unbound <skill_dir> placeholders, colliding bare relative script calls, or inline encoded binary payloads.",
         });
       }
     }
@@ -4536,10 +4536,9 @@ export function syncCommand(
 
       const nextFileBodyCache = { ...prevLib.fileBodyCache };
       for (const fId of rywFileSet) delete nextFileBodyCache[fId];
-      if (strictScope) {
-        for (const fId of Object.keys(nextFileBodyCache)) {
-          if (!(fId in mergedFiles)) delete nextFileBodyCache[fId];
-        }
+      for (const afId of explicitArchivedFileSet) delete nextFileBodyCache[afId];
+      for (const fId of Object.keys(nextFileBodyCache)) {
+        if (!(fId in mergedFiles)) delete nextFileBodyCache[fId];
       }
       for (const [fId, fRec] of Object.entries(mergedFiles)) {
         const cachedFile = nextFileBodyCache[fId];
@@ -4553,10 +4552,8 @@ export function syncCommand(
       }
       const nextMainHashCache = { ...prevLib.mainHashCache };
       for (const skId of rywSkillSet) delete nextMainHashCache[skId];
-      if (strictScope) {
-        for (const skId of Object.keys(nextMainHashCache)) {
-          if (!(skId in mergedSkills)) delete nextMainHashCache[skId];
-        }
+      for (const skId of Object.keys(nextMainHashCache)) {
+        if (!(skId in mergedSkills)) delete nextMainHashCache[skId];
       }
       for (const [skId, skRec] of Object.entries(mergedSkills)) {
         const prevSk = prevLib.skills[skId];
