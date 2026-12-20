@@ -674,6 +674,13 @@ describe("Wave 2A (AH-1687): post-materialize new adoption + Landing Receipt, ow
         skillName: "demo",
       }),
     ).toHaveLength(0);
+    expect(
+      detectEncodedBinaryPayloadInFile({
+        relPath: "references/separators.txt",
+        rawText: `${"-".repeat(36_000)}\n`,
+        skillName: "demo",
+      }),
+    ).toHaveLength(0);
 
     const b85Lines = Array.from(
       { length: 420 },
@@ -742,7 +749,9 @@ describe("Wave 2A (AH-1687): post-materialize new adoption + Landing Receipt, ow
           "ABzY8|3M;a0{@(P1$Y!!\n",
           "utf8",
         );
-        const bigB64 = "A".repeat(34_000);
+        const bigB64 = Buffer.from(
+          Array.from({ length: 26_000 }, (_, idx) => (idx * 73 + 19) & 0xff),
+        ).toString("base64");
         await fsp.writeFile(
           nodePath.join(draftDir, "scripts", "runner.mjs"),
           `const PAYLOAD_GZ_B64 = "${bigB64}";\nconsole.log(PAYLOAD_GZ_B64.length);\n`,
