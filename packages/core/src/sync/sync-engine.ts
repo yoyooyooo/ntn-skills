@@ -455,6 +455,12 @@ export async function inspectManagedCopyDir(dirPath: string): Promise<ManagedCop
   };
 }
 
+export function isVerifiedCleanManagedCopy(
+  inspection: ManagedCopyInspection | null | undefined,
+): boolean {
+  return Boolean(inspection?.isManaged && inspection.version === 2 && !inspection.dirty);
+}
+
 function formatDirtyManagedCopyRescueHint(
   copyDir: string,
   qualifiedName: string,
@@ -3170,9 +3176,18 @@ export function publishExportTarget(args: {
                 continue;
               }
             } else if (lst?.isDirectory()) {
-              // Clean (or --force) managed copy switching to symlink mode: unseal writable then move old copy to system trash first
+              const existingInspection = verifiedManagedCopies.get(skillName);
               await unsealDirectoryTreeWritable(destPath);
-              await moveToSystemTrash(destPath);
+              const retiring = `${destPath}.retiring-${process.pid}-${randomUUID().slice(0, 6)}`;
+              await fsp.rename(destPath, retiring);
+              await atomicReplaceDirectorySymlink(storePath, destPath);
+              if (isVerifiedCleanManagedCopy(existingInspection)) {
+                await removeInternalCachePath(retiring);
+              } else {
+                await moveToSystemTrash(retiring);
+              }
+              exportedDirs.push(destPath);
+              continue;
             }
             await atomicReplaceDirectorySymlink(storePath, destPath);
             exportedDirs.push(destPath);
@@ -3213,7 +3228,11 @@ export function publishExportTarget(args: {
               });
               const lst = await fsp.lstat(destPath).catch(() => null);
               if (lst) {
-                if (lst.isDirectory()) {
+                const existingIsDirectory = lst.isDirectory();
+                const canPhysicalRelease = existingIsDirectory
+                  ? isVerifiedCleanManagedCopy(existingInspection)
+                  : lst.isSymbolicLink();
+                if (existingIsDirectory) {
                   await unsealDirectoryTreeWritable(destPath);
                 }
                 const retiring = `${destPath}.retiring-${process.pid}-${randomUUID().slice(0, 6)}`;
@@ -3222,7 +3241,11 @@ export function publishExportTarget(args: {
                 if (!targetWritable) {
                   await sealDirectoryTreeReadOnly(destPath);
                 }
-                await moveToSystemTrash(retiring);
+                if (canPhysicalRelease) {
+                  await removeInternalCachePath(retiring);
+                } else {
+                  await moveToSystemTrash(retiring);
+                }
               } else {
                 await fsp.rename(stageCopy, destPath);
                 if (!targetWritable) {
@@ -3303,8 +3326,12 @@ export function publishExportTarget(args: {
               );
               continue;
             }
-            await unsealDirectoryTreeWritable(full);
-            await moveToSystemTrash(full);
+            if (isVerifiedCleanManagedCopy(copyInspection)) {
+              await removeInternalCachePath(full);
+            } else {
+              await unsealDirectoryTreeWritable(full);
+              await moveToSystemTrash(full);
+            }
           }
         }
 

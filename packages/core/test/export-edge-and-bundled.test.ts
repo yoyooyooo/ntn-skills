@@ -42,7 +42,11 @@ import {
   retainMasterGitPairTemplate,
   runTestGitAsync,
 } from "./git-cow-fixture.ts";
-import { cleanupSandboxTrashBucket, withProcessEnvLock } from "./preload.ts";
+import {
+  cleanupSandboxTrashBucket,
+  getSandboxTrashBucketDir,
+  withProcessEnvLock,
+} from "./preload.ts";
 import { AutoAdvanceClock } from "./test-clock.ts";
 import { WireNotionTransportTwin } from "./wire-notion-twin.ts";
 
@@ -1152,6 +1156,11 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
           JSON.stringify({ skillId: markerV2.skillId, effectiveRev: markerV2.effectiveRev }),
           "utf8",
         );
+        const trashBucketDir = getSandboxTrashBucketDir(tmpRoot);
+        const listTrashEntries = async () =>
+          (await fsp.readdir(trashBucketDir).catch(() => [] as string[])).sort();
+        await removeInternalCachePath(trashBucketDir).catch(() => undefined);
+
         const v1Insp = await inspectManagedCopyDir(sealedDir);
         expect(v1Insp.version).toBe(1);
         expect(v1Insp.dirty).toBe(false);
@@ -1159,8 +1168,13 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
         const upgradedInsp = await inspectManagedCopyDir(sealedDir);
         expect(upgradedInsp.version).toBe(2);
         expect((await fsp.stat(sealedDir)).mode & 0o777).toBe(0o555);
+        // Legacy v1 lacks file digests, so fail-closed upgrade preserves the retiring v1 directory in Trash
+        expect((await listTrashEntries()).some((n) => n.startsWith("deploy-guard.retiring-"))).toBe(
+          true,
+        );
+        await removeInternalCachePath(trashBucketDir).catch(() => undefined);
 
-        // 4) Clean upstream update (`c1 -> c2`) smoothly unseals old copy, atomically replaces, and re-seals new copy!
+        // 4) Clean v2 upstream update (`c1 -> c2`) smoothly unseals old copy, atomically replaces, re-seals new copy, and physically deletes retiring dir with ZERO Trash entries!
         fakeUpstream.setRepo(
           "https://github.com/acme/ops-kit",
           "main",
@@ -1185,6 +1199,10 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
           "# Deploy Guard V2",
         );
         expect((await fsp.stat(sealedDir)).mode & 0o777).toBe(0o555);
+        expect(await listTrashEntries()).toEqual([]);
+        expect((await fsp.readdir(sealedCopyRoot)).some((n) => n.includes(".retiring-"))).toBe(
+          false,
+        );
 
         // 5) Local tampering (modified SKILL.md + added EXTRA.md + deleted scripts/run.sh):
         //    a) syncCommand NEVER overwrites on upstream c3 update, preserves all local edits, and emits dirty_managed_copy rescue command!
@@ -1292,6 +1310,8 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
           kind: "dirty_managed_copy",
           details: ["added: TAMPERED.txt"],
         });
+        // Clean writableDir updated to V3 in step 5a with ZERO Trash entries; now verify `--force` on dirty adhocSkillDir DOES preserve retiring dirty copy in Trash!
+        expect(await listTrashEntries()).toEqual([]);
         await run(
           exportCommand({
             toDir: adhocCopyRoot,
@@ -1307,8 +1327,37 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
             .catch(() => false),
         ).toBe(false);
         expect((await fsp.stat(adhocSkillDir)).mode & 0o777).toBe(0o555);
+        const dirtyExportTrashed = await listTrashEntries();
+        const trashedRetiringDir = dirtyExportTrashed.find((n) =>
+          n.startsWith("deploy-guard.retiring-"),
+        );
+        expect(trashedRetiringDir).toBeDefined();
+        expect(
+          await fsp.readFile(
+            nodePath.join(trashBucketDir, trashedRetiringDir!, "TAMPERED.txt"),
+            "utf8",
+          ),
+        ).toBe("dirty\n");
+        await removeInternalCachePath(trashBucketDir).catch(() => undefined);
 
-        //    d) Retirement / withdrawal (`removeSkillsBatchCommand`): clean writableDir is withdrawn to Trash, while dirty sealedDir is preserved untouched with rescue warning!
+        // Also verify clean v2 `:copy` -> `:symlink` -> `:copy` mode transitions produce ZERO Trash entries
+        await run(
+          exportCommand({
+            toDir: `${adhocCopyRoot}:symlink`,
+            skills: ["ops-kit/deploy-guard"],
+          }),
+        );
+        expect((await fsp.lstat(adhocSkillDir)).isSymbolicLink()).toBe(true);
+        await run(
+          exportCommand({
+            toDir: `${adhocCopyRoot}:copy`,
+            skills: ["ops-kit/deploy-guard"],
+          }),
+        );
+        expect((await fsp.lstat(adhocSkillDir)).isSymbolicLink()).toBe(false);
+        expect(await listTrashEntries()).toEqual([]);
+
+        //    d) Retirement / withdrawal (`removeSkillsBatchCommand`): clean writableDir is physically removed with ZERO Trash entries, while dirty sealedDir is preserved untouched with rescue warning!
         await run(removeSkillsBatchCommand({ names: ["ops-kit/deploy-guard"] }));
         const afterRetireSync = await run(syncCommand({ full: true, dedupeWindowMs: 0 }));
         expect(
@@ -1322,16 +1371,26 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
             .then(() => true)
             .catch(() => false),
         ).toBe(false);
+        expect(await listTrashEntries()).toEqual([]);
         expect(await fsp.readFile(nodePath.join(sealedDir, "SKILL.md"), "utf8")).toContain(
           "# Local Precious Edits",
         );
 
-        // 6) Bundled skill `:copy` mode also enforces v2 dirty check unless `force: true`
+        // 6) Bundled skill `:copy` mode: clean mode switches/uninstall physically release with ZERO Trash entries, while `--force` on dirty copy preserves it in Trash
         const bundledDest = nodePath.join(tmpRoot, "bundled-copy-dest");
         const storeRoot = nodePath.join(homeDir, "store");
         await installBundledSkill({ destDir: `${bundledDest}:copy`, storeRoot });
         const bundledCopyDir = nodePath.join(bundledDest, "ntn-skills");
         expect((await fsp.stat(bundledCopyDir)).mode & 0o777).toBe(0o555);
+        await installBundledSkill({ destDir: `${bundledDest}:symlink`, storeRoot });
+        expect((await fsp.lstat(bundledCopyDir)).isSymbolicLink()).toBe(true);
+        await installBundledSkill({ destDir: `${bundledDest}:copy`, storeRoot });
+        expect((await fsp.stat(bundledCopyDir)).mode & 0o777).toBe(0o555);
+        const cleanBundledUninst = await uninstallBundledSkill({ destDir: bundledDest, storeRoot });
+        expect(cleanBundledUninst.status).toBe("removed");
+        expect(await listTrashEntries()).toEqual([]);
+
+        await installBundledSkill({ destDir: `${bundledDest}:copy`, storeRoot });
         await unsealDirectoryTreeWritable(bundledCopyDir);
         await fsp.writeFile(nodePath.join(bundledCopyDir, "SKILL.md"), "# Tampered bundled\n");
         await expect(
@@ -1346,6 +1405,7 @@ describe("Sensitive scanner (Bug 1), same-repo relocate (Bug 3), bundled copy sy
           force: true,
         });
         expect(forcedBundledUninst.status).toBe("removed");
+        expect((await listTrashEntries()).some((n) => n.startsWith("ntn-skills."))).toBe(true);
       } finally {
         await removeInternalCachePath(tmpRoot).catch(() => undefined);
         await cleanupSandboxTrashBucket(tmpRoot);

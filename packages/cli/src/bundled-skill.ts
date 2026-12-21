@@ -12,6 +12,7 @@ import {
   assertTestModeSafeTargetPath,
   atomicReplaceDirectorySymlink,
   inspectManagedCopyDir,
+  isVerifiedCleanManagedCopy,
   moveToSystemTrash,
   parseExportDirSpec,
   removeInternalCachePath,
@@ -320,8 +321,12 @@ export async function installBundledSkill(args: {
             sha256: payload.sha256,
           };
         }
-        await unsealDirectoryTreeWritable(linkPath);
-        await moveToSystemTrash(linkPath);
+        if (isVerifiedCleanManagedCopy(copyInspection)) {
+          await removeInternalCachePath(linkPath);
+        } else {
+          await unsealDirectoryTreeWritable(linkPath);
+          await moveToSystemTrash(linkPath);
+        }
         existingRemoved = true;
       } else if (copyInspection.isManaged && !args.force) {
         return {
@@ -353,9 +358,6 @@ export async function installBundledSkill(args: {
   }
 
   if (effectiveMode === "copy") {
-    if (!existingRemoved && lst?.isSymbolicLink()) {
-      await moveToSystemTrash(linkPath);
-    }
     const stageCopy = nodePath.join(
       destRoot,
       `.ntn-copy-${BUNDLED_SKILL_NAME}-${process.pid}-${randomUUID().slice(0, 8)}`,
@@ -380,6 +382,9 @@ export async function installBundledSkill(args: {
         `${JSON.stringify(markerPayload, null, 2)}\n`,
         { encoding: "utf8", mode: effectiveWritable ? 0o644 : 0o444 },
       );
+      if (!existingRemoved && lst?.isSymbolicLink()) {
+        await removeInternalCachePath(linkPath);
+      }
       await fsp.rename(stageCopy, linkPath);
       if (!effectiveWritable) {
         await sealDirectoryTreeReadOnly(linkPath);
@@ -458,8 +463,12 @@ export async function uninstallBundledSkill(args: {
             hints: [`ntn-skills skill --uninstall --dest "${destRoot}" --force`],
           });
         }
-        await unsealDirectoryTreeWritable(linkPath);
-        await moveToSystemTrash(linkPath);
+        if (isVerifiedCleanManagedCopy(copyInspection)) {
+          await removeInternalCachePath(linkPath);
+        } else {
+          await unsealDirectoryTreeWritable(linkPath);
+          await moveToSystemTrash(linkPath);
+        }
         return { name: BUNDLED_SKILL_NAME, status: "removed", linkPath };
       }
       if (!marker && copyInspection.dirty) {
