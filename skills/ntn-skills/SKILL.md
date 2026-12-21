@@ -28,7 +28,7 @@ description: "Maintain Notion 3-table Skills library, upstream Git sources, and 
    - **管理与运维时**：统一使用 CLI `ntn-skills`（若非登录 shell 未包含 `~/.local/bin`，使用 `~/.local/bin/ntn-skills`）。非交互 CLI 调用默认自动脱离 `stdin`（无需追加重定向仪式；仅当确需向脚本透传标准输入时用 `ntn-skills run --stdin ...`）；需要结构化解析时加 `--json`（失败时同样在 `stdout` 返回结构化 `{ ok: false, error: { code, tag, kind, exitCode, message, details, hints } }`）。
    - **全局 `--json` 错误码契约**：任何命令在任意位置传入 `--json`（无论业务冲突、参数缺失或未预期异常）均保证 `stdout` 输出唯一合法 JSON `{ ok: false, error: { code, tag, kind, exitCode, message, details, hints } }`。
 2. **只读不可变 `store/` 与默认只读封存 `:copy`**
-   - `~/.local/share/ntn-skills/store/<lib8>/<skill-id>/<effectiveRev>/` 为 `0444/0555` 只读不可变快照；`:copy` 模式导出的受管副本目录默认同样执行 `0444/0555` 只读封存并写入 `.ntn-managed-copy.json`（v2 含全文件 SHA-256 清单，若被强行改写则由脏副本保护拦截，绝不静默覆写丢失改动）。
+   - `~/.local/share/ntn-skills/store/<lib8>/<skill-id>/<effectiveRev>/` 为 `0444/0555` 只读不可变快照；`:copy` 模式导出的受管副本目录默认同样执行 `0444/0555` 只读封存并写入 `.ntn-managed-copy.json`（v2 含全文件 SHA-256 清单，若被强行改写则由脏副本保护拦截，绝不静默覆写丢失改动；已校验无本地修改的 v2 干净副本在修订更新、切换软链或退役撤回时直接物理释放，仅 `--force` 覆盖脏副本或升级无清单旧版时移入系统废纸篓保全）。
    - 仅当目标宿主运行时确需向技能目录内写缓存文件时，才显式声明 `<dir>:copy:writable`（或在导出配置设 `"writable": true`）。
 3. **极简 3 表（`Sources` / `Skills` / `Files`）正本规则**
    - `Skills` 页面正文是自有 `SKILL.md` 唯一住处；`Skills.Name` 与 `Skills.Description` 是落盘 frontmatter `name/description` 的唯一权威（其余合法 frontmatter 字段原样保留）。

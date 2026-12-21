@@ -145,6 +145,7 @@ export {
   gcCommand,
   initLibraryCommand,
   inspectManagedCopyDir,
+  isVerifiedCleanManagedCopy,
   loadExportSpecFile,
   loadResolvedLibrary,
   loadSkillCommand,
