@@ -89,8 +89,15 @@ const REQUIRED_SKILL_MD_MARKERS: ReadonlyArray<{
   readonly label: string;
   readonly pattern: RegExp;
 }> = [
-  { label: "5-second maintenance decision table", pattern: /5\s*秒维护路径决策表/ },
-  { label: "two operational red lines heading", pattern: /两条操作红线/ },
+  {
+    label: "zero-order H1 heading without legacy (v2) generation tag",
+    pattern: /^#\s+ntn-skills\s+—\s+Control-Plane\b/m,
+  },
+  {
+    label: "5-second maintenance decision table",
+    pattern: /5-Second Maintenance Decision Table/i,
+  },
+  { label: "two operational red lines heading", pattern: /Two Operational Red Lines/i },
   { label: "red-line 1 (:copy & store/ read-only guard)", pattern: /:copy[\s\S]{0,120}store\// },
   {
     label: "red-line 2 (ban generic Notion MCP/page tools)",
@@ -152,6 +159,60 @@ export function verifySkillMdGovernance(
       issues.push(
         `skills/ntn-skills/SKILL.md is missing required governance guardrail: ${marker.label}`,
       );
+    }
+  }
+  return issues;
+}
+
+const RETIRED_PUBLIC_DOC_PATTERNS: ReadonlyArray<{
+  readonly label: string;
+  readonly pattern: RegExp;
+}> = [
+  { label: "legacy '</dev/null' stdin ceremony", pattern: /<\/dev\/null/ },
+  {
+    label: "deprecated 'load --path-only' flag",
+    pattern: /\bntn-skills\s+load\b[^\n]*--path-only/,
+  },
+  {
+    label: "deprecated 'info --path/--file' flag",
+    pattern: /\bntn-skills\s+info\b[^\n]*(?:--path\b|--file\b)/,
+  },
+];
+
+const REQUIRED_README_PARITY_MARKERS: ReadonlyArray<{
+  readonly label: string;
+  readonly pattern: RegExp;
+}> = [
+  { label: "self-update command", pattern: /\bntn-skills\s+self-update\b/ },
+  { label: "config ignore command", pattern: /\bntn-skills\s+config\s+ignore\b/ },
+  { label: "doctor --strict flag", pattern: /\bntn-skills\s+doctor\b[^\n]*--strict\b/ },
+  { label: "path subcommand", pattern: /\bntn-skills\s+path\b/ },
+  { label: "rm --into lineage flag", pattern: /\bntn-skills\s+rm\b[^\n]*--into\b/ },
+  { label: "restricted cloud scope fence", pattern: /"scope"/ },
+];
+
+export function verifyPublicDocsHygiene(
+  docs: ReadonlyArray<{ readonly relPath: string; readonly content: string }>,
+): string[] {
+  const issues: string[] = [];
+  for (const doc of docs) {
+    const lines = doc.content.split(/\r?\n/);
+    if ((doc.relPath === "README.md" || doc.relPath === "README.zh-CN.md") && lines.length > 350) {
+      issues.push(
+        `${doc.relPath} (${lines.length} lines) exceeds the 350-line 0-order reader budget — delegate exhaustive flag permutations to skills/ntn-skills/SKILL.md`,
+      );
+    }
+    for (const rule of RETIRED_PUBLIC_DOC_PATTERNS) {
+      if (rule.pattern.test(doc.content)) {
+        issues.push(`${doc.relPath} contains retired CLI pattern: ${rule.label}`);
+      }
+    }
+    if (doc.relPath === "README.md" || doc.relPath === "README.zh-CN.md") {
+      for (const req of REQUIRED_README_PARITY_MARKERS) {
+        if (!req.pattern.test(doc.content)) {
+          issues.push(`${doc.relPath} is missing required public CLI contract: ${req.label}`);
+        }
+      }
     }
   }
   return issues;
@@ -286,6 +347,14 @@ export async function runVerifyGovernance(opts?: {
   const cliTestFiles = collectFilesByExtension("packages/cli/test", ".test.ts");
   const parity = auditCliCommandExecutableParity({ mainTs, rootSkillMd, cliTestFiles });
   errors.push(...parity.errors);
+  errors.push(
+    ...verifyPublicDocsHygiene(
+      ["README.md", "README.zh-CN.md", "INSTALL.md"].map((relPath) => ({
+        relPath,
+        content: fs.readFileSync(path.join(repoRoot, relPath), "utf8"),
+      })),
+    ),
+  );
 
   // 3. Native TypeScript AST Architecture, Safety, Test-Isolation & Mainline Version Invariants
   const allSrcFiles = [

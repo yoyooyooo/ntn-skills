@@ -1,6 +1,7 @@
 import * as nodePath from "node:path";
 import { NodeServices } from "@effect/platform-node";
 import {
+  type CatalogDocument,
   ConfigError,
   type ConfigFile,
   ConflictError,
@@ -33,6 +34,7 @@ import {
   editOrPullSkillCommand,
   exportCommand,
   exportScheduleTemplateCommand,
+  filterEffectiveSkills,
   findRetiredSkillMatch,
   findSkillsCommand,
   formatCatalogEntryInventoryBadge,
@@ -50,6 +52,7 @@ import {
   loadSkillSupportingFilesEffect,
   makeCoreLiveLayer,
   migrateSkillsCommand,
+  normalizeSkillSlug,
   normalizeUuid,
   packSkillCommand,
   pushOverwriteDirectoryCommand,
@@ -86,6 +89,7 @@ import {
 import { Cause, Console, Context, Effect, Layer, Option } from "effect";
 import { Argument, CliError, CliOutput, Command, Flag } from "effect/cli";
 import {
+  BUNDLED_SKILL_NAME,
   BUNDLED_SKILL_VERSION,
   installBundledSkill,
   readBundledSkill,
@@ -119,16 +123,58 @@ function emitPassiveVersionSkewHintEffect(): Effect.Effect<void, never, StorePor
   );
 }
 
+function catalogGovernsBundledSelf(
+  catalog: CatalogDocument | null,
+  libraryId?: string | null,
+): boolean {
+  if (!catalog) return false;
+  const normLib = libraryId ? normalizeUuid(libraryId) : null;
+  for (const [libKey, libState] of Object.entries(catalog.libraries)) {
+    if (normLib && normalizeUuid(libKey) !== normLib) continue;
+    const effective = filterEffectiveSkills(
+      Object.values(libState.skills),
+      new Map(Object.entries(libState.sources)),
+    );
+    if (
+      effective.some(
+        (sk) =>
+          (normalizeSkillSlug(sk.name) || sk.name.trim().toLowerCase()) === BUNDLED_SKILL_NAME,
+      )
+    ) {
+      return true;
+    }
+  }
+  return catalog.entries.some((e) => {
+    if (!e.enabled || e.skillId.startsWith("_router-")) return false;
+    if (normLib && normalizeUuid(e.libraryId) !== normLib) return false;
+    const slug = normalizeSkillSlug(e.name) || e.name.trim().toLowerCase();
+    return slug === BUNDLED_SKILL_NAME;
+  });
+}
+
 async function refreshBundledSkillsAfterSelfUpdate(
   storeRoot: string,
   releaseDir: string,
   cfg: ConfigFile | null,
+  libraryGovernsSelf = false,
 ): Promise<boolean> {
   const selfFilePath = nodePath.join(releaseDir, "packages", "cli", "src", "bundled-skill.ts");
   const candidateDests =
     cfg && cfg.exports.length > 0
-      ? cfg.exports.map((e) => ({ dir: e.dir, mode: e.mode, writable: e.writable }))
+      ? cfg.exports
+          .filter((e) => !(e.skills && e.skills.length > 0))
+          .map((e) => ({ dir: e.dir, mode: e.mode, writable: e.writable }))
       : [{ dir: "~/.agents/skills", mode: "symlink" as const, writable: false }];
+  if (libraryGovernsSelf) {
+    for (const dest of candidateDests) {
+      try {
+        await uninstallBundledSkill({ destDir: dest.dir, storeRoot });
+      } catch {
+        // non-fatal if target has dirty bundled copy or foreign entry
+      }
+    }
+    return false;
+  }
   let refreshed = false;
   for (const dest of candidateDests) {
     try {
@@ -498,17 +544,24 @@ const initCmd = Command.make(
 
       if (!cfg.noSeedSelf && res.exports.length > 0) {
         const store = yield* StorePort;
-        for (const exp of res.exports) {
-          const linkRes = yield* Effect.tryPromise(() =>
-            installBundledSkill({
-              destDir: exp.dir,
-              storeRoot: store.paths.storeRoot,
-              mode: exp.mode,
-              ...(exp.writable ? { writable: true } : {}),
-            }),
-          ).pipe(Effect.result);
-          if (linkRes._tag === "Success") {
-            seededSelf = true;
+        const postSyncCat = yield* store
+          .readCatalog()
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        const libraryGovernsSelf = catalogGovernsBundledSelf(postSyncCat, res.libraryId);
+        if (!libraryGovernsSelf) {
+          for (const exp of res.exports) {
+            if (exp.skills && exp.skills.length > 0) continue;
+            const linkRes = yield* Effect.tryPromise(() =>
+              installBundledSkill({
+                destDir: exp.dir,
+                storeRoot: store.paths.storeRoot,
+                mode: exp.mode,
+                ...(exp.writable ? { writable: true } : {}),
+              }),
+            ).pipe(Effect.result);
+            if (linkRes._tag === "Success" && linkRes.success.status !== "managed_by_library") {
+              seededSelf = true;
+            }
           }
         }
       }
@@ -729,9 +782,21 @@ const syncCmd = Command.make(
           const currentCfg = yield* storeForSync
             .readConfig()
             .pipe(Effect.catch(() => Effect.succeed(null)));
+          const currentCat = yield* storeForSync
+            .readCatalog()
+            .pipe(Effect.catch(() => Effect.succeed(null)));
+          const libraryGovernsSelf = catalogGovernsBundledSelf(
+            currentCat,
+            libOpt ?? currentCfg?.default_library ?? null,
+          );
           const selfUp = yield* selfUpdateCommand({
             onReleaseUpdated: (relDir) =>
-              refreshBundledSkillsAfterSelfUpdate(storeForSync.paths.storeRoot, relDir, currentCfg),
+              refreshBundledSkillsAfterSelfUpdate(
+                storeForSync.paths.storeRoot,
+                relDir,
+                currentCfg,
+                libraryGovernsSelf,
+              ),
           });
           const humanText = `${formatUpstreamReportHuman(upstreamSummary, false)}\n\n${formatSyncHuman(syncRep)}\n${formatSelfUpdateHuman(selfUp)}`;
           yield* printOut(
@@ -758,9 +823,21 @@ const syncCmd = Command.make(
         const currentCfg = yield* storeForSelfUp
           .readConfig()
           .pipe(Effect.catch(() => Effect.succeed(null)));
+        const currentCat = yield* storeForSelfUp
+          .readCatalog()
+          .pipe(Effect.catch(() => Effect.succeed(null)));
+        const libraryGovernsSelf = catalogGovernsBundledSelf(
+          currentCat,
+          libOpt ?? currentCfg?.default_library ?? null,
+        );
         const selfUp = yield* selfUpdateCommand({
           onReleaseUpdated: (relDir) =>
-            refreshBundledSkillsAfterSelfUpdate(storeForSelfUp.paths.storeRoot, relDir, currentCfg),
+            refreshBundledSkillsAfterSelfUpdate(
+              storeForSelfUp.paths.storeRoot,
+              relDir,
+              currentCfg,
+              libraryGovernsSelf,
+            ),
         });
         yield* printOut(
           cfg.json,
@@ -4474,12 +4551,22 @@ const selfUpdateCmd = Command.make(
     Effect.gen(function* () {
       const store = yield* StorePort;
       const currentCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+      const currentCat = yield* store.readCatalog().pipe(Effect.catch(() => Effect.succeed(null)));
+      const libraryGovernsSelf = catalogGovernsBundledSelf(
+        currentCat,
+        currentCfg?.default_library ?? null,
+      );
       const targetOpt = Option.getOrUndefined(cfg.target);
       const rep = yield* selfUpdateCommand({
         checkOnly: cfg.check,
         ...(targetOpt ? { targetTag: targetOpt } : {}),
         onReleaseUpdated: (relDir) =>
-          refreshBundledSkillsAfterSelfUpdate(store.paths.storeRoot, relDir, currentCfg),
+          refreshBundledSkillsAfterSelfUpdate(
+            store.paths.storeRoot,
+            relDir,
+            currentCfg,
+            libraryGovernsSelf,
+          ),
       });
       yield* printOut(cfg.json, { ok: true, ...rep }, formatSelfUpdateHuman(rep));
     }),

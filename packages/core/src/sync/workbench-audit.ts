@@ -748,6 +748,11 @@ export async function auditExportRootsOffline(args: {
 
   const sourcesById = new Map(Object.entries(args.sources));
   const effectiveSkills = filterEffectiveSkills(Object.values(args.skills), sourcesById);
+  const effectiveCatalogSlugs = new Set<string>();
+  for (const sk of effectiveSkills) {
+    const sl = normalizeSkillSlug(sk.name) || sk.name.trim().toLowerCase();
+    if (sl) effectiveCatalogSlugs.add(sl);
+  }
   const hostCatalogSkills = args.includeAllProfiles
     ? effectiveSkills
     : args.hostProfiles && args.hostProfiles.length > 0
@@ -912,7 +917,9 @@ export async function auditExportRootsOffline(args: {
       const isBundledExcluded = targetExcludeList.some((ex) =>
         matchesSkillExcludeEntry(bundledSlug, ex),
       );
-      if (!desired.has(bundledSlug) && !isBundledExcluded) {
+      const isSupersededByCatalog =
+        !(exp.skills && exp.skills.length > 0) && effectiveCatalogSlugs.has(bundledSlug);
+      if (!desired.has(bundledSlug) && !isBundledExcluded && !isSupersededByCatalog) {
         desired.set(bundledSlug, {
           kind: "bundled",
           slotSlug: bundledSlug,

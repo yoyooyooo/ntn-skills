@@ -7,8 +7,10 @@ import {
   StorePort,
   createNewSkillCommand,
   doctorCommand,
+  exportCommand,
   initLibraryCommand,
   removeInternalCachePath,
+  setSkillMetaCommand,
   syncCommand,
 } from "@ntn-skills/core";
 import { Effect } from "effect";
@@ -169,6 +171,76 @@ describe("bundled ntn-skills guide & CLI skill subcommand contracts", () => {
       expect(forced.status).toBe("installed");
       const uninst = await uninstallBundledSkill({ destDir: exportsDir, storeRoot });
       expect(uninst.status).toBe("removed");
+
+      // When library governs ntn-skills as discoverable or manual, sync & export retire top-level _bundled slots (protecting dirty bundled :copy)
+      const copyExportsDir = nodePath.join(tmpHome, ".custom-agent/workflows");
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* initLibraryCommand({
+            rootPageId: blankPageId,
+            exportDirs: [exportsDir, `${copyExportsDir}:copy`],
+          });
+          yield* setSkillMetaCommand({
+            names: ["ntn-skills"],
+            visibility: "discoverable",
+          });
+        }).pipe(Effect.provide(layer)),
+      );
+      await installBundledSkill({ destDir: exportsDir, storeRoot, force: true });
+      await installBundledSkill({ destDir: `${copyExportsDir}:copy`, storeRoot, force: true });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          const dryPlan = yield* syncCommand({ full: true, dryRun: true, dedupeWindowMs: 0 });
+          expect(dryPlan.plannedExports?.every((p) => p.wouldRemove.includes("ntn-skills"))).toBe(
+            true,
+          );
+          yield* syncCommand({ full: true, dedupeWindowMs: 0 });
+          const docAfterYield = yield* doctorCommand({});
+          expect(docAfterYield.ok).toBe(true);
+        }).pipe(Effect.provide(layer)),
+      );
+      await expect(fsp.lstat(nodePath.join(exportsDir, "ntn-skills"))).rejects.toThrow();
+      await expect(fsp.lstat(nodePath.join(copyExportsDir, "ntn-skills"))).rejects.toThrow();
+      expect(
+        await fsp.readFile(
+          nodePath.join(exportsDir, "skill-catalog", "references", "general.md"),
+          "utf8",
+        ),
+      ).toContain("Library-hosted ntn-skills override");
+
+      // Tampered/dirty bundled :copy is still protected on sync/export until --force
+      await installBundledSkill({ destDir: `${copyExportsDir}:copy`, storeRoot, force: true });
+      await fsp.chmod(nodePath.join(copyExportsDir, "ntn-skills"), 0o755);
+      await fsp.chmod(nodePath.join(copyExportsDir, "ntn-skills", "SKILL.md"), 0o644);
+      await fsp.appendFile(
+        nodePath.join(copyExportsDir, "ntn-skills", "SKILL.md"),
+        "\nLocal edit\n",
+      );
+      const protectedSync = await Effect.runPromise(
+        syncCommand({ full: true, dedupeWindowMs: 0 }).pipe(Effect.provide(layer)),
+      );
+      expect(protectedSync.warnings.some((w) => w.includes("modified"))).toBe(true);
+      expect(
+        (await fsp.stat(nodePath.join(copyExportsDir, "ntn-skills", "SKILL.md"))).isFile(),
+      ).toBe(true);
+      await Effect.runPromise(exportCommand({ force: true }).pipe(Effect.provide(layer)));
+      await expect(fsp.lstat(nodePath.join(copyExportsDir, "ntn-skills"))).rejects.toThrow();
+
+      // Even when library-governed ntn-skills is scoped to a different machine profile, _bundled yields cleanly
+      await installBundledSkill({ destDir: exportsDir, storeRoot, force: true });
+      await Effect.runPromise(
+        Effect.gen(function* () {
+          yield* setSkillMetaCommand({
+            names: ["ntn-skills"],
+            visibility: "always",
+            setProfiles: ["ops-only"],
+          });
+          yield* syncCommand({ full: true, dedupeWindowMs: 0 });
+          const docOutProfile = yield* doctorCommand({});
+          expect(docOutProfile.ok).toBe(true);
+        }).pipe(Effect.provide(layer)),
+      );
+      await expect(fsp.lstat(nodePath.join(exportsDir, "ntn-skills"))).rejects.toThrow();
     } finally {
       await removeInternalCachePath(tmpHome).catch(() => undefined);
       await cleanupSandboxTrashBucket(tmpHome);
