@@ -14,7 +14,8 @@ export const group = (v) => {
     v.doubleTrashCrash ||
     v.falseUninstallErr ||
     v.silentAgentWriteOk ||
-    v.dirtyCopyLost
+    v.dirtyCopyLost ||
+    v.bundledShadowingDiscoverable
   ) {
     return "Broken";
   }
@@ -30,6 +31,8 @@ export const state = (v) => {
   if (v.falseUninstallErr) return "False ConflictError on copy-mode uninstall";
   if (v.silentAgentWriteOk) return "Unsealed default :copy mutated by silent agent write";
   if (v.dirtyCopyLost) return "Dirty managed :copy overwritten or trashed silently";
+  if (v.bundledShadowingDiscoverable)
+    return "Bundled top-level slot failed to yield to discoverable library skill";
   if (v.copyDirty)
     return v.slotState === "bundled_copy"
       ? "Dirty bundled_copy preserved (awaiting skill --install --force)"
@@ -44,6 +47,8 @@ export const state = (v) => {
 
 export const step = (action) => {
   if (action === "ToggleLibraryManagesSelf") return "toggle library manages ntn-skills";
+  if (action === "ToggleLibraryDiscoverableSelf")
+    return "toggle library governs ntn-skills as discoverable";
   if (action.startsWith("SyncExport")) return "sync or export target";
   if (action === "SilentAgentInPlaceWrite") return "silent agent in-place write";
   if (action === "ExplicitChmodAndTamperCopy") return "chmod u+w and tamper copy";

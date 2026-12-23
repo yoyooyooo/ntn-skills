@@ -2434,7 +2434,7 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           "-e",
           `
           import * as fs from "node:fs";
-          import { scanTextForPublicRepoViolations, verifySkillMdGovernance } from "./scripts/verify-governance.ts";
+          import { scanTextForPublicRepoViolations, verifyPublicDocsHygiene, verifySkillMdGovernance } from "./scripts/verify-governance.ts";
           const rootB = fs.readFileSync("skills/ntn-skills/SKILL.md");
           const assetB = fs.existsSync("packages/cli/assets/ntn-skills/SKILL.md")
             ? fs.readFileSync("packages/cli/assets/ntn-skills/SKILL.md")
@@ -2443,6 +2443,8 @@ describe("ntn-skills core: sync, overlap window, visibility, store GC & markdown
           if (verifySkillMdGovernance(rootB, assetB).length !== 0) process.exit(11);
           if (!verifySkillMdGovernance(rootB, Buffer.from("# drift"))[0]?.includes("SSoT byte drift")) process.exit(12);
           if (verifySkillMdGovernance(Buffer.from("# x"), Buffer.from("# x")).length < 5) process.exit(13);
+          if (verifyPublicDocsHygiene([{ relPath: "README.md", content: fs.readFileSync("README.md", "utf8") }]).length !== 0) process.exit(16);
+          if (verifyPublicDocsHygiene([{ relPath: "README.md", content: "ntn-skills load foo --path-only </dev/null\\n".repeat(360) }]).length < 3) process.exit(17);
           if (scanTextForPublicRepoViolations("doc.md", "Incubate a Notion draft skill.").length !== 0) process.exit(14);
           const dirty = ["Team " + ["A","G","S"].join(""), ["Gr","ok"].join("") + " " + ["Open","Bot"].join("") + " " + ["Ra","ft"].join(""), ["dev","Space"].join("") + " " + ["im","ile"].join(""), "https://a." + ["ts",".","net"].join("") + " " + ["/Users/","yoyo"].join("")].join("\\n");
           if (scanTextForPublicRepoViolations("s.md", dirty).length < 8) process.exit(15);

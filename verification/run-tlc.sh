@@ -65,6 +65,7 @@ CHECKS=(
   "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_CopyUninstall.cfg|InvBundledCopyCleanUninstall"
   "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_UnsealedCopy.cfg|InvDefaultCopySealedAgainstSilentWrite"
   "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_DirtyCopyClobber.cfg|InvDirtyManagedCopyNeverSilentlyLost"
+  "BROKEN|ExportCoexistenceAndCopyGuard|ExportCoexistenceAndCopyGuard_Broken_BundledDiscoverableShadow.cfg|InvBundledYieldsToDiscoverableSelf"
 )
 
 CPU_CORES="$(getconf _NPROCESSORS_ONLN 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"

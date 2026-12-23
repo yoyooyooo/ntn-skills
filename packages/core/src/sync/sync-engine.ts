@@ -183,6 +183,7 @@ export interface SyncOptions {
   readonly coalesceOnLockContention?: boolean;
   readonly coalesceLockWaitMs?: number;
   readonly deferExportPaths?: ReadonlyArray<string>;
+  readonly forceExports?: boolean;
 }
 
 export interface SyncPulledSummary {
@@ -2527,6 +2528,7 @@ export function planExportTarget(args: {
   readonly onConflict?: ExportConflictPolicy;
   readonly routerSkill?: string | null;
   readonly force?: boolean;
+  readonly supersededBundledSlugs?: ReadonlySet<string>;
 }): Effect.Effect<PlannedExportTargetReport, ConflictError | StoreError> {
   return Effect.gen(function* () {
     const onConflict: ExportConflictPolicy = args.onConflict ?? "error";
@@ -2624,6 +2626,10 @@ export function planExportTarget(args: {
             .stat(nodePath.join(dirPath, ".ntn-managed-copy.json"))
             .then((s) => s.isFile())
             .catch(() => false);
+        const isSupersededBundled = (entryName: string): boolean => {
+          const sl = normalizeSkillSlug(entryName) || entryName.trim().toLowerCase();
+          return Boolean(sl && args.supersededBundledSlugs?.has(sl));
+        };
 
         for (const [skillName, entry] of seenNames) {
           const qualifiedName = formatCatalogEntryQualifiedName(
@@ -2797,14 +2803,17 @@ export function planExportTarget(args: {
               const resolvedLink = nodePath.resolve(nodePath.dirname(full), rawLink);
               const realResolvedLink = await fsp.realpath(resolvedLink).catch(() => resolvedLink);
               if (isManagedStoreLink(resolvedLink, realResolvedLink)) {
-                if (resolvedLink.includes(`${nodePath.sep}_bundled${nodePath.sep}`)) {
+                if (
+                  resolvedLink.includes(`${nodePath.sep}_bundled${nodePath.sep}`) &&
+                  !isSupersededBundled(name)
+                ) {
                   continue;
                 }
                 wouldRemove.push(name);
               }
             } else if (lst.isDirectory() && (await isManagedCopyDir(full))) {
               const copyInspection = await inspectManagedCopyDir(full);
-              if (copyInspection.marker?.bundled === true) continue;
+              if (copyInspection.marker?.bundled === true && !isSupersededBundled(name)) continue;
               if (copyInspection.dirty && !args.force) {
                 const effectiveQName = copyInspection.marker?.qualifiedName ?? name;
                 const rescue = formatDirtyManagedCopyRescueHint(full, effectiveQName, {
@@ -2890,6 +2899,7 @@ export function publishExportTarget(args: {
   readonly onConflict?: ExportConflictPolicy;
   readonly force?: boolean;
   readonly deferExportPaths?: ReadonlyArray<string>;
+  readonly supersededBundledSlugs?: ReadonlySet<string>;
 }): Effect.Effect<
   {
     readonly exportedDirs: ReadonlyArray<string>;
@@ -3261,6 +3271,10 @@ export function publishExportTarget(args: {
         }
 
         // 4. Reap stale managed symlinks / managed copies no longer in desiredNames (never touch foreign entries!)
+        const isSupersededBundled = (entryName: string): boolean => {
+          const sl = normalizeSkillSlug(entryName) || entryName.trim().toLowerCase();
+          return Boolean(sl && args.supersededBundledSlugs?.has(sl));
+        };
         const existingEntries = await fsp.readdir(destRoot);
         for (const name of existingEntries) {
           if (name.startsWith(".") || desiredNames.has(name)) continue;
@@ -3272,7 +3286,10 @@ export function publishExportTarget(args: {
             const resolvedLink = nodePath.resolve(nodePath.dirname(full), rawLink);
             const realResolvedLink = await fsp.realpath(resolvedLink).catch(() => resolvedLink);
             if (isManagedStoreLink(resolvedLink, realResolvedLink)) {
-              if (resolvedLink.includes(`${nodePath.sep}_bundled${nodePath.sep}`)) {
+              if (
+                resolvedLink.includes(`${nodePath.sep}_bundled${nodePath.sep}`) &&
+                !isSupersededBundled(name)
+              ) {
                 activeStoreTargets.add(resolvedLink);
                 continue;
               }
@@ -3280,7 +3297,7 @@ export function publishExportTarget(args: {
             }
           } else if (lst.isDirectory() && (await isManagedCopyDir(full))) {
             const copyInspection = await inspectManagedCopyDir(full);
-            if (copyInspection.marker?.bundled === true) {
+            if (copyInspection.marker?.bundled === true && !isSupersededBundled(name)) {
               continue;
             }
             if (copyInspection.dirty && !args.force) {
@@ -5865,7 +5882,14 @@ export function syncCommand(
       let exportedCount = 0;
       let allExportsScanned = !resolvedExports.hasIncludeErrors;
       const plannedExports: PlannedExportTargetReport[] = [];
+      const libraryGovernedSlugs = new Set<string>();
+      for (const sk of effectiveSkills) {
+        const sl = normalizeSkillSlug(sk.name) || sk.name.trim().toLowerCase();
+        if (sl) libraryGovernedSlugs.add(sl);
+      }
       for (const { target: exp, finalExportEntries, routerSkill } of preparedExports) {
+        const targetSupersededBundled =
+          exp.skills && exp.skills.length > 0 ? undefined : libraryGovernedSlugs;
         if (isDryRun) {
           const planRes = yield* planExportTarget({
             target: exp,
@@ -5873,6 +5897,8 @@ export function syncCommand(
             storeRoot: store.paths.storeRoot,
             onConflict: "skip",
             routerSkill,
+            ...(options.forceExports ? { force: true } : {}),
+            ...(targetSupersededBundled ? { supersededBundledSlugs: targetSupersededBundled } : {}),
           }).pipe(Effect.result);
 
           if (planRes._tag === "Failure") {
@@ -5896,7 +5922,9 @@ export function syncCommand(
           selectedEntries: finalExportEntries,
           storeRoot: store.paths.storeRoot,
           onConflict: "skip",
+          ...(options.forceExports ? { force: true } : {}),
           ...(options.deferExportPaths ? { deferExportPaths: options.deferExportPaths } : {}),
+          ...(targetSupersededBundled ? { supersededBundledSlugs: targetSupersededBundled } : {}),
         }).pipe(Effect.result);
 
         if (pubResult._tag === "Failure") {
@@ -7618,7 +7646,12 @@ export function exportCommand(
         );
       }
       if (isDryRun) {
-        const syncRep = yield* syncCommand({ libraryId, dedupeWindowMs: 0, dryRun: true });
+        const syncRep = yield* syncCommand({
+          libraryId,
+          dedupeWindowMs: 0,
+          dryRun: true,
+          ...(args.force ? { forceExports: true } : {}),
+        });
         const targetResults: ExportCommandTargetResult[] = (syncRep.plannedExports ?? []).map(
           (pe) => ({
             dir: pe.dest,
@@ -7640,7 +7673,11 @@ export function exportCommand(
           warnings: syncRep.warnings,
         };
       }
-      const syncRep = yield* syncCommand({ libraryId, dedupeWindowMs: 0 });
+      const syncRep = yield* syncCommand({
+        libraryId,
+        dedupeWindowMs: 0,
+        ...(args.force ? { forceExports: true } : {}),
+      });
       const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
       const allExported: string[] = [];
       const targetResults: ExportCommandTargetResult[] = [];
@@ -8000,6 +8037,11 @@ export function exportCommand(
     const targetResults: ExportCommandTargetResult[] = [];
     const allWarnings: string[] = [];
     const nowIso = new Date().toISOString();
+    const libraryGovernedSlugs = new Set<string>();
+    for (const sk of rawEffective) {
+      const sl = normalizeSkillSlug(sk.name) || sk.name.trim().toLowerCase();
+      if (sl) libraryGovernedSlugs.add(sl);
+    }
     const unreachableExportFileSourceIds = new Set<string>();
     for (const src of sourcesById.values()) {
       const probe = yield* Effect.promise(() => inspectLocalFileSourceUrl(src.repoUrl));
@@ -8141,6 +8183,8 @@ export function exportCommand(
       }
 
       const finalExportEntries = routerEntry ? [...selectedEntries, routerEntry] : selectedEntries;
+      const targetSupersededBundled =
+        target.skills && target.skills.length > 0 ? undefined : libraryGovernedSlugs;
       if (isDryRun) {
         const plan = yield* planExportTarget({
           target,
@@ -8149,6 +8193,7 @@ export function exportCommand(
           ...(args.onConflict ? { onConflict: args.onConflict } : {}),
           ...(args.force ? { force: true } : {}),
           routerSkill: routerEntry ? routerName : null,
+          ...(targetSupersededBundled ? { supersededBundledSlugs: targetSupersededBundled } : {}),
         });
         if (plan.warnings.length > 0) {
           targetWarnings.push(...plan.warnings);
@@ -8176,6 +8221,7 @@ export function exportCommand(
         storeRoot: store.paths.storeRoot,
         ...(args.onConflict ? { onConflict: args.onConflict } : {}),
         ...(args.force ? { force: true } : {}),
+        ...(targetSupersededBundled ? { supersededBundledSlugs: targetSupersededBundled } : {}),
       });
 
       if (pub.warnings.length > 0) {
