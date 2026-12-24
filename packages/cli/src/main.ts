@@ -2084,6 +2084,14 @@ const pullCmd = Command.make(
       const intoDir = rawIntoOpt?.trim();
       const manifestOpt = rawManifestOpt?.trim();
       const lib = Option.getOrUndefined(cfg.library);
+      if (cfg.clean && !intoDir && (manifestOpt || cfg.save || cfg.prune)) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "'--manifest', '--save', and '--prune' cannot be combined with single-leaf '<dir> --clean'.",
+          }),
+        );
+      }
       const discoveredManifest =
         !intoDir && !cfg.clean && !manifestOpt
           ? yield* Effect.tryPromise({
@@ -2168,6 +2176,13 @@ const pullCmd = Command.make(
         return;
       }
 
+      if (cfg.targets.length === 0) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Specify a skill <name> [and <dir>] for 'ntn-skills pull --clean'.",
+          }),
+        );
+      }
       if (cfg.targets.length > 2) {
         return yield* Effect.fail(
           new ConfigError({
