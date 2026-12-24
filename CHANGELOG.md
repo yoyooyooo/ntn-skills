@@ -2,6 +2,12 @@
 
 All notable changes to `ntn-skills` are documented in this file.
 
+## [2.15.0 – 2.16.1] - 2026-12-24
+
+### Added & Fixed
+- **Clean Downstream Projection & `.ntn-pull.json` Manifest (`ntn-skills pull`)**: Added `--into <parent-dir>`, declarative `.ntn-pull.json` (`--manifest`, `--save`, `--prune`, `--check` exit `0`/`3`), 16-hex `rev`/`tree` drift tracking (`target_diverged` guard against clobbering committed downstream edits), and strictly zero `SKILL.md` comment or `.ntn-*` file injection inside projected skill directories.
+- **Bundled Guide Coexistence**: Automatically retires redundant `_bundled` symlinks when the active Notion library already manages `ntn-skills` as `discoverable`.
+
 ## [2.14.5] - 2026-12-21
 
 ### Added & Fixed
