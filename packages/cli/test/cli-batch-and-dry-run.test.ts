@@ -93,6 +93,7 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
         ["export", ["--dry-run", "--spec", "--skills"]],
         ["new", ["--pending", "--exclude", "--include-symlinks", "--dry-run"]],
         ["push", ["--pending", "--exclude", "--overwrite", "--to", "--dry-run"]],
+        ["pull", ["--into", "--manifest", "--save", "--prune", "--check", "--clean"]],
       ] as const) {
         const h = await invokeCli([sub, "--help"], layer);
         expect(h.status).toBe(0);
@@ -1797,6 +1798,265 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           expect(rSecretBlock.status).toBe(2);
           expect(JSON.parse(rSecretBlock.stdout).error.code).toBe("sensitive_files");
         } finally {
+          if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          else process.env.NTN_SKILLS_HOME = prevHome;
+          if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          else process.env.NTN_SKILLS_CONFIG = prevCfg;
+          if (prevTok === undefined) Reflect.deleteProperty(process.env, "NOTION_TOKEN");
+          else process.env.NOTION_TOKEN = prevTok;
+        }
+      });
+    } finally {
+      await removeInternalCachePath(tmp).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmp);
+    }
+  });
+
+  test("8. ntn-skills pull .ntn-pull.json manifest lifecycle: --save, zero SKILL.md comment injection, --check exit 0/3, committed target_diverged guard, subset pull & safe --prune", async () => {
+    const tmp = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-cli-pull-manifest-"));
+    try {
+      const homeDir = nodePath.join(tmp, "home");
+      const configPath = nodePath.join(tmp, "config", "config.json");
+      const exportDir = nodePath.join(tmp, "export-agents");
+
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID, "CLI Pull Manifest Test");
+      const fakeUpstream = new FakeUpstreamBackend();
+      const enc = (s: string) => new TextEncoder().encode(s);
+
+      const ssoRepo = "https://github.com/acme/private-ssot.git";
+      const c1 = "1111111111111111111111111111111111111111";
+      const alphaV1 = '---\nname: "proj-alpha"\ndescription: "Alpha v1"\n---\n# Alpha V1\n';
+      const betaV1 = '---\nname: "proj-beta"\ndescription: "Beta v1"\n---\n# Beta V1\n';
+      fakeUpstream.setRepo(ssoRepo, "main", c1, [
+        { path: "skills/proj-alpha/SKILL.md", bytes: enc(alphaV1), executable: false },
+        { path: "skills/proj-beta/SKILL.md", bytes: enc(betaV1), executable: false },
+      ]);
+
+      const layer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        fakeUpstream,
+        minIntervalMs: 1,
+      });
+
+      await withProcessEnvLock(async () => {
+        const prevHome = process.env.NTN_SKILLS_HOME;
+        const prevCfg = process.env.NTN_SKILLS_CONFIG;
+        const prevTok = process.env.NOTION_TOKEN;
+        const prevCwd = process.cwd();
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        process.env.NOTION_TOKEN = "ntn_test_token";
+        try {
+          await Effect.runPromise(
+            initLibraryCommand({
+              rootPageId: TEST_LIBRARY_ID,
+              exportDirs: [exportDir],
+              profiles: ["default"],
+            }).pipe(Effect.provide(layer)),
+          );
+          await Effect.runPromise(
+            addSourceCommand({
+              repoUrl: ssoRepo,
+              name: "private-ssot",
+              visibility: "discoverable",
+              profiles: ["default"],
+              scenes: ["ops"],
+            }).pipe(Effect.provide(layer)),
+          );
+
+          const downstreamRepo = nodePath.join(tmp, "team-docs");
+          const downstreamSkillsDir = nodePath.join(downstreamRepo, "skills");
+          const teamNativeDir = nodePath.join(downstreamSkillsDir, "team-native");
+          await fsp.mkdir(teamNativeDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(teamNativeDir, "SKILL.md"),
+            '---\nname: "team-native"\ndescription: "Repo-native skill"\n---\n\n# Team Native\n',
+            "utf8",
+          );
+          expect(spawnSync("git", ["init", "-q"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["config", "user.email", "ci@acme.test"], { cwd: downstreamRepo })
+              .status,
+          ).toBe(0);
+          expect(
+            spawnSync("git", ["config", "user.name", "Acme CI"], { cwd: downstreamRepo }).status,
+          ).toBe(0);
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: init"], { cwd: downstreamRepo }).status,
+          ).toBe(0);
+
+          // 1) Bootstrap .ntn-pull.json at Git root via --into + --save
+          const rSave1 = await invokeCli(
+            ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--save", "--json"],
+            layer,
+          );
+          expect(rSave1.status).toBe(0);
+          const save1Json = JSON.parse(rSave1.stdout);
+          const manifestPath = nodePath.join(downstreamRepo, ".ntn-pull.json");
+          expect(await fsp.realpath(save1Json.manifestPath)).toBe(await fsp.realpath(manifestPath));
+          expect(save1Json.manifestUpdated).toBe(true);
+
+          // Projected SKILL.md MUST remain 100% pure upstream bytes (zero HTML fingerprint comments!)
+          const alphaMdPath = nodePath.join(downstreamSkillsDir, "proj-alpha", "SKILL.md");
+          expect(await fsp.readFile(alphaMdPath, "utf8")).toBe(alphaV1);
+          expect(await fsp.readFile(alphaMdPath, "utf8")).not.toContain("<!--");
+          expect(await fsp.readdir(nodePath.join(downstreamSkillsDir, "proj-alpha"))).toEqual([
+            "SKILL.md",
+          ]);
+
+          // Manifest MUST NOT leak upstream repo URLs, Notion UUIDs, or absolute paths
+          const rawManifest1 = await fsp.readFile(manifestPath, "utf8");
+          expect(rawManifest1).not.toContain("private-ssot");
+          expect(rawManifest1).not.toContain(ssoRepo);
+          expect(rawManifest1).not.toContain(downstreamRepo);
+          const parsedManifest1 = JSON.parse(rawManifest1);
+          expect(parsedManifest1.schemaVersion).toBe(1);
+          expect(parsedManifest1.into).toBe("skills");
+          expect(parsedManifest1.skills).toEqual(["proj-alpha"]);
+          expect(parsedManifest1.state["skills/proj-alpha"].skill).toBe("proj-alpha");
+          expect(parsedManifest1.state["skills/proj-alpha"].tree).toMatch(/^[0-9a-f]{16}$/);
+
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: save pull manifest"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          // 2) Auto-discovered zero-arg `ntn-skills pull` & `--check` from inside downstream Git repo (even from nested subdir!)
+          process.chdir(downstreamSkillsDir);
+          const mtimeBefore = (await fsp.stat(manifestPath)).mtimeMs;
+          const rCheck0 = await invokeCli(["pull", "--check", "--json"], layer);
+          expect(rCheck0.status).toBe(0);
+          expect(JSON.parse(rCheck0.stdout).ok).toBe(true);
+          expect(JSON.parse(rCheck0.stdout).upToDateCount).toBe(1);
+
+          const rIdem = await invokeCli(["pull", "--json"], layer);
+          expect(rIdem.status).toBe(0);
+          expect(JSON.parse(rIdem.stdout).manifestUpdated).toBe(false);
+          expect((await fsp.stat(manifestPath)).mtimeMs).toBe(mtimeBefore);
+
+          // 3) Upstream advances -> `--check` exits 3 (outdated), then zero-arg `pull` fast-forwards cleanly without --force
+          const alphaV2 = '---\nname: "proj-alpha"\ndescription: "Alpha v2"\n---\n# Alpha V2\n';
+          fakeUpstream.setRepo(ssoRepo, "main", "2222222222222222222222222222222222222222", [
+            { path: "skills/proj-alpha/SKILL.md", bytes: enc(alphaV2), executable: false },
+            { path: "skills/proj-beta/SKILL.md", bytes: enc(betaV1), executable: false },
+          ]);
+          expect(
+            (await invokeCli(["upstream", "apply", "private-ssot", "--sync"], layer)).status,
+          ).toBe(0);
+
+          const rCheckOutdated = await invokeCli(["pull", "--check", "--json"], layer);
+          expect(rCheckOutdated.status).toBe(3);
+          const checkOutJson = JSON.parse(rCheckOutdated.stdout);
+          expect(checkOutJson.ok).toBe(false);
+          expect(checkOutJson.outdatedCount).toBe(1);
+
+          const rFastFwd = await invokeCli(["pull", "--json"], layer);
+          expect(rFastFwd.status).toBe(0);
+          expect(await fsp.readFile(alphaMdPath, "utf8")).toBe(alphaV2);
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: bump alpha v2"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+          expect((await invokeCli(["pull", "--check"], layer)).status).toBe(0);
+
+          // 4) Committed downstream hand-edit (clean git worktree!) -> `--check` exits 3 (diverged) and `pull` blocks with target_diverged (exit 2) until `--force`
+          await fsp.writeFile(alphaMdPath, `${alphaV2}\nDownstream committed fork\n`, "utf8");
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "docs: local downstream fork"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          const rCheckDiv = await invokeCli(["pull", "--check", "--json"], layer);
+          expect(rCheckDiv.status).toBe(3);
+          expect(JSON.parse(rCheckDiv.stdout).divergedCount).toBe(1);
+
+          const rBlockDiv = await invokeCli(["pull", "--json"], layer);
+          expect(rBlockDiv.status).toBe(2);
+          expect(JSON.parse(rBlockDiv.stdout).error.code).toBe("target_diverged");
+
+          const rHealDiv = await invokeCli(["pull", "--force", "--json"], layer);
+          expect(rHealDiv.status).toBe(0);
+          expect(await fsp.readFile(alphaMdPath, "utf8")).toBe(alphaV2);
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: restore upstream alpha"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          // 5) Add proj-beta via `--save`, test positional subset pull & undeclared skill rejection
+          expect((await invokeCli(["pull", "proj-beta", "--json"], layer)).status).toBe(2);
+          expect((await invokeCli(["pull", "proj-beta", "--save", "--json"], layer)).status).toBe(
+            0,
+          );
+          const parsedManifest2 = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+          expect(parsedManifest2.skills).toEqual(["proj-alpha", "proj-beta"]);
+          expect((await invokeCli(["pull", "proj-alpha", "--json"], layer)).status).toBe(0);
+          expect((await invokeCli(["pull", "proj-alpha", "--prune", "--json"], layer)).status).toBe(
+            2,
+          );
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: add beta"], { cwd: downstreamRepo })
+              .status,
+          ).toBe(0);
+
+          // 6) Remove proj-beta from .ntn-pull.json -> `--check` reports staleManagedCount=1 (exit 3); `--prune` retires proj-beta while preserving unmanaged team-native!
+          parsedManifest2.skills = ["proj-alpha"];
+          await fsp.writeFile(
+            manifestPath,
+            `${JSON.stringify(parsedManifest2, null, 2)}\n`,
+            "utf8",
+          );
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: drop beta from manifest"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          const rCheckStale = await invokeCli(["pull", "--check", "--json"], layer);
+          expect(rCheckStale.status).toBe(3);
+          expect(JSON.parse(rCheckStale.stdout).staleManagedCount).toBe(1);
+
+          // Without --prune, state retains proj-beta so a subsequent --prune still knows it was managed
+          const rNoPrune = await invokeCli(["pull", "--json"], layer);
+          expect(rNoPrune.status).toBe(0);
+          expect(JSON.parse(rNoPrune.stdout).warnings[0]).toContain("--prune");
+
+          // With --prune, proj-beta is retired to Trash while unmanaged team-native stays untouched
+          const rPrune = await invokeCli(["pull", "--prune", "--json"], layer);
+          expect(rPrune.status).toBe(0);
+          expect(JSON.parse(rPrune.stdout).prunedCount).toBe(1);
+          expect((await fsp.readdir(downstreamSkillsDir)).sort()).toEqual([
+            "proj-alpha",
+            "team-native",
+          ]);
+          const parsedManifest3 = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+          expect(parsedManifest3.state["skills/proj-beta"]).toBeUndefined();
+          expect((await invokeCli(["pull", "--check"], layer)).status).toBe(0);
+
+          // 7) Path traversal in manifest `into` fails closed with ConfigError (exit 2)
+          const badManifest = nodePath.join(tmp, "bad-pull.json");
+          await fsp.writeFile(
+            badManifest,
+            JSON.stringify({ schemaVersion: 1, into: "../escape", skills: ["proj-alpha"] }),
+            "utf8",
+          );
+          expect(
+            (await invokeCli(["pull", "--manifest", badManifest, "--json"], layer)).status,
+          ).toBe(2);
+        } finally {
+          process.chdir(prevCwd);
           if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
           else process.env.NTN_SKILLS_HOME = prevHome;
           if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");

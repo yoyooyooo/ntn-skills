@@ -48,6 +48,7 @@ export class ConflictError extends Data.TaggedError("ConflictError")<{
     | "routing_hygiene"
     | "scope_restricted"
     | "sensitive_files"
+    | "target_diverged"
     | "unsafe_adopt_target";
   readonly details?: ReadonlyArray<string>;
   readonly hints?: ReadonlyArray<string>;

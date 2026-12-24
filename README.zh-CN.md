@@ -192,7 +192,7 @@ ntn-skills work clean [--days 7] [--force-dirty] [--dry-run] [--json]
 ntn-skills new [<dir...>] [--pending] [--name <slug>] [--always | --discoverable | --manual] [--draft] [--profiles default] [--scenes ops] [--adopt | --no-adopt] [--dry-run] [--json]
 ntn-skills set [<name-or-source/name...>] [--always | --discoverable | --manual] [--enable | --disable] [--add-profile <p>] [--add-scene <s>] [--require <dep>] [--add-alias <slug>] [--rm-alias <slug>] [--description <text> | --reset-description] [--patch <rules> | --clear-patch]
 ntn-skills migrate <name-or-source/name...> --to-repo ~/code/my-skills [--from-repo <old-repo>] [--push | --pr [--branch <b>] [--base main]] [--dry-run] [--json] # 别名: graduate
-ntn-skills pull <name-or-source/name...> --into <parent-dir> [--with-requires] [--no-bake-patch] [--force] [--dry-run] [--json] # 或: pull <name> <skill-dir> --clean
+ntn-skills pull [<name-or-source/name...>] [--into <parent-dir>] [--manifest <path>] [--save] [--prune] [--check] [--with-requires] [--no-bake-patch] [--force] [--dry-run] [--json] # 或: pull <name> <skill-dir> --clean
 ntn-skills attach [<name-or-source/name...>] --source <source> [--path <subdir>] [--all-matching] [--clear-patches] [--rm-from-repo <old-repo> [--push]] [--dry-run]
 ntn-skills detach <name-or-source/name...> [--no-bake-patch] [--rm-from-repo <local-git-repo> [--push]] [--dry-run]
 ntn-skills reset-overlay <name-or-source/name> [<file-path>]

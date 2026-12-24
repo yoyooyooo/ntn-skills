@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import * as fsp from "node:fs/promises";
+import * as os from "node:os";
 import * as nodePath from "node:path";
 import { pathToFileURL } from "node:url";
 import { Effect } from "effect";
@@ -4185,14 +4186,63 @@ export function removeSkillsBatchCommand(
 // 5. Clean Downstream Projection (ntn-skills pull --clean / --into)
 // ============================================================================
 
+export const PULL_MANIFEST_FILENAME = ".ntn-pull.json";
+
+export interface PullManifestDefaults {
+  readonly withRequires?: boolean;
+  readonly bakePatch?: boolean;
+}
+
+export interface PullManifestSkillOverride {
+  readonly name: string;
+  readonly as?: string;
+  readonly into?: string;
+  readonly withRequires?: boolean;
+  readonly bakePatch?: boolean;
+}
+
+export type PullManifestSkillEntry = string | PullManifestSkillOverride;
+
+export interface PullManifestManagedStateEntry {
+  readonly skill: string;
+  readonly rev: string;
+  readonly tree: string;
+  readonly bakedPatch?: boolean;
+  readonly viaRequires?: boolean;
+}
+
+export interface PullManifestFile {
+  readonly schemaVersion: 1;
+  readonly into: string;
+  readonly defaults?: PullManifestDefaults;
+  readonly skills: ReadonlyArray<PullManifestSkillEntry>;
+  readonly state?: Readonly<Record<string, PullManifestManagedStateEntry>>;
+}
+
+export type PullCleanItemStatus = "up_to_date" | "updated" | "outdated" | "missing" | "diverged";
+
+export interface PrunedManagedPullDirectory {
+  readonly relPath: string;
+  readonly targetDir: string;
+  readonly skillName: string;
+  readonly status: "pruned" | "would_prune" | "already_absent" | "stale_unpruned" | "diverged";
+}
+
 export interface PullCleanSkillsOptions {
   readonly names: ReadonlyArray<string>;
   readonly intoDir?: string;
   readonly targetDir?: string;
+  readonly manifestPath?: string;
+  readonly useDiscoveredManifest?: boolean;
+  readonly save?: boolean;
+  readonly prune?: boolean;
+  readonly check?: boolean;
   readonly includeRequires?: boolean;
   readonly bakePatch?: boolean;
+  readonly explicitBakePatch?: boolean;
   readonly force?: boolean;
   readonly dryRun?: boolean;
+  readonly cwd?: string;
   readonly libraryId?: string;
 }
 
@@ -4201,10 +4251,14 @@ export interface PullCleanSkillItemResult {
   readonly skillName: string;
   readonly qualifiedName: string;
   readonly targetDir: string;
-  readonly status: "up_to_date" | "updated";
+  readonly status: PullCleanItemStatus;
   readonly alreadyUpToDate: boolean;
   readonly bakedLocalPatch: boolean;
   readonly activeLocalPatch: boolean;
+  readonly rev: string;
+  readonly tree: string;
+  readonly diskTree: string | null;
+  readonly recordedTree: string | null;
   readonly added: ReadonlyArray<string>;
   readonly updated: ReadonlyArray<string>;
   readonly removed: ReadonlyArray<string>;
@@ -4215,13 +4269,23 @@ export interface PullCleanSkillItemResult {
 
 export interface PullCleanSkillsReport {
   readonly dryRun: boolean;
+  readonly check: boolean;
+  readonly recommendedExitCode: 0 | 3;
   readonly intoDir: string | null;
+  readonly manifestPath: string | null;
+  readonly manifestUpdated: boolean;
   readonly includeRequires: boolean;
   readonly bakePatch: boolean;
   readonly totalSkills: number;
   readonly updatedCount: number;
   readonly upToDateCount: number;
+  readonly outdatedCount: number;
+  readonly missingCount: number;
+  readonly divergedCount: number;
+  readonly prunedCount: number;
+  readonly staleManagedCount: number;
   readonly items: ReadonlyArray<PullCleanSkillItemResult>;
+  readonly pruned: ReadonlyArray<PrunedManagedPullDirectory>;
   readonly warnings: ReadonlyArray<string>;
 }
 
@@ -4229,6 +4293,507 @@ export interface PlannedCleanPullDirectory {
   readonly item: PullCleanSkillItemResult;
   readonly tree: ReadonlyMap<string, MaterializedFile>;
   readonly hasLegacyWorkMeta: boolean;
+}
+
+export function computeCleanTreeDigest16(
+  files: ReadonlyMap<string, { readonly bytes: Uint8Array; readonly executable: boolean }>,
+): string {
+  const sortedPaths = [...files.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const lines: string[] = [];
+  for (const relPath of sortedPaths) {
+    const f = files.get(relPath)!;
+    const mode = f.executable ? "100755" : "100644";
+    lines.push(`${relPath}\0${mode}\0${sha256Hex(f.bytes)}\n`);
+  }
+  return sha256Hex(lines.join("")).slice(0, 16);
+}
+
+function computeSkillProjectionRev16(
+  skill: SkillRecord,
+  source: SourceRecord | null,
+  tree16: string,
+): string {
+  return sha256Hex(
+    `${skill.id}\0${skill.revision ?? ""}\0${source?.pinnedCommit ?? ""}\0${tree16}`,
+  ).slice(0, 16);
+}
+
+function toPosixRelPath(p: string): string {
+  return p.split(nodePath.sep).join("/").replace(/\/+/g, "/").replace(/\/$/, "") || ".";
+}
+
+export async function discoverPullManifestPath(cwd = process.cwd()): Promise<string | null> {
+  const baseCwd = resolveHomePath(cwd);
+  const localCand = nodePath.join(baseCwd, PULL_MANIFEST_FILENAME);
+  const localLst = await fsp.lstat(localCand).catch(() => null);
+  if (localLst?.isFile()) {
+    return localCand;
+  }
+  const probe = await findNearestExistingDirectory(baseCwd);
+  const gitInfo = probe ? await inspectGitRepoFast(probe) : null;
+  if (gitInfo) {
+    const gitCand = nodePath.join(gitInfo.gitRoot, PULL_MANIFEST_FILENAME);
+    const gitLst = await fsp.lstat(gitCand).catch(() => null);
+    if (gitLst?.isFile()) {
+      return gitCand;
+    }
+  }
+  return null;
+}
+
+async function resolvePullManifestBoundaryRoot(manifestDir: string): Promise<string> {
+  const probe = await findNearestExistingDirectory(manifestDir);
+  const gitInfo = probe ? await inspectGitRepoFast(probe) : null;
+  if (gitInfo) {
+    return await fsp.realpath(gitInfo.gitRoot).catch(() => gitInfo.gitRoot);
+  }
+  return await fsp.realpath(manifestDir).catch(() => manifestDir);
+}
+
+function resolveSafeManifestRelativeDir(
+  manifestDirAbs: string,
+  boundaryRootAbs: string,
+  relInput: string,
+  fieldLabel: string,
+): string {
+  const trimmed = relInput.trim();
+  if (!trimmed) {
+    throw new ConfigError({
+      path: manifestDirAbs,
+      message: `Invalid '${fieldLabel}' in ${PULL_MANIFEST_FILENAME}: expected a non-empty relative path.`,
+    });
+  }
+  if (nodePath.isAbsolute(trimmed) || trimmed.startsWith("~")) {
+    throw new ConfigError({
+      path: manifestDirAbs,
+      message: `Invalid '${fieldLabel}' ('${trimmed}') in ${PULL_MANIFEST_FILENAME}: absolute or '~' paths are not allowed.`,
+    });
+  }
+  const resolved = nodePath.resolve(manifestDirAbs, trimmed);
+  const relToBoundary = nodePath.relative(boundaryRootAbs, resolved);
+  if (relToBoundary.startsWith("..") || nodePath.isAbsolute(relToBoundary)) {
+    throw new ConfigError({
+      path: manifestDirAbs,
+      message: `Invalid '${fieldLabel}' ('${trimmed}') in ${PULL_MANIFEST_FILENAME}: escapes boundary root '${boundaryRootAbs}'.`,
+    });
+  }
+  const segments = relToBoundary.split(nodePath.sep).filter(Boolean);
+  if (segments.includes(".git")) {
+    throw new ConfigError({
+      path: manifestDirAbs,
+      message: `Invalid '${fieldLabel}' ('${trimmed}') in ${PULL_MANIFEST_FILENAME}: cannot target '.git'.`,
+    });
+  }
+  return resolved;
+}
+
+async function readAndValidatePullManifest(manifestPathInput: string): Promise<{
+  readonly manifestPath: string;
+  readonly manifestDir: string;
+  readonly boundaryRoot: string;
+  readonly rawBytes: Uint8Array;
+  readonly manifest: PullManifestFile;
+}> {
+  let resolvedPath = resolveHomePath(manifestPathInput);
+  const initLst = await fsp.lstat(resolvedPath).catch(() => null);
+  if (initLst?.isDirectory()) {
+    resolvedPath = nodePath.join(resolvedPath, PULL_MANIFEST_FILENAME);
+  }
+  const lst = await fsp.lstat(resolvedPath).catch(() => null);
+  if (!lst) {
+    throw new ConfigError({
+      path: resolvedPath,
+      message: `Pull manifest '${resolvedPath}' does not exist.`,
+    });
+  }
+  if (lst.isSymbolicLink() || !lst.isFile()) {
+    throw new ConflictError({
+      kind: "foreign_target",
+      message: `Refusing to load pull manifest '${resolvedPath}': expected a regular file (not a symlink or directory).`,
+    });
+  }
+  const rawBytes = await fsp.readFile(resolvedPath);
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(rawBytes).toString("utf8"));
+  } catch (e) {
+    throw new ConfigError({
+      path: resolvedPath,
+      message: `Invalid JSON in '${resolvedPath}': ${String(e)}`,
+    });
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new ConfigError({
+      path: resolvedPath,
+      message: `Invalid '${resolvedPath}': expected a top-level JSON object.`,
+    });
+  }
+  const obj = parsed as Record<string, unknown>;
+  for (const k of Object.keys(obj)) {
+    if (!["schemaVersion", "into", "defaults", "skills", "state"].includes(k)) {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Unknown top-level field '${k}' in '${resolvedPath}'.`,
+      });
+    }
+  }
+  if (obj.schemaVersion !== 1) {
+    throw new ConfigError({
+      path: resolvedPath,
+      message: `Unsupported schemaVersion '${String(obj.schemaVersion)}' in '${resolvedPath}' (expected 1).`,
+    });
+  }
+  if (typeof obj.into !== "string" || !obj.into.trim()) {
+    throw new ConfigError({
+      path: resolvedPath,
+      message: `Missing or invalid 'into' directory string in '${resolvedPath}'.`,
+    });
+  }
+
+  const manifestDirRaw = nodePath.dirname(resolvedPath);
+  const manifestDir = await fsp.realpath(manifestDirRaw).catch(() => manifestDirRaw);
+  const canonicalManifestPath = nodePath.join(manifestDir, nodePath.basename(resolvedPath));
+  const boundaryRoot = await resolvePullManifestBoundaryRoot(manifestDir);
+  resolveSafeManifestRelativeDir(manifestDir, boundaryRoot, obj.into, "into");
+
+  let defaults: PullManifestDefaults | undefined;
+  if (obj.defaults !== undefined) {
+    if (!obj.defaults || typeof obj.defaults !== "object" || Array.isArray(obj.defaults)) {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Invalid 'defaults' in '${resolvedPath}': expected an object.`,
+      });
+    }
+    const dObj = obj.defaults as Record<string, unknown>;
+    for (const k of Object.keys(dObj)) {
+      if (k !== "withRequires" && k !== "bakePatch") {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Unknown defaults field '${k}' in '${resolvedPath}'.`,
+        });
+      }
+      if (dObj[k] !== undefined && typeof dObj[k] !== "boolean") {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Invalid 'defaults.${k}' in '${resolvedPath}': expected boolean.`,
+        });
+      }
+    }
+    defaults = {
+      ...(typeof dObj.withRequires === "boolean" ? { withRequires: dObj.withRequires } : {}),
+      ...(typeof dObj.bakePatch === "boolean" ? { bakePatch: dObj.bakePatch } : {}),
+    };
+  }
+
+  if (!Array.isArray(obj.skills)) {
+    throw new ConfigError({
+      path: resolvedPath,
+      message: `Missing or invalid 'skills' array in '${resolvedPath}'.`,
+    });
+  }
+  const skills: PullManifestSkillEntry[] = [];
+  for (let idx = 0; idx < obj.skills.length; idx++) {
+    const rawEntry = obj.skills[idx];
+    if (typeof rawEntry === "string") {
+      const nm = rawEntry.trim();
+      if (!nm) {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Empty skill name at skills[${idx}] in '${resolvedPath}'.`,
+        });
+      }
+      skills.push(nm);
+      continue;
+    }
+    if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Invalid skills[${idx}] in '${resolvedPath}': expected string or object.`,
+      });
+    }
+    const eObj = rawEntry as Record<string, unknown>;
+    for (const k of Object.keys(eObj)) {
+      if (!["name", "as", "into", "withRequires", "bakePatch"].includes(k)) {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Unknown field '${k}' at skills[${idx}] in '${resolvedPath}'.`,
+        });
+      }
+    }
+    if (typeof eObj.name !== "string" || !eObj.name.trim()) {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Missing or empty 'name' at skills[${idx}] in '${resolvedPath}'.`,
+      });
+    }
+    let asSlug: string | undefined;
+    if (eObj.as !== undefined) {
+      if (typeof eObj.as !== "string" || !isValidSkillSlug(eObj.as.trim())) {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Invalid 'as' ('${String(eObj.as)}') at skills[${idx}] in '${resolvedPath}': expected a valid single-segment skill slug.`,
+        });
+      }
+      asSlug = eObj.as.trim();
+    }
+    let intoRel: string | undefined;
+    if (eObj.into !== undefined) {
+      if (typeof eObj.into !== "string" || !eObj.into.trim()) {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Invalid 'into' at skills[${idx}] in '${resolvedPath}': expected a non-empty relative path.`,
+        });
+      }
+      resolveSafeManifestRelativeDir(manifestDir, boundaryRoot, eObj.into, `skills[${idx}].into`);
+      intoRel = eObj.into.trim();
+    }
+    if (eObj.withRequires !== undefined && typeof eObj.withRequires !== "boolean") {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Invalid 'withRequires' at skills[${idx}] in '${resolvedPath}': expected boolean.`,
+      });
+    }
+    if (eObj.bakePatch !== undefined && typeof eObj.bakePatch !== "boolean") {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Invalid 'bakePatch' at skills[${idx}] in '${resolvedPath}': expected boolean.`,
+      });
+    }
+    skills.push({
+      name: eObj.name.trim(),
+      ...(asSlug ? { as: asSlug } : {}),
+      ...(intoRel ? { into: intoRel } : {}),
+      ...(typeof eObj.withRequires === "boolean" ? { withRequires: eObj.withRequires } : {}),
+      ...(typeof eObj.bakePatch === "boolean" ? { bakePatch: eObj.bakePatch } : {}),
+    });
+  }
+
+  const state: Record<string, PullManifestManagedStateEntry> = {};
+  if (obj.state !== undefined) {
+    if (!obj.state || typeof obj.state !== "object" || Array.isArray(obj.state)) {
+      throw new ConfigError({
+        path: resolvedPath,
+        message: `Invalid 'state' in '${resolvedPath}': expected an object map.`,
+      });
+    }
+    for (const [relKey, rawSt] of Object.entries(obj.state as Record<string, unknown>)) {
+      resolveSafeManifestRelativeDir(manifestDir, boundaryRoot, relKey, `state['${relKey}']`);
+      if (!rawSt || typeof rawSt !== "object" || Array.isArray(rawSt)) {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Invalid state['${relKey}'] in '${resolvedPath}': expected object.`,
+        });
+      }
+      const sObj = rawSt as Record<string, unknown>;
+      if (
+        typeof sObj.skill !== "string" ||
+        !sObj.skill.trim() ||
+        typeof sObj.rev !== "string" ||
+        !/^[0-9a-f]{16,64}$/.test(sObj.rev) ||
+        typeof sObj.tree !== "string" ||
+        !/^[0-9a-f]{16,64}$/.test(sObj.tree)
+      ) {
+        throw new ConfigError({
+          path: resolvedPath,
+          message: `Invalid state['${relKey}'] in '${resolvedPath}': expected { skill, rev (hex), tree (hex) }.`,
+        });
+      }
+      const normKey = toPosixRelPath(relKey);
+      state[normKey] = {
+        skill: sObj.skill.trim(),
+        rev: sObj.rev.slice(0, 16),
+        tree: sObj.tree.slice(0, 16),
+        ...(sObj.bakedPatch === true ? { bakedPatch: true } : {}),
+        ...(sObj.viaRequires === true ? { viaRequires: true } : {}),
+      };
+    }
+  }
+
+  return {
+    manifestPath: canonicalManifestPath,
+    manifestDir,
+    boundaryRoot,
+    rawBytes,
+    manifest: {
+      schemaVersion: 1,
+      into: obj.into.trim(),
+      ...(defaults ? { defaults } : {}),
+      skills,
+      state,
+    },
+  };
+}
+
+function normalizePullManifestSkillEntry(
+  entry: PullManifestSkillEntry,
+  defaults: Required<PullManifestDefaults>,
+  manifestIntoPosix: string,
+): PullManifestSkillEntry {
+  if (typeof entry === "string") return entry.trim();
+  const cleanInto = entry.into ? toPosixRelPath(entry.into) : undefined;
+  const effectiveInto = cleanInto && cleanInto !== manifestIntoPosix ? cleanInto : undefined;
+  const effectiveReq =
+    entry.withRequires !== undefined && entry.withRequires !== defaults.withRequires
+      ? entry.withRequires
+      : undefined;
+  const effectiveBake =
+    entry.bakePatch !== undefined && entry.bakePatch !== defaults.bakePatch
+      ? entry.bakePatch
+      : undefined;
+  if (!entry.as && !effectiveInto && effectiveReq === undefined && effectiveBake === undefined) {
+    return entry.name.trim();
+  }
+  return {
+    name: entry.name.trim(),
+    ...(entry.as ? { as: entry.as } : {}),
+    ...(effectiveInto ? { into: effectiveInto } : {}),
+    ...(effectiveReq !== undefined ? { withRequires: effectiveReq } : {}),
+    ...(effectiveBake !== undefined ? { bakePatch: effectiveBake } : {}),
+  };
+}
+
+function serializePullManifest(manifest: PullManifestFile): string {
+  const normInto = toPosixRelPath(manifest.into);
+  const defaults: Required<PullManifestDefaults> = {
+    withRequires: manifest.defaults?.withRequires ?? false,
+    bakePatch: manifest.defaults?.bakePatch ?? true,
+  };
+  const normalizedSkills = manifest.skills
+    .map((e) => normalizePullManifestSkillEntry(e, defaults, normInto))
+    .sort((a, b) => {
+      const ka = typeof a === "string" ? a : `${a.name}\0${a.as ?? ""}`;
+      const kb = typeof b === "string" ? b : `${b.name}\0${b.as ?? ""}`;
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+
+  const sortedStateKeys = Object.keys(manifest.state ?? {}).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0,
+  );
+  const sortedState: Record<string, PullManifestManagedStateEntry> = {};
+  for (const k of sortedStateKeys) {
+    const st = manifest.state![k]!;
+    sortedState[k] = {
+      skill: st.skill,
+      rev: st.rev.slice(0, 16),
+      tree: st.tree.slice(0, 16),
+      ...(st.bakedPatch ? { bakedPatch: true } : {}),
+      ...(st.viaRequires ? { viaRequires: true } : {}),
+    };
+  }
+
+  const payload: PullManifestFile = {
+    schemaVersion: 1,
+    into: normInto,
+    defaults,
+    skills: normalizedSkills,
+    state: sortedState,
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+async function writePullManifestIfChanged(
+  manifestPath: string,
+  manifest: PullManifestFile,
+  previousRawBytes: Uint8Array | null,
+): Promise<boolean> {
+  assertTestModeSafeTargetPath(manifestPath, "pull-manifest-write");
+  const existingLst = await fsp.lstat(manifestPath).catch(() => null);
+  if (existingLst?.isSymbolicLink()) {
+    throw new ConflictError({
+      kind: "foreign_target",
+      message: `Refusing to write pull manifest through symlink '${manifestPath}'.`,
+    });
+  }
+  const serializedBytes = Buffer.from(serializePullManifest(manifest), "utf8");
+  if (
+    previousRawBytes &&
+    previousRawBytes.byteLength === serializedBytes.byteLength &&
+    Buffer.compare(Buffer.from(previousRawBytes), serializedBytes) === 0
+  ) {
+    return false;
+  }
+  const dir = nodePath.dirname(manifestPath);
+  await fsp.mkdir(dir, { recursive: true });
+  const tmpPath = nodePath.join(dir, `.ntn-pull.tmp.${randomUUID()}.json`);
+  try {
+    await fsp.writeFile(tmpPath, serializedBytes);
+    await fsp.chmod(tmpPath, 0o644);
+    await fsp.rename(tmpPath, manifestPath);
+  } catch (e) {
+    await moveToSystemTrash(tmpPath).catch(() => undefined);
+    throw e;
+  }
+  return true;
+}
+
+async function resolveDefaultSaveManifestTarget(
+  intoAbs: string,
+  cwd: string,
+): Promise<{
+  readonly manifestPath: string;
+  readonly manifestDir: string;
+  readonly boundaryRoot: string;
+  readonly intoRelPosix: string;
+}> {
+  const probe = await findNearestExistingDirectory(intoAbs);
+  const gitInfo = probe ? await inspectGitRepoFast(probe) : null;
+  if (gitInfo) {
+    const realGitRoot = await fsp.realpath(gitInfo.gitRoot).catch(() => gitInfo.gitRoot);
+    const intoParentReal = await fsp
+      .realpath(nodePath.dirname(intoAbs))
+      .catch(() => nodePath.dirname(intoAbs));
+    const intoCanonical =
+      intoAbs === gitInfo.gitRoot || intoAbs === realGitRoot
+        ? realGitRoot
+        : nodePath.join(intoParentReal, nodePath.basename(intoAbs));
+    const rel = nodePath.relative(realGitRoot, intoCanonical);
+    if (!rel.startsWith("..") && !nodePath.isAbsolute(rel)) {
+      return {
+        manifestPath: nodePath.join(realGitRoot, PULL_MANIFEST_FILENAME),
+        manifestDir: realGitRoot,
+        boundaryRoot: realGitRoot,
+        intoRelPosix: toPosixRelPath(rel || "."),
+      };
+    }
+  }
+  const discovered = await discoverPullManifestPath(cwd);
+  if (discovered) {
+    const mDir = await fsp
+      .realpath(nodePath.dirname(discovered))
+      .catch(() => nodePath.dirname(discovered));
+    const bRoot = await resolvePullManifestBoundaryRoot(mDir);
+    const intoParentReal = await fsp
+      .realpath(nodePath.dirname(intoAbs))
+      .catch(() => nodePath.dirname(intoAbs));
+    const intoCanonical = nodePath.join(intoParentReal, nodePath.basename(intoAbs));
+    const rel = nodePath.relative(mDir, intoCanonical);
+    if (!rel.startsWith("..") && !nodePath.isAbsolute(rel)) {
+      return {
+        manifestPath: nodePath.join(mDir, nodePath.basename(discovered)),
+        manifestDir: mDir,
+        boundaryRoot: bRoot,
+        intoRelPosix: toPosixRelPath(rel || "."),
+      };
+    }
+  }
+  const parentDir = nodePath.dirname(intoAbs);
+  const homeReal = await fsp.realpath(os.homedir()).catch(() => os.homedir());
+  const parentReal = await fsp.realpath(parentDir).catch(() => parentDir);
+  const fsRoot = nodePath.parse(parentReal).root;
+  if (parentReal === homeReal || parentReal === fsRoot || parentDir === os.homedir()) {
+    return {
+      manifestPath: nodePath.join(intoAbs, PULL_MANIFEST_FILENAME),
+      manifestDir: intoAbs,
+      boundaryRoot: intoAbs,
+      intoRelPosix: ".",
+    };
+  }
+  return {
+    manifestPath: nodePath.join(parentReal, PULL_MANIFEST_FILENAME),
+    manifestDir: parentReal,
+    boundaryRoot: parentReal,
+    intoRelPosix: toPosixRelPath(nodePath.basename(intoAbs)),
+  };
 }
 
 async function findNearestExistingDirectory(targetPath: string): Promise<string | null> {
@@ -4247,6 +4812,7 @@ export function planCleanPullDirectoryEffect(args: {
   readonly qualifiedName: string;
   readonly targetDir: string;
   readonly tree: ReadonlyMap<string, MaterializedFile>;
+  readonly source?: SourceRecord | null;
   readonly activeLocalPatch: boolean;
   readonly bakedLocalPatch: boolean;
   readonly viaRequires: boolean;
@@ -4254,12 +4820,21 @@ export function planCleanPullDirectoryEffect(args: {
   readonly storePaths: StorePaths;
   readonly configuredExportDirs: ReadonlyArray<string>;
   readonly force: boolean;
+  readonly check?: boolean;
+  readonly recordedState?: PullManifestManagedStateEntry | null;
 }): Effect.Effect<
   PlannedCleanPullDirectory,
   ConfigError | ConflictError | UpstreamError | StoreError
 > {
   return Effect.gen(function* () {
     const destAbs = resolveHomePath(args.targetDir);
+    const isCheck = Boolean(args.check);
+    const upstreamTree16 = computeCleanTreeDigest16(args.tree);
+    const upstreamRev16 = computeSkillProjectionRev16(
+      args.skill,
+      args.source ?? null,
+      upstreamTree16,
+    );
     yield* assertNotReadonlyUpstreamPathEffect(args.config, destAbs, "pull");
 
     const blockedFiles: BlockedSkillFile[] = [];
@@ -4359,7 +4934,7 @@ export function planCleanPullDirectoryEffect(args: {
             });
           }
 
-          if (!args.force) {
+          if (!args.force && !isCheck) {
             const existingSkillMdPath = nodePath.join(destAbs, "SKILL.md");
             const existingSkillMdRaw = await fsp
               .readFile(existingSkillMdPath, "utf8")
@@ -4397,7 +4972,7 @@ export function planCleanPullDirectoryEffect(args: {
               message: `Refusing to pull single skill '${args.skill.name}' directly into Git repository root '${gitInfo.gitRoot}'. Pass '--into "${gitInfo.gitRoot}/<subdir>"' or specify a leaf skill directory.`,
             });
           }
-          if (!args.force && lst?.isDirectory()) {
+          if (!args.force && !isCheck && lst?.isDirectory()) {
             const relInRepo = nodePath.relative(realGitRoot, candReal);
             if (relInRepo && !relInRepo.startsWith("..") && !nodePath.isAbsolute(relInRepo)) {
               const statusRes = await runGitCmd(
@@ -4429,13 +5004,25 @@ export function planCleanPullDirectoryEffect(args: {
         const removed: string[] = [];
         const unchanged: string[] = [];
         let hasLegacyWorkMeta = false;
+        let diskTree16: string | null = null;
 
         if (lst?.isDirectory()) {
           const existingScan = await scanLocalSkillDirectory(destAbs);
+          const diskFilesForHash = new Map<
+            string,
+            { readonly bytes: Uint8Array; readonly executable: boolean }
+          >();
           hasLegacyWorkMeta = await fsp
             .lstat(nodePath.join(destAbs, ".ntn-skill.json"))
             .then(() => true)
             .catch(() => false);
+
+          for (const [oldRel, oldFile] of existingScan.files) {
+            const st = await fsp.stat(nodePath.join(destAbs, oldRel)).catch(() => null);
+            const diskExec = st ? (st.mode & 0o111) !== 0 : oldFile.executable;
+            diskFilesForHash.set(oldRel, { bytes: oldFile.bytes, executable: diskExec });
+          }
+          diskTree16 = computeCleanTreeDigest16(diskFilesForHash);
 
           for (const [relPath, newFile] of args.tree) {
             const oldFile = existingScan.files.get(relPath);
@@ -4471,9 +5058,42 @@ export function planCleanPullDirectoryEffect(args: {
         removed.sort();
         unchanged.sort();
 
+        const recordedTree = args.recordedState?.tree ?? null;
+        const hasRecordedDivergence =
+          recordedTree !== null &&
+          diskTree16 !== null &&
+          diskTree16 !== recordedTree &&
+          diskTree16 !== upstreamTree16;
+
+        if (!isCheck && !args.force && hasRecordedDivergence) {
+          throw new ConflictError({
+            kind: "target_diverged",
+            message: `Refusing to overwrite diverged projected skill directory '${destAbs}' (disk tree ${diskTree16} != recorded manifest tree ${recordedTree}). Upstream local edits first or pass --force.`,
+          });
+        }
+
         const hasAnyMutation =
           added.length > 0 || updated.length > 0 || removed.length > 0 || hasLegacyWorkMeta;
-        const status: "up_to_date" | "updated" = hasAnyMutation ? "updated" : "up_to_date";
+        let status: PullCleanItemStatus;
+        if (isCheck) {
+          if (!lst) {
+            status = "missing";
+          } else if (hasRecordedDivergence) {
+            status = "diverged";
+          } else if (
+            hasAnyMutation ||
+            (args.recordedState !== undefined &&
+              (args.recordedState === null ||
+                args.recordedState.tree !== upstreamTree16 ||
+                args.recordedState.rev !== upstreamRev16))
+          ) {
+            status = "outdated";
+          } else {
+            status = "up_to_date";
+          }
+        } else {
+          status = hasAnyMutation ? "updated" : "up_to_date";
+        }
 
         return {
           destAbs,
@@ -4487,6 +5107,10 @@ export function planCleanPullDirectoryEffect(args: {
             alreadyUpToDate: status === "up_to_date",
             bakedLocalPatch: args.bakedLocalPatch,
             activeLocalPatch: args.activeLocalPatch,
+            rev: upstreamRev16,
+            tree: upstreamTree16,
+            diskTree: diskTree16,
+            recordedTree,
             added,
             updated,
             removed,
@@ -4591,16 +5215,19 @@ export function pullCleanSkillsCommand(
   NotionPort | StorePort | UpstreamPort
 > {
   return Effect.gen(function* () {
+    const cwd = resolveHomePath(options.cwd ?? process.cwd());
     const requestedNames = options.names.map((n) => n.trim()).filter(Boolean);
-    if (requestedNames.length === 0) {
-      return yield* Effect.fail(
-        new ConfigError({ message: "Specify at least one skill <name...> to pull." }),
-      );
-    }
     const rawInto = options.intoDir?.trim();
     const rawTarget = options.targetDir?.trim();
+    const rawManifest = options.manifestPath?.trim();
     const hasInto = Boolean(rawInto);
     const hasTarget = Boolean(rawTarget);
+    const isSave = Boolean(options.save);
+    const isPrune = Boolean(options.prune);
+    const isCheck = Boolean(options.check);
+    const isDryRun = Boolean(options.dryRun) || isCheck;
+    const isForce = Boolean(options.force);
+
     if (hasInto && hasTarget) {
       return yield* Effect.fail(
         new ConfigError({
@@ -4608,35 +5235,290 @@ export function pullCleanSkillsCommand(
         }),
       );
     }
-    if (!hasInto && !hasTarget) {
+    if (hasTarget && (rawManifest || options.useDiscoveredManifest || isSave || isPrune)) {
       return yield* Effect.fail(
         new ConfigError({
           message:
-            "'ntn-skills pull --clean' requires an explicit target directory or '--into <parent-dir>'.",
+            "'--manifest', '--save', and '--prune' cannot be combined with single-leaf '<dir> --clean'.",
         }),
       );
     }
-    if (!hasInto && requestedNames.length > 1) {
+    if (isCheck && isSave) {
       return yield* Effect.fail(
         new ConfigError({
-          message:
-            "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
-        }),
-      );
-    }
-    if (!hasInto && options.includeRequires) {
-      return yield* Effect.fail(
-        new ConfigError({
-          message:
-            "'--with-requires' requires '--into <parent-dir>' because dependencies materialize as sibling skill directories.",
+          message: "Cannot combine read-only '--check' with mutating '--save'.",
         }),
       );
     }
 
-    const bakePatch = options.bakePatch !== false;
-    const includeRequires = Boolean(options.includeRequires);
-    const isDryRun = Boolean(options.dryRun);
-    const isForce = Boolean(options.force);
+    let loadedManifestCtx: Awaited<ReturnType<typeof readAndValidatePullManifest>> | null = null;
+    let saveManifestTarget: Awaited<ReturnType<typeof resolveDefaultSaveManifestTarget>> | null =
+      null;
+
+    if (rawManifest) {
+      const candidatePath = resolveHomePath(rawManifest);
+      const candExists = yield* Effect.tryPromise({
+        try: () =>
+          fsp
+            .lstat(candidatePath)
+            .then(() => true)
+            .catch(() => false),
+        catch: (e) => new StoreError({ path: candidatePath, message: String(e) }),
+      });
+      if (candExists || !isSave) {
+        loadedManifestCtx = yield* Effect.tryPromise({
+          try: () => readAndValidatePullManifest(candidatePath),
+          catch: (e) =>
+            e instanceof ConfigError || e instanceof ConflictError
+              ? e
+              : new StoreError({ path: candidatePath, message: String(e) }),
+        });
+      } else {
+        if (!hasInto) {
+          return yield* Effect.fail(
+            new ConfigError({
+              path: candidatePath,
+              message: `Creating new manifest '${candidatePath}' with '--save' requires '--into <parent-dir>'.`,
+            }),
+          );
+        }
+        const mDirRaw = nodePath.dirname(candidatePath);
+        const mDir = yield* Effect.tryPromise({
+          try: () => fsp.realpath(mDirRaw).catch(() => mDirRaw),
+          catch: (e) => new StoreError({ path: mDirRaw, message: String(e) }),
+        });
+        const bRoot = yield* Effect.tryPromise({
+          try: () => resolvePullManifestBoundaryRoot(mDir),
+          catch: (e) => new StoreError({ path: mDir, message: String(e) }),
+        });
+        const intoAbsTmp = resolveHomePath(rawInto!);
+        const relInto = nodePath.relative(mDir, intoAbsTmp);
+        resolveSafeManifestRelativeDir(mDir, bRoot, relInto || ".", "into");
+        saveManifestTarget = {
+          manifestPath: nodePath.join(mDir, nodePath.basename(candidatePath)),
+          manifestDir: mDir,
+          boundaryRoot: bRoot,
+          intoRelPosix: toPosixRelPath(relInto || "."),
+        };
+      }
+    } else if (isSave && hasInto) {
+      const intoAbsTmp = resolveHomePath(rawInto!);
+      saveManifestTarget = yield* Effect.tryPromise({
+        try: () => resolveDefaultSaveManifestTarget(intoAbsTmp, cwd),
+        catch: (e) => new StoreError({ path: intoAbsTmp, message: String(e) }),
+      });
+      const existingAtSave = yield* Effect.tryPromise({
+        try: () =>
+          fsp
+            .lstat(saveManifestTarget!.manifestPath)
+            .then(() => true)
+            .catch(() => false),
+        catch: (e) =>
+          new StoreError({ path: saveManifestTarget!.manifestPath, message: String(e) }),
+      });
+      if (existingAtSave) {
+        loadedManifestCtx = yield* Effect.tryPromise({
+          try: () => readAndValidatePullManifest(saveManifestTarget!.manifestPath),
+          catch: (e) =>
+            e instanceof ConfigError || e instanceof ConflictError
+              ? e
+              : new StoreError({ path: saveManifestTarget!.manifestPath, message: String(e) }),
+        });
+      }
+    } else if (options.useDiscoveredManifest || (!hasInto && !hasTarget && (isPrune || isSave))) {
+      const discovered = yield* Effect.tryPromise({
+        try: () => discoverPullManifestPath(cwd),
+        catch: (e) => new StoreError({ path: cwd, message: String(e) }),
+      });
+      if (!discovered) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: `No '${PULL_MANIFEST_FILENAME}' found in '${cwd}' or its Git root. Pass '<skill...> --into <parent-dir> [--save]' or '--manifest <path>'.`,
+          }),
+        );
+      }
+      loadedManifestCtx = yield* Effect.tryPromise({
+        try: () => readAndValidatePullManifest(discovered),
+        catch: (e) =>
+          e instanceof ConfigError || e instanceof ConflictError
+            ? e
+            : new StoreError({ path: discovered, message: String(e) }),
+      });
+    } else if (isPrune) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: `'--prune' requires an existing '${PULL_MANIFEST_FILENAME}' manifest (or '--manifest <path>').`,
+        }),
+      );
+    }
+
+    const isManifestMode = Boolean(loadedManifestCtx || saveManifestTarget);
+    const manifestPath =
+      loadedManifestCtx?.manifestPath ?? saveManifestTarget?.manifestPath ?? null;
+    const manifestDir = loadedManifestCtx?.manifestDir ?? saveManifestTarget?.manifestDir ?? null;
+    const boundaryRoot =
+      loadedManifestCtx?.boundaryRoot ?? saveManifestTarget?.boundaryRoot ?? null;
+
+    if (!isManifestMode) {
+      if (requestedNames.length === 0) {
+        return yield* Effect.fail(
+          new ConfigError({ message: "Specify at least one skill <name...> to pull." }),
+        );
+      }
+      if (!hasInto && !hasTarget) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "'ntn-skills pull --clean' requires an explicit target directory or '--into <parent-dir>'.",
+          }),
+        );
+      }
+      if (!hasInto && requestedNames.length > 1) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
+          }),
+        );
+      }
+      if (!hasInto && options.includeRequires) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "'--with-requires' requires '--into <parent-dir>' because dependencies materialize as sibling skill directories.",
+          }),
+        );
+      }
+    }
+
+    const defaultBakePatch = options.explicitBakePatch
+      ? options.bakePatch !== false
+      : (loadedManifestCtx?.manifest.defaults?.bakePatch ?? options.bakePatch !== false);
+    const defaultIncludeRequires = options.includeRequires
+      ? true
+      : (loadedManifestCtx?.manifest.defaults?.withRequires ?? false);
+
+    interface SeedPullSpec {
+      readonly queryName: string;
+      readonly asSlug?: string;
+      readonly intoAbs: string | null;
+      readonly includeRequires: boolean;
+      readonly bakePatch: boolean;
+    }
+
+    const baseIntoAbs = hasInto
+      ? resolveHomePath(rawInto!)
+      : loadedManifestCtx
+        ? resolveSafeManifestRelativeDir(
+            loadedManifestCtx.manifestDir,
+            loadedManifestCtx.boundaryRoot,
+            loadedManifestCtx.manifest.into,
+            "into",
+          )
+        : null;
+
+    const seedSpecs: SeedPullSpec[] = [];
+    const nextManifestSkills: PullManifestSkillEntry[] = loadedManifestCtx
+      ? [...loadedManifestCtx.manifest.skills]
+      : [];
+    let isSubsetFilterPull = false;
+
+    if (isManifestMode) {
+      const entryNameOf = (e: PullManifestSkillEntry): string =>
+        typeof e === "string" ? e : e.name;
+      const matchesSelector = (e: PullManifestSkillEntry, sel: string): boolean => {
+        const q = sel.trim().toLowerCase();
+        const en = entryNameOf(e).trim();
+        const enLower = en.toLowerCase();
+        const bare = enLower.includes("/") ? enLower.split("/").pop()! : enLower;
+        const asLower = typeof e === "object" && e.as ? e.as.toLowerCase() : "";
+        return q === enLower || q === bare || (Boolean(asLower) && q === asLower);
+      };
+
+      if (isSave && requestedNames.length > 0) {
+        for (const reqNm of requestedNames) {
+          if (!nextManifestSkills.some((e) => matchesSelector(e, reqNm))) {
+            nextManifestSkills.push(reqNm);
+          }
+        }
+      }
+
+      let selectedEntries: PullManifestSkillEntry[];
+      if (requestedNames.length > 0 && !isSave) {
+        isSubsetFilterPull = true;
+        if (isPrune) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message:
+                "Cannot combine '--prune' with positional skill subset filters; run 'ntn-skills pull --prune' across the full manifest.",
+            }),
+          );
+        }
+        selectedEntries = [];
+        for (const reqNm of requestedNames) {
+          const matched = nextManifestSkills.filter((e) => matchesSelector(e, reqNm));
+          if (matched.length === 0) {
+            return yield* Effect.fail(
+              new ConfigError({
+                path: manifestPath ?? undefined,
+                message: `Skill '${reqNm}' is not declared in '${manifestPath}'. Pass '--save' to add it to the manifest, or pass '--into <parent-dir>' for an ad-hoc pull.`,
+              }),
+            );
+          }
+          for (const m of matched) {
+            if (!selectedEntries.includes(m)) selectedEntries.push(m);
+          }
+        }
+      } else if (requestedNames.length > 0 && isSave && loadedManifestCtx) {
+        isSubsetFilterPull = nextManifestSkills.length > requestedNames.length;
+        selectedEntries = nextManifestSkills.filter((e) =>
+          requestedNames.some((reqNm) => matchesSelector(e, reqNm)),
+        );
+      } else {
+        selectedEntries = nextManifestSkills;
+      }
+
+      if (selectedEntries.length === 0) {
+        return yield* Effect.fail(
+          new ConfigError({
+            path: manifestPath ?? undefined,
+            message: `No skills declared in '${manifestPath ?? PULL_MANIFEST_FILENAME}'. Pass '<skill...> --into <parent-dir> --save' to register skills.`,
+          }),
+        );
+      }
+
+      for (const entry of selectedEntries) {
+        const entryObj: PullManifestSkillOverride =
+          typeof entry === "string" ? { name: entry } : entry;
+        const entryIntoAbs = hasInto
+          ? baseIntoAbs
+          : entryObj.into && manifestDir && boundaryRoot
+            ? resolveSafeManifestRelativeDir(manifestDir, boundaryRoot, entryObj.into, "into")
+            : baseIntoAbs;
+        const entryReq = options.includeRequires
+          ? true
+          : (entryObj.withRequires ?? defaultIncludeRequires);
+        const entryBake = options.explicitBakePatch
+          ? options.bakePatch !== false
+          : (entryObj.bakePatch ?? defaultBakePatch);
+        seedSpecs.push({
+          queryName: entryObj.name,
+          ...(entryObj.as ? { asSlug: entryObj.as } : {}),
+          intoAbs: entryIntoAbs,
+          includeRequires: entryReq,
+          bakePatch: entryBake,
+        });
+      }
+    } else {
+      for (const reqNm of requestedNames) {
+        seedSpecs.push({
+          queryName: reqNm,
+          intoAbs: baseIntoAbs,
+          includeRequires: defaultIncludeRequires,
+          bakePatch: defaultBakePatch,
+        });
+      }
+    }
 
     const notion = yield* NotionPort;
     const store = yield* StorePort;
@@ -4647,31 +5529,37 @@ export function pullCleanSkillsCommand(
     const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
     const configuredExportDirs = resolvedExports.targets.map((t) => resolveHomePath(t.target.dir));
 
-    const intoAbs = hasInto ? resolveHomePath(rawInto!) : null;
-    if (intoAbs) {
-      yield* assertNotReadonlyUpstreamPathEffect(config, intoAbs, "--into", true);
+    const distinctIntoDirs = new Set<string>();
+    if (baseIntoAbs) distinctIntoDirs.add(baseIntoAbs);
+    for (const sp of seedSpecs) {
+      if (sp.intoAbs) distinctIntoDirs.add(sp.intoAbs);
+    }
+    for (const checkIntoAbs of distinctIntoDirs) {
+      yield* assertNotReadonlyUpstreamPathEffect(config, checkIntoAbs, "--into", true);
       yield* Effect.tryPromise({
         try: async () => {
-          const lst = await fsp.lstat(intoAbs).catch(() => null);
+          const lst = await fsp.lstat(checkIntoAbs).catch(() => null);
           if (lst?.isSymbolicLink()) {
             throw new ConflictError({
               kind: "foreign_target",
-              message: `Refusing 'ntn-skills pull --into' targeting symlink '${intoAbs}'.`,
+              message: `Refusing 'ntn-skills pull --into' targeting symlink '${checkIntoAbs}'.`,
             });
           }
           if (lst && !lst.isDirectory()) {
             throw new ConfigError({
-              path: intoAbs,
-              message: `'--into' target '${intoAbs}' exists and is not a directory.`,
+              path: checkIntoAbs,
+              message: `'--into' target '${checkIntoAbs}' exists and is not a directory.`,
             });
           }
-          const intoReal = lst ? await fsp.realpath(intoAbs).catch(() => intoAbs) : intoAbs;
+          const intoReal = lst
+            ? await fsp.realpath(checkIntoAbs).catch(() => checkIntoAbs)
+            : checkIntoAbs;
           for (const expRoot of configuredExportDirs) {
             const expReal = await fsp.realpath(expRoot).catch(() => expRoot);
-            if (intoAbs === expRoot || intoReal === expReal) {
+            if (checkIntoAbs === expRoot || intoReal === expReal) {
               throw new ConflictError({
                 kind: "foreign_target",
-                message: `Refusing 'ntn-skills pull --into' targeting managed export root '${intoAbs}'; managed exports update via 'ntn-skills sync' or 'ntn-skills export'.`,
+                message: `Refusing 'ntn-skills pull --into' targeting managed export root '${checkIntoAbs}'; managed exports update via 'ntn-skills sync' or 'ntn-skills export'.`,
               });
             }
           }
@@ -4679,13 +5567,23 @@ export function pullCleanSkillsCommand(
         catch: (e) =>
           e instanceof ConfigError || e instanceof ConflictError
             ? e
-            : new StoreError({ path: intoAbs, message: String(e) }),
+            : new StoreError({ path: checkIntoAbs, message: String(e) }),
       });
+    }
+
+    interface ResolvedPullUnit {
+      readonly skillId: string;
+      readonly intoAbs: string | null;
+      readonly asSlug?: string;
+      readonly bakePatch: boolean;
+      readonly viaRequires: boolean;
     }
 
     const seedSkillIds: string[] = [];
     const seedIdSet = new Set<string>();
-    for (const nm of requestedNames) {
+    const seedSpecBySkillId = new Map<string, SeedPullSpec>();
+    for (const sp of seedSpecs) {
+      const nm = sp.queryName;
       const sk = yield* findSkillOrFail(libState, nm).pipe(
         Effect.catchTag(
           "NotFoundError",
@@ -4709,6 +5607,7 @@ export function pullCleanSkillsCommand(
       if (!seedIdSet.has(sk.id)) {
         seedIdSet.add(sk.id);
         seedSkillIds.push(sk.id);
+        seedSpecBySkillId.set(sk.id, sp);
       }
     }
 
@@ -4732,9 +5631,24 @@ export function pullCleanSkillsCommand(
     }
 
     const warnings: string[] = [];
-    const orderedSkillIds: string[] = [...seedSkillIds];
+    const pullUnits: ResolvedPullUnit[] = seedSkillIds.map((id) => {
+      const sp = seedSpecBySkillId.get(id)!;
+      return {
+        skillId: id,
+        intoAbs: sp.intoAbs,
+        ...(sp.asSlug ? { asSlug: sp.asSlug } : {}),
+        bakePatch: sp.bakePatch,
+        viaRequires: false,
+      };
+    });
+    const unitIdSet = new Set<string>(seedSkillIds);
 
-    if (includeRequires) {
+    const requiresSeeds = seedSkillIds.filter(
+      (id) => seedSpecBySkillId.get(id)?.includeRequires === true,
+    );
+    if (requiresSeeds.length > 0) {
+      const firstReqSpec = seedSpecBySkillId.get(requiresSeeds[0]!)!;
+      const depIntoAbs = firstReqSpec.intoAbs ?? baseIntoAbs;
       const effectiveById = new Map<string, SkillRecord>();
       for (const sk of Object.values(libState.skills)) {
         if (isSkillAndSourceEnabled(sk, libState.sources)) {
@@ -4744,7 +5658,7 @@ export function pullCleanSkillsCommand(
       for (const [id, liveSk] of liveSkillsById) {
         effectiveById.set(id, liveSk);
       }
-      const closure = computeRequiresClosure(seedSkillIds, effectiveById);
+      const closure = computeRequiresClosure(requiresSeeds, effectiveById);
       for (const [parentId, missingIds] of closure.missingOrDisabled) {
         const parentName =
           liveSkillsById.get(parentId)?.name ?? libState.skills[parentId]?.name ?? parentId;
@@ -4756,7 +5670,7 @@ export function pullCleanSkillsCommand(
         }
       }
       for (const cid of closure.closureIds) {
-        if (seedIdSet.has(cid)) continue;
+        if (unitIdSet.has(cid)) continue;
         const liveDep = yield* notion.getSkillRecord(cid);
         const depSrc = liveDep?.originSourceId
           ? (libState.sources[liveDep.originSourceId] ?? null)
@@ -4767,15 +5681,25 @@ export function pullCleanSkillsCommand(
           continue;
         }
         liveSkillsById.set(cid, liveDep);
-        orderedSkillIds.push(cid);
+        unitIdSet.add(cid);
+        pullUnits.push({
+          skillId: cid,
+          intoAbs: depIntoAbs,
+          bakePatch: firstReqSpec.bakePatch,
+          viaRequires: true,
+        });
       }
     }
 
     const seenDestLower = new Map<string, string>();
-    const plans: PlannedCleanPullDirectory[] = [];
+    const plans: Array<{
+      readonly plan: PlannedCleanPullDirectory;
+      readonly stateRelKey: string | null;
+    }> = [];
+    const activeStateKeys = new Set<string>();
 
-    for (const skillId of orderedSkillIds) {
-      const liveSkill = liveSkillsById.get(skillId)!;
+    for (const unit of pullUnits) {
+      const liveSkill = liveSkillsById.get(unit.skillId)!;
       const liveSrc = liveSkill.originSourceId
         ? (libState.sources[liveSkill.originSourceId] ?? null)
         : null;
@@ -4783,10 +5707,10 @@ export function pullCleanSkillsCommand(
         ? formatQualifiedSkillCandidate(liveSkill, libState.sources)
         : liveSkill.name;
 
-      const destDir = intoAbs
+      const leafSlug = unit.asSlug ?? (normalizeSkillSlug(liveSkill.name) || liveSkill.name);
+      const destDir = unit.intoAbs
         ? yield* Effect.try({
-            try: () =>
-              assertSafeSubpath(intoAbs, normalizeSkillSlug(liveSkill.name) || liveSkill.name),
+            try: () => assertSafeSubpath(unit.intoAbs!, leafSlug),
             catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
           })
         : resolveHomePath(rawTarget!);
@@ -4806,50 +5730,298 @@ export function pullCleanSkillsCommand(
       const tree = yield* synthesizeCleanSkillTree({
         skill: liveSkill,
         source: liveSrc,
-        bakePatch,
+        bakePatch: unit.bakePatch,
         filesDs: binding.files_ds,
         knownFiles: libState.files,
       });
       const activeLocalPatch = Boolean(liveSkill.localPatch?.trim());
-      const bakedLocalPatch = Boolean(bakePatch && activeLocalPatch);
+      const bakedLocalPatch = Boolean(unit.bakePatch && activeLocalPatch);
+
+      let stateRelKey: string | null = null;
+      let recordedState: PullManifestManagedStateEntry | null | undefined = undefined;
+      if (isManifestMode && manifestDir) {
+        const destParentReal = yield* Effect.tryPromise({
+          try: () => fsp.realpath(nodePath.dirname(destDir)).catch(() => nodePath.dirname(destDir)),
+          catch: (e) => new StoreError({ path: destDir, message: String(e) }),
+        });
+        const destCanonical = nodePath.join(destParentReal, nodePath.basename(destDir));
+        stateRelKey = toPosixRelPath(nodePath.relative(manifestDir, destCanonical));
+        activeStateKeys.add(stateRelKey);
+        recordedState = loadedManifestCtx?.manifest.state?.[stateRelKey] ?? null;
+      }
 
       const plan = yield* planCleanPullDirectoryEffect({
         skill: liveSkill,
         qualifiedName,
         targetDir: destDir,
         tree,
+        source: liveSrc,
         activeLocalPatch,
         bakedLocalPatch,
-        viaRequires: !seedIdSet.has(skillId),
+        viaRequires: unit.viaRequires,
         config,
         storePaths: store.paths,
         configuredExportDirs,
         force: isForce,
+        check: isCheck,
+        ...(recordedState !== undefined ? { recordedState } : {}),
       });
-      plans.push(plan);
+      plans.push({ plan, stateRelKey });
     }
 
     const items: PullCleanSkillItemResult[] = [];
     if (isDryRun) {
-      for (const p of plans) items.push(p.item);
+      for (const p of plans) items.push(p.plan.item);
     } else {
       for (const p of plans) {
-        items.push(yield* applyPlannedCleanPullDirectoryEffect(p));
+        items.push(yield* applyPlannedCleanPullDirectoryEffect(p.plan));
+      }
+    }
+
+    const pruned: PrunedManagedPullDirectory[] = [];
+    const nextState: Record<string, PullManifestManagedStateEntry> = {
+      ...(loadedManifestCtx?.manifest.state ?? {}),
+    };
+    for (let idx = 0; idx < plans.length; idx++) {
+      const relKey = plans[idx]!.stateRelKey;
+      const it = items[idx]!;
+      if (relKey) {
+        nextState[relKey] = {
+          skill: it.skillName,
+          rev: it.rev,
+          tree: it.tree,
+          ...(it.bakedLocalPatch ? { bakedPatch: true } : {}),
+          ...(it.viaRequires ? { viaRequires: true } : {}),
+        };
+      }
+    }
+
+    if (isManifestMode && manifestDir && boundaryRoot && !isSubsetFilterPull) {
+      const prevStateEntries = Object.entries(loadedManifestCtx?.manifest.state ?? {});
+      for (const [relKey, prevEntry] of prevStateEntries) {
+        if (activeStateKeys.has(relKey)) continue;
+        const staleAbs = resolveSafeManifestRelativeDir(
+          manifestDir,
+          boundaryRoot,
+          relKey,
+          `state['${relKey}']`,
+        );
+        const staleOutcome = yield* Effect.tryPromise({
+          try: async (): Promise<PrunedManagedPullDirectory> => {
+            assertTestModeSafeTargetPath(staleAbs, "pull-prune");
+            const lst = await fsp.lstat(staleAbs).catch(() => null);
+            if (!lst) {
+              if (isPrune) {
+                Reflect.deleteProperty(nextState, relKey);
+                return {
+                  relPath: relKey,
+                  targetDir: staleAbs,
+                  skillName: prevEntry.skill,
+                  status: "already_absent",
+                };
+              }
+              return {
+                relPath: relKey,
+                targetDir: staleAbs,
+                skillName: prevEntry.skill,
+                status: "stale_unpruned",
+              };
+            }
+            if (lst.isSymbolicLink() || !lst.isDirectory()) {
+              throw new ConflictError({
+                kind: "foreign_target",
+                message: `Refusing to prune non-directory or symlink '${staleAbs}'.`,
+              });
+            }
+            if (!isPrune) {
+              warnings.push(
+                `Managed directory '${relKey}' is no longer listed in '${manifestPath}'; pass '--prune' to retire it.`,
+              );
+              return {
+                relPath: relKey,
+                targetDir: staleAbs,
+                skillName: prevEntry.skill,
+                status: "stale_unpruned",
+              };
+            }
+
+            const safety = await inspectAdoptTargetSafety(staleAbs, {
+              storePaths: store.paths,
+              configuredExportDirs,
+            });
+            if (!safety.safe || safety.isSymlink) {
+              throw new ConflictError({
+                kind: "unsafe_adopt_target",
+                message: `Refusing to prune protected path '${staleAbs}': ${safety.reason ?? "unsafe target"}.`,
+              });
+            }
+
+            if (!isForce && !isCheck) {
+              const gitInfo = await inspectGitRepoFast(manifestDir);
+              if (gitInfo) {
+                const realGitRoot = await fsp
+                  .realpath(gitInfo.gitRoot)
+                  .catch(() => gitInfo.gitRoot);
+                const staleReal = await fsp.realpath(staleAbs).catch(() => staleAbs);
+                const relInRepo = nodePath.relative(realGitRoot, staleReal);
+                if (relInRepo && !relInRepo.startsWith("..") && !nodePath.isAbsolute(relInRepo)) {
+                  const statusRes = await runGitCmd(
+                    ["status", "--porcelain", "--", relInRepo],
+                    realGitRoot,
+                    true,
+                  );
+                  if (statusRes.code === 0 && statusRes.stdout.trim().length > 0) {
+                    throw new ConflictError({
+                      kind: "dirty_worktree",
+                      message: `Refusing to prune '${staleAbs}' with uncommitted Git changes. Commit, stash, or pass --force.`,
+                      details: statusRes.stdout
+                        .trim()
+                        .split(/\r?\n/)
+                        .map((l) => l.trim()),
+                    });
+                  }
+                }
+              }
+            }
+
+            const existingScan = await scanLocalSkillDirectory(staleAbs);
+            const diskFilesForHash = new Map<
+              string,
+              { readonly bytes: Uint8Array; readonly executable: boolean }
+            >();
+            for (const [oldRel, oldFile] of existingScan.files) {
+              const st = await fsp.stat(nodePath.join(staleAbs, oldRel)).catch(() => null);
+              const diskExec = st ? (st.mode & 0o111) !== 0 : oldFile.executable;
+              diskFilesForHash.set(oldRel, { bytes: oldFile.bytes, executable: diskExec });
+            }
+            const diskTree16 = computeCleanTreeDigest16(diskFilesForHash);
+            if (diskTree16 !== prevEntry.tree && !isForce) {
+              if (isCheck) {
+                return {
+                  relPath: relKey,
+                  targetDir: staleAbs,
+                  skillName: prevEntry.skill,
+                  status: "diverged",
+                };
+              }
+              throw new ConflictError({
+                kind: "target_diverged",
+                message: `Refusing to prune diverged projected skill directory '${staleAbs}' (disk tree ${diskTree16} != recorded manifest tree ${prevEntry.tree}). Pass --force to move it to Trash.`,
+              });
+            }
+
+            if (isDryRun) {
+              return {
+                relPath: relKey,
+                targetDir: staleAbs,
+                skillName: prevEntry.skill,
+                status: "would_prune",
+              };
+            }
+            await moveToSystemTrash(staleAbs);
+            Reflect.deleteProperty(nextState, relKey);
+            return {
+              relPath: relKey,
+              targetDir: staleAbs,
+              skillName: prevEntry.skill,
+              status: "pruned",
+            };
+          },
+          catch: (e) =>
+            e instanceof ConfigError ||
+            e instanceof ConflictError ||
+            e instanceof UpstreamError ||
+            e instanceof StoreError
+              ? e
+              : new StoreError({ path: staleAbs, message: String(e) }),
+        });
+        pruned.push(staleOutcome);
+      }
+    }
+
+    let manifestUpdated = false;
+    if (isManifestMode && manifestPath) {
+      const manifestIntoPosix = loadedManifestCtx
+        ? toPosixRelPath(
+            hasInto && manifestDir
+              ? nodePath.relative(manifestDir, baseIntoAbs!) || "."
+              : loadedManifestCtx.manifest.into,
+          )
+        : saveManifestTarget!.intoRelPosix;
+      const nextDefaults: PullManifestDefaults = loadedManifestCtx?.manifest.defaults
+        ? {
+            withRequires:
+              isSave && options.includeRequires
+                ? true
+                : (loadedManifestCtx.manifest.defaults.withRequires ?? false),
+            bakePatch:
+              isSave && options.explicitBakePatch
+                ? options.bakePatch !== false
+                : (loadedManifestCtx.manifest.defaults.bakePatch ?? true),
+          }
+        : {
+            withRequires: defaultIncludeRequires,
+            bakePatch: defaultBakePatch,
+          };
+      const nextManifestObj: PullManifestFile = {
+        schemaVersion: 1,
+        into: manifestIntoPosix,
+        defaults: nextDefaults,
+        skills: nextManifestSkills,
+        state: nextState,
+      };
+      if (!isDryRun) {
+        manifestUpdated = yield* Effect.tryPromise({
+          try: () =>
+            writePullManifestIfChanged(
+              manifestPath,
+              nextManifestObj,
+              loadedManifestCtx?.rawBytes ?? null,
+            ),
+          catch: (e) =>
+            e instanceof ConflictError
+              ? e
+              : new StoreError({ path: manifestPath, message: String(e) }),
+        });
       }
     }
 
     const updatedCount = items.filter((i) => i.status === "updated").length;
-    const upToDateCount = items.length - updatedCount;
+    const upToDateCount = items.filter((i) => i.status === "up_to_date").length;
+    const outdatedCount = items.filter((i) => i.status === "outdated").length;
+    const missingCount = items.filter((i) => i.status === "missing").length;
+    const divergedCount =
+      items.filter((i) => i.status === "diverged").length +
+      pruned.filter((p) => p.status === "diverged").length;
+    const prunedCount = pruned.filter(
+      (p) => p.status === "pruned" || p.status === "would_prune" || p.status === "already_absent",
+    ).length;
+    const staleManagedCount = pruned.filter(
+      (p) => p.status === "stale_unpruned" || p.status === "would_prune" || p.status === "diverged",
+    ).length;
+    const hasCheckDrift =
+      isCheck &&
+      (outdatedCount > 0 || missingCount > 0 || divergedCount > 0 || staleManagedCount > 0);
 
     return {
       dryRun: isDryRun,
-      intoDir: intoAbs,
-      includeRequires,
-      bakePatch,
+      check: isCheck,
+      recommendedExitCode: hasCheckDrift ? 3 : 0,
+      intoDir: baseIntoAbs,
+      manifestPath,
+      manifestUpdated,
+      includeRequires: defaultIncludeRequires,
+      bakePatch: defaultBakePatch,
       totalSkills: items.length,
       updatedCount,
       upToDateCount,
+      outdatedCount,
+      missingCount,
+      divergedCount,
+      prunedCount,
+      staleManagedCount,
       items,
+      pruned,
       warnings,
     } satisfies PullCleanSkillsReport;
   });
