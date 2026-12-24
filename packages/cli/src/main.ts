@@ -9,6 +9,7 @@ import {
   NotFoundError,
   type NotionPort,
   type PackArchiveFormat,
+  type PullCleanSkillsReport,
   type ScheduleExportTarget,
   type ScheduledJobKind,
   type SelfUpdateReport,
@@ -55,6 +56,7 @@ import {
   normalizeSkillSlug,
   normalizeUuid,
   packSkillCommand,
+  pullCleanSkillsCommand,
   pushOverwriteDirectoryCommand,
   pushWorkdirCommand,
   pushWorkdirsBatchCommand,
@@ -1946,20 +1948,72 @@ const editCmd = Command.make(
   ),
 );
 
+function formatPullCleanHuman(rep: PullCleanSkillsReport): string {
+  const prefix = rep.dryRun ? "[dry-run] Would pull" : "Pulled";
+  const destSummary = rep.intoDir ? ` into ${rep.intoDir}` : "";
+  const lines: string[] = [
+    `${prefix} ${rep.totalSkills} skill(s)${destSummary} (${rep.updatedCount} updated, ${rep.upToDateCount} up_to_date):`,
+  ];
+  for (const it of rep.items) {
+    const reqTag = it.viaRequires ? " (via Requires)" : "";
+    const patchTag = it.bakedLocalPatch ? " [baked-patch]" : "";
+    const detail =
+      it.status === "up_to_date"
+        ? `${it.unchangedCount} unchanged`
+        : `+${it.added.length} added, ~${it.updated.length} updated, -${it.removed.length} removed`;
+    lines.push(
+      `  [${it.status}] ${it.qualifiedName}${reqTag} -> ${it.targetDir} (${detail})${patchTag}`,
+    );
+  }
+  if (rep.warnings.length > 0) {
+    lines.push(`  Warnings:\n${rep.warnings.map((w) => `    - ${w}`).join("\n")}`);
+  }
+  return lines.join("\n");
+}
+
 const pullCmd = Command.make(
   "pull",
   {
-    name: Argument.String("name"),
-    dir: Argument.String("dir").pipe(Argument.optional),
+    targets: Argument.String("args").pipe(Argument.atLeast(1)),
+    into: Flag.String("into").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Parent directory for clean downstream projection (<into>/<slug>/; implies --clean)",
+      ),
+    ),
     clean: Flag.Boolean("clean").pipe(
       Flag.withDescription(
-        "Export clean synthesized file tree (no .ntn-skill.json, removes stale files) for committing into a Git repo",
+        "Export clean synthesized file tree (no .ntn-skill.json, bakes Local Patch by default, removes stale files)",
       ),
       Flag.withDefault(false),
     ),
     bakePatch: Flag.Boolean("bake-patch").pipe(
       Flag.withDescription(
-        "Bake active Local Patch rules directly into exported SKILL.md (with --clean)",
+        "Bake active Local Patch rules directly into exported SKILL.md (enabled by default in --clean/--into mode)",
+      ),
+      Flag.withDefault(false),
+    ),
+    noBakePatch: Flag.Boolean("no-bake-patch").pipe(
+      Flag.withDescription(
+        "Preserve raw unpatched SKILL.md body without baking Local Patch rules in --clean/--into mode",
+      ),
+      Flag.withDefault(false),
+    ),
+    withRequires: Flag.Boolean("with-requires").pipe(
+      Flag.withDescription(
+        "Recursively pull active transitive Requires dependencies alongside requested skills (requires --into)",
+      ),
+      Flag.withDefault(false),
+    ),
+    force: Flag.Boolean("force").pipe(
+      Flag.withDescription(
+        "Overwrite uncommitted Git edits or replace mismatched foreign SKILL.md in target directory",
+      ),
+      Flag.withDefault(false),
+    ),
+    dryRun: Flag.Boolean("dry-run").pipe(
+      Flag.withDescription(
+        "Preview clean downstream pull diffs (added/updated/removed) with zero disk writes",
       ),
       Flag.withDefault(false),
     ),
@@ -1968,20 +2022,107 @@ const pullCmd = Command.make(
   },
   (cfg) =>
     Effect.gen(function* () {
-      const targetDir = Option.getOrUndefined(cfg.dir);
+      if (cfg.bakePatch && cfg.noBakePatch) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "Cannot combine --bake-patch with --no-bake-patch.",
+          }),
+        );
+      }
+      const intoDir = Option.getOrUndefined(cfg.into)?.trim();
       const lib = Option.getOrUndefined(cfg.library);
-      const res = yield* editOrPullSkillCommand({
-        name: cfg.name,
+      const isCleanMode = Boolean(intoDir) || cfg.clean;
+
+      if (!isCleanMode) {
+        if (cfg.bakePatch || cfg.noBakePatch || cfg.withRequires || cfg.force || cfg.dryRun) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message:
+                "'--bake-patch', '--no-bake-patch', '--with-requires', '--force', and '--dry-run' require '--clean' or '--into <parent-dir>'.",
+            }),
+          );
+        }
+        if (cfg.targets.length > 2) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message:
+                "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
+            }),
+          );
+        }
+        const skillName = cfg.targets[0]!.trim();
+        const targetDir = cfg.targets[1]?.trim();
+        if (splitMulti([skillName]).length > 1) {
+          return yield* Effect.fail(
+            new ConfigError({
+              message:
+                "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
+            }),
+          );
+        }
+        const res = yield* editOrPullSkillCommand({
+          name: skillName,
+          ...(targetDir ? { targetDir } : {}),
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        yield* printOut(cfg.json, res, res.workdir);
+        return;
+      }
+
+      if (intoDir) {
+        const names = splitMulti(cfg.targets);
+        const rep = yield* pullCleanSkillsCommand({
+          names,
+          intoDir,
+          includeRequires: cfg.withRequires,
+          bakePatch: !cfg.noBakePatch,
+          force: cfg.force,
+          dryRun: cfg.dryRun,
+          ...(lib ? { libraryId: lib } : {}),
+        });
+        yield* printOut(cfg.json, { ok: true, ...rep }, formatPullCleanHuman(rep));
+        return;
+      }
+
+      if (cfg.targets.length > 2) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
+          }),
+        );
+      }
+      const skillName = cfg.targets[0]!.trim();
+      const targetDir = cfg.targets[1]?.trim();
+      if (splitMulti([skillName]).length > 1) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message:
+              "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
+          }),
+        );
+      }
+      const rep = yield* pullCleanSkillsCommand({
+        names: [skillName],
         ...(targetDir ? { targetDir } : {}),
-        ...(cfg.clean ? { clean: true } : {}),
-        ...(cfg.bakePatch ? { bakePatch: true } : {}),
+        includeRequires: cfg.withRequires,
+        bakePatch: !cfg.noBakePatch,
+        force: cfg.force,
+        dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
-      yield* printOut(cfg.json, res, res.workdir);
+      const singleItem = rep.items[0]!;
+      const res = {
+        ok: true,
+        workdir: singleItem.targetDir,
+        removedStaleFiles: singleItem.removedStaleFiles,
+        ...rep,
+      };
+      yield* printOut(cfg.json, res, rep.dryRun ? formatPullCleanHuman(rep) : singleItem.targetDir);
     }),
 ).pipe(
   Command.withDescription(
-    "Pull latest remote skill tree into an explicit directory (--clean for Git repo checkout) or isolated workdir",
+    "Project clean downstream skill tree(s) (--into <parent-dir> or <dir> --clean) or pull an isolated workdir",
   ),
 );
 
