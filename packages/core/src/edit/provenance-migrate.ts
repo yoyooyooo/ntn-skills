@@ -28,6 +28,7 @@ import {
   applyAuthoritativeFrontmatter,
   assertWritableConfigOrFail,
   collectSkillRecordDirectAliases,
+  computeRequiresClosure,
   computeSubtreeDigest,
   expandRootPrefixForPaths,
   extractFileUrlPath,
@@ -44,12 +45,21 @@ import {
   normalizeUuid,
   parseGitRemoteForPr,
   parseSkillFrontmatter,
+  resolveStrictScopeOrFail,
   sha256Hex,
   updateLocalPatchAliases,
 } from "../domain/policy.ts";
 import { isNotionMarkdownEquivalent } from "../notion/markdown-blocks.ts";
 import { NotionPort } from "../notion/notion-client.ts";
-import { StorePort, removeInternalCachePath, resolveHomePath } from "../store/store.ts";
+import {
+  type StorePaths,
+  StorePort,
+  assertTestModeSafeTargetPath,
+  isStrictDescendantPath,
+  moveToSystemTrash,
+  removeInternalCachePath,
+  resolveHomePath,
+} from "../store/store.ts";
 import { resolveConfiguredExports, resolveOverlayBytes, syncCommand } from "../sync/sync-engine.ts";
 import {
   type SkillReverseReferenceHit,
@@ -71,6 +81,7 @@ import {
   findSourceOrFail,
   formatQualifiedSkillCandidate,
   getSkillFilesHydrated,
+  inspectAdoptTargetSafety,
   loadSyncedLibrary,
   makeRevisionStamp,
   normalizeSourcePathKey,
@@ -4167,5 +4178,660 @@ export function removeSkillsBatchCommand(
     return effectiveRmFromRepo && args.push
       ? yield* store.withExclusiveLock(`upstream-${libShortHash(libraryId)}`, pushLocked, 120_000)
       : yield* pushLocked;
+  });
+}
+
+// ============================================================================
+// 5. Clean Downstream Projection (ntn-skills pull --clean / --into)
+// ============================================================================
+
+export interface PullCleanSkillsOptions {
+  readonly names: ReadonlyArray<string>;
+  readonly intoDir?: string;
+  readonly targetDir?: string;
+  readonly includeRequires?: boolean;
+  readonly bakePatch?: boolean;
+  readonly force?: boolean;
+  readonly dryRun?: boolean;
+  readonly libraryId?: string;
+}
+
+export interface PullCleanSkillItemResult {
+  readonly skillId: string;
+  readonly skillName: string;
+  readonly qualifiedName: string;
+  readonly targetDir: string;
+  readonly status: "up_to_date" | "updated";
+  readonly alreadyUpToDate: boolean;
+  readonly bakedLocalPatch: boolean;
+  readonly activeLocalPatch: boolean;
+  readonly added: ReadonlyArray<string>;
+  readonly updated: ReadonlyArray<string>;
+  readonly removed: ReadonlyArray<string>;
+  readonly unchangedCount: number;
+  readonly removedStaleFiles: number;
+  readonly viaRequires: boolean;
+}
+
+export interface PullCleanSkillsReport {
+  readonly dryRun: boolean;
+  readonly intoDir: string | null;
+  readonly includeRequires: boolean;
+  readonly bakePatch: boolean;
+  readonly totalSkills: number;
+  readonly updatedCount: number;
+  readonly upToDateCount: number;
+  readonly items: ReadonlyArray<PullCleanSkillItemResult>;
+  readonly warnings: ReadonlyArray<string>;
+}
+
+export interface PlannedCleanPullDirectory {
+  readonly item: PullCleanSkillItemResult;
+  readonly tree: ReadonlyMap<string, MaterializedFile>;
+  readonly hasLegacyWorkMeta: boolean;
+}
+
+async function findNearestExistingDirectory(targetPath: string): Promise<string | null> {
+  let cur = nodePath.resolve(targetPath);
+  while (true) {
+    const st = await fsp.stat(cur).catch(() => null);
+    if (st?.isDirectory()) return cur;
+    const parent = nodePath.dirname(cur);
+    if (parent === cur) return null;
+    cur = parent;
+  }
+}
+
+export function planCleanPullDirectoryEffect(args: {
+  readonly skill: SkillRecord;
+  readonly qualifiedName: string;
+  readonly targetDir: string;
+  readonly tree: ReadonlyMap<string, MaterializedFile>;
+  readonly activeLocalPatch: boolean;
+  readonly bakedLocalPatch: boolean;
+  readonly viaRequires: boolean;
+  readonly config: ConfigFile;
+  readonly storePaths: StorePaths;
+  readonly configuredExportDirs: ReadonlyArray<string>;
+  readonly force: boolean;
+}): Effect.Effect<
+  PlannedCleanPullDirectory,
+  ConfigError | ConflictError | UpstreamError | StoreError
+> {
+  return Effect.gen(function* () {
+    const destAbs = resolveHomePath(args.targetDir);
+    yield* assertNotReadonlyUpstreamPathEffect(args.config, destAbs, "pull");
+
+    const blockedFiles: BlockedSkillFile[] = [];
+    let totalBytes = 0;
+    for (const [relPath, f] of args.tree) {
+      totalBytes += f.bytes.byteLength;
+      const reason = classifySensitiveFile(relPath, f.bytes);
+      if (reason) blockedFiles.push({ path: relPath, reason });
+    }
+    yield* assertNoBlockedSkillFiles({
+      rootDir: destAbs,
+      files: args.tree,
+      blockedFiles,
+      fileCount: args.tree.size,
+      totalBytes,
+    });
+
+    const diffPlan = yield* Effect.tryPromise({
+      try: async () => {
+        assertTestModeSafeTargetPath(destAbs, "pull-clean");
+
+        const safety = await inspectAdoptTargetSafety(destAbs, {
+          storePaths: args.storePaths,
+          configuredExportDirs: args.configuredExportDirs,
+        });
+        if (safety.isSymlink) {
+          throw new ConflictError({
+            kind: "foreign_target",
+            message: `Refusing 'ntn-skills pull' into symlink '${destAbs}'.`,
+          });
+        }
+        if (!safety.safe) {
+          throw new ConflictError({
+            kind: "unsafe_adopt_target",
+            message: `Refusing 'ntn-skills pull' into protected path '${destAbs}': ${safety.reason ?? "unsafe target"}.`,
+          });
+        }
+
+        const lst = await fsp.lstat(destAbs).catch(() => null);
+        if (lst?.isSymbolicLink()) {
+          throw new ConflictError({
+            kind: "foreign_target",
+            message: `Refusing 'ntn-skills pull' into symlink '${destAbs}'.`,
+          });
+        }
+        if (lst && !lst.isDirectory()) {
+          throw new ConfigError({
+            path: destAbs,
+            message: `Target path '${destAbs}' exists and is not a directory.`,
+          });
+        }
+
+        if (lst?.isDirectory()) {
+          const managedCopyExists = await fsp
+            .lstat(nodePath.join(destAbs, ".ntn-managed-copy.json"))
+            .then(() => true)
+            .catch(() => false);
+          if (managedCopyExists) {
+            throw new ConflictError({
+              kind: "foreign_target",
+              message: `Refusing 'ntn-skills pull' into managed export copy '${destAbs}'; managed exports update via 'ntn-skills sync' or 'ntn-skills export'.`,
+            });
+          }
+
+          const dotGitExists = await fsp
+            .lstat(nodePath.join(destAbs, ".git"))
+            .then(() => true)
+            .catch(() => false);
+          if (dotGitExists) {
+            throw new ConflictError({
+              kind: "unsafe_adopt_target",
+              message: `Refusing to pull single skill '${args.skill.name}' directly into Git repository root '${destAbs}'. Pass '--into "${destAbs}/<subdir>"' or specify a leaf skill directory.`,
+            });
+          }
+
+          const nestedSibling = await findNestedSiblingSkillMarkdown(destAbs);
+          if (nestedSibling) {
+            throw new ConflictError({
+              kind: "nested_skill_overlap",
+              message: `Refusing to pull '${args.skill.name}' into '${destAbs}' because it contains nested skill '${nestedSibling}'. Did you mean 'ntn-skills pull ${args.skill.name} --into "${destAbs}"'?`,
+            });
+          }
+
+          if (!args.force) {
+            const existingSkillMdPath = nodePath.join(destAbs, "SKILL.md");
+            const existingSkillMdRaw = await fsp
+              .readFile(existingSkillMdPath, "utf8")
+              .catch(() => null);
+            if (existingSkillMdRaw !== null) {
+              const fm = parseSkillFrontmatter(existingSkillMdRaw);
+              const existingName = fm.name?.trim();
+              if (existingName) {
+                const existingSlug = normalizeSkillSlug(existingName) || existingName.toLowerCase();
+                const allowedSlugs = new Set<string>([
+                  normalizeSkillSlug(args.skill.name) || args.skill.name.toLowerCase(),
+                  ...collectSkillRecordDirectAliases(args.skill).map(
+                    (a) => normalizeSkillSlug(a) || a.toLowerCase(),
+                  ),
+                ]);
+                if (!allowedSlugs.has(existingSlug)) {
+                  throw new ConflictError({
+                    kind: "foreign_target",
+                    message: `Refusing to overwrite existing skill '${existingName}' in '${destAbs}' with '${args.skill.name}'. Pass --force to replace it.`,
+                  });
+                }
+              }
+            }
+          }
+        }
+
+        const probeDir = await findNearestExistingDirectory(destAbs);
+        const gitInfo = probeDir ? await inspectGitRepoFast(probeDir) : null;
+        if (gitInfo) {
+          const realGitRoot = await fsp.realpath(gitInfo.gitRoot).catch(() => gitInfo.gitRoot);
+          const candReal = lst ? await fsp.realpath(destAbs).catch(() => destAbs) : destAbs;
+          if (destAbs === gitInfo.gitRoot || candReal === realGitRoot) {
+            throw new ConflictError({
+              kind: "unsafe_adopt_target",
+              message: `Refusing to pull single skill '${args.skill.name}' directly into Git repository root '${gitInfo.gitRoot}'. Pass '--into "${gitInfo.gitRoot}/<subdir>"' or specify a leaf skill directory.`,
+            });
+          }
+          if (!args.force && lst?.isDirectory()) {
+            const relInRepo = nodePath.relative(realGitRoot, candReal);
+            if (relInRepo && !relInRepo.startsWith("..") && !nodePath.isAbsolute(relInRepo)) {
+              const statusRes = await runGitCmd(
+                ["status", "--porcelain", "--", relInRepo],
+                realGitRoot,
+                true,
+              );
+              if (statusRes.code !== 0) {
+                throw new UpstreamError({
+                  message: `git status failed in '${realGitRoot}': ${statusRes.stderr.trim() || statusRes.stdout.trim()}`,
+                });
+              }
+              if (statusRes.stdout.trim().length > 0) {
+                throw new ConflictError({
+                  kind: "dirty_worktree",
+                  message: `Refusing to overwrite uncommitted Git changes in '${destAbs}'. Commit, stash, or discard local edits first, or pass --force.`,
+                  details: statusRes.stdout
+                    .trim()
+                    .split(/\r?\n/)
+                    .map((l) => l.trim()),
+                });
+              }
+            }
+          }
+        }
+
+        const added: string[] = [];
+        const updated: string[] = [];
+        const removed: string[] = [];
+        const unchanged: string[] = [];
+        let hasLegacyWorkMeta = false;
+
+        if (lst?.isDirectory()) {
+          const existingScan = await scanLocalSkillDirectory(destAbs);
+          hasLegacyWorkMeta = await fsp
+            .lstat(nodePath.join(destAbs, ".ntn-skill.json"))
+            .then(() => true)
+            .catch(() => false);
+
+          for (const [relPath, newFile] of args.tree) {
+            const oldFile = existingScan.files.get(relPath);
+            if (!oldFile) {
+              added.push(relPath);
+              continue;
+            }
+            const bytesEqual =
+              oldFile.bytes.byteLength === newFile.bytes.byteLength &&
+              Buffer.compare(Buffer.from(oldFile.bytes), Buffer.from(newFile.bytes)) === 0;
+            const st = await fsp.stat(nodePath.join(destAbs, relPath)).catch(() => null);
+            const diskExec = st ? (st.mode & 0o111) !== 0 : oldFile.executable;
+            const ownerWritable = st ? (st.mode & 0o200) !== 0 : true;
+            if (bytesEqual && diskExec === newFile.executable && ownerWritable) {
+              unchanged.push(relPath);
+            } else {
+              updated.push(relPath);
+            }
+          }
+          for (const oldRel of existingScan.files.keys()) {
+            if (!args.tree.has(oldRel)) {
+              removed.push(oldRel);
+            }
+          }
+        } else {
+          for (const relPath of args.tree.keys()) {
+            added.push(relPath);
+          }
+        }
+
+        added.sort();
+        updated.sort();
+        removed.sort();
+        unchanged.sort();
+
+        const hasAnyMutation =
+          added.length > 0 || updated.length > 0 || removed.length > 0 || hasLegacyWorkMeta;
+        const status: "up_to_date" | "updated" = hasAnyMutation ? "updated" : "up_to_date";
+
+        return {
+          destAbs,
+          hasLegacyWorkMeta,
+          item: {
+            skillId: args.skill.id,
+            skillName: args.skill.name,
+            qualifiedName: args.qualifiedName,
+            targetDir: destAbs,
+            status,
+            alreadyUpToDate: status === "up_to_date",
+            bakedLocalPatch: args.bakedLocalPatch,
+            activeLocalPatch: args.activeLocalPatch,
+            added,
+            updated,
+            removed,
+            unchangedCount: unchanged.length,
+            removedStaleFiles: removed.length,
+            viaRequires: args.viaRequires,
+          } satisfies PullCleanSkillItemResult,
+        };
+      },
+      catch: (e) =>
+        e instanceof ConfigError ||
+        e instanceof ConflictError ||
+        e instanceof UpstreamError ||
+        e instanceof StoreError
+          ? e
+          : new StoreError({
+              path: destAbs,
+              message: `Failed inspecting pull target: ${String(e)}`,
+            }),
+    });
+
+    return {
+      item: diffPlan.item,
+      tree: args.tree,
+      hasLegacyWorkMeta: diffPlan.hasLegacyWorkMeta,
+    };
+  });
+}
+
+export function applyPlannedCleanPullDirectoryEffect(
+  planned: PlannedCleanPullDirectory,
+): Effect.Effect<PullCleanSkillItemResult, StoreError> {
+  const { item, tree, hasLegacyWorkMeta } = planned;
+  if (item.alreadyUpToDate && !hasLegacyWorkMeta) {
+    return Effect.succeed(item);
+  }
+  return Effect.tryPromise({
+    try: async () => {
+      const destAbs = item.targetDir;
+      assertTestModeSafeTargetPath(destAbs, "pull-clean-write");
+
+      const candidateEmptyDirs = new Set<string>();
+      for (const oldRel of item.removed) {
+        const oldAbs = nodePath.join(destAbs, oldRel);
+        candidateEmptyDirs.add(nodePath.dirname(oldAbs));
+        await moveToSystemTrash(oldAbs);
+      }
+
+      const sortedCandidateDirs = [...candidateEmptyDirs].sort((a, b) => b.length - a.length);
+      for (const startDir of sortedCandidateDirs) {
+        let cur = startDir;
+        while (cur !== destAbs && isStrictDescendantPath(cur, destAbs)) {
+          const removedDir = await fsp
+            .rmdir(cur)
+            .then(() => true)
+            .catch(() => false);
+          if (!removedDir) break;
+          cur = nodePath.dirname(cur);
+        }
+      }
+
+      if (hasLegacyWorkMeta) {
+        await moveToSystemTrash(nodePath.join(destAbs, ".ntn-skill.json"));
+      }
+
+      await fsp.mkdir(destAbs, { recursive: true });
+      for (const relPath of [...item.added, ...item.updated]) {
+        const f = tree.get(relPath);
+        if (!f) continue;
+        const targetFile = nodePath.join(destAbs, f.path);
+        await fsp.mkdir(nodePath.dirname(targetFile), { recursive: true });
+        if (item.updated.includes(relPath)) {
+          await fsp.chmod(targetFile, 0o644).catch(() => undefined);
+        }
+        await fsp.writeFile(targetFile, f.bytes);
+        await fsp.chmod(targetFile, f.executable ? 0o755 : 0o644);
+      }
+      return item;
+    },
+    catch: (e) =>
+      new StoreError({
+        path: item.targetDir,
+        message: `Failed writing clean skill tree to '${item.targetDir}': ${String(e)}`,
+      }),
+  });
+}
+
+export function pullCleanSkillsCommand(
+  options: PullCleanSkillsOptions,
+): Effect.Effect<
+  PullCleanSkillsReport,
+  | ConfigError
+  | NotFoundError
+  | ConflictError
+  | NotionApiError
+  | AuthError
+  | UpstreamError
+  | StoreError,
+  NotionPort | StorePort | UpstreamPort
+> {
+  return Effect.gen(function* () {
+    const requestedNames = options.names.map((n) => n.trim()).filter(Boolean);
+    if (requestedNames.length === 0) {
+      return yield* Effect.fail(
+        new ConfigError({ message: "Specify at least one skill <name...> to pull." }),
+      );
+    }
+    const rawInto = options.intoDir?.trim();
+    const rawTarget = options.targetDir?.trim();
+    const hasInto = Boolean(rawInto);
+    const hasTarget = Boolean(rawTarget);
+    if (hasInto && hasTarget) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message: "Cannot combine positional <dir> with '--into <parent-dir>'.",
+        }),
+      );
+    }
+    if (!hasInto && !hasTarget) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "'ntn-skills pull --clean' requires an explicit target directory or '--into <parent-dir>'.",
+        }),
+      );
+    }
+    if (!hasInto && requestedNames.length > 1) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "Pulling multiple skills requires '--into <parent-dir>' (e.g. 'ntn-skills pull skill-a skill-b --into <parent-dir>').",
+        }),
+      );
+    }
+    if (!hasInto && options.includeRequires) {
+      return yield* Effect.fail(
+        new ConfigError({
+          message:
+            "'--with-requires' requires '--into <parent-dir>' because dependencies materialize as sibling skill directories.",
+        }),
+      );
+    }
+
+    const bakePatch = options.bakePatch !== false;
+    const includeRequires = Boolean(options.includeRequires);
+    const isDryRun = Boolean(options.dryRun);
+    const isForce = Boolean(options.force);
+
+    const notion = yield* NotionPort;
+    const store = yield* StorePort;
+    const preflightCfg = yield* store.readConfig().pipe(Effect.catch(() => Effect.succeed(null)));
+    const strictScope = yield* resolveStrictScopeOrFail(preflightCfg);
+    const { config, libraryId, binding, libState } = yield* loadSyncedLibrary(options.libraryId);
+
+    const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+    const configuredExportDirs = resolvedExports.targets.map((t) => resolveHomePath(t.target.dir));
+
+    const intoAbs = hasInto ? resolveHomePath(rawInto!) : null;
+    if (intoAbs) {
+      yield* assertNotReadonlyUpstreamPathEffect(config, intoAbs, "--into", true);
+      yield* Effect.tryPromise({
+        try: async () => {
+          const lst = await fsp.lstat(intoAbs).catch(() => null);
+          if (lst?.isSymbolicLink()) {
+            throw new ConflictError({
+              kind: "foreign_target",
+              message: `Refusing 'ntn-skills pull --into' targeting symlink '${intoAbs}'.`,
+            });
+          }
+          if (lst && !lst.isDirectory()) {
+            throw new ConfigError({
+              path: intoAbs,
+              message: `'--into' target '${intoAbs}' exists and is not a directory.`,
+            });
+          }
+          const intoReal = lst ? await fsp.realpath(intoAbs).catch(() => intoAbs) : intoAbs;
+          for (const expRoot of configuredExportDirs) {
+            const expReal = await fsp.realpath(expRoot).catch(() => expRoot);
+            if (intoAbs === expRoot || intoReal === expReal) {
+              throw new ConflictError({
+                kind: "foreign_target",
+                message: `Refusing 'ntn-skills pull --into' targeting managed export root '${intoAbs}'; managed exports update via 'ntn-skills sync' or 'ntn-skills export'.`,
+              });
+            }
+          }
+        },
+        catch: (e) =>
+          e instanceof ConfigError || e instanceof ConflictError
+            ? e
+            : new StoreError({ path: intoAbs, message: String(e) }),
+      });
+    }
+
+    const seedSkillIds: string[] = [];
+    const seedIdSet = new Set<string>();
+    for (const nm of requestedNames) {
+      const sk = yield* findSkillOrFail(libState, nm).pipe(
+        Effect.catchTag(
+          "NotFoundError",
+          (): Effect.Effect<never, ConflictError | NotFoundError> =>
+            strictScope
+              ? Effect.fail(
+                  new ConflictError({
+                    kind: "scope_restricted",
+                    message: `Skill '${nm}' is outside configured strict scope or does not exist in library ${libraryId}.`,
+                  }),
+                )
+              : Effect.fail(
+                  new NotFoundError({
+                    entity: "skill",
+                    target: nm,
+                    message: `Skill '${nm}' not found in library ${libraryId}.`,
+                  }),
+                ),
+        ),
+      );
+      if (!seedIdSet.has(sk.id)) {
+        seedIdSet.add(sk.id);
+        seedSkillIds.push(sk.id);
+      }
+    }
+
+    const liveSkillsById = new Map<string, SkillRecord>();
+    for (const seedId of seedSkillIds) {
+      const liveSkill = yield* notion.getSkillRecord(seedId);
+      const liveSrc = liveSkill?.originSourceId
+        ? (libState.sources[liveSkill.originSourceId] ?? null)
+        : null;
+      if (!liveSkill || !liveSkill.enabled || (liveSkill.originSourceId && !liveSrc?.enabled)) {
+        const fallbackName = libState.skills[seedId]?.name ?? seedId;
+        return yield* Effect.fail(
+          new NotFoundError({
+            entity: "skill",
+            target: fallbackName,
+            message: `Skill '${fallbackName}' is disabled or deleted in Notion.`,
+          }),
+        );
+      }
+      liveSkillsById.set(seedId, liveSkill);
+    }
+
+    const warnings: string[] = [];
+    const orderedSkillIds: string[] = [...seedSkillIds];
+
+    if (includeRequires) {
+      const effectiveById = new Map<string, SkillRecord>();
+      for (const sk of Object.values(libState.skills)) {
+        if (isSkillAndSourceEnabled(sk, libState.sources)) {
+          effectiveById.set(sk.id, liveSkillsById.get(sk.id) ?? sk);
+        }
+      }
+      for (const [id, liveSk] of liveSkillsById) {
+        effectiveById.set(id, liveSk);
+      }
+      const closure = computeRequiresClosure(seedSkillIds, effectiveById);
+      for (const [parentId, missingIds] of closure.missingOrDisabled) {
+        const parentName =
+          liveSkillsById.get(parentId)?.name ?? libState.skills[parentId]?.name ?? parentId;
+        for (const missId of missingIds) {
+          const missName = libState.skills[missId]?.name ?? missId;
+          warnings.push(
+            `Skipped missing or disabled Requires dependency '${missName}' required by '${parentName}'.`,
+          );
+        }
+      }
+      for (const cid of closure.closureIds) {
+        if (seedIdSet.has(cid)) continue;
+        const liveDep = yield* notion.getSkillRecord(cid);
+        const depSrc = liveDep?.originSourceId
+          ? (libState.sources[liveDep.originSourceId] ?? null)
+          : null;
+        if (!liveDep || !liveDep.enabled || (liveDep.originSourceId && !depSrc?.enabled)) {
+          const depName = libState.skills[cid]?.name ?? cid;
+          warnings.push(`Skipped disabled or deleted Requires dependency '${depName}'.`);
+          continue;
+        }
+        liveSkillsById.set(cid, liveDep);
+        orderedSkillIds.push(cid);
+      }
+    }
+
+    const seenDestLower = new Map<string, string>();
+    const plans: PlannedCleanPullDirectory[] = [];
+
+    for (const skillId of orderedSkillIds) {
+      const liveSkill = liveSkillsById.get(skillId)!;
+      const liveSrc = liveSkill.originSourceId
+        ? (libState.sources[liveSkill.originSourceId] ?? null)
+        : null;
+      const qualifiedName = liveSrc
+        ? formatQualifiedSkillCandidate(liveSkill, libState.sources)
+        : liveSkill.name;
+
+      const destDir = intoAbs
+        ? yield* Effect.try({
+            try: () =>
+              assertSafeSubpath(intoAbs, normalizeSkillSlug(liveSkill.name) || liveSkill.name),
+            catch: (e) => (e instanceof ConfigError ? e : new ConfigError({ message: String(e) })),
+          })
+        : resolveHomePath(rawTarget!);
+
+      const destKey = destDir.toLowerCase();
+      const collidingSkill = seenDestLower.get(destKey);
+      if (collidingSkill) {
+        return yield* Effect.fail(
+          new ConflictError({
+            kind: "duplicate_name",
+            message: `Multiple pulled skills ('${collidingSkill}' and '${qualifiedName}') map to the same target directory '${destDir}'.`,
+          }),
+        );
+      }
+      seenDestLower.set(destKey, qualifiedName);
+
+      const tree = yield* synthesizeCleanSkillTree({
+        skill: liveSkill,
+        source: liveSrc,
+        bakePatch,
+        filesDs: binding.files_ds,
+        knownFiles: libState.files,
+      });
+      const activeLocalPatch = Boolean(liveSkill.localPatch?.trim());
+      const bakedLocalPatch = Boolean(bakePatch && activeLocalPatch);
+
+      const plan = yield* planCleanPullDirectoryEffect({
+        skill: liveSkill,
+        qualifiedName,
+        targetDir: destDir,
+        tree,
+        activeLocalPatch,
+        bakedLocalPatch,
+        viaRequires: !seedIdSet.has(skillId),
+        config,
+        storePaths: store.paths,
+        configuredExportDirs,
+        force: isForce,
+      });
+      plans.push(plan);
+    }
+
+    const items: PullCleanSkillItemResult[] = [];
+    if (isDryRun) {
+      for (const p of plans) items.push(p.item);
+    } else {
+      for (const p of plans) {
+        items.push(yield* applyPlannedCleanPullDirectoryEffect(p));
+      }
+    }
+
+    const updatedCount = items.filter((i) => i.status === "updated").length;
+    const upToDateCount = items.length - updatedCount;
+
+    return {
+      dryRun: isDryRun,
+      intoDir: intoAbs,
+      includeRequires,
+      bakePatch,
+      totalSkills: items.length,
+      updatedCount,
+      upToDateCount,
+      items,
+      warnings,
+    } satisfies PullCleanSkillsReport;
   });
 }

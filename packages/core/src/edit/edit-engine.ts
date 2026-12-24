@@ -113,7 +113,11 @@ import {
   reconcileLocalUpstreamsCommand,
   resolveBoundLocalUpstreamDirectory,
 } from "./local-upstreams.ts";
-import { resolveOwnedRepoCheckoutForSource } from "./provenance-migrate.ts";
+import {
+  applyPlannedCleanPullDirectoryEffect,
+  planCleanPullDirectoryEffect,
+  resolveOwnedRepoCheckoutForSource,
+} from "./provenance-migrate.ts";
 import {
   type BlockedSkillFile,
   assertNoBlockedSkillFiles,
@@ -1087,6 +1091,8 @@ export function editOrPullSkillCommand(args: {
   readonly targetDir?: string;
   readonly clean?: boolean;
   readonly bakePatch?: boolean;
+  readonly force?: boolean;
+  readonly dryRun?: boolean;
   readonly reuseExisting?: boolean;
   readonly forceNewWorkdir?: boolean;
   readonly libraryId?: string;
@@ -1095,6 +1101,11 @@ export function editOrPullSkillCommand(args: {
     readonly workdir: string;
     readonly meta: WorkMeta;
     readonly removedStaleFiles?: number;
+    readonly alreadyUpToDate?: boolean;
+    readonly bakedLocalPatch?: boolean;
+    readonly addedFiles?: ReadonlyArray<string>;
+    readonly updatedFiles?: ReadonlyArray<string>;
+    readonly removedFiles?: ReadonlyArray<string>;
     readonly reused?: boolean;
     readonly reusedDirty?: boolean;
     readonly reusedDrifted?: boolean;
@@ -1261,8 +1272,9 @@ export function editOrPullSkillCommand(args: {
     }
 
     const rawMainToUse = !src || liveSkill.customMain ? liveBody.rawMarkdown : upstreamMainMd;
+    const shouldBakePatch = Boolean(args.clean && args.bakePatch !== false);
     const preBakedMainToUse =
-      args.clean && args.bakePatch && liveSkill.localPatch?.trim()
+      shouldBakePatch && liveSkill.localPatch?.trim()
         ? bakeLocalPatchPreservingFrontmatter(rawMainToUse, liveSkill.localPatch)
         : rawMainToUse;
     const mainBytes = new TextEncoder().encode(
@@ -1476,31 +1488,44 @@ export function editOrPullSkillCommand(args: {
       createdAt: new Date(yield* Clock.currentTimeMillis).toISOString(),
     };
 
+    if (args.clean) {
+      const resolvedExports = yield* resolveConfiguredExports(config, store.paths.configPath);
+      const configuredExportDirs = resolvedExports.targets.map((t) =>
+        resolveHomePath(t.target.dir),
+      );
+      const bakedLocalPatch = Boolean(shouldBakePatch && activeLocalPatch);
+      const plan = yield* planCleanPullDirectoryEffect({
+        skill: liveSkill,
+        qualifiedName,
+        targetDir: workdir,
+        tree: treeToWrite,
+        activeLocalPatch,
+        bakedLocalPatch,
+        viaRequires: false,
+        config,
+        storePaths: store.paths,
+        configuredExportDirs,
+        force: Boolean(args.force),
+      });
+      const item = args.dryRun ? plan.item : yield* applyPlannedCleanPullDirectoryEffect(plan);
+      return {
+        workdir: item.targetDir,
+        meta,
+        removedStaleFiles: item.removedStaleFiles,
+        alreadyUpToDate: item.alreadyUpToDate,
+        bakedLocalPatch: item.bakedLocalPatch,
+        addedFiles: item.added,
+        updatedFiles: item.updated,
+        removedFiles: item.removed,
+        reused: false,
+        activeLocalPatch,
+        qualifiedName,
+      };
+    }
+
     const removedStaleFiles = yield* Effect.tryPromise({
       try: async () => {
         assertTestModeSafeTargetPath(workdir, "create-workdir");
-        let staleCount = 0;
-        if (args.clean) {
-          const existingStat = await fsp.stat(workdir).catch(() => null);
-          if (existingStat?.isDirectory()) {
-            const existingFiles = await scanWorkdirFiles(workdir);
-            for (const oldRel of existingFiles.keys()) {
-              if (!treeToWrite.has(oldRel)) {
-                await moveToSystemTrash(nodePath.join(workdir, oldRel));
-                staleCount++;
-              }
-            }
-            const metaFile = nodePath.join(workdir, WORK_META_FILE);
-            if (
-              await fsp
-                .stat(metaFile)
-                .then(() => true)
-                .catch(() => false)
-            ) {
-              await moveToSystemTrash(metaFile);
-            }
-          }
-        }
 
         await fsp.mkdir(workdir, { recursive: true });
         for (const f of treeToWrite.values()) {
@@ -1509,10 +1534,8 @@ export function editOrPullSkillCommand(args: {
           await fsp.writeFile(dest, f.bytes);
           await fsp.chmod(dest, f.executable ? 0o755 : 0o644);
         }
-        if (!args.clean) {
-          await atomicWriteJson(nodePath.join(workdir, WORK_META_FILE), meta);
-        }
-        return staleCount;
+        await atomicWriteJson(nodePath.join(workdir, WORK_META_FILE), meta);
+        return 0;
       },
       catch: (e) =>
         e instanceof ConflictError
@@ -1523,7 +1546,7 @@ export function editOrPullSkillCommand(args: {
     return {
       workdir,
       meta,
-      ...(args.clean ? { removedStaleFiles } : {}),
+      ...(removedStaleFiles > 0 ? { removedStaleFiles } : {}),
       reused: false,
       activeLocalPatch,
       qualifiedName,

@@ -1479,4 +1479,335 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
       await cleanupSandboxTrashBucket(tmp);
     }
   });
+
+  test("7. ntn-skills pull --into / --clean downstream projection: default bake-patch, --with-requires, SHA-256 idempotency, empty-subdir prune, Git dirty guard & root/nested/secret boundaries", async () => {
+    const tmp = await fsp.mkdtemp(nodePath.join(os.tmpdir(), "ntn-cli-pull-downstream-"));
+    try {
+      const homeDir = nodePath.join(tmp, "home");
+      const configPath = nodePath.join(tmp, "config", "config.json");
+      const exportDir = nodePath.join(tmp, "export-agents");
+
+      const twin = new WireNotionTransportTwin();
+      twin.seedRootPage(TEST_LIBRARY_ID, "CLI Downstream Pull Test");
+      const fakeUpstream = new FakeUpstreamBackend();
+      const enc = (s: string) => new TextEncoder().encode(s);
+
+      const ssoRepo = "https://github.com/acme/owned-skills.git";
+      const c1 = "1111111111111111111111111111111111111111";
+      fakeUpstream.setRepo(ssoRepo, "main", c1, [
+        {
+          path: "skills/proj-dep/SKILL.md",
+          bytes: enc(
+            '---\nname: "proj-dep"\ndescription: "Shared dependency"\n---\n\n# Shared Dependency\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "skills/proj-alpha/SKILL.md",
+          bytes: enc(
+            '---\nname: "proj-alpha"\ndescription: "Upstream alpha"\n---\n\n# Alpha\n\nRun OldHostTool now.\n',
+          ),
+          executable: false,
+        },
+        {
+          path: "skills/proj-alpha/scripts/run.sh",
+          bytes: enc("#!/usr/bin/env bash\necho alpha\n"),
+          executable: true,
+        },
+      ]);
+
+      const layer = twin.makeCoreWireLayer({
+        homeDir,
+        configPath,
+        fakeUpstream,
+        minIntervalMs: 1,
+      });
+
+      await withProcessEnvLock(async () => {
+        const prevHome = process.env.NTN_SKILLS_HOME;
+        const prevCfg = process.env.NTN_SKILLS_CONFIG;
+        const prevTok = process.env.NOTION_TOKEN;
+        process.env.NTN_SKILLS_HOME = homeDir;
+        process.env.NTN_SKILLS_CONFIG = configPath;
+        process.env.NOTION_TOKEN = "ntn_test_token";
+        try {
+          await Effect.runPromise(
+            initLibraryCommand({
+              rootPageId: TEST_LIBRARY_ID,
+              exportDirs: [exportDir],
+              profiles: ["default"],
+            }).pipe(Effect.provide(layer)),
+          );
+          await Effect.runPromise(
+            addSourceCommand({
+              repoUrl: ssoRepo,
+              name: "owned-skills",
+              visibility: "discoverable",
+              profiles: ["default"],
+              scenes: ["ops"],
+            }).pipe(Effect.provide(layer)),
+          );
+
+          // Wire Requires (proj-alpha -> proj-dep) and add a Local Patch on proj-alpha
+          expect(
+            (
+              await invokeCli(
+                [
+                  "set",
+                  "proj-alpha",
+                  "--require",
+                  "proj-dep",
+                  "--patch",
+                  '@replace "OldHostTool" => "TargetHostTool"',
+                ],
+                layer,
+              )
+            ).status,
+          ).toBe(0);
+
+          // Initialize downstream Git repository with an existing unrelated team-native skill
+          const downstreamRepo = nodePath.join(tmp, "downstream-handbook");
+          const downstreamSkillsDir = nodePath.join(downstreamRepo, "skills");
+          const teamNativeDir = nodePath.join(downstreamSkillsDir, "team-native");
+          await fsp.mkdir(teamNativeDir, { recursive: true });
+          await fsp.writeFile(
+            nodePath.join(teamNativeDir, "SKILL.md"),
+            '---\nname: "team-native"\ndescription: "Team owned skill"\n---\n\n# Team Native\n',
+            "utf8",
+          );
+          expect(spawnSync("git", ["init", "-q"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["config", "user.email", "ci@acme.test"], { cwd: downstreamRepo })
+              .status,
+          ).toBe(0);
+          expect(
+            spawnSync("git", ["config", "user.name", "Acme CI"], { cwd: downstreamRepo }).status,
+          ).toBe(0);
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: initial handbook"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          // 1) --dry-run writes 0 bytes while previewing proj-alpha + proj-dep (via Requires)
+          const rDry = await invokeCli(
+            [
+              "pull",
+              "proj-alpha",
+              "--into",
+              downstreamSkillsDir,
+              "--with-requires",
+              "--dry-run",
+              "--json",
+            ],
+            layer,
+          );
+          expect(rDry.status).toBe(0);
+          const dryJson = JSON.parse(rDry.stdout);
+          expect(dryJson.dryRun).toBe(true);
+          expect(dryJson.totalSkills).toBe(2);
+          expect(dryJson.updatedCount).toBe(2);
+          expect(await fsp.readdir(downstreamSkillsDir)).toEqual(["team-native"]);
+
+          // 2) Real pull --into with --with-requires materializes both skills, bakes Local Patch by default, leaves team-native & Notion Origin intact
+          const rPull1 = await invokeCli(
+            ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--with-requires", "--json"],
+            layer,
+          );
+          expect(rPull1.status).toBe(0);
+          const pull1Json = JSON.parse(rPull1.stdout);
+          expect(pull1Json.updatedCount).toBe(2);
+          expect(pull1Json.upToDateCount).toBe(0);
+          expect((await fsp.readdir(downstreamSkillsDir)).sort()).toEqual([
+            "proj-alpha",
+            "proj-dep",
+            "team-native",
+          ]);
+          const alphaMdPath = nodePath.join(downstreamSkillsDir, "proj-alpha", "SKILL.md");
+          const alphaMd1 = await fsp.readFile(alphaMdPath, "utf8");
+          expect(alphaMd1).toContain("Run TargetHostTool now.");
+          expect(alphaMd1).not.toContain("OldHostTool");
+          const runShStat = await fsp.stat(
+            nodePath.join(downstreamSkillsDir, "proj-alpha", "scripts", "run.sh"),
+          );
+          expect((runShStat.mode & 0o111) !== 0).toBe(true);
+
+          // Verify Notion Origin stayed owned-skills (zero SSoT rebinding)
+          const rInfoAlpha = await invokeCli(["info", "proj-alpha", "--json"], layer);
+          expect(JSON.parse(rInfoAlpha.stdout).originSourceName).toBe("owned-skills");
+
+          // Commit downstream projection in Git
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: project skills"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          // 3) Byte-level idempotency: second identical pull reports up_to_date with 0 writes (preserves mtimeMs)
+          const mtimeBefore = (await fsp.stat(alphaMdPath)).mtimeMs;
+          const rPull2 = await invokeCli(
+            ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--with-requires", "--json"],
+            layer,
+          );
+          expect(rPull2.status).toBe(0);
+          const pull2Json = JSON.parse(rPull2.stdout);
+          expect(pull2Json.updatedCount).toBe(0);
+          expect(pull2Json.upToDateCount).toBe(2);
+          expect((await fsp.stat(alphaMdPath)).mtimeMs).toBe(mtimeBefore);
+
+          // 4) --no-bake-patch outputs unpatched upstream SKILL.md; conflicting flags fail closed
+          expect(
+            (
+              await invokeCli(
+                [
+                  "pull",
+                  "proj-alpha",
+                  "--into",
+                  downstreamSkillsDir,
+                  "--bake-patch",
+                  "--no-bake-patch",
+                  "--json",
+                ],
+                layer,
+              )
+            ).status,
+          ).toBe(2);
+          const rawOutDir = nodePath.join(tmp, "unbaked-alpha");
+          expect(
+            (
+              await invokeCli(
+                ["pull", "proj-alpha", rawOutDir, "--clean", "--no-bake-patch"],
+                layer,
+              )
+            ).status,
+          ).toBe(0);
+          expect(await fsp.readFile(nodePath.join(rawOutDir, "SKILL.md"), "utf8")).toContain(
+            "Run OldHostTool now.",
+          );
+
+          // 5) Boundary guards: Git repo root, parent directory with nested */SKILL.md, and foreign SKILL.md occupant
+          const rGitRootBlock = await invokeCli(
+            ["pull", "proj-alpha", downstreamRepo, "--clean", "--json"],
+            layer,
+          );
+          expect(rGitRootBlock.status).toBe(2);
+          expect(JSON.parse(rGitRootBlock.stdout).error.code).toBe("unsafe_adopt_target");
+
+          const rNestedBlock = await invokeCli(
+            ["pull", "proj-alpha", downstreamSkillsDir, "--clean", "--json"],
+            layer,
+          );
+          expect(rNestedBlock.status).toBe(2);
+          expect(JSON.parse(rNestedBlock.stdout).error.code).toBe("nested_skill_overlap");
+
+          const rForeignBlock = await invokeCli(
+            ["pull", "proj-alpha", teamNativeDir, "--clean", "--json"],
+            layer,
+          );
+          expect(rForeignBlock.status).toBe(2);
+          expect(JSON.parse(rForeignBlock.stdout).error.code).toBe("foreign_target");
+
+          // 6) Git uncommitted changes guard (dirty_worktree) + --force override + empty stale subdirectory pruning
+          const legacyNestedFile = nodePath.join(
+            downstreamSkillsDir,
+            "proj-alpha",
+            "legacy",
+            "nested",
+            "obsolete.txt",
+          );
+          await fsp.mkdir(nodePath.dirname(legacyNestedFile), { recursive: true });
+          await fsp.writeFile(legacyNestedFile, "uncommitted local scratch\n", "utf8");
+
+          const rDirtyBlock = await invokeCli(
+            ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--json"],
+            layer,
+          );
+          expect(rDirtyBlock.status).toBe(2);
+          expect(JSON.parse(rDirtyBlock.stdout).error.code).toBe("dirty_worktree");
+
+          // Commit the legacy nested file, then pull cleanly -> removes obsolete.txt AND prunes empty legacy/nested & legacy dirs!
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: committed legacy file"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+          const rCleanPrune = await invokeCli(
+            ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--json"],
+            layer,
+          );
+          expect(rCleanPrune.status).toBe(0);
+          expect(JSON.parse(rCleanPrune.stdout).items[0].removed).toEqual([
+            "legacy/nested/obsolete.txt",
+          ]);
+          expect(
+            await fsp
+              .stat(nodePath.join(downstreamSkillsDir, "proj-alpha", "legacy"))
+              .then(() => true)
+              .catch(() => false),
+          ).toBe(false);
+
+          // Uncommitted modification to tracked SKILL.md blocked without --force, overwritten cleanly with --force
+          await fsp.writeFile(alphaMdPath, `${alphaMd1}\nLocal uncommitted edit\n`, "utf8");
+          expect(
+            (
+              await invokeCli(
+                ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--json"],
+                layer,
+              )
+            ).status,
+          ).toBe(2);
+          expect(
+            (
+              await invokeCli(
+                ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--force", "--json"],
+                layer,
+              )
+            ).status,
+          ).toBe(0);
+          expect(await fsp.readFile(alphaMdPath, "utf8")).toBe(alphaMd1);
+
+          // 7) Secret scanner gate blocks pulling skill with inline live credential
+          const secretToken = ["ghp_", "9".repeat(32)].join("");
+          fakeUpstream.setRepo(ssoRepo, "main", "2222222222222222222222222222222222222222", [
+            {
+              path: "skills/proj-dep/SKILL.md",
+              bytes: enc(
+                '---\nname: "proj-dep"\ndescription: "Shared dependency"\n---\n\n# Shared Dependency\n',
+              ),
+              executable: false,
+            },
+            {
+              path: "skills/proj-alpha/SKILL.md",
+              bytes: enc(
+                `---\nname: "proj-alpha"\ndescription: "Upstream alpha"\n---\n\nToken: ${secretToken}\n`,
+              ),
+              executable: false,
+            },
+          ]);
+          expect(
+            (await invokeCli(["upstream", "apply", "owned-skills", "--sync"], layer)).status,
+          ).toBe(0);
+          const rSecretBlock = await invokeCli(
+            ["pull", "proj-alpha", nodePath.join(tmp, "secret-target"), "--clean", "--json"],
+            layer,
+          );
+          expect(rSecretBlock.status).toBe(2);
+          expect(JSON.parse(rSecretBlock.stdout).error.code).toBe("sensitive_files");
+        } finally {
+          if (prevHome === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_HOME");
+          else process.env.NTN_SKILLS_HOME = prevHome;
+          if (prevCfg === undefined) Reflect.deleteProperty(process.env, "NTN_SKILLS_CONFIG");
+          else process.env.NTN_SKILLS_CONFIG = prevCfg;
+          if (prevTok === undefined) Reflect.deleteProperty(process.env, "NOTION_TOKEN");
+          else process.env.NOTION_TOKEN = prevTok;
+        }
+      });
+    } finally {
+      await removeInternalCachePath(tmp).catch(() => undefined);
+      await cleanupSandboxTrashBucket(tmp);
+    }
+  });
 });
