@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "baseCommit": "9b4328256d0abb369d8efc90744cd3c271db9545",
+  "baseCommit": "6da6392109aee37dc743d621931bdaa63c2a8d99",
   "models": [
     {
       "name": "SyncOverlapWindow",
@@ -103,7 +103,7 @@
         "packages/core/src/edit/edit-engine.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/provenance-migrate.ts": "0f0d48dcc94d6c31e571110e1431fd588b8fc050ba52ed3b13b1a136d28361d1",
+        "packages/core/src/edit/provenance-migrate.ts": "365d255c99b06a9c42736cd866b560150e65dd6a327980e87b63081b3c85c304",
         "packages/core/src/edit/edit-engine.ts": "a6ff74e31cb3d1a817bc944a6dadc146d784cef964a9e91ec6901e0a54be42a7"
       }
     },
@@ -190,7 +190,7 @@
         "packages/core/src/sync/sync-engine.ts": "196b29e97e3169b3b9d06c80b016533db57a0545f7b99d7184f82e9beb561a10",
         "packages/core/src/sync/workbench-audit.ts": "c5a546ed007d011ea83977e8aa8022f12fc803406a16d6084313192f59980533",
         "packages/cli/src/bundled-skill.ts": "57ab8678e222cbc252178b69d1ddf4496a01edda61b95eee5508ad5c09dcab76",
-        "packages/cli/src/main.ts": "291638068a5d188d4bd79a3df0168add9397ab82506decb447e2eef58a9cd75b",
+        "packages/cli/src/main.ts": "9151c34894b8d430ac1c7bdf09b85418112787541b86e8d067e0cf7270912f43",
         "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
         "packages/core/src/edit/batch-commands.ts": "8c1a7a9c620b66f350eb2c6a8809462f72dc84806868601ed2ce112fd4aa6332"
       }

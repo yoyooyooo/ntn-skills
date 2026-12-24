@@ -2029,7 +2029,15 @@ const pullCmd = Command.make(
           }),
         );
       }
-      const intoDir = Option.getOrUndefined(cfg.into)?.trim();
+      const rawIntoOpt = Option.getOrUndefined(cfg.into);
+      if (rawIntoOpt !== undefined && rawIntoOpt.trim().length === 0) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "'--into' requires a non-empty parent directory path.",
+          }),
+        );
+      }
+      const intoDir = rawIntoOpt?.trim();
       const lib = Option.getOrUndefined(cfg.library);
       const isCleanMode = Boolean(intoDir) || cfg.clean;
 
