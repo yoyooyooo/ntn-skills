@@ -2034,6 +2034,9 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           expect(JSON.parse(rNoPrune.stdout).warnings[0]).toContain("--prune");
 
           // With --prune, proj-beta is retired to Trash while unmanaged team-native stays untouched
+          const rPruneDry = await invokeCli(["pull", "--prune", "--dry-run"], layer);
+          expect(rPruneDry.status).toBe(0);
+          expect(rPruneDry.stdout).toContain("[would_prune] proj-beta");
           const rPrune = await invokeCli(["pull", "--prune", "--json"], layer);
           expect(rPrune.status).toBe(0);
           expect(JSON.parse(rPrune.stdout).prunedCount).toBe(1);
@@ -2045,15 +2048,374 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
           expect(parsedManifest3.state["skills/proj-beta"]).toBeUndefined();
           expect((await invokeCli(["pull", "--check"], layer)).status).toBe(0);
 
-          // 7) Path traversal in manifest `into` fails closed with ConfigError (exit 2)
-          const badManifest = nodePath.join(tmp, "bad-pull.json");
+          // 7) Monorepo unrelated sibling commit MUST NOT churn rev or fail `--check` on unchanged proj-alpha
+          const prevAlphaRev = parsedManifest3.state["skills/proj-alpha"].rev;
+          const betaV2 = '---\nname: "proj-beta"\ndescription: "Beta v2"\n---\n# Beta V2\n';
+          const gammaV1 = '---\nname: "proj-gamma"\ndescription: "Gamma v1"\n---\n# Gamma V1\n';
+          fakeUpstream.setRepo(ssoRepo, "main", "3333333333333333333333333333333333333333", [
+            { path: "skills/proj-alpha/SKILL.md", bytes: enc(alphaV2), executable: false },
+            { path: "skills/proj-beta/SKILL.md", bytes: enc(betaV2), executable: false },
+            { path: "skills/proj-gamma/SKILL.md", bytes: enc(gammaV1), executable: false },
+          ]);
+          expect(
+            (await invokeCli(["upstream", "apply", "private-ssot", "--sync"], layer)).status,
+          ).toBe(0);
+          expect((await invokeCli(["pull", "--check", "--json"], layer)).status).toBe(0);
+          const rMonorepoNoop = await invokeCli(["pull", "--json"], layer);
+          expect(rMonorepoNoop.status).toBe(0);
+          expect(JSON.parse(rMonorepoNoop.stdout).manifestUpdated).toBe(false);
+          expect(
+            JSON.parse(await fsp.readFile(manifestPath, "utf8")).state["skills/proj-alpha"].rev,
+          ).toBe(prevAlphaRev);
+
+          // 8) Passive `--into` awareness: ad-hoc pull of unmanaged skill leaves .ntn-pull.json untouched, while ad-hoc pull of managed skill enforces target_diverged & updates state
+          expect(
+            (
+              await invokeCli(
+                ["pull", "proj-gamma", "--into", downstreamSkillsDir, "--json"],
+                layer,
+              )
+            ).status,
+          ).toBe(0);
+          expect(JSON.parse(await fsp.readFile(manifestPath, "utf8")).skills).toEqual([
+            "proj-alpha",
+          ]);
+          expect(
+            JSON.parse(await fsp.readFile(manifestPath, "utf8")).state["skills/proj-gamma"],
+          ).toBeUndefined();
+          await removeInternalCachePath(nodePath.join(downstreamSkillsDir, "proj-gamma"));
+
+          const alphaV3 = '---\nname: "proj-alpha"\ndescription: "Alpha v3"\n---\n# Alpha V3\n';
+          fakeUpstream.setRepo(ssoRepo, "main", "4444444444444444444444444444444444444444", [
+            { path: "skills/proj-alpha/SKILL.md", bytes: enc(alphaV3), executable: false },
+            { path: "skills/proj-beta/SKILL.md", bytes: enc(betaV2), executable: false },
+            { path: "skills/proj-gamma/SKILL.md", bytes: enc(gammaV1), executable: false },
+          ]);
+          expect(
+            (await invokeCli(["upstream", "apply", "private-ssot", "--sync"], layer)).status,
+          ).toBe(0);
+          const rPassiveManaged = await invokeCli(
+            ["pull", "proj-alpha", "--into", downstreamSkillsDir, "--json"],
+            layer,
+          );
+          expect(rPassiveManaged.status).toBe(0);
+          expect(JSON.parse(rPassiveManaged.stdout).manifestUpdated).toBe(true);
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: passive sync alpha v3"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+          expect((await invokeCli(["pull", "--check"], layer)).status).toBe(0);
+
+          // 9) Object overrides (`as`, custom `into`, `withRequires`, `bakePatch`), `--manifest <dir>`, missing/diverged stale prune & `--save --prune` safety
+          expect(
+            (await invokeCli(["set", "proj-beta", "--require", "proj-gamma"], layer)).status,
+          ).toBe(0);
+          const overrideManifestObj = {
+            schemaVersion: 1,
+            into: "skills",
+            defaults: { withRequires: false, bakePatch: true },
+            skills: [
+              "proj-alpha",
+              {
+                name: "private-ssot/proj-beta",
+                as: "beta-custom",
+                into: "alt-skills",
+                withRequires: true,
+                bakePatch: false,
+              },
+            ],
+            state: JSON.parse(await fsp.readFile(manifestPath, "utf8")).state,
+          };
           await fsp.writeFile(
-            badManifest,
-            JSON.stringify({ schemaVersion: 1, into: "../escape", skills: ["proj-alpha"] }),
+            manifestPath,
+            `${JSON.stringify(overrideManifestObj, null, 2)}\n`,
+            "utf8",
+          );
+          const rCheckMissing = await invokeCli(["pull", "--check"], layer);
+          expect(rCheckMissing.status).toBe(3);
+          expect(rCheckMissing.stdout).toContain("[missing]");
+
+          const rApplyOverrides = await invokeCli(["pull", "--manifest", downstreamRepo], layer);
+          expect(rApplyOverrides.status).toBe(0);
+          expect(rApplyOverrides.stdout).toContain("Updated manifest:");
+          expect(
+            await fsp.readFile(
+              nodePath.join(downstreamRepo, "alt-skills", "beta-custom", "SKILL.md"),
+              "utf8",
+            ),
+          ).toContain("Beta v2");
+          expect(
+            await fsp.readFile(
+              nodePath.join(downstreamRepo, "alt-skills", "proj-gamma", "SKILL.md"),
+              "utf8",
+            ),
+          ).toBe(gammaV1);
+
+          // Qualified/alias selector matching (`beta-custom` and `private-ssot/proj-alpha`)
+          expect((await invokeCli(["pull", "beta-custom"], layer)).status).toBe(0);
+          expect(
+            (await invokeCli(["pull", "private-ssot/proj-alpha", "--save"], layer)).status,
+          ).toBe(0);
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: commit override skills"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          // Diverged stale directory + already_absent stale directory during `--check` and `--prune`
+          await fsp.writeFile(
+            nodePath.join(downstreamRepo, "alt-skills", "beta-custom", "SKILL.md"),
+            `${betaV2}\nHand edited stale skill\n`,
+            "utf8",
+          );
+          await removeInternalCachePath(nodePath.join(downstreamRepo, "alt-skills", "proj-gamma"));
+          const shrunkManifest = JSON.parse(await fsp.readFile(manifestPath, "utf8"));
+          shrunkManifest.skills = ["proj-alpha"];
+          await fsp.writeFile(manifestPath, `${JSON.stringify(shrunkManifest, null, 2)}\n`, "utf8");
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: shrink manifest with diverged stale"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+
+          const rCheckDivStale = await invokeCli(["pull", "--check", "--prune"], layer);
+          expect(rCheckDivStale.status).toBe(3);
+          expect(rCheckDivStale.stdout).toContain("[diverged] proj-beta");
+          expect((await invokeCli(["pull", "--prune", "--json"], layer)).status).toBe(2);
+          const rForcePrune = await invokeCli(["pull", "--prune", "--force", "--json"], layer);
+          expect(rForcePrune.status).toBe(0);
+          expect(JSON.parse(rForcePrune.stdout).prunedCount).toBe(2);
+
+          // 10) Custom new `--manifest <path> --into <dir> --save` creation
+          const customManifest = nodePath.join(downstreamRepo, "custom.pull.json");
+          expect(
+            (
+              await invokeCli(
+                ["pull", "proj-gamma", "--manifest", customManifest, "--save", "--json"],
+                layer,
+              )
+            ).status,
+          ).toBe(2);
+          expect(
+            (
+              await invokeCli(
+                [
+                  "pull",
+                  "proj-gamma",
+                  "--manifest",
+                  customManifest,
+                  "--into",
+                  nodePath.join(downstreamRepo, "alt-skills"),
+                  "--save",
+                  "--json",
+                ],
+                layer,
+              )
+            ).status,
+          ).toBe(0);
+
+          // 10b) Multiple distinct `as` projections of the same skill, `.env` blockedFiles prune guard, empty `skills: []` prune & readonly `--check`
+          await fsp.writeFile(
+            customManifest,
+            `${JSON.stringify(
+              {
+                schemaVersion: 1,
+                into: "alt-skills",
+                skills: [
+                  { name: "proj-gamma", as: "gamma-one" },
+                  { name: "proj-gamma", as: "gamma-two" },
+                ],
+                state: JSON.parse(await fsp.readFile(customManifest, "utf8")).state,
+              },
+              null,
+              2,
+            )}\n`,
             "utf8",
           );
           expect(
-            (await invokeCli(["pull", "--manifest", badManifest, "--json"], layer)).status,
+            (await invokeCli(["pull", "--manifest", customManifest, "--json"], layer)).status,
+          ).toBe(0);
+          expect(
+            await fsp.readFile(
+              nodePath.join(downstreamRepo, "alt-skills", "gamma-one", "SKILL.md"),
+              "utf8",
+            ),
+          ).toBe(gammaV1);
+          expect(
+            await fsp.readFile(
+              nodePath.join(downstreamRepo, "alt-skills", "gamma-two", "SKILL.md"),
+              "utf8",
+            ),
+          ).toBe(gammaV1);
+
+          // Put a gitignored `.env` inside stale `alt-skills/proj-gamma`: unforced `--prune` MUST refuse (`sensitive_files`)
+          await fsp.writeFile(nodePath.join(downstreamRepo, ".gitignore"), ".env\n", "utf8");
+          await fsp.writeFile(
+            nodePath.join(downstreamRepo, "alt-skills", "proj-gamma", ".env"),
+            "SECRET_KEY=123\n",
+            "utf8",
+          );
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: dual gamma projections"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+          const rBlockedEnvPrune = await invokeCli(
+            ["pull", "--manifest", customManifest, "--prune", "--json"],
+            layer,
+          );
+          expect(rBlockedEnvPrune.status).toBe(2);
+          expect(JSON.parse(rBlockedEnvPrune.stdout).error.code).toBe("sensitive_files");
+          expect(
+            (
+              await invokeCli(
+                ["pull", "--manifest", customManifest, "--prune", "--force", "--json"],
+                layer,
+              )
+            ).status,
+          ).toBe(0);
+
+          // Empty `skills: []` manifest retires remaining managed projections cleanly via `--prune`
+          const emptySkillsManifest = JSON.parse(await fsp.readFile(customManifest, "utf8"));
+          emptySkillsManifest.skills = [];
+          await fsp.writeFile(
+            customManifest,
+            `${JSON.stringify(emptySkillsManifest, null, 2)}\n`,
+            "utf8",
+          );
+          expect(spawnSync("git", ["add", "-A"], { cwd: downstreamRepo }).status).toBe(0);
+          expect(
+            spawnSync("git", ["commit", "-q", "-m", "chore: empty custom manifest"], {
+              cwd: downstreamRepo,
+            }).status,
+          ).toBe(0);
+          expect(
+            (await invokeCli(["pull", "--manifest", customManifest, "--check"], layer)).status,
+          ).toBe(3);
+          expect(
+            (await invokeCli(["pull", "--manifest", customManifest, "--prune", "--json"], layer))
+              .status,
+          ).toBe(0);
+          expect(JSON.parse(await fsp.readFile(customManifest, "utf8")).state).toEqual({});
+
+          // `pull --check` succeeds cleanly when host config is `readonly: true`
+          const rawHostCfg = JSON.parse(await fsp.readFile(configPath, "utf8"));
+          rawHostCfg.readonly = true;
+          await fsp.writeFile(configPath, `${JSON.stringify(rawHostCfg, null, 2)}\n`, "utf8");
+          expect((await invokeCli(["pull", "--check", "--json"], layer)).status).toBe(0);
+          Reflect.deleteProperty(rawHostCfg, "readonly");
+          await fsp.writeFile(configPath, `${JSON.stringify(rawHostCfg, null, 2)}\n`, "utf8");
+
+          // 11) Flag conflict & schema/symlink security boundary rejections
+          expect((await invokeCli(["pull", "--check", "--save"], layer)).status).toBe(2);
+          expect((await invokeCli(["pull", "--clean"], layer)).status).toBe(2);
+          expect(
+            (
+              await invokeCli(
+                ["pull", "proj-alpha", nodePath.join(tmp, "leaf"), "--clean", "--save"],
+                layer,
+              )
+            ).status,
+          ).toBe(2);
+          expect((await invokeCli(["pull", "--manifest", "   "], layer)).status).toBe(2);
+
+          const outsideDir = nodePath.join(tmp, "outside-escape");
+          await fsp.mkdir(outsideDir, { recursive: true });
+          const symInRepo = nodePath.join(downstreamRepo, "sym-escape");
+          await fsp.symlink(outsideDir, symInRepo);
+          const symManifest = nodePath.join(downstreamRepo, "sym-manifest.json");
+          await fsp.symlink(customManifest, symManifest);
+          expect((await invokeCli(["pull", "--manifest", symManifest], layer)).status).toBe(2);
+
+          const badManifest = nodePath.join(tmp, "bad-pull.json");
+          for (const badPayload of [
+            "{not-json",
+            "[]",
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: [], extra: 1 }),
+            JSON.stringify({ schemaVersion: 2, into: "skills", skills: ["proj-alpha"] }),
+            JSON.stringify({ schemaVersion: 1, into: "", skills: ["proj-alpha"] }),
+            JSON.stringify({ schemaVersion: 1, into: "../escape", skills: ["proj-alpha"] }),
+            JSON.stringify({ schemaVersion: 1, into: ".git/hooks", skills: ["proj-alpha"] }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              defaults: [],
+              skills: ["proj-alpha"],
+            }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              defaults: { unknownFlag: true },
+              skills: ["proj-alpha"],
+            }),
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: "not-array" }),
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: ["  "] }),
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: [123] }),
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: [{ bad: 1 }] }),
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: [{ name: "" }] }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: [{ name: "proj-alpha", as: "../bad" }],
+            }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: [{ name: "proj-alpha", into: "" }],
+            }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: [{ name: "proj-alpha", bakePatch: "yes" }],
+            }),
+            JSON.stringify({ schemaVersion: 1, into: "skills", skills: ["proj-alpha"], state: [] }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: ["proj-alpha"],
+              state: { "skills/proj-alpha": { skill: "proj-alpha", rev: "bad", tree: "bad" } },
+            }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: ["proj-alpha"],
+              state: {
+                "skills/proj-alpha": {
+                  skill: "proj-alpha",
+                  rev: "0123456789abcdef",
+                  tree: "0123456789abcdef",
+                },
+                "./skills/proj-alpha": {
+                  skill: "proj-alpha",
+                  rev: "0123456789abcdef",
+                  tree: "0123456789abcdef",
+                },
+              },
+            }),
+          ]) {
+            await fsp.writeFile(badManifest, badPayload, "utf8");
+            expect(
+              (await invokeCli(["pull", "--manifest", badManifest, "--json"], layer)).status,
+            ).toBe(2);
+          }
+
+          const symEscapeManifest = nodePath.join(downstreamRepo, "escape-via-sym.json");
+          await fsp.writeFile(
+            symEscapeManifest,
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "sym-escape/skills",
+              skills: ["proj-alpha"],
+            }),
+            "utf8",
+          );
+          expect(
+            (await invokeCli(["pull", "--manifest", symEscapeManifest, "--json"], layer)).status,
           ).toBe(2);
         } finally {
           process.chdir(prevCwd);
