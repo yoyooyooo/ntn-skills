@@ -4297,6 +4297,22 @@ export function planCleanPullDirectoryEffect(args: {
             message: `Refusing 'ntn-skills pull' into protected path '${destAbs}': ${safety.reason ?? "unsafe target"}.`,
           });
         }
+        const destParentReal = await fsp
+          .realpath(nodePath.dirname(destAbs))
+          .catch(() => nodePath.dirname(destAbs));
+        const destCanonical = nodePath.join(destParentReal, nodePath.basename(destAbs));
+        for (const expRoot of args.configuredExportDirs) {
+          const expReal = await fsp.realpath(expRoot).catch(() => expRoot);
+          if (
+            isStrictDescendantPath(destAbs, expRoot) ||
+            isStrictDescendantPath(destCanonical, expReal)
+          ) {
+            throw new ConflictError({
+              kind: "foreign_target",
+              message: `Refusing 'ntn-skills pull' inside configured export directory '${expRoot}'; managed exports update via 'ntn-skills sync' or 'ntn-skills export'.`,
+            });
+          }
+        }
 
         const lst = await fsp.lstat(destAbs).catch(() => null);
         if (lst?.isSymbolicLink()) {
@@ -4540,9 +4556,12 @@ export function applyPlannedCleanPullDirectoryEffect(
       for (const relPath of [...item.added, ...item.updated]) {
         const f = tree.get(relPath);
         if (!f) continue;
-        const targetFile = nodePath.join(destAbs, f.path);
+        const targetFile = assertSafeSubpath(destAbs, f.path);
         await fsp.mkdir(nodePath.dirname(targetFile), { recursive: true });
-        if (item.updated.includes(relPath)) {
+        const existingFileLst = await fsp.lstat(targetFile).catch(() => null);
+        if (existingFileLst?.isSymbolicLink()) {
+          await moveToSystemTrash(targetFile);
+        } else if (item.updated.includes(relPath)) {
           await fsp.chmod(targetFile, 0o644).catch(() => undefined);
         }
         await fsp.writeFile(targetFile, f.bytes);
