@@ -2397,6 +2397,31 @@ describe("In-process CLI surface, exit-code contracts & standalone bundle smoke"
                 },
               },
             }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: ["proj-alpha"],
+              state: {
+                ".": {
+                  skill: "proj-alpha",
+                  rev: "0123456789abcdef",
+                  tree: "0123456789abcdef",
+                },
+              },
+            }),
+            JSON.stringify({
+              schemaVersion: 1,
+              into: "skills",
+              skills: ["proj-alpha"],
+              state: {
+                "skills/proj-alpha": {
+                  skill: "proj-alpha",
+                  rev: "0123456789abcdef",
+                  tree: "0123456789abcdef",
+                  extraField: true,
+                },
+              },
+            }),
           ]) {
             await fsp.writeFile(badManifest, badPayload, "utf8");
             expect(

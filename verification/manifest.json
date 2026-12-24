@@ -7,7 +7,9 @@
       "specFile": "verification/SyncOverlapWindow.tla",
       "configFile": "verification/SyncOverlapWindow.cfg",
       "viewFile": "verification/views/SyncOverlapWindow.view.mjs",
-      "invariants": ["InvSettledMatchesRemote"],
+      "invariants": [
+        "InvSettledMatchesRemote"
+      ],
       "brokenConfigs": {
         "InvSettledMatchesRemote": [
           "verification/SyncOverlapWindow_Broken_NoOverlap.cfg",
@@ -30,12 +32,22 @@
       "specFile": "verification/ImmutableStorePublish.tla",
       "configFile": "verification/ImmutableStorePublish.cfg",
       "viewFile": "verification/views/ImmutableStorePublish.view.mjs",
-      "invariants": ["InvNoTornPackage", "InvNoDanglingExport"],
+      "invariants": [
+        "InvNoTornPackage",
+        "InvNoDanglingExport"
+      ],
       "brokenConfigs": {
-        "InvNoTornPackage": ["verification/ImmutableStorePublish_Broken_TornPackage.cfg"],
-        "InvNoDanglingExport": ["verification/ImmutableStorePublish_Broken_DanglingExport.cfg"]
+        "InvNoTornPackage": [
+          "verification/ImmutableStorePublish_Broken_TornPackage.cfg"
+        ],
+        "InvNoDanglingExport": [
+          "verification/ImmutableStorePublish_Broken_DanglingExport.cfg"
+        ]
       },
-      "coveredFiles": ["packages/core/src/store/store.ts", "packages/core/src/sync/sync-engine.ts"],
+      "coveredFiles": [
+        "packages/core/src/store/store.ts",
+        "packages/core/src/sync/sync-engine.ts"
+      ],
       "coveredFileDigests": {
         "packages/core/src/store/store.ts": "7d8fc4c87047b354aaa903e6d27d45fc9049c13c07180f5ac809abb4055d0549",
         "packages/core/src/sync/sync-engine.ts": "196b29e97e3169b3b9d06c80b016533db57a0545f7b99d7184f82e9beb561a10"
@@ -52,7 +64,9 @@
         "InvSupportingSubpathNeverDropped"
       ],
       "brokenConfigs": {
-        "InvNoStaleVersionDelivered": ["verification/PiPrefetchInFlight_Broken_StaleVersion.cfg"],
+        "InvNoStaleVersionDelivered": [
+          "verification/PiPrefetchInFlight_Broken_StaleVersion.cfg"
+        ],
         "InvEscapeNeverKillsPeerWaiter": [
           "verification/PiPrefetchInFlight_Broken_KillPeerWaiter.cfg"
         ],
@@ -103,7 +117,7 @@
         "packages/core/src/edit/edit-engine.ts"
       ],
       "coveredFileDigests": {
-        "packages/core/src/edit/provenance-migrate.ts": "8b83423c39e090cb65ed0ab830374000c72d0f303a86f0e4c21a477391567fa7",
+        "packages/core/src/edit/provenance-migrate.ts": "6bf16a0317cdb2c24ca6a9cc145eb6fdb86c565a02a1bc5c86a24ffc1e5c180f",
         "packages/core/src/edit/edit-engine.ts": "a6ff74e31cb3d1a817bc944a6dadc146d784cef964a9e91ec6901e0a54be42a7"
       }
     },

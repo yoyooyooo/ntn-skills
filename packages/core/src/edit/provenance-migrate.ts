@@ -4380,7 +4380,11 @@ function resolveSafeManifestRelativeDir(
   }
   const resolved = nodePath.resolve(manifestDirAbs, trimmed);
   const relToBoundary = nodePath.relative(boundaryRootAbs, resolved);
-  if (relToBoundary.startsWith("..") || nodePath.isAbsolute(relToBoundary)) {
+  if (
+    relToBoundary === ".." ||
+    relToBoundary.startsWith(`..${nodePath.sep}`) ||
+    nodePath.isAbsolute(relToBoundary)
+  ) {
     failManifestConfig(
       manifestDirAbs,
       `Invalid '${fieldLabel}' ('${trimmed}') in ${PULL_MANIFEST_FILENAME}: escapes boundary root '${boundaryRootAbs}'.`,
@@ -4420,7 +4424,11 @@ async function assertRealPathWithinBoundary(
   if (nearest) {
     const nearestReal = await fsp.realpath(nearest).catch(() => nearest);
     const relReal = nodePath.relative(boundaryRootAbs, nearestReal);
-    if (relReal.startsWith("..") || nodePath.isAbsolute(relReal)) {
+    if (
+      relReal === ".." ||
+      relReal.startsWith(`..${nodePath.sep}`) ||
+      nodePath.isAbsolute(relReal)
+    ) {
       failManifestConfig(
         manifestPathAbs,
         `Invalid '${fieldLabel}' in '${manifestPathAbs}': realpath '${nearestReal}' escapes boundary root '${boundaryRootAbs}'.`,
@@ -4620,6 +4628,16 @@ async function readAndValidatePullManifest(manifestPathInput: string): Promise<{
         rawSt && typeof rawSt === "object" && !Array.isArray(rawSt)
           ? (rawSt as Record<string, unknown>)
           : null;
+      if (sObj) {
+        for (const skKey of Object.keys(sObj)) {
+          if (!["skill", "rev", "tree", "bakedPatch", "viaRequires"].includes(skKey)) {
+            failManifestConfig(
+              resolvedPath,
+              `Unknown field '${skKey}' in state['${relKey}'] of '${resolvedPath}'.`,
+            );
+          }
+        }
+      }
       if (
         !sObj ||
         typeof sObj.skill !== "string" ||
@@ -4627,7 +4645,9 @@ async function readAndValidatePullManifest(manifestPathInput: string): Promise<{
         typeof sObj.rev !== "string" ||
         !/^[0-9a-f]{16,64}$/.test(sObj.rev) ||
         typeof sObj.tree !== "string" ||
-        !/^[0-9a-f]{16,64}$/.test(sObj.tree)
+        !/^[0-9a-f]{16,64}$/.test(sObj.tree) ||
+        (sObj.bakedPatch !== undefined && typeof sObj.bakedPatch !== "boolean") ||
+        (sObj.viaRequires !== undefined && typeof sObj.viaRequires !== "boolean")
       ) {
         failManifestConfig(
           resolvedPath,
@@ -4635,6 +4655,12 @@ async function readAndValidatePullManifest(manifestPathInput: string): Promise<{
         );
       }
       const normKey = toPosixRelPath(nodePath.relative(manifestDir, stAbs));
+      if (normKey === ".") {
+        failManifestConfig(
+          resolvedPath,
+          `Invalid state['${relKey}'] in '${resolvedPath}': state key cannot target manifest root '.'.`,
+        );
+      }
       if (Object.hasOwn(state, normKey)) {
         failManifestConfig(
           resolvedPath,
@@ -6069,7 +6095,12 @@ export function pullCleanSkillsCommand(
                       realGitRoot,
                       true,
                     );
-                    if (statusRes.code === 0 && statusRes.stdout.trim().length > 0) {
+                    if (statusRes.code !== 0) {
+                      throw new UpstreamError({
+                        message: `git status failed in '${realGitRoot}': ${statusRes.stderr.trim() || statusRes.stdout.trim()}`,
+                      });
+                    }
+                    if (statusRes.stdout.trim().length > 0) {
                       throw new ConflictError({
                         kind: "dirty_worktree",
                         message: `Refusing to prune '${staleAbs}' with uncommitted Git changes. Commit, stash, or pass --force.`,
