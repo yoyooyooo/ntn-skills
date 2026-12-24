@@ -31,6 +31,7 @@ import {
   createNewSkillsBatchCommand,
   detachSkillsBatchCommand,
   diffWorkdirCommand,
+  discoverPullManifestPath,
   doctorCommand,
   editOrPullSkillCommand,
   exportCommand,
@@ -1949,10 +1950,13 @@ const editCmd = Command.make(
 );
 
 function formatPullCleanHuman(rep: PullCleanSkillsReport): string {
-  const prefix = rep.dryRun ? "[dry-run] Would pull" : "Pulled";
+  const prefix = rep.check ? "[check] Audited" : rep.dryRun ? "[dry-run] Would pull" : "Pulled";
   const destSummary = rep.intoDir ? ` into ${rep.intoDir}` : "";
+  const countsSummary = rep.check
+    ? `${rep.upToDateCount} up_to_date, ${rep.outdatedCount} outdated, ${rep.missingCount} missing, ${rep.divergedCount} diverged`
+    : `${rep.updatedCount} updated, ${rep.upToDateCount} up_to_date`;
   const lines: string[] = [
-    `${prefix} ${rep.totalSkills} skill(s)${destSummary} (${rep.updatedCount} updated, ${rep.upToDateCount} up_to_date):`,
+    `${prefix} ${rep.totalSkills} skill(s)${destSummary} (${countsSummary}):`,
   ];
   for (const it of rep.items) {
     const reqTag = it.viaRequires ? " (via Requires)" : "";
@@ -1960,10 +1964,18 @@ function formatPullCleanHuman(rep: PullCleanSkillsReport): string {
     const detail =
       it.status === "up_to_date"
         ? `${it.unchangedCount} unchanged`
-        : `+${it.added.length} added, ~${it.updated.length} updated, -${it.removed.length} removed`;
+        : it.status === "diverged"
+          ? `disk=${it.diskTree} != manifest=${it.recordedTree ?? "none"}`
+          : `+${it.added.length} added, ~${it.updated.length} updated, -${it.removed.length} removed`;
     lines.push(
       `  [${it.status}] ${it.qualifiedName}${reqTag} -> ${it.targetDir} (${detail})${patchTag}`,
     );
+  }
+  for (const pr of rep.pruned) {
+    lines.push(`  [${pr.status}] ${pr.skillName} -> ${pr.targetDir}`);
+  }
+  if (rep.manifestPath && rep.manifestUpdated) {
+    lines.push(`  Updated manifest: ${rep.manifestPath}`);
   }
   if (rep.warnings.length > 0) {
     lines.push(`  Warnings:\n${rep.warnings.map((w) => `    - ${w}`).join("\n")}`);
@@ -1974,12 +1986,36 @@ function formatPullCleanHuman(rep: PullCleanSkillsReport): string {
 const pullCmd = Command.make(
   "pull",
   {
-    targets: Argument.String("args").pipe(Argument.atLeast(1)),
+    targets: Argument.String("args").pipe(Argument.atLeast(0)),
     into: Flag.String("into").pipe(
       Flag.optional,
       Flag.withDescription(
         "Parent directory for clean downstream projection (<into>/<slug>/; implies --clean)",
       ),
+    ),
+    manifest: Flag.String("manifest").pipe(
+      Flag.optional,
+      Flag.withDescription(
+        "Path to declarative downstream projection manifest (.ntn-pull.json; auto-discovered in cwd or Git root when omitted)",
+      ),
+    ),
+    save: Flag.Boolean("save").pipe(
+      Flag.withDescription(
+        "Persist declared skills and clean tree digests into .ntn-pull.json without touching SKILL.md",
+      ),
+      Flag.withDefault(false),
+    ),
+    prune: Flag.Boolean("prune").pipe(
+      Flag.withDescription(
+        "Retire previously projected directories recorded in .ntn-pull.json state that are no longer declared (leaves unmanaged dirs untouched)",
+      ),
+      Flag.withDefault(false),
+    ),
+    check: Flag.Boolean("check").pipe(
+      Flag.withDescription(
+        "Read-only downstream drift audit (exit 0 when aligned, exit 3 when outdated, missing, diverged, or stale)",
+      ),
+      Flag.withDefault(false),
     ),
     clean: Flag.Boolean("clean").pipe(
       Flag.withDescription(
@@ -2037,9 +2073,33 @@ const pullCmd = Command.make(
           }),
         );
       }
+      const rawManifestOpt = Option.getOrUndefined(cfg.manifest);
+      if (rawManifestOpt !== undefined && rawManifestOpt.trim().length === 0) {
+        return yield* Effect.fail(
+          new ConfigError({
+            message: "'--manifest' requires a non-empty file or directory path.",
+          }),
+        );
+      }
       const intoDir = rawIntoOpt?.trim();
+      const manifestOpt = rawManifestOpt?.trim();
       const lib = Option.getOrUndefined(cfg.library);
-      const isCleanMode = Boolean(intoDir) || cfg.clean;
+      const discoveredManifest =
+        !intoDir && !cfg.clean && !manifestOpt
+          ? yield* Effect.tryPromise({
+              try: () => discoverPullManifestPath(process.cwd()),
+              catch: () => null,
+            }).pipe(Effect.catch(() => Effect.succeed(null)))
+          : null;
+      const isManifestOrContainerMode =
+        Boolean(intoDir) ||
+        Boolean(manifestOpt) ||
+        cfg.save ||
+        cfg.prune ||
+        (!cfg.clean && cfg.check) ||
+        (!cfg.clean && cfg.targets.length === 0) ||
+        Boolean(discoveredManifest);
+      const isCleanMode = isManifestOrContainerMode || cfg.clean;
 
       if (!isCleanMode) {
         if (cfg.bakePatch || cfg.noBakePatch || cfg.withRequires || cfg.force || cfg.dryRun) {
@@ -2077,18 +2137,34 @@ const pullCmd = Command.make(
         return;
       }
 
-      if (intoDir) {
+      if (isManifestOrContainerMode) {
         const names = splitMulti(cfg.targets);
+        const explicitBakePatch = cfg.bakePatch || cfg.noBakePatch;
         const rep = yield* pullCleanSkillsCommand({
           names,
-          intoDir,
+          ...(intoDir ? { intoDir } : {}),
+          ...(manifestOpt ? { manifestPath: manifestOpt } : {}),
+          ...(discoveredManifest && !manifestOpt && !intoDir
+            ? { useDiscoveredManifest: true }
+            : {}),
+          save: cfg.save,
+          prune: cfg.prune,
+          check: cfg.check,
           includeRequires: cfg.withRequires,
           bakePatch: !cfg.noBakePatch,
+          explicitBakePatch,
           force: cfg.force,
           dryRun: cfg.dryRun,
           ...(lib ? { libraryId: lib } : {}),
         });
-        yield* printOut(cfg.json, { ok: true, ...rep }, formatPullCleanHuman(rep));
+        if (rep.recommendedExitCode !== 0) {
+          process.exitCode = rep.recommendedExitCode;
+        }
+        yield* printOut(
+          cfg.json,
+          { ok: rep.recommendedExitCode === 0, ...rep },
+          formatPullCleanHuman(rep),
+        );
         return;
       }
 
@@ -2113,24 +2189,33 @@ const pullCmd = Command.make(
       const rep = yield* pullCleanSkillsCommand({
         names: [skillName],
         ...(targetDir ? { targetDir } : {}),
+        check: cfg.check,
         includeRequires: cfg.withRequires,
         bakePatch: !cfg.noBakePatch,
+        explicitBakePatch: cfg.bakePatch || cfg.noBakePatch,
         force: cfg.force,
         dryRun: cfg.dryRun,
         ...(lib ? { libraryId: lib } : {}),
       });
+      if (rep.recommendedExitCode !== 0) {
+        process.exitCode = rep.recommendedExitCode;
+      }
       const singleItem = rep.items[0]!;
       const res = {
-        ok: true,
+        ok: rep.recommendedExitCode === 0,
         workdir: singleItem.targetDir,
         removedStaleFiles: singleItem.removedStaleFiles,
         ...rep,
       };
-      yield* printOut(cfg.json, res, rep.dryRun ? formatPullCleanHuman(rep) : singleItem.targetDir);
+      yield* printOut(
+        cfg.json,
+        res,
+        rep.dryRun || rep.check ? formatPullCleanHuman(rep) : singleItem.targetDir,
+      );
     }),
 ).pipe(
   Command.withDescription(
-    "Project clean downstream skill tree(s) (--into <parent-dir> or <dir> --clean) or pull an isolated workdir",
+    "Project clean downstream skill tree(s) (--into <parent-dir>, .ntn-pull.json manifest, or <dir> --clean) or pull an isolated workdir",
   ),
 );
 
